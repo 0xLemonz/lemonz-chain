@@ -32,8 +32,8 @@
 //! This crate is standalone and is **not** a dependency of the Halo2 circuits or the
 //! wallet WASM build, so existing Halo2 paths and bundle sizes are untouched.
 
-use ark_bn254::{Bn254, Fr};
-use ark_ec::AffineRepr;
+use ark_bn254::{Bn254, Fr, G1Projective};
+use ark_ec::{AffineRepr, VariableBaseMSM};
 use ark_ff::{BigInteger, BigInteger256, PrimeField};
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey};
 use ark_serialize::CanonicalDeserialize;
@@ -41,6 +41,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Cursor;
 use subtle::ConstantTimeEq;
+
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 
 /// Little-endian byte length of a BN254 scalar field (`Fr`) public input.
 pub const FR_BYTES: usize = 32;
@@ -269,13 +272,24 @@ pub fn deserialize_pvk_strict(bytes: &[u8]) -> Result<VerifyingKey<Bn254>, GateE
 
 /// Strictly decode a serialized `Proof<Bn254>` and validate all elements.
 pub fn deserialize_proof_strict(bytes: &[u8]) -> Result<Proof<Bn254>, GateError> {
+    let proof = deserialize_proof_checked(bytes)?;
+    validate_proof(&proof)?;
+    Ok(proof)
+}
+
+/// Checked canonical decode (`Validate::Yes` ⇒ on-curve + prime-order subgroup checks
+/// on `a`, `b`, `c` are performed by `deserialize_compressed`) plus trailing-byte and
+/// non-identity enforcement. Avoids re-running the G2 subgroup check in `verify`.
+fn deserialize_proof_checked(bytes: &[u8]) -> Result<Proof<Bn254>, GateError> {
     let mut cursor = Cursor::new(bytes);
     let proof = Proof::<Bn254>::deserialize_compressed(&mut cursor)
         .map_err(|_| GateError::InvalidEncoding)?;
     if cursor.position() as usize != bytes.len() {
         return Err(GateError::TrailingBytes);
     }
-    validate_proof(&proof)?;
+    if proof.a.is_zero() || proof.b.is_zero() || proof.c.is_zero() {
+        return Err(GateError::IdentityPoint);
+    }
     Ok(proof)
 }
 
@@ -328,7 +342,7 @@ impl Groth16Gate {
             return Err(GateError::PvkHashMismatch);
         }
         let vk = deserialize_vk_strict(vk_bytes)?;
-        Self::from_validated_vk(circuit_version, digest, vk)
+        Self::from_strict_vk(circuit_version, digest, vk)
     }
 
     /// Build a gate from pinned `PreparedVerifyingKey<Bn254>` bytes. The supplied
@@ -343,16 +357,37 @@ impl Groth16Gate {
             return Err(GateError::PvkHashMismatch);
         }
         let vk = deserialize_pvk_strict(pvk_bytes)?;
-        Self::from_validated_vk(circuit_version, digest, vk)
+        Self::from_strict_vk(circuit_version, digest, vk)
     }
 
-    fn from_validated_vk(
+    /// `deserialize_vk_strict` / `deserialize_pvk_strict` decode with `Validate::Yes`, so
+    /// every G1/G2 point is already on-curve and in the prime-order subgroup; this step
+    /// enforces the remaining gate rules (non-identity points, `gamma_g2 != delta_g2`,
+    /// non-empty bounded `gamma_abc_g1`) and rebuilds the prepared key from the validated
+    /// `vk` (precomputed fields supplied in a PVK artifact are never trusted).
+    fn from_strict_vk(
         circuit_version: u32,
         vk_sha256: [u8; 32],
         vk: VerifyingKey<Bn254>,
     ) -> Result<Self, GateError> {
-        validate_verifying_key(&vk)?;
-        // Recompute all prepared fields from the validated vk (never trust stored ones).
+        if vk.alpha_g1.is_zero() { return Err(GateError::IdentityPoint); }
+        if vk.beta_g2.is_zero() { return Err(GateError::IdentityPoint); }
+        if vk.gamma_g2.is_zero() { return Err(GateError::IdentityPoint); }
+        if vk.delta_g2.is_zero() { return Err(GateError::IdentityPoint); }
+        if vk.gamma_g2 == vk.delta_g2 {
+            return Err(GateError::DegenerateVerifyingKey);
+        }
+        if vk.gamma_abc_g1.is_empty() {
+            return Err(GateError::EmptyGammaAbc);
+        }
+        if vk.gamma_abc_g1.len() > MAX_PUBLIC_INPUTS + 1 {
+            return Err(GateError::TooManyPublicInputs(vk.gamma_abc_g1.len() - 1));
+        }
+        for p in &vk.gamma_abc_g1 {
+            if p.is_zero() {
+                return Err(GateError::IdentityPoint);
+            }
+        }
         let pvk = PreparedVerifyingKey::from(vk);
         Ok(Groth16Gate {
             circuit_version,
@@ -380,9 +415,13 @@ impl Groth16Gate {
     }
 
     /// Verify a serialized proof against 32-byte little-endian canonical public inputs.
+    ///
+    /// `deserialize_proof_strict` already performs the checked canonical decode
+    /// (`Validate::Yes` → on-curve + prime-order subgroup on a/b/c), so only the
+    /// non-identity check is repeated here (avoiding a duplicate G2 subgroup check).
     pub fn verify(&self, proof_bytes: &[u8], public_inputs: &[[u8; 32]]) -> Result<(), GateError> {
-        let proof = deserialize_proof_strict(proof_bytes)?;
-        self.verify_parsed(&proof, public_inputs)
+        let proof = deserialize_proof_checked(proof_bytes)?;
+        self.verify_after_validation(&proof, public_inputs)
     }
 
     /// Verify an already-parsed proof (validated here as well, for defense in depth).
@@ -392,6 +431,14 @@ impl Groth16Gate {
         public_inputs: &[[u8; 32]],
     ) -> Result<(), GateError> {
         validate_proof(proof)?;
+        self.verify_after_validation(proof, public_inputs)
+    }
+
+    fn verify_after_validation(
+        &self,
+        proof: &Proof<Bn254>,
+        public_inputs: &[[u8; 32]],
+    ) -> Result<(), GateError> {
         let expected = self.pvk.vk.gamma_abc_g1.len() - 1;
         if public_inputs.len() != expected {
             return Err(GateError::PublicInputCountMismatch {
@@ -400,7 +447,11 @@ impl Groth16Gate {
             });
         }
         let inputs = decode_public_inputs(public_inputs)?;
-        let ok = Groth16::<Bn254>::verify_proof(&self.pvk, proof, &inputs)
+        // Pippenger multi-scalar multiplication replaces ark-groth16's naive
+        // per-input scalar loop in `prepare_inputs` (23/71 inputs → 3–5× faster in
+        // wasm; the exact-count check above already guards ark-groth16#101).
+        let prepared = prepare_inputs_msm(self, &inputs)?;
+        let ok = Groth16::<Bn254>::verify_proof_with_prepared_inputs(&self.pvk, proof, &prepared)
             .map_err(|_| GateError::VerifyError("verifier rejected inputs"))?;
         if ok {
             Ok(())
@@ -408,6 +459,20 @@ impl Groth16Gate {
             Err(GateError::VerificationFailed)
         }
     }
+}
+
+/// `prepare_inputs` via Pippenger MSM: `gamma_abc_g1[0] + Σ gamma_abc_g1[i+1] · input[i]`.
+fn prepare_inputs_msm(gate: &Groth16Gate, inputs: &[Fr]) -> Result<G1Projective, GateError> {
+    let vk = &gate.pvk.vk;
+    let bases = &vk.gamma_abc_g1[1..];
+    if bases.len() != inputs.len() {
+        return Err(GateError::PublicInputCountMismatch {
+            expected: bases.len(),
+            got: inputs.len(),
+        });
+    }
+    let acc = G1Projective::msm(bases, inputs).map_err(|_| GateError::VerifyError("msm length mismatch"))?;
+    Ok(acc + vk.gamma_abc_g1[0].into_group())
 }
 
 /// Runtime registry of pinned verifying keys, keyed by circuit version.

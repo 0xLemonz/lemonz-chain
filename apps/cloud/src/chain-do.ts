@@ -1,0 +1,1920 @@
+/**
+ * `ChainDO` — single-writer Durable Object (SQLite) that is the source of
+ * truth for Cloud-LEC.
+ *
+ * Contains the full blueprint §5.1 SQLite schema (`chain_meta` single row as
+ * CBOR, `blocks`, `nullifiers`, `pending_txs`, `pending_nullifiers`,
+ * `note_bundles`, `archive_outbox` UNIQUE+CHECK, `sync_state`, `quota_lease`,
+ * `usage_buckets`, …), block admission with the P0-04 shape gate
+ * (`MAX_ACTION_WEIGHT = 8` + `MAX_BUNDLES_PER_BLOCK = 2`), the two-phase
+ * finality logic (Bootstrap 5/7 → `ValidatorSetTransition` → Live 43/64), the
+ * P0-03 archive receipt / prune gate, and a safe `alarm()` handler bound to
+ * the ring-fenced alarm budget (`11,520` row writes/day).
+ *
+ * The class uses the classic Durable Object constructor `(ctx, env)` so the
+ * exact same code runs on workerd and against `node:sqlite` in Vitest.
+ */
+
+import {
+  ACTIVE_CIRCUIT_VERSION,
+  ALARM_WRITES_PER_BLOCK,
+  BLOCKS_PER_DAY,
+  BOOTSTRAP_EPOCHS,
+  BOOTSTRAP_QUORUM,
+  BOOTSTRAP_RENEWAL_EPOCHS,
+  BOOTSTRAP_VALIDATORS,
+  BUNDLE_KIND_2,
+  BUNDLE_KIND_8,
+  EPOCH_BLOCKS,
+  HANDOFF_MIN_BONDED_VALIDATORS,
+  LIVE_QUORUM_CAP,
+  LIVE_VALIDATORS,
+  MAX_BUNDLES_PER_BLOCK,
+  MAX_EPOCH_BLOCKS,
+  MAX_NOTE_BUNDLE_BYTES,
+  MAX_OUTBOX_BYTES_PENDING,
+  MAX_OUTBOX_ROWS_PENDING,
+  PEERS_MAX,
+  SYNC_LEASE_SECONDS,
+  LecError,
+  type FinalityState,
+  type QcPhase,
+  type QuotaLedgerView,
+  type QuotaResource,
+  type TipResponse,
+} from './types';
+import { sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
+import { cborDecode, cborEncode, type CborValue } from './cbor';
+import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
+import { LeaseManager, QUOTA_LEASE_DDL, utcDay } from './quota-lease';
+import {
+  CLOUD_HEADER_BYTES,
+  GENESIS_TARGET_U64,
+  LWMA1_N,
+  MAX_TARGET_U64,
+  assertEmptyBlockAllowed,
+  decodeLightPowHeader,
+  lwma1NextTarget,
+  verifyLightPow,
+} from './light-pow';
+import { parseBundle, assertBlockShape, computeTxid, type ParsedBundle } from './bundle';
+import { ArchiveConflictError, verifyArchiveReadBack, type ReadBackRow } from './archive-receipt';
+import { validatePeerCard, validatePeerCardWithSignature, type PeerCard } from './peer-card';
+import {
+  NeonAdapter,
+  SupabaseAdapter,
+  type StorageAdapter,
+  type StorageKind,
+} from './storage-adapter';
+
+// ───────────────────────────── Cloudflare DO structural types ─────────────────────────────
+
+export interface DurableObjectStorageLike {
+  sql: SqlStorageLike;
+  transactionSync<T>(fn: () => T): T;
+  setAlarm(when: number | Date): Promise<void>;
+  getAlarm(): Promise<number | null>;
+  deleteAlarm(): Promise<void>;
+}
+
+export interface DurableObjectStateLike {
+  storage: DurableObjectStorageLike;
+  blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
+  waitUntil?(promise: Promise<unknown>): void;
+}
+
+export interface ChainDoEnv {
+  GENESIS_HASH?: string;
+  CHAIN_ID?: string;
+  NETWORK_ID?: string;
+  CIRCUIT_VERSION?: string;
+  PVK_SHA256?: string;
+  NODE_ID?: string;
+  LEC_STORAGE?: string;
+  DATABASE_URL?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  NEON_ENDPOINT?: string;
+  VERIFIED_OPERATORS?: string;
+  FAILOVER_URL?: string;
+  STORAGE_ADAPTER?: StorageAdapter | null;
+  /** Compact genesis Light-PoW target (u64 decimal string); default GENESIS_TARGET_U64 = 2^52. */
+  LIGHT_POW_GENESIS_TARGET?: string;
+  /** Test-only clock override (production uses Date.now()). */
+  NOW?: () => number;
+}
+
+// ───────────────────────────── Schema (§5.1) ─────────────────────────────
+
+export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS chain_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    v BLOB NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS blocks (
+    height INTEGER PRIMARY KEY,
+    hash BLOB UNIQUE NOT NULL,
+    prev_hash BLOB NOT NULL,
+    header BLOB NOT NULL,
+    ts INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    tx_count INTEGER NOT NULL DEFAULT 0,
+    action_count INTEGER NOT NULL DEFAULT 0,
+    cumulative_work BLOB NOT NULL,
+    finality TEXT NOT NULL DEFAULT 'POW_UNFINALIZED' CHECK (finality IN ('FINALIZED_QC','POW_UNFINALIZED')),
+    qc_phase TEXT NOT NULL DEFAULT 'bootstrap_5_7' CHECK (qc_phase IN ('bootstrap_5_7','bft_43_64')),
+    compact BLOB
+  )`,
+  `CREATE TABLE IF NOT EXISTS nullifiers (
+    nf BLOB PRIMARY KEY,
+    height INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    leaf_index INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS subtree_roots (
+    pool_id INTEGER NOT NULL DEFAULT 1,
+    subtree_index INTEGER NOT NULL,
+    root BLOB NOT NULL,
+    completing_height INTEGER NOT NULL,
+    completing_hash BLOB NOT NULL,
+    leaf_count INTEGER NOT NULL,
+    PRIMARY KEY (pool_id, subtree_index)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS tree_state (
+    id TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    root BLOB NOT NULL,
+    frontier BLOB NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS pending_txs (
+    txid BLOB PRIMARY KEY,
+    wtxid BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    fee_lem INTEGER NOT NULL,
+    payload BLOB NOT NULL CHECK(length(payload) <= 32768),
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1))
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS pending_nullifiers (
+    nf BLOB PRIMARY KEY,
+    txid BLOB NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS note_bundles (
+    lo_height INTEGER PRIMARY KEY,
+    hi_height INTEGER NOT NULL UNIQUE,
+    data BLOB NOT NULL CHECK(length(data) <= 262144),
+    sha256 BLOB NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS idempotency (
+    key TEXT PRIMARY KEY,
+    request_hash BLOB NOT NULL,
+    txid BLOB,
+    status INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS epoch_finality (
+    epoch INTEGER PRIMARY KEY,
+    checkpoint_height INTEGER NOT NULL,
+    checkpoint_hash BLOB NOT NULL,
+    roots BLOB NOT NULL,
+    qc_bitmap BLOB NOT NULL,
+    qc_sig BLOB NOT NULL,
+    qc_phase TEXT NOT NULL,
+    finalized_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS archive_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    payload BLOB NOT NULL CHECK(length(payload) <= 262144),
+    sha256 BLOB NOT NULL,
+    byte_len INTEGER NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(kind, ref_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    syncing INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER,
+    last_ok_seq INTEGER,
+    halted INTEGER NOT NULL DEFAULT 0,
+    halt_reason TEXT
+  ) WITHOUT ROWID`,
+  QUOTA_LEASE_DDL,
+  `CREATE TABLE IF NOT EXISTS usage_buckets (
+    day_utc TEXT NOT NULL,
+    bucket_key TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT '',
+    req_count INTEGER NOT NULL DEFAULT 0,
+    read_count INTEGER NOT NULL DEFAULT 0,
+    write_count INTEGER NOT NULL DEFAULT 0,
+    invalid_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day_utc, bucket_key)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS peer_cards (
+    node_id TEXT PRIMARY KEY,
+    card TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    valid_until INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+];
+
+// ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
+
+export interface ValidatorTransitionRecord {
+  epoch: number;
+  height: number;
+  old_set_root: string;
+  new_set_root: string;
+  new_validator_count: number;
+  signer_bitmap: string;
+  aggregate_sig: string;
+}
+
+export interface ChainMeta {
+  schema_version: number;
+  chain_id: string;
+  network_id: number;
+  genesis_hash: string;
+  tip_height: number;
+  tip_hash: string;
+  tip_prev_hash: string;
+  tip_timestamp: number;
+  finalized_height: number;
+  finalized_hash: string;
+  finalized_epoch: number;
+  epoch: number;
+  note_tree_size: number;
+  note_root: string;
+  nullifier_tree_size: number;
+  nullifier_root: string;
+  value_pools_root: string;
+  turnstile_root: string;
+  validator_set_root: string;
+  fee_step: number;
+  marginal_fee_lem: number;
+  blocks_in_interval: number;
+  circuit_version: number;
+  pvk_sha256: string;
+  cumulative_work: string;
+  qc_phase: QcPhase;
+  bootstrap_epoch_end: number;
+  bootstrap_vote_authorized: boolean;
+  bonded_validators: number;
+  validator_transition: ValidatorTransitionRecord | null;
+  quota_day: string;
+}
+
+function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
+  return {
+    schema_version: m.schema_version,
+    chain_id: m.chain_id,
+    network_id: m.network_id,
+    genesis_hash: m.genesis_hash,
+    tip_height: m.tip_height,
+    tip_hash: m.tip_hash,
+    tip_prev_hash: m.tip_prev_hash,
+    tip_timestamp: m.tip_timestamp,
+    finalized_height: m.finalized_height,
+    finalized_hash: m.finalized_hash,
+    finalized_epoch: m.finalized_epoch,
+    epoch: m.epoch,
+    note_tree_size: m.note_tree_size,
+    note_root: m.note_root,
+    nullifier_tree_size: m.nullifier_tree_size,
+    nullifier_root: m.nullifier_root,
+    value_pools_root: m.value_pools_root,
+    turnstile_root: m.turnstile_root,
+    validator_set_root: m.validator_set_root,
+    fee_step: m.fee_step,
+    marginal_fee_lem: m.marginal_fee_lem,
+    blocks_in_interval: m.blocks_in_interval,
+    circuit_version: m.circuit_version,
+    pvk_sha256: m.pvk_sha256,
+    cumulative_work: m.cumulative_work,
+    qc_phase: m.qc_phase,
+    bootstrap_epoch_end: m.bootstrap_epoch_end,
+    bootstrap_vote_authorized: m.bootstrap_vote_authorized,
+    bonded_validators: m.bonded_validators,
+    validator_transition: m.validator_transition
+      ? {
+          epoch: m.validator_transition.epoch,
+          height: m.validator_transition.height,
+          old_set_root: m.validator_transition.old_set_root,
+          new_set_root: m.validator_transition.new_set_root,
+          new_validator_count: m.validator_transition.new_validator_count,
+          signer_bitmap: m.validator_transition.signer_bitmap,
+          aggregate_sig: m.validator_transition.aggregate_sig,
+        }
+      : null,
+    quota_day: m.quota_day,
+  };
+}
+
+export function encodeChainMeta(m: ChainMeta): Uint8Array {
+  return cborEncode(metaToCborObject(m));
+}
+
+function cborStr(o: Record<string, CborValue>, k: string): string {
+  const v = o[k];
+  if (typeof v !== 'string') throw new Error(`chain_meta corrupt: ${k} must be string`);
+  return v;
+}
+function cborNum(o: Record<string, CborValue>, k: string): number {
+  const v = o[k];
+  if (typeof v !== 'number' || !Number.isSafeInteger(v)) throw new Error(`chain_meta corrupt: ${k} must be integer`);
+  return v;
+}
+function cborBool(o: Record<string, CborValue>, k: string): boolean {
+  const v = o[k];
+  if (typeof v !== 'boolean') throw new Error(`chain_meta corrupt: ${k} must be boolean`);
+  return v;
+}
+
+export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
+  const v = cborDecode(bytes);
+  if (v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) {
+    throw new Error('chain_meta corrupt: not a CBOR map');
+  }
+  const o = v as Record<string, CborValue>;
+  const qcRaw = cborStr(o, 'qc_phase');
+  if (qcRaw !== 'bootstrap_5_7' && qcRaw !== 'bft_43_64') throw new Error(`chain_meta corrupt: qc_phase ${qcRaw}`);
+  const trRaw = o.validator_transition;
+  let transition: ValidatorTransitionRecord | null = null;
+  if (trRaw !== null && trRaw !== undefined) {
+    if (typeof trRaw !== 'object' || Array.isArray(trRaw) || trRaw instanceof Uint8Array) {
+      throw new Error('chain_meta corrupt: validator_transition must be map or null');
+    }
+    const t = trRaw as Record<string, CborValue>;
+    transition = {
+      epoch: cborNum(t, 'epoch'),
+      height: cborNum(t, 'height'),
+      old_set_root: cborStr(t, 'old_set_root'),
+      new_set_root: cborStr(t, 'new_set_root'),
+      new_validator_count: cborNum(t, 'new_validator_count'),
+      signer_bitmap: cborStr(t, 'signer_bitmap'),
+      aggregate_sig: cborStr(t, 'aggregate_sig'),
+    };
+  }
+  return {
+    schema_version: cborNum(o, 'schema_version'),
+    chain_id: cborStr(o, 'chain_id'),
+    network_id: cborNum(o, 'network_id'),
+    genesis_hash: cborStr(o, 'genesis_hash'),
+    tip_height: cborNum(o, 'tip_height'),
+    tip_hash: cborStr(o, 'tip_hash'),
+    tip_prev_hash: cborStr(o, 'tip_prev_hash'),
+    tip_timestamp: cborNum(o, 'tip_timestamp'),
+    finalized_height: cborNum(o, 'finalized_height'),
+    finalized_hash: cborStr(o, 'finalized_hash'),
+    finalized_epoch: cborNum(o, 'finalized_epoch'),
+    epoch: cborNum(o, 'epoch'),
+    note_tree_size: cborNum(o, 'note_tree_size'),
+    note_root: cborStr(o, 'note_root'),
+    nullifier_tree_size: cborNum(o, 'nullifier_tree_size'),
+    nullifier_root: cborStr(o, 'nullifier_root'),
+    value_pools_root: cborStr(o, 'value_pools_root'),
+    turnstile_root: cborStr(o, 'turnstile_root'),
+    validator_set_root: cborStr(o, 'validator_set_root'),
+    fee_step: cborNum(o, 'fee_step'),
+    marginal_fee_lem: cborNum(o, 'marginal_fee_lem'),
+    blocks_in_interval: cborNum(o, 'blocks_in_interval'),
+    circuit_version: cborNum(o, 'circuit_version'),
+    pvk_sha256: cborStr(o, 'pvk_sha256'),
+    cumulative_work: cborStr(o, 'cumulative_work'),
+    qc_phase: qcRaw,
+    bootstrap_epoch_end: cborNum(o, 'bootstrap_epoch_end'),
+    bootstrap_vote_authorized: cborBool(o, 'bootstrap_vote_authorized'),
+    bonded_validators: cborNum(o, 'bonded_validators'),
+    validator_transition: transition,
+    quota_day: cborStr(o, 'quota_day'),
+  };
+}
+
+// ───────────────────────────── Quorum / finality logic ─────────────────────────────
+
+export interface QuorumCertificate {
+  phase: QcPhase;
+  epoch: number;
+  height: number;
+  checkpoint_hash: string;
+  validator_set_root: string;
+  /** Hex bitmap, little-endian bit order: bit i = validator i signed (byte i>>3, bit i&7). */
+  signer_bitmap: string;
+  total_validators: number;
+  aggregate_sig: string;
+  round?: number;
+}
+
+export interface ValidatorSetTransition {
+  epoch: number;
+  height: number;
+  old_set_root: string;
+  new_set_root: string;
+  new_validator_count: number;
+  aggregate_sig: string;
+}
+
+/** Count set bits with strict range validation (no trailing garbage / set padding bits). */
+export function validateSignerBitmap(
+  bitmapHex: string,
+  totalValidators: number,
+): { count: number; valid: boolean; reason?: string } {
+  if (!Number.isSafeInteger(totalValidators) || totalValidators <= 0 || totalValidators > 1024) {
+    return { count: 0, valid: false, reason: 'INVALID_VALIDATOR_COUNT' };
+  }
+  const expectedBytes = Math.ceil(totalValidators / 8);
+  if (typeof bitmapHex !== 'string' || bitmapHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(bitmapHex)) {
+    return { count: 0, valid: false, reason: 'BITMAP_NOT_HEX' };
+  }
+  const bytes = fromHex(bitmapHex);
+  if (bytes.length !== expectedBytes) {
+    return { count: 0, valid: false, reason: `BITMAP_LENGTH expected ${expectedBytes} bytes, got ${bytes.length}` };
+  }
+  // Padding bits (indices >= totalValidators) must be zero.
+  for (let i = totalValidators; i < expectedBytes * 8; i++) {
+    if ((bytes[i >> 3]! >> (i & 7)) & 1) {
+      return { count: 0, valid: false, reason: `BITMAP_PADDING_BIT_SET index ${i}` };
+    }
+  }
+  let count = 0;
+  for (let i = 0; i < totalValidators; i++) {
+    if ((bytes[i >> 3]! >> (i & 7)) & 1) count++;
+  }
+  return { count, valid: true };
+}
+
+export function bootstrapQuorumValid(qc: Pick<QuorumCertificate, 'phase' | 'total_validators' | 'signer_bitmap'>): boolean {
+  if (qc.phase !== 'bootstrap_5_7') return false;
+  if (qc.total_validators !== BOOTSTRAP_VALIDATORS) return false;
+  const b = validateSignerBitmap(qc.signer_bitmap, BOOTSTRAP_VALIDATORS);
+  return b.valid && b.count >= BOOTSTRAP_QUORUM;
+}
+
+/** `floor(2*n/3) + 1`, capped at 43 for the 64-validator live set. */
+export function liveQuorumRequired(nActive: number): number {
+  if (!Number.isSafeInteger(nActive) || nActive <= 0) return Number.POSITIVE_INFINITY;
+  return Math.min(Math.floor((2 * nActive) / 3) + 1, LIVE_QUORUM_CAP);
+}
+
+export function liveQuorumValid(
+  qc: Pick<QuorumCertificate, 'phase' | 'total_validators' | 'signer_bitmap'>,
+  nActive = LIVE_VALIDATORS,
+): boolean {
+  if (qc.phase !== 'bft_43_64') return false;
+  if (nActive > LIVE_VALIDATORS || nActive <= 0) return false;
+  if (qc.total_validators !== nActive) return false;
+  const b = validateSignerBitmap(qc.signer_bitmap, nActive);
+  return b.valid && b.count >= liveQuorumRequired(nActive);
+}
+
+export interface QcValidation {
+  ok: boolean;
+  count: number;
+  required: number;
+  reason?: string;
+}
+
+/** Validate a QC against the chain's current finality phase and validator set root. */
+export function validateQcForMeta(qc: QuorumCertificate, meta: ChainMeta): QcValidation {
+  if (!isHexOfLength(qc.checkpoint_hash, 32)) return { ok: false, count: 0, required: 0, reason: 'QC_BAD_CHECKPOINT_HASH' };
+  if (!isHexOfLength(qc.validator_set_root, 32)) return { ok: false, count: 0, required: 0, reason: 'QC_BAD_SET_ROOT' };
+  if (qc.validator_set_root.toLowerCase() !== meta.validator_set_root.toLowerCase()) {
+    return { ok: false, count: 0, required: 0, reason: 'QC_WRONG_VALIDATOR_SET_ROOT' };
+  }
+  if (meta.qc_phase === 'bootstrap_5_7') {
+    if (!meta.bootstrap_vote_authorized) {
+      return { ok: false, count: 0, required: BOOTSTRAP_QUORUM, reason: 'BOOTSTRAP_VOTES_REVOKED' };
+    }
+    const b = validateSignerBitmap(qc.signer_bitmap, qc.total_validators);
+    if (qc.phase !== 'bootstrap_5_7' || qc.total_validators !== BOOTSTRAP_VALIDATORS || !b.valid) {
+      return { ok: false, count: 0, required: BOOTSTRAP_QUORUM, reason: 'QC_PHASE_MISMATCH' };
+    }
+    return b.count >= BOOTSTRAP_QUORUM
+      ? { ok: true, count: b.count, required: BOOTSTRAP_QUORUM }
+      : { ok: false, count: b.count, required: BOOTSTRAP_QUORUM, reason: 'BOOTSTRAP_QUORUM_NOT_MET' };
+  }
+  // Live mode: bootstrap keys are permanently revoked.
+  if (qc.phase === 'bootstrap_5_7') {
+    return { ok: false, count: 0, required: liveQuorumRequired(LIVE_VALIDATORS), reason: 'BOOTSTRAP_VOTES_REVOKED' };
+  }
+  const b = validateSignerBitmap(qc.signer_bitmap, qc.total_validators);
+  if (qc.phase !== 'bft_43_64' || qc.total_validators !== LIVE_VALIDATORS || !b.valid) {
+    return { ok: false, count: 0, required: liveQuorumRequired(LIVE_VALIDATORS), reason: 'QC_PHASE_MISMATCH' };
+  }
+  const required = liveQuorumRequired(LIVE_VALIDATORS);
+  return b.count >= required
+    ? { ok: true, count: b.count, required }
+    : { ok: false, count: b.count, required, reason: 'LIVE_QUORUM_NOT_MET' };
+}
+
+/**
+ * B-20 bootstrap window: if the window ended while bonded validators < 4,
+ * extend it by +120 epochs; otherwise the chain awaits ValidatorSetTransition.
+ */
+export function evaluateBootstrapWindow(
+  meta: Pick<ChainMeta, 'bootstrap_epoch_end' | 'bonded_validators'>,
+  currentEpoch: number,
+): { endEpoch: number; extended: boolean; transitionEligible: boolean } {
+  if (currentEpoch < meta.bootstrap_epoch_end) {
+    return { endEpoch: meta.bootstrap_epoch_end, extended: false, transitionEligible: false };
+  }
+  if (meta.bonded_validators < HANDOFF_MIN_BONDED_VALIDATORS) {
+    return {
+      endEpoch: meta.bootstrap_epoch_end + BOOTSTRAP_RENEWAL_EPOCHS,
+      extended: true,
+      transitionEligible: false,
+    };
+  }
+  return { endEpoch: meta.bootstrap_epoch_end, extended: false, transitionEligible: true };
+}
+
+/**
+ * Apply the `ValidatorSetTransition` block: only bootstrap phase, only after
+ * the bootstrap window with >= 4 bonded validators, only with a 5/7 bootstrap
+ * QC over the new 64-validator set root. Bootstrap votes are revoked forever.
+ */
+export function applyValidatorSetTransition(
+  meta: ChainMeta,
+  transition: ValidatorSetTransition,
+  qc: QuorumCertificate,
+  opts: { nowSec?: number } = {},
+): ChainMeta {
+  if (meta.qc_phase !== 'bootstrap_5_7' || !meta.bootstrap_vote_authorized) {
+    throw new LecError('E-1103', 'QC_INVALID: validator-set transition only allowed during bootstrap phase');
+  }
+  if (transition.new_validator_count !== LIVE_VALIDATORS) {
+    throw new LecError('E-1103', `QC_INVALID: transition must install exactly ${LIVE_VALIDATORS} validators`);
+  }
+  if (!isHexOfLength(transition.new_set_root, 32) || !isHexOfLength(transition.old_set_root, 32)) {
+    throw new LecError('E-1103', 'QC_INVALID: transition set roots must be 32-byte hex');
+  }
+  if (transition.old_set_root.toLowerCase() !== meta.validator_set_root.toLowerCase()) {
+    throw new LecError('E-1103', 'QC_INVALID: transition old_set_root does not match current validator_set_root');
+  }
+  if (transition.new_set_root.toLowerCase() === transition.old_set_root.toLowerCase()) {
+    throw new LecError('E-1103', 'QC_INVALID: transition new_set_root equals old_set_root');
+  }
+  if (transition.epoch < meta.bootstrap_epoch_end) {
+    throw new LecError('E-1103', `QC_INVALID: transition before bootstrap window end (${meta.bootstrap_epoch_end})`);
+  }
+  if (meta.bonded_validators < HANDOFF_MIN_BONDED_VALIDATORS) {
+    throw new LecError(
+      'E-1103',
+      `QC_INVALID: handoff requires >= ${HANDOFF_MIN_BONDED_VALIDATORS} bonded validators (have ${meta.bonded_validators})`,
+    );
+  }
+  if (qc.phase !== 'bootstrap_5_7' || qc.total_validators !== BOOTSTRAP_VALIDATORS) {
+    throw new LecError('E-1103', 'QC_INVALID: transition QC must be signed by the bootstrap 5/7 set');
+  }
+  if (qc.validator_set_root.toLowerCase() !== transition.new_set_root.toLowerCase()) {
+    throw new LecError('E-1103', 'QC_INVALID: transition QC must sign the new 64-validator set root');
+  }
+  const b = validateSignerBitmap(qc.signer_bitmap, BOOTSTRAP_VALIDATORS);
+  if (!b.valid || b.count < BOOTSTRAP_QUORUM) {
+    throw new LecError('E-1103', `QC_INVALID: transition QC needs ${BOOTSTRAP_QUORUM}/7 bootstrap signatures (got ${b.count})`);
+  }
+  const next: ChainMeta = {
+    ...meta,
+    qc_phase: 'bft_43_64',
+    validator_set_root: transition.new_set_root.toLowerCase(),
+    bootstrap_vote_authorized: false,
+    validator_transition: {
+      epoch: transition.epoch,
+      height: transition.height,
+      old_set_root: transition.old_set_root.toLowerCase(),
+      new_set_root: transition.new_set_root.toLowerCase(),
+      new_validator_count: transition.new_validator_count,
+      signer_bitmap: qc.signer_bitmap.toLowerCase(),
+      aggregate_sig: transition.aggregate_sig,
+    },
+  };
+  if (opts.nowSec !== undefined) next.quota_day = utcDay(opts.nowSec);
+  return next;
+}
+
+// ───────────────────────────── ChainDO public types ─────────────────────────────
+
+export interface BlockBundleInput {
+  bytes: Uint8Array;
+  /** Attested by the edge verifier (Groth16 gate) before the DO is called. */
+  proofVerified: boolean;
+}
+
+export interface BlockCandidateInput {
+  height: number;
+  hash: string;
+  prevHash: string;
+  timestamp: number;
+  target: string;
+  nonce: string | number;
+  header?: Uint8Array;
+  minerPk?: string;
+  payoutAddrHash?: string;
+  bundles: BlockBundleInput[];
+  qc?: QuorumCertificate | null;
+  transition?: ValidatorSetTransition | null;
+}
+
+export interface AdmitBlockResult {
+  ok: true;
+  height: number;
+  hash: string;
+  actionWeight: number;
+  bundleCount: number;
+  qcPhase: QcPhase;
+  finalized: boolean;
+  finalizedEpoch: number | null;
+  /** `Σ floor(2^256 / (target256 + 1))` after this block (decimal string). */
+  cumulativeWork: string;
+}
+
+export interface SubmitBundleResult {
+  ok: true;
+  txid: string;
+  state: 'pending_verification' | 'accepted';
+  bundleKind: 2 | 8;
+  actionWeight: number;
+  verified: boolean;
+}
+
+export interface SyncStateView {
+  syncing: number;
+  lease_until: number | null;
+  last_ok_seq: number | null;
+  halted: number;
+  halt_reason: string | null;
+}
+
+export interface OutboxReceiptView {
+  epoch: number;
+  kind: string;
+  ref_id: string;
+  synced: boolean;
+  sha256: string;
+  byte_len: number;
+  halted: boolean;
+  halt_reason: string | null;
+}
+
+// ───────────────────────────── ChainDO ─────────────────────────────
+
+export class ChainDO {
+  readonly sql: SqlStorageLike;
+  private readonly ctx: DurableObjectStateLike;
+  private readonly env: ChainDoEnv;
+  private readonly leases: LeaseManager;
+  private readonly adapter: StorageAdapter | null;
+  /** Count of data-path (non-ledger) SQL writes; used by adversarial tests. */
+  dataWrites = 0;
+
+  constructor(ctx: DurableObjectStateLike, env: ChainDoEnv = {}) {
+    this.ctx = ctx;
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.adapter = resolveStorageAdapter(env);
+    this.leases = new LeaseManager(this.sql, () => this.nowSec());
+    this.init();
+    void ctx.blockConcurrencyWhile(async () => {
+      this.init();
+    });
+  }
+
+  private nowSec(): number {
+    if (this.env.NOW) return Math.floor(this.env.NOW());
+    return Math.floor(Date.now() / 1000);
+  }
+
+  /** Idempotent schema + seed. */
+  init(): void {
+    execStatements(this.sql, CHAIN_SCHEMA_STATEMENTS);
+    this.sql.exec(
+      `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
+       VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`,
+    );
+    const existing = queryOne<{ v: unknown }>(this.sql, `SELECT v FROM chain_meta WHERE id = 1`);
+    if (!existing) {
+      const meta = defaultGenesisMeta(this.env, this.nowSec());
+      this.writeMeta(meta);
+    }
+  }
+
+  readMeta(): ChainMeta {
+    const row = queryOne<{ v: unknown }>(this.sql, `SELECT v FROM chain_meta WHERE id = 1`);
+    if (!row) throw new Error('chain_meta missing');
+    return decodeChainMeta(toBytes(row.v));
+  }
+
+  writeMeta(meta: ChainMeta): void {
+    const blob = toBlob(encodeChainMeta(meta));
+    this.sql.exec(
+      `INSERT INTO chain_meta (id, v) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET v = excluded.v`,
+      blob,
+    );
+    this.dataWrites++;
+  }
+
+  /** Overwrite metadata (used by genesis/bootstrap tests and admin flows). */
+  replaceMeta(meta: ChainMeta): void {
+    this.writeMeta(meta);
+  }
+
+  // ─────────── Quota ledger (P0-01) ───────────
+
+  grantLease(resource: QuotaResource, quantum: number, nowSec: number) {
+    return this.leases.grant(resource, quantum, nowSec);
+  }
+
+  getLedger(nowSec?: number): QuotaLedgerView {
+    return this.leases.ledger(nowSec ?? this.nowSec());
+  }
+
+  syncState(): SyncStateView {
+    const row = queryOne<SyncStateView>(
+      this.sql,
+      `SELECT syncing, lease_until, last_ok_seq, halted, halt_reason FROM sync_state WHERE id = 1`,
+    );
+    return row ?? { syncing: 0, lease_until: null, last_ok_seq: null, halted: 0, halt_reason: null };
+  }
+
+  // ─────────── Read views ───────────
+
+  getTip(): TipResponse {
+    const m = this.readMeta();
+    const finality_state: FinalityState =
+      m.finalized_height === m.tip_height && m.tip_height > 0 ? 'FINALIZED_QC' : 'POW_UNFINALIZED';
+    return {
+      snapshot: {
+        height: m.tip_height,
+        hash: m.tip_hash,
+        tree_size: m.note_tree_size,
+        checkpoint_epoch: m.finalized_epoch,
+        provenance: 'state',
+      },
+      height: m.tip_height,
+      hash: m.tip_hash,
+      prev_hash: m.tip_prev_hash,
+      timestamp: m.tip_timestamp,
+      epoch: m.epoch,
+      finality_state,
+      qc_phase: m.qc_phase,
+      finalized_epoch: m.finalized_epoch,
+      finalized_height: m.finalized_height,
+      finalized_hash: m.finalized_hash,
+      note_tree_size: m.note_tree_size,
+      nullifier_tree_size: m.nullifier_tree_size,
+      note_root: m.note_root,
+      nullifier_root: m.nullifier_root,
+      value_pools_root: m.value_pools_root,
+      turnstile_root: m.turnstile_root,
+      validator_set_root: m.validator_set_root,
+      fee_step: m.fee_step,
+      marginal_fee_lem: m.marginal_fee_lem,
+    };
+  }
+
+  getStatus(nowSec?: number) {
+    const now = nowSec ?? this.nowSec();
+    const m = this.readMeta();
+    const ledger = this.getLedger(now);
+    const sync = this.syncState();
+    const peerCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
+    return {
+      ok: true,
+      chain_id: m.chain_id,
+      network_id: m.network_id,
+      genesis_hash: m.genesis_hash,
+      height: m.tip_height,
+      finalized_height: m.finalized_height,
+      finalized_epoch: m.finalized_epoch,
+      epoch: m.epoch,
+      qc_phase: m.qc_phase,
+      bootstrap_epoch_end: m.bootstrap_epoch_end,
+      circuit_version: m.circuit_version,
+      pvk_sha256: m.pvk_sha256,
+      note_tree_size: m.note_tree_size,
+      nullifier_tree_size: m.nullifier_tree_size,
+      cumulative_work: m.cumulative_work,
+      storage_backend: (this.env.LEC_STORAGE as StorageKind) ?? 'do',
+      has_archive_adapter: this.adapter !== null,
+      load: ledger.state,
+      quota: ledger,
+      sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
+      peers: peerCount,
+      bootstrap_vote_authorized: m.bootstrap_vote_authorized,
+      ts: now,
+    };
+  }
+
+  // ─────────── Submission intake ───────────
+
+  /**
+   * Validate an action bundle at the edge-facing boundary and enqueue it.
+   * `verified=true` may only be set by the edge after the Groth16 gate ran;
+   * without it the bundle is stored with `pending_txs.verified = 0` and can
+   * never be admitted into a block (N-1 invariant).
+   */
+  submitBundle(
+    bytes: Uint8Array,
+    opts: { nowSec?: number; idempotencyKey?: string; verified?: boolean } = {},
+  ): SubmitBundleResult {
+    const now = opts.nowSec ?? this.nowSec();
+    const bundle: ParsedBundle = parseBundle(bytes);
+    const meta = this.readMeta();
+    if (bundle.circuitVersion !== meta.circuit_version) {
+      throw new LecError(
+        'E-1109',
+        `UNKNOWN_CIRCUIT_VERSION: bundle circuit_version ${bundle.circuitVersion} != active ${meta.circuit_version}`,
+      );
+    }
+    const txidBytes = computeTxid(bundle);
+    const txidHex = toHex(txidBytes);
+    const verified = opts.verified === true;
+
+    return this.ctx.storage.transactionSync(() => {
+      if (opts.idempotencyKey) {
+        const prev = queryOne<{ request_hash: unknown; txid: unknown; status: number }>(
+          this.sql,
+          `SELECT request_hash, txid, status FROM idempotency WHERE key = ?1`,
+          opts.idempotencyKey,
+        );
+        if (prev) {
+          const prevHash = toHex(toBytes(prev.request_hash));
+          if (prevHash !== txidHex) {
+            throw new LecError('E-1108', 'IDEMPOTENCY_CONFLICT: idempotency key reused with a different bundle');
+          }
+          return {
+            ok: true as const,
+            txid: prev.txid ? toHex(toBytes(prev.txid)) : txidHex,
+            state: verified ? ('accepted' as const) : ('pending_verification' as const),
+            bundleKind: bundle.kind,
+            actionWeight: bundle.actionWeight,
+            verified,
+          };
+        }
+      }
+      // Nullifier checks: spent or already reserved in the mempool.
+      for (const nf of bundle.nullifiers) {
+        const spent = queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf));
+        if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain');
+        const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_nullifiers WHERE nf = ?1`,
+          toBlob(nf),
+        );
+        if (reserved && reserved.expires_at > now) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending transaction');
+        }
+      }
+      const pendingCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM pending_txs`)?.c ?? 0;
+      if (pendingCount >= 1024) {
+        throw new LecError('E-1107', 'NODE_PAUSED: mempool full (1024 pending txs)');
+      }
+      this.sql.exec(
+        `INSERT INTO pending_txs (txid, wtxid, received_at, fee_lem, payload, verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(txid) DO UPDATE SET received_at = excluded.received_at, verified = MAX(verified, excluded.verified)`,
+        toBlob(txidBytes),
+        toBlob(sha256(bytes)),
+        now,
+        0,
+        toBlob(bytes),
+        verified ? 1 : 0,
+      );
+      for (const nf of bundle.nullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(txidBytes),
+          now + 3600,
+        );
+      }
+      if (opts.idempotencyKey) {
+        this.sql.exec(
+          `INSERT INTO idempotency (key, request_hash, txid, status, created_at) VALUES (?1, ?2, ?3, 202, ?4)`,
+          opts.idempotencyKey,
+          toBlob(txidBytes),
+          toBlob(txidBytes),
+          now,
+        );
+      }
+      this.dataWrites += 1 + bundle.nullifiers.length;
+      return {
+        ok: true as const,
+        txid: txidHex,
+        state: verified ? ('accepted' as const) : ('pending_verification' as const),
+        bundleKind: bundle.kind,
+        actionWeight: bundle.actionWeight,
+        verified,
+      };
+    });
+  }
+
+  /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
+  markBundleVerified(txidHex: string): boolean {
+    if (!isHexOfLength(txidHex, 32)) throw new LecError('E-1103', 'txid must be 32-byte hex');
+    return this.ctx.storage.transactionSync(() => {
+      const row = queryOne<{ txid: unknown }>(
+        this.sql,
+        `UPDATE pending_txs SET verified = 1 WHERE txid = ?1 AND verified = 0 RETURNING txid`,
+        toBlob(fromHex(txidHex)),
+      );
+      if (row) this.dataWrites++;
+      return row !== null;
+    });
+  }
+
+  // ─────────── Block admission (P0-04) ───────────
+
+  /**
+   * Admit a candidate block. All heavy verification (LWMA/PoW/Groth16 proofs)
+   * happens on the edge; the DO enforces the structural shape gate, chain
+   * linkage, nullifier uniqueness, timestamp rules, QC phase and applies state
+   * inside ONE synchronous transaction.
+   */
+  admitBlock(candidate: BlockCandidateInput, nowSec?: number): AdmitBlockResult {
+    const now = nowSec ?? this.nowSec();
+    // 1) P0-04 shape gate: parse every bundle and validate aggregate weight.
+    const parsed: ParsedBundle[] = candidate.bundles.map((b) => parseBundle(b.bytes));
+    const actionWeight = assertBlockShape(parsed);
+    for (let i = 0; i < parsed.length; i++) {
+      if (!candidate.bundles[i]!.proofVerified) {
+        throw new LecError('E-1103', `PROOF_NOT_VERIFIED: bundle ${i} has no edge Groth16 attestation`);
+      }
+    }
+    if (parsed.length > MAX_BUNDLES_PER_BLOCK) {
+      throw new LecError('E-1112', `block carries ${parsed.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
+    }
+    if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
+      throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
+    }
+    const meta = this.readMeta();
+    for (const b of parsed) {
+      if (b.circuitVersion !== meta.circuit_version) {
+        throw new LecError(
+          'E-1109',
+          `CIRCUIT_VERSION_MISMATCH: bundle circuit_version ${b.circuitVersion} != active ${meta.circuit_version}`,
+        );
+      }
+    }
+    // 2) Chain linkage + timestamp rules.
+    if (candidate.height !== meta.tip_height + 1) {
+      throw new LecError('E-1105', `BAD_PARENT: height ${candidate.height} != tip+1 (${meta.tip_height + 1})`);
+    }
+    if (candidate.prevHash.toLowerCase() !== meta.tip_hash.toLowerCase()) {
+      throw new LecError('E-1105', 'BAD_PARENT: prev_hash does not match tip');
+    }
+    if (!Number.isSafeInteger(candidate.timestamp)) {
+      throw new LecError('E-1110', 'POW_INVALID: non-integer timestamp');
+    }
+    const mtp = this.medianTimePast11();
+    const minTs = Math.max(meta.tip_timestamp, mtp);
+    if (!(candidate.timestamp > minTs)) {
+      throw new LecError('E-1110', `POW_INVALID: timestamp ${candidate.timestamp} must exceed max(parent, MTP(11)) = ${minTs}`);
+    }
+    if (candidate.timestamp > now + 90) {
+      throw new LecError('E-1110', `POW_INVALID: timestamp ${candidate.timestamp} is more than 90s in the future`);
+    }
+    // Target must be a positive decimal integer string.
+    if (typeof candidate.target !== 'string' || !/^\d+$/.test(candidate.target) || candidate.target === '0') {
+      throw new LecError('E-1110', 'POW_INVALID: target must be a positive decimal integer');
+    }
+
+    // 2b) Canonical 316-byte header check (always supplied by /v1/block): full
+    //     LEC-Light-PoW contract re-validated inside the DO (defense in depth) —
+    //     header ↔ candidate/meta binding, LWMA expected target, BLAKE3 PoW,
+    //     canonical header hash == candidate.hash, and the empty-block guard.
+    if (candidate.header) {
+      if (candidate.header.length !== CLOUD_HEADER_BYTES) {
+        throw new LecError(
+          'E-1103',
+          `CANONICAL_HEADER: header must be exactly ${CLOUD_HEADER_BYTES} bytes, got ${candidate.header.length}`,
+        );
+      }
+      const h = decodeLightPowHeader(candidate.header);
+      if (BigInt(candidate.target) !== h.target << 192n) {
+        throw new LecError('E-1110', 'POW_INVALID: candidate target != header.target << 192');
+      }
+      if (h.height !== BigInt(candidate.height)) {
+        throw new LecError('E-1105', 'BAD_PARENT: header height != candidate height');
+      }
+      if (toHex(h.prevHash) !== candidate.prevHash.toLowerCase()) {
+        throw new LecError('E-1105', 'BAD_PARENT: header prev_hash != candidate prevHash');
+      }
+      if (h.timestamp !== BigInt(candidate.timestamp)) {
+        throw new LecError('E-1110', 'POW_INVALID: header timestamp != candidate timestamp');
+      }
+      if (h.nonce !== BigInt(candidate.nonce)) {
+        throw new LecError('E-1110', 'POW_INVALID: header nonce != candidate nonce');
+      }
+      if (h.networkId !== meta.network_id) {
+        throw new LecError('E-1110', 'POW_INVALID: header network_id mismatch');
+      }
+      if (h.circuitVersion !== meta.circuit_version) {
+        throw new LecError('E-1109', 'CIRCUIT_VERSION_MISMATCH: header circuit_version mismatch');
+      }
+      const rootMatches =
+        toHex(h.noteRoot) === meta.note_root.toLowerCase() &&
+        toHex(h.nullifierRoot) === meta.nullifier_root.toLowerCase() &&
+        toHex(h.valuePoolsRoot) === meta.value_pools_root.toLowerCase() &&
+        toHex(h.turnstileRoot) === meta.turnstile_root.toLowerCase() &&
+        toHex(h.validatorSetRoot) === meta.validator_set_root.toLowerCase() &&
+        h.noteTreeSize === BigInt(meta.note_tree_size) &&
+        h.nullifierTreeSize === BigInt(meta.nullifier_tree_size) &&
+        h.feeStep === BigInt(meta.fee_step);
+      if (!rootMatches) {
+        throw new LecError('E-1105', 'BAD_PARENT: header state commitment does not match the tip state');
+      }
+      const win = this.getPowWindow(LWMA1_N + 1);
+      const timestamps = win.window.map((r) => BigInt(r.timestamp));
+      const expectedTarget = lwma1NextTarget(BigInt(win.tip.tip_target), timestamps);
+      if (h.target !== expectedTarget) {
+        throw new LecError(
+          'E-1110',
+          `POW_INVALID: header target ${h.target.toString()} != LWMA expected_target ${expectedTarget.toString()}`,
+        );
+      }
+      const pow = verifyLightPow(h, candidate.header, {
+        genesisHash: meta.genesis_hash,
+        chainId: meta.chain_id,
+      });
+      if (pow.powHashHex !== candidate.hash.toLowerCase()) {
+        throw new LecError('E-1110', 'POW_INVALID: candidate hash != canonical BLAKE3 header hash');
+      }
+      assertEmptyBlockAllowed({
+        bundleCount: parsed.length,
+        consecutiveEmptyBlocks: win.consecutive_empty_blocks,
+        verifiedPendingTxs: win.mempool.verified_pending,
+      });
+    }
+    // 3) QC + transition validation.
+    let nextMeta: ChainMeta = { ...meta };
+    const epoch = Math.floor(candidate.height / EPOCH_BLOCKS);
+    const isBoundary = candidate.height % EPOCH_BLOCKS === 0;
+    let qcValidated = false;
+
+    if (candidate.transition) {
+      if (!candidate.qc) throw new LecError('E-1103', 'QC_INVALID: transition requires a bootstrap 5/7 QC');
+      nextMeta = applyValidatorSetTransition(nextMeta, candidate.transition, candidate.qc, { nowSec: now });
+      qcValidated = true; // the transition QC was fully validated against the pre-transition set
+    }
+    // Bootstrap window extension when the epoch boundary arrives with < 4 bonded validators.
+    if (nextMeta.qc_phase === 'bootstrap_5_7' && epoch >= nextMeta.bootstrap_epoch_end) {
+      const win = evaluateBootstrapWindow(nextMeta, epoch);
+      if (win.extended) nextMeta.bootstrap_epoch_end = win.endEpoch;
+    }
+    let finalized = false;
+    if (candidate.qc && !qcValidated) {
+      const qcCheck = validateQcForMeta(candidate.qc, nextMeta);
+      if (!qcCheck.ok) {
+        throw new LecError('E-1103', `QC_INVALID: ${qcCheck.reason ?? 'quorum not met'} (${qcCheck.count}/${qcCheck.required})`);
+      }
+      qcValidated = true;
+    }
+    if (candidate.qc && qcValidated) {
+      if (candidate.qc.checkpoint_hash.toLowerCase() !== candidate.hash.toLowerCase()) {
+        throw new LecError('E-1103', 'QC_INVALID: QC checkpoint_hash must equal block hash');
+      }
+      if (isBoundary) finalized = true;
+    }
+
+    // 4) Duplicate / spent nullifier checks.
+    const seenNf = new Set<string>();
+    for (const b of parsed) {
+      for (const nf of b.nullifiers) {
+        const hex = toHex(nf);
+        if (seenNf.has(hex)) throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside block');
+        seenNf.add(hex);
+        const spent = queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf));
+        if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent');
+      }
+    }
+
+    // 5) Apply atomically.
+    return this.ctx.storage.transactionSync(() => {
+      const prevCumWork = BigInt(meta.cumulative_work || '0');
+      const target = BigInt(candidate.target);
+      const work = (1n << 256n) / (target + 1n);
+      const cumulative = (prevCumWork + work).toString(10);
+      const header =
+        candidate.header && candidate.header.length === 316
+          ? candidate.header
+          : new Uint8Array(316).fill(0);
+      const blockHashBytes = fromHex(candidate.hash);
+      const prevHashBytes = fromHex(candidate.prevHash);
+      const cumBytes = fromHex((prevCumWork + work).toString(16).padStart(32, '0'));
+      const finality: FinalityState = finalized ? 'FINALIZED_QC' : 'POW_UNFINALIZED';
+      const blockQcPhase = nextMeta.qc_phase;
+
+      this.sql.exec(
+        `INSERT INTO blocks (height, hash, prev_hash, header, ts, epoch, tx_count, action_count, cumulative_work, finality, qc_phase)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+        candidate.height,
+        toBlob(blockHashBytes),
+        toBlob(prevHashBytes),
+        toBlob(header),
+        candidate.timestamp,
+        epoch,
+        parsed.length,
+        actionWeight,
+        toBlob(cumBytes),
+        finality,
+        blockQcPhase,
+      );
+
+      // Nullifiers + mempool cleanup.
+      let leafIndex = nextMeta.nullifier_tree_size;
+      const txids: Uint8Array[] = [];
+      for (const b of parsed) {
+        const bTxid = computeTxid(b);
+        txids.push(bTxid);
+        for (const nf of b.nullifiers) {
+          this.sql.exec(
+            `INSERT INTO nullifiers (nf, height, epoch, leaf_index) VALUES (?1, ?2, ?3, ?4)`,
+            toBlob(nf),
+            candidate.height,
+            epoch,
+            leafIndex++,
+          );
+          this.sql.exec(`DELETE FROM pending_nullifiers WHERE nf = ?1`, toBlob(nf));
+        }
+        this.sql.exec(`DELETE FROM pending_txs WHERE txid = ?1`, toBlob(bTxid));
+        // Archive outbox row for the block bundle (UNIQUE(kind, ref_id)).
+        const exp = sha256(b.raw);
+        this.sql.exec(
+          `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+           VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+          `block:${candidate.height}:${b.kind}`,
+          String(candidate.height),
+          toBlob(b.raw),
+          toBlob(exp),
+          b.raw.length,
+        );
+      }
+
+      // epoch_finality row when a boundary QC finalized this epoch.
+      if (finalized && candidate.qc) {
+        this.sql.exec(
+          `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(epoch) DO NOTHING`,
+          epoch,
+          candidate.height,
+          toBlob(blockHashBytes),
+          toBlob(sha256(utf8Encode(`${nextMeta.note_root}:${nextMeta.nullifier_root}`))),
+          toBlob(fromHex(candidate.qc.signer_bitmap)),
+          toBlob(fromHex(candidate.qc.aggregate_sig || '00')),
+          candidate.qc.phase,
+          now,
+        );
+        nextMeta.finalized_height = candidate.height;
+        nextMeta.finalized_hash = candidate.hash.toLowerCase();
+        nextMeta.finalized_epoch = epoch;
+      }
+
+      nextMeta.tip_height = candidate.height;
+      nextMeta.tip_hash = candidate.hash.toLowerCase();
+      nextMeta.tip_prev_hash = candidate.prevHash.toLowerCase();
+      nextMeta.tip_timestamp = candidate.timestamp;
+      nextMeta.epoch = epoch;
+      nextMeta.note_tree_size = nextMeta.note_tree_size + actionWeight;
+      nextMeta.nullifier_tree_size = leafIndex;
+      nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
+      nextMeta.cumulative_work = cumulative;
+      nextMeta.quota_day = utcDay(now);
+      this.writeMeta(nextMeta);
+
+      this.dataWrites += 6 + actionWeight;
+      return {
+        ok: true as const,
+        height: candidate.height,
+        hash: candidate.hash.toLowerCase(),
+        actionWeight,
+        bundleCount: parsed.length,
+        qcPhase: nextMeta.qc_phase,
+        finalized,
+        finalizedEpoch: finalized ? epoch : null,
+        cumulativeWork: cumulative,
+      };
+    });
+  }
+
+  /**
+   * LWMA/PoW window for the edge verifier and miners: tip snapshot + the last
+   * `count ≤ 61` blocks' timestamps/compact targets (decoded from the stored 316-byte
+   * canonical headers), verified-pending mempool count and the consecutive-empty streak.
+   */
+  getPowWindow(maxCount: number = LWMA1_N + 1) {
+    const m = this.readMeta();
+    const limit = Math.max(1, Math.min(Math.floor(maxCount), LWMA1_N + 1));
+    const rowsDesc = queryAll<{ height: number; ts: number; header: unknown }>(
+      this.sql,
+      `SELECT height, ts, header FROM blocks ORDER BY height DESC LIMIT ${limit}`,
+    );
+    const rows = rowsDesc.slice().reverse();
+    const window = rows.map((r) => {
+      const h = decodeLightPowHeader(toBytes(r.header));
+      if (h.height !== BigInt(r.height)) {
+        throw new LecError(
+          'E-1110',
+          `POW_INVALID: stored header height ${h.height.toString()} != block height ${r.height}`,
+        );
+      }
+      return { height: Number(r.height), timestamp: Number(r.ts), target: h.target.toString() };
+    });
+    let tipTarget: bigint;
+    if (m.tip_height === 0) {
+      tipTarget = BigInt(this.env.LIGHT_POW_GENESIS_TARGET ?? GENESIS_TARGET_U64.toString());
+      if (tipTarget < 1n || tipTarget > MAX_TARGET_U64) {
+        throw new LecError('E-1110', 'POW_INVALID: LIGHT_POW_GENESIS_TARGET is outside [1, MAX_TARGET]');
+      }
+    } else {
+      const last = window[window.length - 1];
+      if (!last || last.height !== m.tip_height) {
+        throw new LecError('E-1110', 'POW_INVALID: tip block header missing from window');
+      }
+      tipTarget = BigInt(last.target);
+    }
+    const pending = queryOne<{ c: number; oldest: number | null }>(
+      this.sql,
+      `SELECT COUNT(*) AS c, MIN(received_at) AS oldest FROM pending_txs WHERE verified = 1`,
+    );
+    const lastNonEmpty = queryOne<{ h: number | null }>(
+      this.sql,
+      `SELECT MAX(height) AS h FROM blocks WHERE action_count > 0 AND height <= ?1`,
+      m.tip_height,
+    );
+    const lastNeHeight = Number(lastNonEmpty?.h ?? 0);
+    const consecutiveEmpty = Math.max(0, m.tip_height - lastNeHeight);
+    return {
+      tip: {
+        height: m.tip_height,
+        hash: m.tip_hash,
+        prev_hash: m.tip_prev_hash,
+        timestamp: m.tip_timestamp,
+        note_root: m.note_root,
+        nullifier_root: m.nullifier_root,
+        value_pools_root: m.value_pools_root,
+        turnstile_root: m.turnstile_root,
+        validator_set_root: m.validator_set_root,
+        note_tree_size: m.note_tree_size,
+        nullifier_tree_size: m.nullifier_tree_size,
+        fee_step: m.fee_step,
+        epoch: m.epoch,
+        tip_target: tipTarget.toString(),
+        cumulative_work: m.cumulative_work,
+      },
+      chain: {
+        chain_id: m.chain_id,
+        network_id: m.network_id,
+        genesis_hash: m.genesis_hash,
+        circuit_version: m.circuit_version,
+      },
+      window,
+      mempool: {
+        verified_pending: Number(pending?.c ?? 0),
+        oldest_received_at:
+          pending?.oldest !== null && pending?.oldest !== undefined ? Number(pending.oldest) : null,
+      },
+      consecutive_empty_blocks: consecutiveEmpty,
+    };
+  }
+
+  private medianTimePast11(): number {
+    const rows = queryAll<{ ts: number }>(this.sql, `SELECT ts FROM blocks ORDER BY height DESC LIMIT 11`);
+    if (rows.length === 0) return 0;
+    const sorted = rows.map((r) => Number(r.ts)).sort((a, b) => a - b);
+    // 11-block median; for a shorter chain use the median of what exists (strictly below max).
+    return sorted[Math.floor((sorted.length - 1) / 2)] ?? 0;
+  }
+
+  // ─────────── Epoch finality ───────────
+
+  finalizeEpoch(
+    epoch: number,
+    qc: QuorumCertificate,
+    checkpoint: { height: number; hash: string },
+    nowSec?: number,
+  ): { ok: true; epoch: number; phase: QcPhase } {
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    const check = validateQcForMeta(qc, meta);
+    if (!check.ok) throw new LecError('E-1103', `QC_INVALID: ${check.reason} (${check.count}/${check.required})`);
+    if (qc.epoch !== epoch) throw new LecError('E-1103', 'QC_INVALID: qc.epoch mismatch');
+    if (qc.checkpoint_hash.toLowerCase() !== checkpoint.hash.toLowerCase()) {
+      throw new LecError('E-1103', 'QC_INVALID: qc checkpoint_hash mismatch');
+    }
+    return this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(epoch) DO NOTHING`,
+        epoch,
+        checkpoint.height,
+        toBlob(fromHex(checkpoint.hash)),
+        toBlob(sha256(utf8Encode(`${meta.note_root}:${meta.nullifier_root}`))),
+        toBlob(fromHex(qc.signer_bitmap)),
+        toBlob(fromHex(qc.aggregate_sig || '00')),
+        qc.phase,
+        now,
+      );
+      const next: ChainMeta = { ...meta };
+      if (checkpoint.height >= meta.finalized_height) {
+        next.finalized_height = checkpoint.height;
+        next.finalized_hash = checkpoint.hash.toLowerCase();
+        next.finalized_epoch = epoch;
+        this.writeMeta(next);
+      }
+      this.dataWrites += 2;
+      return { ok: true as const, epoch, phase: qc.phase };
+    });
+  }
+
+  // ─────────── Note bundles + archive outbox (P0-03) ───────────
+
+  putNoteBundle(epoch: number, data: Uint8Array, nowSec?: number): { ok: true; lo_height: number; hi_height: number; sha256: string; byte_len: number } {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) throw new LecError('E-1103', 'epoch must be a non-negative integer');
+    if (data.length > MAX_NOTE_BUNDLE_BYTES) throw new LecError('E-1106', `note bundle exceeds ${MAX_NOTE_BUNDLE_BYTES} B`);
+    const lo = epoch * EPOCH_BLOCKS;
+    const hi = lo + EPOCH_BLOCKS - 1;
+    const digest = sha256(data);
+    return this.ctx.storage.transactionSync(() => {
+      const existing = queryOne<{ sha256: unknown }>(
+        this.sql,
+        `SELECT sha256 FROM note_bundles WHERE lo_height = ?1`,
+        lo,
+      );
+      if (existing) {
+        const stored = toHex(toBytes(existing.sha256));
+        if (stored !== toHex(digest)) {
+          throw new ArchiveConflictError(`ARCHIVE_CONFLICT: note_bundle epoch ${epoch} exists with a different digest`, {
+            key: `note_bundle:${lo}`,
+            existingSha256: stored,
+            existingByteLen: null,
+          });
+        }
+        return { ok: true as const, lo_height: lo, hi_height: hi, sha256: stored, byte_len: data.length };
+      }
+      this.sql.exec(
+        `INSERT INTO note_bundles (lo_height, hi_height, data, sha256) VALUES (?1, ?2, ?3, ?4)`,
+        lo,
+        hi,
+        toBlob(data),
+        toBlob(digest),
+      );
+      this.sql.exec(
+        `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+         VALUES ('note_bundle', ?1, ?2, ?3, ?4, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+        String(lo),
+        toBlob(data),
+        toBlob(digest),
+        data.length,
+      );
+      this.dataWrites += 2;
+      return { ok: true as const, lo_height: lo, hi_height: hi, sha256: toHex(digest), byte_len: data.length };
+    });
+  }
+
+  enqueueEpochOutbox(epoch: number, payload: Uint8Array): { seq: number; sha256: string; byte_len: number } {
+    if (payload.length > MAX_NOTE_BUNDLE_BYTES) throw new LecError('E-1106', `outbox payload exceeds ${MAX_NOTE_BUNDLE_BYTES} B`);
+    const digest = sha256(payload);
+    this.sql.exec(
+      `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+       VALUES ('epoch', ?1, ?2, ?3, ?4, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+      String(epoch),
+      toBlob(payload),
+      toBlob(digest),
+      payload.length,
+    );
+    const row = queryOne<{ seq: number; sha256: unknown; byte_len: number }>(
+      this.sql,
+      `SELECT seq, sha256, byte_len FROM archive_outbox WHERE kind = 'epoch' AND ref_id = ?1`,
+      String(epoch),
+    )!;
+    return { seq: Number(row.seq), sha256: toHex(toBytes(row.sha256)), byte_len: Number(row.byte_len) };
+  }
+
+  outboxBackpressure(): { rows: number; bytes: number; blocked: boolean } {
+    const row = queryOne<{ c: number; b: number | null }>(
+      this.sql,
+      `SELECT COUNT(*) AS c, COALESCE(SUM(byte_len), 0) AS b FROM archive_outbox WHERE synced = 0`,
+    );
+    const rows = Number(row?.c ?? 0);
+    const bytes = Number(row?.b ?? 0);
+    return { rows, bytes, blocked: rows > MAX_OUTBOX_ROWS_PENDING || bytes > MAX_OUTBOX_BYTES_PENDING };
+  }
+
+  private haltSync(reason: string): void {
+    this.sql.exec(
+      `UPDATE sync_state SET syncing = 0, lease_until = NULL, halted = 1, halt_reason = ?1 WHERE id = 1`,
+      reason.slice(0, 512),
+    );
+  }
+
+  /**
+   * Apply the adapter read-back for an outbox row.
+   *  - digest/length/predecessor mismatch ⇒ `ArchiveConflictError` (E-1113),
+   *    `sync_state.halted = 1`, `synced` STAYS 0, nothing is pruned.
+   *  - match ⇒ `synced = 1` and `last_ok_seq` advances (idempotent on repeat).
+   */
+  applyArchiveReadBack(
+    kind: string,
+    refId: string,
+    readBack: ReadBackRow | null | undefined,
+    inserted: boolean,
+    rpcStatus?: string,
+  ): { ok: true; synced: true; sha256: string; byte_len: number; inserted: boolean } {
+    return this.ctx.storage.transactionSync(() => {
+      const row = queryOne<{ seq: number; sha256: unknown; byte_len: number; synced: number }>(
+        this.sql,
+        `SELECT seq, sha256, byte_len, synced FROM archive_outbox WHERE kind = ?1 AND ref_id = ?2`,
+        kind,
+        refId,
+      );
+      if (!row) {
+        throw new ArchiveConflictError(`ARCHIVE_CONFLICT: no archive_outbox row for ${kind}:${refId}`);
+      }
+      const expected = {
+        key: `${kind}:${refId}`,
+        sha256: toHex(toBytes(row.sha256)),
+        byte_len: Number(row.byte_len),
+      };
+      try {
+        if (rpcStatus === 'ARCHIVE_CONFLICT') {
+          throw new ArchiveConflictError(`ARCHIVE_CONFLICT: remote archive reported digest conflict for ${expected.key}`, {
+            key: expected.key,
+            existingSha256: readBack?.sha256 ? normalizeHash(readBack.sha256) : null,
+            existingByteLen:
+              readBack?.byte_len !== null && readBack?.byte_len !== undefined ? Number(readBack.byte_len) : null,
+          });
+        }
+        const receipt = verifyArchiveReadBack(expected, readBack, inserted);
+        const alreadySynced = Number(row.synced) === 1;
+        if (!alreadySynced) {
+          this.sql.exec(
+            `UPDATE archive_outbox SET synced = 1 WHERE kind = ?1 AND ref_id = ?2 AND synced = 0`,
+            kind,
+            refId,
+          );
+          this.sql.exec(
+            `UPDATE sync_state SET syncing = 0, lease_until = NULL, last_ok_seq = ?1, halted = 0, halt_reason = NULL WHERE id = 1`,
+            Number(row.seq),
+          );
+          this.dataWrites += 2;
+        }
+        return {
+          ok: true as const,
+          synced: true as const,
+          sha256: receipt.sha256,
+          byte_len: receipt.byte_len,
+          inserted: alreadySynced ? false : inserted,
+        };
+      } catch (err) {
+        if (err instanceof ArchiveConflictError) {
+          this.haltSync(`ARCHIVE_CONFLICT ${expected.key}: ${err.message}`);
+          this.dataWrites += 1;
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Prune `note_bundles` that are older than `hi_height < minKeepHeight`
+   * ONLY when their outbox row is `synced = 1` and sync is not halted.
+   * Returns the number of deleted rows (`0` while `ARCHIVE_CONFLICT` halted).
+   */
+  pruneSyncedNoteBundles(minKeepHeight: number): number {
+    return this.ctx.storage.transactionSync(() => {
+      const sync = this.syncState();
+      if (sync.halted === 1) return 0;
+      const rows = queryAll<{ lo_height: number }>(
+        this.sql,
+        `SELECT nb.lo_height FROM note_bundles nb
+         WHERE nb.hi_height < ?1
+           AND EXISTS (
+             SELECT 1 FROM archive_outbox o
+             WHERE o.kind = 'note_bundle' AND o.ref_id = CAST(nb.lo_height AS TEXT) AND o.synced = 1
+           )`,
+        minKeepHeight,
+      );
+      for (const r of rows) {
+        this.sql.exec(`DELETE FROM note_bundles WHERE lo_height = ?1`, Number(r.lo_height));
+      }
+      if (rows.length > 0) this.dataWrites += rows.length;
+      return rows.length;
+    });
+  }
+
+  getBundleForHeight(height: number): {
+    height: number;
+    epoch: number;
+    lo_height: number;
+    hi_height: number;
+    sha256: string;
+    byte_len: number;
+    data_hex: string;
+  } | null {
+    const row = queryOne<{ lo_height: number; hi_height: number; data: unknown; sha256: unknown }>(
+      this.sql,
+      `SELECT lo_height, hi_height, data, sha256 FROM note_bundles WHERE lo_height <= ?1 AND hi_height >= ?1 LIMIT 1`,
+      height,
+    );
+    if (!row) return null;
+    const data = toBytes(row.data);
+    return {
+      height,
+      epoch: Math.floor(Number(row.lo_height) / EPOCH_BLOCKS),
+      lo_height: Number(row.lo_height),
+      hi_height: Number(row.hi_height),
+      sha256: toHex(toBytes(row.sha256)),
+      byte_len: data.length,
+      data_hex: toHex(data),
+    };
+  }
+
+  getArchiveReceipt(epoch: number): OutboxReceiptView | null {
+    const sync = this.syncState();
+    const row =
+      queryOne<{ kind: string; ref_id: string; sha256: unknown; byte_len: number; synced: number }>(
+        this.sql,
+        `SELECT kind, ref_id, sha256, byte_len, synced FROM archive_outbox WHERE kind = 'epoch' AND ref_id = ?1`,
+        String(epoch),
+      ) ??
+      queryOne<{ kind: string; ref_id: string; sha256: unknown; byte_len: number; synced: number }>(
+        this.sql,
+        `SELECT kind, ref_id, sha256, byte_len, synced FROM archive_outbox WHERE kind = 'note_bundle' AND ref_id = ?1`,
+        String(epoch * EPOCH_BLOCKS),
+      );
+    if (!row) return null;
+    return {
+      epoch,
+      kind: row.kind,
+      ref_id: row.ref_id,
+      synced: Number(row.synced) === 1,
+      sha256: toHex(toBytes(row.sha256)),
+      byte_len: Number(row.byte_len),
+      halted: sync.halted === 1,
+      halt_reason: sync.halt_reason,
+    };
+  }
+
+  // ─────────── Peer cards ───────────
+
+  async storePeerCard(card: unknown, nowSec?: number): Promise<PeerCard> {
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    const opts = this.peerValidationOptions(now, meta);
+    const valid = await validatePeerCardWithSignature(card, opts);
+    this.sql.exec(
+      `INSERT INTO peer_cards (node_id, card, operator_id, valid_until, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(node_id) DO UPDATE SET card = excluded.card, operator_id = excluded.operator_id,
+         valid_until = excluded.valid_until, updated_at = excluded.updated_at`,
+      valid.node_id,
+      JSON.stringify(valid),
+      valid.operator_id,
+      valid.valid_until,
+      now,
+    );
+    this.dataWrites++;
+    return valid;
+  }
+
+  listPeerCards(nowSec?: number): PeerCard[] {
+    const now = nowSec ?? this.nowSec();
+    this.sql.exec(`DELETE FROM peer_cards WHERE valid_until < ?1`, now);
+    const rows = queryAll<{ card: string }>(
+      this.sql,
+      `SELECT card FROM peer_cards WHERE valid_until >= ?1 ORDER BY valid_until DESC LIMIT ?2`,
+      now,
+      PEERS_MAX,
+    );
+    const meta = this.readMeta();
+    const opts = this.peerValidationOptions(now, meta);
+    const cards: PeerCard[] = [];
+    for (const r of rows) {
+      try {
+        cards.push(validatePeerCard(JSON.parse(r.card), opts));
+      } catch {
+        // Expired/invalid cards are never served.
+      }
+    }
+    return cards;
+  }
+
+  private peerValidationOptions(now: number, meta: ChainMeta) {
+    return {
+      now,
+      genesisHash: meta.genesis_hash,
+      chainId: meta.chain_id,
+      expectedNetworkId: meta.network_id,
+      verifiedOperators: this.env.VERIFIED_OPERATORS
+        ? this.env.VERIFIED_OPERATORS.split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined,
+    };
+  }
+
+  // ─────────── Safe alarm handler ───────────
+
+  async alarm(): Promise<void> {
+    const now = this.nowSec();
+    await this.handleAlarm(now);
+  }
+
+  /**
+   * One alarm tick per 60 s. Ring-fenced write budget = 8 per block
+   * (`11,520/day`). Behavior:
+   *  - `paused` quota ⇒ stop (cron resume re-arms after 00:00 UTC);
+   *  - halted sync (`ARCHIVE_CONFLICT`) ⇒ never call the archive adapter,
+   *    never prune, but keep the block alarm scheduled;
+   *  - otherwise record 8 ring-fenced writes, opportunistically sync one
+   *    unsynced outbox row through the adapter (fail-closed on conflict) and
+   *    re-arm the single alarm for `now + 60`.
+   */
+  async handleAlarm(nowSec: number): Promise<{ ran: boolean; archived: number; reason: string }> {
+    const ledger = this.leases.ledger(nowSec);
+    if (ledger.state === 'paused') {
+      return { ran: false, archived: 0, reason: 'QUOTA_PAUSED' };
+    }
+    const rec = this.leases.recordAlarmWrite(ALARM_WRITES_PER_BLOCK, nowSec);
+    if (!rec.ok) {
+      return { ran: false, archived: 0, reason: 'RING_FENCE_EXHAUSTED' };
+    }
+    let archived = 0;
+    const sync = this.syncState();
+    if (sync.halted === 0 && this.adapter) {
+      const row = queryOne<{ seq: number; kind: string; ref_id: string; payload: unknown; sha256: unknown; byte_len: number }>(
+        this.sql,
+        `SELECT seq, kind, ref_id, payload, sha256, byte_len FROM archive_outbox WHERE synced = 0 ORDER BY seq ASC LIMIT 1`,
+      );
+      if (row) {
+        // Acquire single-writer sync lease.
+        this.sql.exec(
+          `UPDATE sync_state SET syncing = 1, lease_until = ?1 WHERE id = 1 AND syncing = 0 AND halted = 0`,
+          nowSec + SYNC_LEASE_SECONDS,
+        );
+        try {
+          const payload = toBytes(row.payload);
+          if (row.kind === 'note_bundle') {
+            const epoch = Math.floor(Number(row.ref_id) / EPOCH_BLOCKS);
+            const lo = Number(row.ref_id);
+            const meta = this.readMeta();
+            const res = await this.adapter.putEpochBundle({
+              epoch,
+              height_from: lo,
+              height_to: lo + EPOCH_BLOCKS - 1,
+              payload,
+              block_hash: meta.tip_hash,
+              pvk_sha256: meta.pvk_sha256,
+            });
+            const rb = queryOne<{ sha256: unknown; byte_len: number }>(
+              this.sql,
+              `SELECT sha256, length(data) AS byte_len FROM note_bundles WHERE lo_height = ?1`,
+              lo,
+            );
+            this.applyArchiveReadBack(
+              row.kind,
+              row.ref_id,
+              {
+                sha256: rb ? toHex(toBytes(rb.sha256)) : res.sha256,
+                byte_len: rb ? Number(rb.byte_len) : res.byte_len,
+              },
+              res.inserted,
+            );
+            archived = 1;
+          } else if (row.kind === 'epoch') {
+            const epoch = Number(row.ref_id);
+            const res = await this.adapter.putEpochBundle({
+              epoch,
+              height_from: epoch * EPOCH_BLOCKS,
+              height_to: epoch * EPOCH_BLOCKS + EPOCH_BLOCKS - 1,
+              payload,
+              block_hash: this.readMeta().tip_hash,
+              pvk_sha256: this.readMeta().pvk_sha256,
+            });
+            this.applyArchiveReadBack(row.kind, row.ref_id, { sha256: res.sha256, byte_len: res.byte_len }, res.inserted);
+            archived = 1;
+          }
+        } catch (err) {
+          if (err instanceof ArchiveConflictError) {
+            // applyArchiveReadBack already halted sync; do not rethrow out of alarm.
+            archived = 0;
+          } else {
+            // Transient storage failure: release the sync lease, try next tick.
+            this.sql.exec(`UPDATE sync_state SET syncing = 0, lease_until = NULL WHERE id = 1`);
+          }
+        }
+      }
+    }
+    // Re-arm the single alarm 60 s later (1 row write, included in the ring fence).
+    await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
+    return { ran: true, archived, reason: sync.halted === 1 ? 'SYNC_HALTED' : 'OK' };
+  }
+
+  // ─────────── Internal RPC (Worker ↔ DO) ───────────
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    try {
+      if (request.method === 'POST' && path === '/internal/quota/grant') {
+        const body = (await request.json()) as { resource: QuotaResource; quantum: number; nowSec?: number };
+        const now = body.nowSec ?? this.nowSec();
+        const res = this.leases.grant(body.resource, body.quantum, now);
+        return jsonResponse({
+          granted: res.granted,
+          reason: res.reason ?? null,
+          quantum: res.granted ? res.quantum : 0,
+          ledger: res.ledger,
+          expires_at: res.granted ? now + 300 : null,
+        });
+      }
+      if (request.method === 'GET' && path === '/internal/ledger') {
+        const now = Number(url.searchParams.get('now') ?? this.nowSec());
+        return jsonResponse({ ledger: this.getLedger(now) });
+      }
+      if (request.method === 'GET' && path === '/internal/tip') {
+        return jsonResponse({ tip: this.getTip() });
+      }
+      if (request.method === 'GET' && path === '/internal/status') {
+        const now = url.searchParams.get('now');
+        return jsonResponse(this.getStatus(now ? Number(now) : undefined));
+      }
+      if (request.method === 'POST' && path === '/internal/submit') {
+        const body = (await request.json()) as {
+          bundle_hex?: string;
+          idempotency_key?: string;
+          verified?: boolean;
+          nowSec?: number;
+        };
+        if (typeof body.bundle_hex !== 'string') {
+          throw new LecError('E-1103', 'bundle_hex required');
+        }
+        const res = this.submitBundle(fromHex(body.bundle_hex), {
+          idempotencyKey: body.idempotency_key,
+          verified: body.verified === true,
+          nowSec: body.nowSec,
+        });
+        return jsonResponse(res, 202);
+      }
+      const bundleM = /^\/internal\/bundles\/(\d+)$/.exec(path);
+      if (request.method === 'GET' && bundleM) {
+        const height = Number(bundleM[1]);
+        const data = this.getBundleForHeight(height);
+        if (!data) throw new LecError('E-0404', `bundle for height ${height} not found`);
+        return jsonResponse(data);
+      }
+      const receiptM = /^\/internal\/archive\/receipt\/(\d+)$/.exec(path);
+      if (request.method === 'GET' && receiptM) {
+        const epoch = Number(receiptM[1]);
+        const rc = this.getArchiveReceipt(epoch);
+        if (!rc) throw new LecError('E-0404', `archive receipt for epoch ${epoch} not found`);
+        return jsonResponse(rc);
+      }
+      if (request.method === 'GET' && path === '/internal/peers') {
+        const now = Number(url.searchParams.get('now') ?? this.nowSec());
+        return jsonResponse({ cards: this.listPeerCards(now) });
+      }
+      if (request.method === 'POST' && path === '/internal/peers') {
+        const body = (await request.json()) as { card: unknown; nowSec?: number };
+        const card = await this.storePeerCard(body.card, body.nowSec);
+        return jsonResponse({ ok: true, card }, 201);
+      }
+      if (request.method === 'GET' && path === '/internal/pow-window') {
+        const count = Number(url.searchParams.get('count') ?? LWMA1_N + 1);
+        return jsonResponse(this.getPowWindow(Number.isFinite(count) ? count : LWMA1_N + 1));
+      }
+      if (request.method === 'POST' && path === '/internal/block') {
+        const body = (await request.json()) as {
+          candidate: {
+            height: number;
+            hash: string;
+            prevHash: string;
+            timestamp: number;
+            target: string;
+            nonce: string | number;
+            header_hex?: string;
+            bundles: Array<{ bytes_hex: string; proofVerified: boolean }>;
+            qc?: QuorumCertificate | null;
+            transition?: ValidatorSetTransition | null;
+          };
+          nowSec?: number;
+        };
+        const c = body.candidate;
+        const result = this.admitBlock(
+          {
+            height: c.height,
+            hash: c.hash,
+            prevHash: c.prevHash,
+            timestamp: c.timestamp,
+            target: c.target,
+            nonce: c.nonce,
+            ...(c.header_hex ? { header: fromHex(c.header_hex) } : {}),
+            bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
+            qc: c.qc ?? null,
+            transition: c.transition ?? null,
+          },
+          body.nowSec,
+        );
+        return jsonResponse(result, 202);
+      }
+      if (request.method === 'POST' && path === '/internal/finalize') {
+        const body = (await request.json()) as {
+          epoch: number;
+          qc: QuorumCertificate;
+          checkpoint: { height: number; hash: string };
+          nowSec?: number;
+        };
+        return jsonResponse(this.finalizeEpoch(body.epoch, body.qc, body.checkpoint, body.nowSec));
+      }
+      if (request.method === 'POST' && path === '/internal/note-bundle') {
+        const body = (await request.json()) as { epoch: number; data_hex: string };
+        return jsonResponse(this.putNoteBundle(body.epoch, fromHex(body.data_hex)), 201);
+      }
+      return jsonResponse({ ok: false, error: { lec_code: 'E-0404', message: `unknown DO route ${request.method} ${path}` } }, 404);
+    } catch (err) {
+      if (err instanceof LecError) {
+        return jsonResponse(err.toBody(), err.httpStatus);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return jsonResponse({ ok: false, error: { lec_code: 'E-1103', message: msg } }, 500);
+    }
+  }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+// ───────────────────────────── Helpers ─────────────────────────────
+
+export function resolveStorageAdapter(env: ChainDoEnv): StorageAdapter | null {
+  if (env.STORAGE_ADAPTER !== undefined) return env.STORAGE_ADAPTER;
+  const kind = (env.LEC_STORAGE ?? 'do').toLowerCase();
+  if (kind === 'neon' && env.DATABASE_URL) {
+    try {
+      return new NeonAdapter({ connectionString: env.DATABASE_URL, endpoint: env.NEON_ENDPOINT });
+    } catch {
+      return null;
+    }
+  }
+  if (kind === 'supabase' && env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      return new SupabaseAdapter({ projectUrl: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function defaultGenesisMeta(env: ChainDoEnv, nowSec: number): ChainMeta {
+  const chainId = env.CHAIN_ID ?? 'lec-cloud-1';
+  const networkId = Number(env.NETWORK_ID ?? '1');
+  const genesisHash =
+    normalizeHash(env.GENESIS_HASH) ?? toHex(sha256(utf8Encode(`LEC_CLOUD_GENESIS:${chainId}:${networkId}`)));
+  const pvk =
+    normalizeHash(env.PVK_SHA256) ?? toHex(sha256(utf8Encode('LEC_CLOUD_PVK_PIN_PENDING_CEREMONY_V1')));
+  const zero = '00'.repeat(32);
+  return {
+    schema_version: 1,
+    chain_id: chainId,
+    network_id: networkId,
+    genesis_hash: genesisHash,
+    tip_height: 0,
+    tip_hash: genesisHash,
+    tip_prev_hash: zero,
+    tip_timestamp: 0,
+    finalized_height: 0,
+    finalized_hash: genesisHash,
+    finalized_epoch: 0,
+    epoch: 0,
+    note_tree_size: 0,
+    note_root: zero,
+    nullifier_tree_size: 0,
+    nullifier_root: zero,
+    value_pools_root: zero,
+    turnstile_root: zero,
+    validator_set_root: toHex(sha256(utf8Encode('LEC_BOOTSTRAP_7_V1'))),
+    fee_step: 1,
+    marginal_fee_lem: 1,
+    blocks_in_interval: EPOCH_BLOCKS,
+    circuit_version: Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION)),
+    pvk_sha256: pvk,
+    cumulative_work: '0',
+    qc_phase: 'bootstrap_5_7',
+    bootstrap_epoch_end: BOOTSTRAP_EPOCHS,
+    bootstrap_vote_authorized: true,
+    bonded_validators: 0,
+    validator_transition: null,
+    quota_day: utcDay(nowSec),
+  };
+}
+
+// Keep unused constant lint-free in strict builds.
+export const CHAIN_DO_BLOCKS_PER_DAY = BLOCKS_PER_DAY;
+export const CHAIN_DO_BUNDLE_KINDS = [BUNDLE_KIND_2, BUNDLE_KIND_8] as const;
+export const CHAIN_DO_MAX_EPOCH_BLOCKS = MAX_EPOCH_BLOCKS;
+export const CHAIN_DO_ALLOWED_BUNDLES = MAX_BUNDLES_PER_BLOCK;

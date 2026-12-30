@@ -1,0 +1,1090 @@
+/**
+ * `lec-edge` — public Cloudflare Worker router (Cloud-LEC Phase 2 Wave 1).
+ *
+ * Routes (plan §5.4 + Wave 1 contract):
+ *   GET  /health
+ *   GET  /v1/tip
+ *   GET  /v1/status
+ *   POST /v1/submit                 (P0-04 pre-verify weight gate → 413 E-1112)
+ *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate)
+ *   GET  /v1/pow                    (LWMA window + expected next target for miners)
+ *   GET  /v1/bundles/:height        (edge Cache API: immutable hit / short negative 404 TTL)
+ *   GET  /v1/archive/receipt/:epoch
+ *   GET  /v1/peers
+ *
+ * Always (every response, including errors):
+ *   X-LEC-Load: ok|warn|limit|shed · X-LEC-Quota: read=…;write=…;req=…;reset=…
+ *   X-LEC-Failover (only in limit/shed, https-validated) · X-LEC-Node · X-LEC-Genesis
+ *   Access-Control-Expose-Headers (Agent #551) · X-Robots-Tag: noindex, nofollow
+ *   X-Content-Type-Options: nosniff · Referrer-Policy: no-referrer
+ *   Cross-Origin-Resource-Policy: same-origin · NO Access-Control-Allow-Origin.
+ *
+ * Sensitive query params (`viewkey`, `seed`, …) are rejected fail-closed with
+ * 400 and never logged. Logs only contain method, pathname, status, duration.
+ */
+
+import {
+  ACTION_V1_WIRE_LEN,
+  ACTIVE_CIRCUIT_VERSION,
+  ERROR_HTTP_STATUS,
+  MAX_ACTION_WEIGHT,
+  MAX_BLOCK_BYTES,
+  MAX_BUNDLES_PER_BLOCK,
+  MAX_TX_BODY_BYTES,
+  SENSITIVE_QUERY_PARAMS,
+  X_LEC_EXPOSE_HEADERS,
+  LecError,
+  type LoadState,
+  type QuotaLedgerView,
+  type TipResponse,
+} from './types';
+import { sha256, toHex, fromHex, utf8Encode } from './crypto';
+import { assertBlockShape, parseBundle, type ParsedBundle } from './bundle';
+import {
+  CLOUD_HEADER_BYTES,
+  LWMA1_N,
+  assertEmptyBlockAllowed,
+  encodeLightPowHeader,
+  lwma1NextTarget,
+  parseBlockWire,
+  validateHeaderAgainstTip,
+  windowTimestamps,
+  type LightPowHeader,
+} from './light-pow';
+import {
+  CloudProofVerifier,
+  decodeBase64,
+  type Groth16VerifierConfig,
+  type PinnedCircuitKey,
+} from './verifier';
+import {
+  EdgeQuotaClient,
+  loadHeaderValue,
+  nextUtcMidnight,
+  quotaFailureCode,
+  quotaHeaderValue,
+} from './quota-lease';
+import { validatePeerUrl } from './peer-card';
+import type { QuotaResource } from './types';
+
+// ───────────────────────────── Environment / bindings ─────────────────────────────
+
+export interface ChainDoStubLike {
+  fetch(input: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface DoNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown): ChainDoStubLike;
+}
+
+export interface EdgeCacheLike {
+  match(request: Request): Promise<Response | undefined | null>;
+  put(request: Request, response: Response): Promise<void>;
+}
+
+export interface LoggerLike {
+  log(line: string): void;
+}
+
+export type ProofVerifierFn = (bundle: ParsedBundle) => Promise<boolean>;
+
+export interface WorkerEnv {
+  CHAIN_DO: DoNamespaceLike;
+  CHAIN_DO_NAME?: string;
+  GENESIS_HASH?: string;
+  CHAIN_ID?: string;
+  NETWORK_ID?: string;
+  CIRCUIT_VERSION?: string;
+  PVK_SHA256?: string;
+  NODE_ID?: string;
+  LEC_STORAGE?: string;
+  FAILOVER_URL?: string;
+  EDGE_CACHE?: EdgeCacheLike | null;
+  LOGGER?: LoggerLike;
+  PROOF_VERIFIER?: ProofVerifierFn | null;
+  PQ_CAPABILITY_REQUIRED?: string;
+  /** Bob #552: fail-closed PVK pin check at startup; any mismatch ⇒ 503 E-1109. */
+  EXPECTED_PVK_SHA256?: string;
+  /**
+   * Wave 2: pinned Groth16 verifier wiring. `GATE_WASM_MODULE` is the compiled
+   * `lec-groth16-gate` wasm module; pinned keys come from `PINNED_VERIFIER_KEYS`
+   * (tests) or the base64 `PINNED_VK_<kind>_B64` / `PINNED_VK_<kind>_SHA256` vars.
+   * When a wasm module is present but keys/config are broken the verifier is
+   * **fail-closed** (`503 E-1114 VERIFIER_UNAVAILABLE`), never a silent mock.
+   */
+  GATE_WASM_MODULE?: WebAssembly.Module | null;
+  PINNED_VERIFIER_KEYS?: PinnedCircuitKey[] | null;
+  PINNED_VK_2_B64?: string;
+  PINNED_VK_2_SHA256?: string;
+  PINNED_VK_8_B64?: string;
+  PINNED_VK_8_SHA256?: string;
+  NOW?: () => number;
+}
+
+export interface WorkerContextLike {
+  waitUntil?(promise: Promise<unknown>): void;
+}
+
+// ───────────────────────────── PQ capability probe (#552) ─────────────────────────────
+
+export interface PqCapability {
+  supported: boolean;
+  algorithm: 'ML-KEM-768';
+  detail: string;
+}
+
+let pqProbePromise: Promise<PqCapability> | null = null;
+
+/**
+ * Fail-closed post-quantum capability probe. The server only relays opaque
+ * note ciphertexts (PQ note encryption lives on the client, L-12), so this is
+ * exposed on `/health` and enforced when `PQ_CAPABILITY_REQUIRED=1`.
+ */
+export function probePqCapability(): Promise<PqCapability> {
+  if (!pqProbePromise) {
+    pqProbePromise = (async (): Promise<PqCapability> => {
+      const subtle = (globalThis as unknown as { crypto?: { subtle?: { generateKey?: (alg: unknown, extractable: boolean, usages: string[]) => Promise<unknown> } } }).crypto?.subtle;
+      if (!subtle || typeof subtle.generateKey !== 'function') {
+        return { supported: false, algorithm: 'ML-KEM-768', detail: 'crypto.subtle unavailable' };
+      }
+      try {
+        const key = await subtle.generateKey({ name: 'ML-KEM-768' }, false, ['encapsulateBits', 'decapsulateBits']);
+        if (key) return { supported: true, algorithm: 'ML-KEM-768', detail: 'webcrypto ML-KEM-768 available' };
+        return { supported: false, algorithm: 'ML-KEM-768', detail: 'ML-KEM-768 generateKey returned null' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { supported: false, algorithm: 'ML-KEM-768', detail: `webcrypto ML-KEM-768 unsupported: ${msg}` };
+      }
+    })();
+  }
+  return pqProbePromise;
+}
+
+export function resetPqProbeForTest(): void {
+  pqProbePromise = null;
+}
+
+// ───────────────────────────── Per-isolate quota clients ─────────────────────────────
+
+const quotaClients = new WeakMap<object, EdgeQuotaClient>();
+
+function nowOf(env: WorkerEnv): number {
+  return env.NOW ? Math.floor(env.NOW()) : Math.floor(Date.now() / 1000);
+}
+
+function safeFailoverUrl(env: WorkerEnv): string | null {
+  const raw = env.FAILOVER_URL;
+  if (!raw) return null;
+  try {
+    validatePeerUrl(raw);
+    return new URL(raw).origin;
+  } catch {
+    return null;
+  }
+}
+
+function doStub(env: WorkerEnv): ChainDoStubLike {
+  const id = env.CHAIN_DO.idFromName(env.CHAIN_DO_NAME ?? 'lec-cloud-1');
+  return env.CHAIN_DO.get(id);
+}
+
+async function doRpc(
+  env: WorkerEnv,
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+): Promise<{ status: number; body: unknown }> {
+  const stub = doStub(env);
+  const req = new Request(`https://chain-do.internal${path}`, {
+    method: init.method ?? 'GET',
+    ...(init.body !== undefined
+      ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(init.body) }
+      : {}),
+  });
+  const res = await stub.fetch(req);
+  const text = await res.text();
+  let body: unknown = null;
+  try {
+    body = text.length > 0 ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  return { status: res.status, body };
+}
+
+function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
+  let client = quotaClients.get(env);
+  if (!client) {
+    client = new EdgeQuotaClient({
+      grant: async (resource: QuotaResource, quantum: number, nowSec: number) => {
+        const r = await doRpc(env, '/internal/quota/grant', {
+          method: 'POST',
+          body: { resource, quantum, nowSec },
+        });
+        const b = (r.body ?? {}) as {
+          granted?: boolean;
+          reason?: string;
+          quantum?: number;
+          ledger?: QuotaLedgerView | null;
+        };
+        if (r.status !== 200 || typeof b.granted !== 'boolean') {
+          return { granted: false, reason: 'LEDGER_UNAVAILABLE' as const, ledger: b.ledger ?? null };
+        }
+        return {
+          granted: b.granted,
+          ...(b.reason ? { reason: b.reason as never } : {}),
+          quantum: b.quantum,
+          ledger: b.ledger ?? null,
+        };
+      },
+      now: () => nowOf(env),
+      failoverUrl: safeFailoverUrl(env),
+    });
+    quotaClients.set(env, client);
+  }
+  return client;
+}
+
+/** Test helper: clear the cached quota client for an env object. */
+export function resetQuotaClient(env: WorkerEnv): void {
+  quotaClients.delete(env);
+}
+
+// ───────────────────────────── Groth16 verifier resolution (Wave 2) ─────────────────────────────
+
+export type ResolvedVerifier =
+  | { kind: 'custom'; fn: ProofVerifierFn }
+  | { kind: 'wasm'; verifier: CloudProofVerifier }
+  | { kind: 'none' }
+  | { kind: 'failed'; message: string };
+
+let isolateGateWasm: WebAssembly.Module | null = null;
+const verifierCache = new WeakMap<object, Promise<ResolvedVerifier>>();
+
+/**
+ * Production entry (`src/entry.ts`) registers the statically imported `lec-groth16-gate`
+ * wasm module here once per isolate. Tests inject `GATE_WASM_MODULE` per env instead.
+ */
+export function injectGateWasm<T extends object>(env: T, mod: WebAssembly.Module): T {
+  isolateGateWasm = mod;
+  return env;
+}
+
+/** Test helper: clear the isolate-level injected wasm module. */
+export function clearInjectedGateWasmForTest(): void {
+  isolateGateWasm = null;
+}
+
+function keysFromEnvVars(env: WorkerEnv): PinnedCircuitKey[] | null {
+  if (!env.PINNED_VK_2_B64 && !env.PINNED_VK_8_B64) return null;
+  const keys: PinnedCircuitKey[] = [];
+  if (env.PINNED_VK_2_B64) {
+    keys.push({
+      kind: 2,
+      nPublicInputs: 23,
+      artifactKind: 'vk',
+      artifact: decodeBase64(env.PINNED_VK_2_B64),
+      pinSha256: env.PINNED_VK_2_SHA256 ?? '',
+    });
+  }
+  if (env.PINNED_VK_8_B64) {
+    keys.push({
+      kind: 8,
+      nPublicInputs: 71,
+      artifactKind: 'vk',
+      artifact: decodeBase64(env.PINNED_VK_8_B64),
+      pinSha256: env.PINNED_VK_8_SHA256 ?? '',
+    });
+  }
+  return keys;
+}
+
+/**
+ * Resolve the `PROOF_VERIFIER` slot for this env (cached per env object):
+ *  - `env.PROOF_VERIFIER` (custom fn or explicit `null`) wins;
+ *  - otherwise a wasm gate module (env field or injected by the entry) must build a
+ *    complete pinned verifier, or the slot is `failed` → fail-closed 503 E-1114;
+ *  - with no module and no custom verifier the slot is `none` (Wave 1 behaviour:
+ *    `/v1/submit` queues with `pending_verification`).
+ */
+export function resolveVerifier(env: WorkerEnv): Promise<ResolvedVerifier> {
+  let cached = verifierCache.get(env);
+  if (!cached) {
+    cached = (async (): Promise<ResolvedVerifier> => {
+      if (env.PROOF_VERIFIER !== undefined) {
+        if (env.PROOF_VERIFIER === null) return { kind: 'none' };
+        return { kind: 'custom', fn: env.PROOF_VERIFIER };
+      }
+      const wasmModule = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+      if (!wasmModule) return { kind: 'none' };
+      try {
+        let keys = env.PINNED_VERIFIER_KEYS ?? null;
+        if (!keys || keys.length === 0) keys = keysFromEnvVars(env);
+        if (!keys || keys.length === 0) {
+          throw new Error('no pinned verifying keys configured (PINNED_VERIFIER_KEYS / PINNED_VK_*_B64)');
+        }
+        const cfg: Groth16VerifierConfig = {
+          circuitVersion: Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION)),
+          networkId: Number(env.NETWORK_ID ?? '1'),
+          keys,
+          ...(env.LOGGER ? { logger: (line: string) => env.LOGGER!.log(line) } : {}),
+        };
+        const verifier = await CloudProofVerifier.create(wasmModule, cfg);
+        return { kind: 'wasm', verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'verifier_unavailable', message }));
+        return { kind: 'failed', message };
+      }
+    })();
+    verifierCache.set(env, cached);
+  }
+  return cached;
+}
+
+/** Test helper: clear the cached verifier slot for an env object. */
+export function resetVerifierForTest(env: WorkerEnv): void {
+  verifierCache.delete(env);
+}
+
+// ───────────────────────────── Headers ─────────────────────────────
+
+interface HeaderContext {
+  load: LoadState;
+  quotaHeader: string;
+  failoverUrl: string | null;
+  nodeId: string;
+  genesisHash: string;
+}
+
+function buildHeaderContext(env: WorkerEnv, quota: EdgeQuotaClient, genesisHash: string): HeaderContext {
+  const now = nowOf(env);
+  const ledger = quota.ledgerView();
+  const load = quota.currentLoad();
+  const quotaHeader = ledger
+    ? quotaHeaderValue(ledger, now)
+    : `read=0;write=0;req=0;reset=${nextUtcMidnight(now)}`;
+  const loadHeader = loadHeaderValue(load);
+  return {
+    load,
+    quotaHeader,
+    failoverUrl: loadHeader === 'limit' || loadHeader === 'shed' ? quota.failoverUrl : null,
+    nodeId: (env.NODE_ID ?? 'local-node').slice(0, 8),
+    genesisHash,
+  };
+}
+
+function applyCommonHeaders(headers: Headers, ctx: HeaderContext): void {
+  headers.set('X-LEC-Load', loadHeaderValue(ctx.load));
+  headers.set('X-LEC-Quota', ctx.quotaHeader);
+  if (ctx.failoverUrl && (ctx.load === 'limit' || ctx.load === 'shed' || ctx.load === 'paused')) {
+    headers.set('X-LEC-Failover', ctx.failoverUrl);
+  }
+  headers.set('X-LEC-Node', ctx.nodeId);
+  headers.set('X-LEC-Genesis', ctx.genesisHash);
+  headers.set('Access-Control-Expose-Headers', X_LEC_EXPOSE_HEADERS);
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
+function makeResponse(
+  status: number,
+  body: string | null,
+  headers: Record<string, string>,
+  ctx: HeaderContext,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  const h = new Headers(headers);
+  for (const [k, v] of Object.entries(extraHeaders)) h.set(k, v);
+  applyCommonHeaders(h, ctx);
+  if (!h.has('Content-Type')) h.set('Content-Type', 'application/json; charset=utf-8');
+  if (!h.has('Cache-Control')) h.set('Cache-Control', 'no-store');
+  return new Response(body, { status, headers: h });
+}
+
+function jsonResponse(
+  status: number,
+  payload: unknown,
+  ctx: HeaderContext,
+  headers: Record<string, string> = {},
+  extra: Record<string, string> = {},
+): Response {
+  return makeResponse(status, JSON.stringify(payload), { 'Content-Type': 'application/json; charset=utf-8', ...headers }, ctx, extra);
+}
+
+function breakerResponse(acquire: { load: LoadState; retryAfterSeconds: number }, ctx: HeaderContext): Response {
+  const code = quotaFailureCode(acquire.load);
+  const err = new LecError(
+    code,
+    acquire.load === 'paused'
+      ? 'NODE_PAUSED: daily free-tier budget is paused until 00:00 UTC'
+      : 'QUOTA_SHED: daily free-tier budget exhausted; fail over to the next BYOC node',
+    { retryAfterSeconds: acquire.retryAfterSeconds },
+  );
+  const retry = Math.max(1, Math.ceil(acquire.retryAfterSeconds));
+  return jsonResponse(err.httpStatus, err.toBody(), ctx, {
+    'Cache-Control': 'no-store',
+    'Retry-After': String(retry),
+  });
+}
+
+function errorResponse(err: LecError, ctx: HeaderContext): Response {
+  const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
+  if (err.retryAfterSeconds !== undefined) headers['Retry-After'] = String(Math.max(1, Math.ceil(err.retryAfterSeconds)));
+  return jsonResponse(err.httpStatus, err.toBody(), ctx, headers);
+}
+
+// ───────────────────────────── Edge cache helpers ─────────────────────────────
+
+function getEdgeCache(env: WorkerEnv): EdgeCacheLike | null {
+  if (env.EDGE_CACHE !== undefined) return env.EDGE_CACHE;
+  const c = (globalThis as unknown as { caches?: { default?: EdgeCacheLike } }).caches;
+  return c?.default ?? null;
+}
+
+function cacheKey(path: string): Request {
+  return new Request(`https://lec-edge-cache.internal${path}`, { method: 'GET' });
+}
+
+async function cacheMatch(env: WorkerEnv, path: string): Promise<Response | null> {
+  const cache = getEdgeCache(env);
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(cacheKey(path));
+    return hit ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function cachePut(env: WorkerEnv, ctx: WorkerContextLike, path: string, res: Response): Promise<void> {
+  const cache = getEdgeCache(env);
+  if (!cache) return;
+  try {
+    const p = cache.put(cacheKey(path), res.clone());
+    if (ctx.waitUntil) ctx.waitUntil(p);
+    else await p;
+  } catch {
+    /* cache failures never break responses */
+  }
+}
+
+/** Re-wrap a cached response with live breaker headers (never stale cached headers). */
+function fromCache(hit: Response, ctx: HeaderContext, request: Request): Response {
+  const h = new Headers();
+  for (const name of ['Content-Type', 'Cache-Control', 'ETag']) {
+    const v = hit.headers.get(name);
+    if (v) h.set(name, v);
+  }
+  applyCommonHeaders(h, ctx);
+  h.set('X-LEC-Cache', 'HIT');
+  const etag = hit.headers.get('etag');
+  const inm = request.headers.get('if-none-match');
+  if (etag && inm && inm === etag) {
+    return new Response(null, { status: 304, headers: h });
+  }
+  return new Response(hit.body, { status: hit.status, headers: h });
+}
+
+// ───────────────────────────── Sensitive query params / CORS ─────────────────────────────
+
+function findSensitiveQueryParam(url: URL): string | null {
+  const sensitive = new Set<string>(SENSITIVE_QUERY_PARAMS);
+  for (const key of url.searchParams.keys()) {
+    const norm = key.toLowerCase().replace(/[-_\s]/g, '');
+    for (const s of sensitive) {
+      if (norm === s.replace(/[-_]/g, '')) return key;
+    }
+  }
+  return null;
+}
+
+// ───────────────────────────── ETag helpers ─────────────────────────────
+
+function etagFor(body: string): string {
+  return `"${toHex(sha256(utf8Encode(body)))}"`;
+}
+
+function maybe304(request: Request, body: string, isGet: boolean): Response | null {
+  if (!isGet) return null;
+  const etag = etagFor(body);
+  const inm = request.headers.get('if-none-match');
+  if (inm && inm === etag) {
+    return new Response(null, { status: 304, headers: { ETag: etag } });
+  }
+  return null;
+}
+
+// ───────────────────────────── Logging (no query / no secrets) ─────────────────────────────
+
+interface LogRecord {
+  method: string;
+  path: string;
+  status: number;
+  ms: number;
+}
+
+function logRequest(env: WorkerEnv, rec: LogRecord): void {
+  // Only method + pathname (never search params, headers, or body).
+  const line = JSON.stringify({ ...rec, path: rec.path.split('?')[0] });
+  if (env.LOGGER) env.LOGGER.log(line);
+  else console.log(line);
+}
+
+// ───────────────────────────── Pow window (DO read model) ─────────────────────────────
+
+interface PowWindowBody {
+  tip: {
+    height: number;
+    hash: string;
+    prev_hash: string;
+    timestamp: number;
+    note_root: string;
+    nullifier_root: string;
+    value_pools_root: string;
+    turnstile_root: string;
+    validator_set_root: string;
+    note_tree_size: number;
+    nullifier_tree_size: number;
+    fee_step: number;
+    epoch: number;
+    tip_target: string;
+    cumulative_work: string;
+  };
+  chain: { chain_id: string; network_id: number; genesis_hash: string; circuit_version: number };
+  window: Array<{ height: number; timestamp: number; target: string }>;
+  mempool: { verified_pending: number; oldest_received_at: number | null };
+  consecutive_empty_blocks: number;
+}
+
+// ───────────────────────────── Main handler ─────────────────────────────
+
+export async function handleRequest(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
+  const t0 = Date.now();
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const path = url.pathname;
+  let response: Response;
+  let quota = quotaClientFor(env);
+  let headerCtx: HeaderContext = {
+    load: 'ok',
+    quotaHeader: `read=0;write=0;req=0;reset=${nextUtcMidnight(nowOf(env))}`,
+    failoverUrl: null,
+    nodeId: (env.NODE_ID ?? 'local-node').slice(0, 8),
+    genesisHash: env.GENESIS_HASH ?? '00'.repeat(32),
+  };
+
+  const finalize = (res: Response, ctx: HeaderContext): Response => {
+    response = res;
+    return res;
+  };
+
+  try {
+    // 1) Sensitive query params: reject fail-closed before any work.
+    const sensitive = findSensitiveQueryParam(url);
+    if (sensitive !== null) {
+      const err = new LecError(
+        'E-1103',
+        `sensitive query parameter "${sensitive}" is rejected; secrets never travel in URLs`,
+      );
+      return finalize(errorResponse(err, headerCtx), headerCtx);
+    }
+
+    // 2) CORS: same-origin only, zero Access-Control-Allow-Origin.
+    if (method === 'OPTIONS') {
+      const err = new LecError('E-0404', 'CORS preflight not supported (same-origin only)');
+      const res = jsonResponse(405, err.toBody(), headerCtx, { Allow: 'GET, POST' });
+      return finalize(res, headerCtx);
+    }
+    const origin = request.headers.get('origin');
+    if (origin && origin !== url.origin) {
+      const err = new LecError('E-1103', 'cross-origin request rejected (same-origin only)');
+      return finalize(jsonResponse(403, err.toBody(), headerCtx), headerCtx);
+    }
+
+    // 3) Request lease (in-isolate cache; only a cache miss triggers the lightweight DO grant).
+    const reqLease = await quota.acquire('requests');
+    if (!reqLease.ok) {
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return breakerResponse(reqLease, headerCtx);
+    }
+    quota.consume('requests', 1);
+
+    // Refresh genesis from status lazily; use env for headers until we have it.
+    const baseCtx = (): HeaderContext => {
+      const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
+      return buildHeaderContext(env, quota, fromEnv);
+    };
+    headerCtx = baseCtx();
+
+    // 4) Routes.
+    // ---- /health ----
+    if (method === 'GET' && path === '/health') {
+      const pq = await probePqCapability();
+      if (env.PQ_CAPABILITY_REQUIRED === '1' && !pq.supported) {
+        const err = new LecError('E-1111', `PQ_CAPABILITY_MISSING: ${pq.detail}`);
+        return finalize(errorResponse(err, baseCtx()), baseCtx());
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const st = await doRpc(env, '/internal/status');
+      if (st.status !== 200) {
+        const b = (st.body ?? {}) as { error?: { lec_code?: string; message?: string } };
+        throw new LecError(
+          (b.error?.lec_code as LecError['lecCode']) ?? 'E-1102',
+          b.error?.message ?? 'status unavailable',
+        );
+      }
+      const s = st.body as Record<string, unknown>;
+      const expectedPvk = env.EXPECTED_PVK_SHA256 ? env.EXPECTED_PVK_SHA256.toLowerCase() : null;
+      if (expectedPvk && String(s.pvk_sha256 ?? '').toLowerCase() !== expectedPvk) {
+        const err = new LecError(
+          'E-1109',
+          `PVK_PIN_MISMATCH: node pvk_sha256 ${String(s.pvk_sha256 ?? '').slice(0, 16)}… does not match pinned ${expectedPvk.slice(0, 16)}…`,
+        );
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'pvk_pin_mismatch', code: 'E-1109' }));
+        return finalize(errorResponse(err, baseCtx()), baseCtx());
+      }
+      const payload = {
+        ok: true,
+        height: s.height,
+        finalized_height: s.finalized_height,
+        chain_id: s.chain_id,
+        network_id: s.network_id,
+        genesis_hash: s.genesis_hash,
+        circuit_version: s.circuit_version,
+        pvk_sha256: s.pvk_sha256,
+        qc_phase: s.qc_phase,
+        pq_capability: pq,
+        ts: nowOf(env),
+      };
+      const body = JSON.stringify(payload);
+      headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=30', ETag: etagFor(body) };
+      const n304 = maybe304(request, body, true);
+      if (n304) return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- /v1/tip ----
+    if (method === 'GET' && path === '/v1/tip') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, '/internal/tip');
+      if (r.status !== 200) throw mapDoError(r);
+      const tip = (r.body as { tip: TipResponse }).tip;
+      const body = JSON.stringify(tip);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=5', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- /v1/status ----
+    if (method === 'GET' && path === '/v1/status') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/status?now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const s = r.body as Record<string, unknown>;
+      const expectedPvk = env.EXPECTED_PVK_SHA256 ? env.EXPECTED_PVK_SHA256.toLowerCase() : null;
+      if (expectedPvk && String(s.pvk_sha256 ?? '').toLowerCase() !== expectedPvk) {
+        const err = new LecError(
+          'E-1109',
+          `PVK_PIN_MISMATCH: node pvk_sha256 ${String(s.pvk_sha256 ?? '').slice(0, 16)}… does not match pinned ${expectedPvk.slice(0, 16)}…`,
+        );
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'pvk_pin_mismatch', code: 'E-1109' }));
+        return finalize(errorResponse(err, baseCtx()), baseCtx());
+      }
+      headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
+      const payload = {
+        ok: true,
+        chain_id: s.chain_id,
+        network_id: s.network_id,
+        genesis_hash: s.genesis_hash,
+        height: s.height,
+        finalized_height: s.finalized_height,
+        epoch: s.epoch,
+        qc_phase: s.qc_phase,
+        load: s.load,
+        quota: s.quota,
+        sync: s.sync,
+        peers: s.peers,
+        storage_backend: s.storage_backend,
+        circuit_version: s.circuit_version,
+        pvk_sha256: s.pvk_sha256,
+        ts: nowOf(env),
+      };
+      const body = JSON.stringify(payload);
+      const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- POST /v1/submit ----
+    if (method === 'POST' && path === '/v1/submit') {
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_TX_BODY_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${MAX_TX_BODY_BYTES} B`);
+        }
+      }
+      const buf = new Uint8Array(await request.arrayBuffer());
+      if (buf.length > MAX_TX_BODY_BYTES) {
+        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body ${buf.length} B exceeds ${MAX_TX_BODY_BYTES} B`);
+      }
+      // P0-04: parseBundle rejects weight > 8 / invalid shapes BEFORE any proof verification.
+      const bundle = parseBundle(buf);
+      const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
+      if (bundle.circuitVersion !== activeVersion) {
+        throw new LecError(
+          'E-1109',
+          `UNKNOWN_CIRCUIT_VERSION: bundle circuit_version ${bundle.circuitVersion} != active ${activeVersion}`,
+        );
+      }
+      let verified = false;
+      const rv = await resolveVerifier(env);
+      if (rv.kind === 'failed') {
+        throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${rv.message}`);
+      }
+      if (rv.kind === 'custom') {
+        const ok = await rv.fn(bundle);
+        if (!ok) throw new LecError('E-1103', 'PROOF_INVALID: Groth16 gate rejected the bundle proof');
+        verified = true;
+      } else if (rv.kind === 'wasm') {
+        // pre-WASM fast-fail (length/version/weight/pin) throws LecError before WASM.
+        const ok = await rv.verifier.verifyBundle(bundle);
+        if (!ok) throw new LecError('E-1103', 'PROOF_INVALID: Groth16 gate rejected the bundle proof');
+        verified = true;
+      }
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(writeLease, headerCtx);
+      }
+      quota.consume('rows_written', 4);
+      const idem = request.headers.get('idempotency-key') ?? undefined;
+      const r = await doRpc(env, '/internal/submit', {
+        method: 'POST',
+        body: { bundle_hex: toHex(buf), idempotency_key: idem, verified, nowSec: nowOf(env) },
+      });
+      if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- GET /v1/pow ---- (LWMA window + expected next target for BYOC miners)
+    if (method === 'GET' && path === '/v1/pow') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/pow-window?count=${LWMA1_N + 1}&now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const win = r.body as PowWindowBody;
+      const expectedTarget = lwma1NextTarget(BigInt(win.tip.tip_target), windowTimestamps(win.window));
+      const payload = {
+        ok: true,
+        chain_id: win.chain.chain_id,
+        network_id: win.chain.network_id,
+        genesis_hash: win.chain.genesis_hash,
+        circuit_version: win.chain.circuit_version,
+        height: win.tip.height,
+        hash: win.tip.hash,
+        timestamp: win.tip.timestamp,
+        next_height: win.tip.height + 1,
+        tip_target: win.tip.tip_target,
+        expected_target: expectedTarget.toString(),
+        window: win.window,
+        ts: nowOf(env),
+      };
+      const body = JSON.stringify(payload);
+      headerCtx = buildHeaderContext(env, quota, win.chain.genesis_hash || headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=2', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- POST /v1/block ---- (LEC-Light-PoW + LWMA + timestamp + P0-04 shape + Groth16)
+    if (method === 'POST' && path === '/v1/block') {
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_BLOCK_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${MAX_BLOCK_BYTES} B`);
+        }
+      }
+      const raw = new Uint8Array(await request.arrayBuffer());
+      if (raw.length > MAX_BLOCK_BYTES) {
+        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body ${raw.length} B exceeds ${MAX_BLOCK_BYTES} B`);
+      }
+      const block = parseBlockWire(raw);
+      // P0-04 shape gate BEFORE any proof verification or DO write: [2,8]/[8,8] ⇒ 413 E-1112.
+      const parsedBundles = block.bundles.map((b) => parseBundle(b));
+      assertBlockShape(parsedBundles);
+      const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
+      for (const b of parsedBundles) {
+        if (b.circuitVersion !== activeVersion) {
+          throw new LecError(
+            'E-1109',
+            `UNKNOWN_CIRCUIT_VERSION: bundle circuit_version ${b.circuitVersion} != active ${activeVersion}`,
+          );
+        }
+      }
+      if (block.header.height > BigInt(Number.MAX_SAFE_INTEGER) || block.header.timestamp > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new LecError('E-1110', 'POW_INVALID: header height/timestamp outside the safe integer range');
+      }
+      // One DO read for the LWMA window; the admission write only happens after every edge check.
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const w = await doRpc(env, `/internal/pow-window?count=${LWMA1_N + 1}&now=${nowOf(env)}`);
+      if (w.status !== 200) throw mapDoError(w);
+      const win = w.body as PowWindowBody;
+      const recentTimestamps = windowTimestamps(win.window);
+      const expectedTarget = lwma1NextTarget(BigInt(win.tip.tip_target), recentTimestamps);
+      headerCtx = buildHeaderContext(env, quota, win.chain.genesis_hash || headerCtx.genesisHash);
+      const checked = validateHeaderAgainstTip({
+        header: block.header,
+        tip: win.tip,
+        domain: {
+          genesisHash: win.chain.genesis_hash,
+          chainId: win.chain.chain_id,
+          networkId: win.chain.network_id,
+          circuitVersion: win.chain.circuit_version,
+        },
+        recentTimestampsAsc: recentTimestamps,
+        expectedTarget,
+        nowSec: nowOf(env),
+      });
+      assertEmptyBlockAllowed({
+        bundleCount: parsedBundles.length,
+        consecutiveEmptyBlocks: win.consecutive_empty_blocks,
+        verifiedPendingTxs: win.mempool.verified_pending,
+      });
+      if (parsedBundles.length > 0) {
+        const rv = await resolveVerifier(env);
+        if (rv.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${rv.message}`);
+        if (rv.kind === 'none') {
+          throw new LecError(
+            'E-1114',
+            'VERIFIER_UNAVAILABLE: no proof verifier configured; block bundles cannot be attested',
+          );
+        }
+        for (let i = 0; i < parsedBundles.length; i++) {
+          const b = parsedBundles[i]!;
+          const ok = rv.kind === 'custom' ? await rv.fn(b) : await rv.verifier.verifyBundle(b);
+          if (!ok) throw new LecError('E-1103', `PROOF_INVALID: Groth16 gate rejected bundle ${i} of the block`);
+        }
+      }
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(writeLease, headerCtx);
+      }
+      quota.consume('rows_written', 4);
+      const r = await doRpc(env, '/internal/block', {
+        method: 'POST',
+        body: {
+          candidate: {
+            height: Number(block.header.height),
+            hash: checked.hash,
+            prevHash: toHex(block.header.prevHash),
+            timestamp: Number(block.header.timestamp),
+            target: checked.target256,
+            nonce: block.header.nonce.toString(),
+            header_hex: toHex(block.headerBytes),
+            bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
+            qc: null,
+            transition: null,
+          },
+          nowSec: nowOf(env),
+        },
+      });
+      if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+      const admitted = (r.body ?? {}) as Record<string, unknown>;
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        jsonResponse(
+          202,
+          { ...admitted, ok: true, hash: checked.hash, status: 'accepted' },
+          headerCtx,
+          { 'Cache-Control': 'no-store' },
+        ),
+        headerCtx,
+      );
+    }
+
+    // ---- GET /v1/bundles/:height ----
+    const bundleMatch = /^\/v1\/bundles\/(\d+)$/.exec(path);
+    if (method === 'GET' && bundleMatch) {
+      headerCtx = baseCtx();
+      const height = Number(bundleMatch[1]);
+      const canonicalPath = `/v1/bundles/${height}`;
+      const hit = await cacheMatch(env, canonicalPath);
+      if (hit) return finalize(fromCache(hit, headerCtx, request), headerCtx);
+
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) return breakerResponse(readLease, headerCtx);
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/bundles/${height}`);
+      if (r.status === 404) {
+        const err = new LecError('E-0404', `bundle for height ${height} not found`);
+        const res = jsonResponse(404, err.toBody(), headerCtx, { 'Cache-Control': 'public, max-age=30' });
+        await cachePut(env, ctx, canonicalPath, res);
+        return finalize(res, headerCtx);
+      }
+      if (r.status !== 200) throw mapDoError(r);
+      const data = r.body as {
+        height: number;
+        epoch: number;
+        lo_height: number;
+        hi_height: number;
+        sha256: string;
+        byte_len: number;
+        data_hex: string;
+      };
+      const body = JSON.stringify({ ok: true, ...data });
+      const headers: Record<string, string> = {
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        ETag: `"${data.sha256}"`,
+      };
+      const res = makeResponse(200, body, headers, headerCtx);
+      await cachePut(env, ctx, canonicalPath, res);
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(res, headerCtx);
+    }
+
+    // ---- GET /v1/archive/receipt/:epoch ----
+    const receiptMatch = /^\/v1\/archive\/receipt\/(\d+)$/.exec(path);
+    if (method === 'GET' && receiptMatch) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const epoch = Number(receiptMatch[1]);
+      const r = await doRpc(env, `/internal/archive/receipt/${epoch}`);
+      if (r.status === 404) {
+        const err = new LecError('E-0404', `archive receipt for epoch ${epoch} not found`);
+        headerCtx = baseCtx();
+        return finalize(errorResponse(err, headerCtx), headerCtx);
+      }
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ok: true, ...(r.body as Record<string, unknown>) });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=30', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/peers ----
+    if (method === 'GET' && path === '/v1/peers') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/peers?now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify(r.body);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=60', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    throw new LecError('E-0404', `unknown route ${method} ${path}`);
+  } catch (err) {
+    if (err instanceof LecError) {
+      return finalize(errorResponse(err, headerCtx), headerCtx);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const lecErr = new LecError('E-1102', `edge failure: ${msg}`);
+    return finalize(errorResponse(lecErr, headerCtx), headerCtx);
+  } finally {
+    const finalStatus = response! ? response!.status : 500;
+    try {
+      logRequest(env, { method, path, status: finalStatus, ms: Date.now() - t0 });
+    } catch {
+      /* logging never breaks a response */
+    }
+  }
+}
+
+function mapDoError(r: { status: number; body: unknown }): LecError {
+  const b = (r.body ?? {}) as { error?: { lec_code?: string; message?: string } };
+  const code = (b.error?.lec_code ?? 'E-1102') as LecError['lecCode'];
+  const known = code in ERROR_HTTP_STATUS ? code : 'E-1102';
+  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`);
+}
+
+function commonHeaderObject(ctx: HeaderContext): Record<string, string> {
+  const h = new Headers();
+  applyCommonHeaders(h, ctx);
+  const out: Record<string, string> = {};
+  h.forEach((v, k) => {
+    out[k] = v;
+  });
+  return out;
+}
+
+// ───────────────────────────── Worker entry ─────────────────────────────
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx?: WorkerContextLike): Promise<Response> {
+    return handleRequest(request, env, ctx ?? {});
+  },
+};
+
+// Keep the wire-length lock referenced (checked by bundle.ts; exported for tests).
+export const WORKER_ACTION_V1_WIRE_LEN = ACTION_V1_WIRE_LEN;
+
+// Wrangler requires the Durable Object class to be exported from the entry module.
+export { ChainDO } from './chain-do';

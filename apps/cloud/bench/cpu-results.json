@@ -1,0 +1,220 @@
+{
+  "node": "v22.14.0",
+  "platform": "linux-x64",
+  "wasm": {
+    "rawBytes": 380565,
+    "gzip9Bytes": 121139
+  },
+  "fixtures": {
+    "kind2(23 inputs)": {
+      "bundleBytes": 3264,
+      "proofBytes": 128
+    },
+    "kind8(71 inputs)": {
+      "bundleBytes": 12438,
+      "proofBytes": 128
+    }
+  },
+  "runs": {
+    "cold": 120,
+    "warm": 180,
+    "fastFail": 1000
+  },
+  "ceilingMs": 10,
+  "fastFailMs": {
+    "[2]": {
+      "n": 1000,
+      "min": 0.002,
+      "p50": 0.007,
+      "p95": 0.007,
+      "p99": 0.008,
+      "max": 0.214,
+      "mean": 0.007
+    },
+    "[2,2]": {
+      "n": 1000,
+      "min": 0.013,
+      "p50": 0.014,
+      "p95": 0.014,
+      "p99": 0.018,
+      "max": 0.127,
+      "mean": 0.014
+    },
+    "[8]": {
+      "n": 1000,
+      "min": 0.007,
+      "p50": 0.007,
+      "p95": 0.008,
+      "p99": 0.01,
+      "max": 0.176,
+      "mean": 0.008
+    },
+    "[2] wrong-pin (SHA-256 pin check)": {
+      "n": 1000,
+      "min": 0.018,
+      "p50": 0.019,
+      "p95": 0.029,
+      "p99": 0.043,
+      "max": 0.179,
+      "mean": 0.021
+    },
+    "[2] valid-shape pin pass": {
+      "n": 1000,
+      "min": 0.007,
+      "p50": 0.008,
+      "p95": 0.019,
+      "p99": 0.027,
+      "max": 0.15,
+      "mean": 0.009
+    }
+  },
+  "coldMs": {
+    "compile+instantiate (module bytes)": {
+      "n": 120,
+      "min": 0.346,
+      "p50": 0.432,
+      "p95": 0.656,
+      "p99": 2.428,
+      "max": 3.551,
+      "mean": 0.502
+    },
+    "instantiate (precompiled module)": {
+      "n": 120,
+      "min": 0.011,
+      "p50": 0.014,
+      "p95": 0.158,
+      "p99": 1.712,
+      "max": 1.857,
+      "mean": 0.079
+    },
+    "cold block verify [2]": {
+      "n": 120,
+      "min": 8.829,
+      "p50": 9.235,
+      "p95": 9.719,
+      "p99": 12.223,
+      "max": 12.787,
+      "mean": 9.337
+    },
+    "cold block verify [2,2]": {
+      "n": 120,
+      "min": 13.317,
+      "p50": 13.848,
+      "p95": 14.535,
+      "p99": 16.313,
+      "max": 17.316,
+      "mean": 13.946
+    },
+    "cold block verify [8]": {
+      "n": 120,
+      "min": 12.889,
+      "p50": 13.348,
+      "p95": 13.879,
+      "p99": 15.36,
+      "max": 16.363,
+      "mean": 13.445
+    }
+  },
+  "warmMs": {
+    "warm block verify [2]": {
+      "n": 180,
+      "min": 4.211,
+      "p50": 4.374,
+      "p95": 4.504,
+      "p99": 4.618,
+      "max": 4.639,
+      "mean": 4.371
+    },
+    "warm block verify [2,2]": {
+      "n": 180,
+      "min": 8.594,
+      "p50": 8.895,
+      "p95": 9.178,
+      "p99": 10.275,
+      "max": 10.501,
+      "mean": 8.924
+    },
+    "warm block verify [8]": {
+      "n": 180,
+      "min": 7.07,
+      "p50": 7.429,
+      "p95": 7.706,
+      "p99": 8.638,
+      "max": 9.907,
+      "mean": 7.448
+    },
+    "warm pairing only [2] (23 inputs)": {
+      "n": 180,
+      "min": 4.035,
+      "p50": 4.314,
+      "p95": 4.499,
+      "p99": 4.577,
+      "max": 4.586,
+      "mean": 4.316
+    },
+    "warm pairing only [8] (71 inputs)": {
+      "n": 180,
+      "min": 6.64,
+      "p50": 6.909,
+      "p95": 7.148,
+      "p99": 7.933,
+      "max": 8.615,
+      "mean": 6.93
+    },
+    "warm fast-fail + derive [2]": {
+      "n": 180,
+      "min": 0.107,
+      "p50": 0.113,
+      "p95": 0.121,
+      "p99": 0.201,
+      "max": 0.387,
+      "mean": 0.115
+    }
+  },
+  "memory": {
+    "workersFreeIsolateLimitBytes": 134217728,
+    "wasmLinearMemoryBytes": {
+      "before_init": 1114112,
+      "after_init_kind2": 1179648,
+      "after_verify_kind2": 1245184,
+      "after_verify_kind8": 1310720
+    },
+    "nodeBaselineRssBytes": 67805184,
+    "nodeBaselineHeapUsedBytes": 4007328,
+    "nodePeakRssBytes": 66531328,
+    "nodePeakHeapUsedBytes": 6019040,
+    "nodeRssDeltaBytes": -1273856,
+    "nodeHeapDeltaBytes": 1277560,
+    "under128MiB": true,
+    "note": "Node RSS includes the V8 runtime (~50 MB baseline) and vitest-free bare process; WASM linear memory is the isolate-owned part and is far below 128 MB."
+  },
+  "verdictVs10ms": {
+    "[2]": {
+      "warmP50Ms": 4.374,
+      "warmP99Ms": 4.618,
+      "coldP50Ms": 9.235,
+      "coldP99Ms": 12.223,
+      "warmP99Under10ms": true,
+      "coldP50Under10ms": true,
+      "coldP99Under10ms": false
+    },
+    "[2,2]": {
+      "warmP50Ms": 8.895,
+      "warmP99Ms": 10.275,
+      "coldP50Ms": 13.848,
+      "coldP99Ms": 16.313,
+      "warmP99Under10ms": false,
+      "coldP50Under10ms": false,
+      "coldP99Under10ms": false
+    },
+    "[8]": {
+      "warmP50Ms": 7.429,
+      "warmP99Ms": 8.638,
+      "coldP50Ms": 13.348,
+      "coldP99Ms": 15.36,
+      "warmP99Under10ms": true,
+      "coldP50Under10ms": false,
+      "coldP99Under10ms": false
+    }
+  }
+}

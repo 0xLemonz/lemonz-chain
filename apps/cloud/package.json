@@ -1,0 +1,24 @@
+{
+  "name": "@lec/cloud",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cloud-LEC Phase 2 \u2014 cardless Cloudflare Worker + Durable Object (ChainDO) + QuotaLease + Neon/Supabase StorageAdapter",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build:gate": "bash scripts/build-gate-wasm.sh",
+    "build:miner": "esbuild tools/byoc-miner.ts --bundle --platform=node --format=esm --target=node22 --outfile=tools/byoc-miner.mjs",
+    "bench:cpu": "node tests/bench-cpu.mjs",
+    "deploy": "wrangler deploy",
+    "deploy:dry": "wrangler deploy --dry-run --outdir /tmp/lec-worker-dist"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17",
+    "@types/node": "22.10.5",
+    "typescript": "5.8.2",
+    "vitest": "3.0.4",
+    "wrangler": "^4.172.1"
+  }
+}

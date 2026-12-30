@@ -1,0 +1,353 @@
+/**
+ * Cloud-LEC — canonical constants, wire types and the fail-closed error taxonomy.
+ *
+ * Every number in this file is locked to `CLOUD-LEC-BLUEPRINT.md` v2.0
+ * (`ACTION_V1_WIRE = 1,529`, `MAX_ACTION_WEIGHT = 8`, `MAX_BUNDLES_PER_BLOCK = 2`,
+ * `ROWS_READ_LIMIT = 5,000,000`, `ROWS_WRITTEN_LIMIT = 100,000`,
+ * `REQUESTS_LIMIT = 100,000`, `LEASE_CEILING_RATIO = 0.65`,
+ * `RING_FENCE_ALARM = 11,520`, quorum `2,500 / 10,000 / 1,000`).
+ *
+ * The unit tests assert these locks directly (`types.test` + quota/block suites).
+ */
+
+// ───────────────────────────── Canonical wire sizes ─────────────────────────────
+
+/** `ACTION_V1_WIRE` — exact byte length of one canonical Action (blueprint §5.5). */
+export const ACTION_V1_WIRE = 1529;
+
+/** `cmx(32) + nf(32) + cv(32) + rk(32) + epk(32) + view_tag(1) + enc_ct(1304) + out_ct(64)`. */
+export const ACTION_V1_PREFIX_BYTES = 160;
+export const ACTION_V1_VIEW_TAG_OFFSET = 160;
+export const ACTION_V1_VIEW_TAG_BYTES = 1;
+export const ACTION_V1_ENC_CT_OFFSET = 161;
+export const ACTION_V1_ENC_CT_BYTES = 1304;
+export const ACTION_V1_XWING_CT_BYTES = 1120;
+export const ACTION_V1_NOTE_AEAD_BYTES = 184;
+export const ACTION_V1_OUT_CT_OFFSET = 1465;
+export const ACTION_V1_OUT_CT_BYTES = 64;
+export const ACTION_V1_NF_OFFSET = 32;
+export const ACTION_V1_CMX_OFFSET = 0;
+export const ACTION_V1_CMX_BYTES = 32;
+export const ACTION_V1_NF_BYTES = 32;
+/** Cloud-LEC v2 action wire offsets (blueprint §5.5): cv@64, rk@96, epk@128, view_tag@160. */
+export const ACTION_V1_CV_OFFSET = 64;
+export const ACTION_V1_CV_BYTES = 32;
+export const ACTION_V1_RK_OFFSET = 96;
+export const ACTION_V1_RK_BYTES = 32;
+export const ACTION_V1_EPK_OFFSET = 128;
+export const ACTION_V1_EPK_BYTES = 32;
+
+/** Canonical bundle magic + fixed header (`LECB1` + version + circuit_version + kind + reserved). */
+export const BUNDLE_MAGIC = 'LECB1';
+export const BUNDLE_VERSION = 2;
+/** `LECB1(5) + version(1) + circuit_version(2) + bundle_kind(1) + reserved(1)` */
+export const BUNDLE_HEADER_BYTES = 10;
+export const BUNDLE_ANCHOR_BYTES = 32;
+export const BUNDLE_EXT_DATA_HASH_BYTES = 32;
+export const BUNDLE_PROOF_BYTES = 128;
+export const BUNDLE_TRAILER_BYTES = 4;
+/** Header + proof + bundle_len trailer, everything except actions and memo. */
+export const BUNDLE_OVERHEAD_BYTES = BUNDLE_HEADER_BYTES + BUNDLE_ANCHOR_BYTES + BUNDLE_EXT_DATA_HASH_BYTES + BUNDLE_PROOF_BYTES + BUNDLE_TRAILER_BYTES;
+export const BUNDLE_KIND_2 = 2;
+export const BUNDLE_KIND_8 = 8;
+export const BUNDLE_2_MAX_MEMO = 1024;
+export const BUNDLE_8_MAX_MEMO = 4096;
+/** `206 + 2 * 1529 + 1024 = 4,288` */
+export const BUNDLE_2_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_2 * ACTION_V1_WIRE + BUNDLE_2_MAX_MEMO;
+/** `206 + 8 * 1529 + 4096 = 16,534` */
+export const BUNDLE_8_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_8 * ACTION_V1_WIRE + BUNDLE_8_MAX_MEMO;
+export const MAX_TX_BODY_BYTES = 32768;
+export const MAX_BLOCK_BYTES = 65536;
+export const HEADER_BYTES = 316;
+export const MAX_PUBLIC_INPUTS_2 = 23;
+export const MAX_PUBLIC_INPUTS_8 = 71;
+/** Cloud-LEC consensus branch bound into the Groth16 public inputs (blueprint §3.3). */
+export const CLOUD_CONSENSUS_BRANCH = 1;
+/** Exact N_PUBLIC_INPUTS per bundle kind (enforced by the verifier bridge and WASM gate). */
+export const VERIFIER_INPUT_COUNTS = { 2: MAX_PUBLIC_INPUTS_2, 8: MAX_PUBLIC_INPUTS_8 } as const;
+
+// ───────────────────────────── Block / consensus locks ─────────────────────────────
+
+export const MAX_ACTION_WEIGHT = 8;
+export const MAX_BUNDLES_PER_BLOCK = 2;
+
+/** Bob #552 pre-WASM fast-fail wire length (alias of ACTION_V1_WIRE for contract clarity). */
+export const ACTION_V1_WIRE_LEN = ACTION_V1_WIRE;
+
+export const EPOCH_BLOCKS = 60;
+export const BLOCK_SECONDS = 60;
+/** 1,440 blocks/day at 60 s per block. */
+export const BLOCKS_PER_DAY = 1440;
+
+export const BOOTSTRAP_VALIDATORS = 7;
+export const BOOTSTRAP_QUORUM = 5;
+export const BOOTSTRAP_EPOCHS = 720;
+export const BOOTSTRAP_RENEWAL_EPOCHS = 120;
+export const HANDOFF_MIN_BONDED_VALIDATORS = 4;
+export const VALIDATOR_BOND_LEM = 2500;
+export const LIVE_VALIDATORS = 64;
+export const LIVE_QUORUM_CAP = 43;
+
+export type QcPhase = 'bootstrap_5_7' | 'bft_43_64';
+export type FinalityState = 'FINALIZED_QC' | 'POW_UNFINALIZED';
+
+// ───────────────────────────── Free-tier quotas (P0-01) ─────────────────────────────
+
+export const REQUESTS_LIMIT = 100_000;
+export const ROWS_READ_LIMIT = 5_000_000;
+export const ROWS_WRITTEN_LIMIT = 100_000;
+
+/** The ledger may allocate at most 65% of each daily resource to edge leases. */
+export const LEASE_CEILING_RATIO = 0.65;
+export const REQUESTS_LEASE_CAP = Math.floor(REQUESTS_LIMIT * LEASE_CEILING_RATIO); // 65,000
+export const ROWS_READ_LEASE_CAP = Math.floor(ROWS_READ_LIMIT * LEASE_CEILING_RATIO); // 3,250,000
+export const ROWS_WRITTEN_LEASE_CAP = Math.floor(ROWS_WRITTEN_LIMIT * LEASE_CEILING_RATIO); // 65,000
+
+/** Ring-fenced alarm budget: 1,440 blocks/day × 8 row writes per block. */
+export const RING_FENCE_ALARM = 11_520;
+export const ALARM_WRITES_PER_BLOCK = 8;
+/** Ledger writes: 65k/2.5k (26) + 3.25M/10k (325) + 65k/1k (65) = 416 + day rows. */
+export const LEDGER_WRITE_CEILING = 430;
+export const LEDGER_DAY_ROW_WRITES = 2;
+
+export const QUANTA = {
+  requests: 2_500,
+  rows_read: 10_000,
+  rows_written: 1_000,
+} as const;
+
+export type QuotaResource = keyof typeof QUANTA;
+
+export const DAILY_LIMITS: Record<QuotaResource, number> = {
+  requests: REQUESTS_LIMIT,
+  rows_read: ROWS_READ_LIMIT,
+  rows_written: ROWS_WRITTEN_LIMIT,
+};
+
+export const LEASE_CAPS: Record<QuotaResource, number> = {
+  requests: REQUESTS_LEASE_CAP,
+  rows_read: ROWS_READ_LEASE_CAP,
+  rows_written: ROWS_WRITTEN_LEASE_CAP,
+};
+
+// Locked thresholds (Agent #555 / Suçuk #554): ok < 65% · warn >= 65% · limit >= 85%.
+// paused >= 95% (maps to X-LEC-Load: shed); `shed` never fires between 85–95%.
+export const LOAD_WARN_RATIO = 0.65;
+export const LOAD_LIMIT_RATIO = 0.85;
+export const LOAD_SHED_RATIO = 0.95;
+export const LOAD_PAUSED_RATIO = 0.95;
+
+export type LoadState = 'ok' | 'warn' | 'limit' | 'shed' | 'paused';
+
+/** Release an in-isolate lease when 80% of its quantum has been consumed. */
+export const LEASE_RENEW_RATIO = 0.8;
+export const LEASE_TTL_SECONDS = 300;
+export const JITTER_MAX_SECONDS = 900;
+export const DAY_SECONDS = 86400;
+
+// ───────────────────────────── Archive (P0-02 / P0-03) ─────────────────────────────
+
+export const MAX_EPOCH_BLOCKS = 60;
+export const MAX_EPOCH_NULLIFIERS = EPOCH_BLOCKS * MAX_ACTION_WEIGHT; // 480
+export const MAX_EPOCH_TILES = 256;
+export const MAX_NOTE_BUNDLE_BYTES = 262_144;
+export const MAX_OUTBOX_ROWS_PENDING = 2_000;
+export const MAX_OUTBOX_BYTES_PENDING = 64 * 1024 * 1024;
+export const SYNC_LEASE_SECONDS = 300;
+
+// ───────────────────────────── Peer cards ─────────────────────────────
+
+export const PEER_CARD_MAX_TTL_SECONDS = 3600;
+export const PEER_CARD_MAX_FUTURE_SKEW_SECONDS = 60;
+export const PEERS_MAX = 20;
+export const PEER_QUORUM_K = 3;
+export const PEER_QUORUM_MIN_OPERATORS = 2;
+
+/** Peer cards are data-only: no peer URL may be used to load JS/WASM/code. */
+export const PEER_ALLOWED_CAPABILITIES = ['edge', 'archive', 'ohttp-gw', 'relay', 'indexer', 'data'] as const;
+export const PEER_FORBIDDEN_CAPABILITIES = ['js', 'wasm', 'script', 'scripts', 'prove', 'prover', 'wallet', 'wallet-script', 'eval', 'html'] as const;
+
+// ───────────────────────────── Phase 2 team contracts (#551/#552/#553) ─────────────────────────────
+
+/** Circuit version active in Phase 1 artifacts (Bob #552). */
+export const ACTIVE_CIRCUIT_VERSION = 3;
+/** Storage adapter HTTP timeout per Neon/Supabase request (3s; blueprint §6.3). */
+export const STORAGE_TIMEOUT_MS = 3000;
+/** Schema version tracked by `003_storage_adapter_contract.sql`. */
+export const ARCHIVE_SCHEMA_VERSION = 1;
+/** Headers browsers must be allowed to read (Agent #551). No `Access-Control-Allow-Origin` is ever sent. */
+export const X_LEC_EXPOSE_HEADERS = 'X-LEC-Load, X-LEC-Quota, X-LEC-Failover, Retry-After, ETag, X-LEC-Genesis';
+
+export const SENSITIVE_QUERY_PARAMS = [
+  'viewkey',
+  'view_key',
+  'seed',
+  'mnemonic',
+  'phrase',
+  'sk',
+  'spending_key',
+  'spendkey',
+  'ivk',
+  'ovk',
+  'nk',
+  'nfk',
+  'password',
+  'passphrase',
+  'secret',
+  'token',
+  'apikey',
+  'key',
+] as const;
+
+// ───────────────────────────── Error taxonomy (§5.4) ─────────────────────────────
+
+export type LecErrorCode =
+  | 'E-0404'
+  | 'E-1101'
+  | 'E-1102'
+  | 'E-1103'
+  | 'E-1104'
+  | 'E-1105'
+  | 'E-1106'
+  | 'E-1107'
+  | 'E-1108'
+  | 'E-1109'
+  | 'E-1110'
+  | 'E-1111'
+  | 'E-1112'
+  | 'E-1113'
+  | 'E-1114';
+
+export const ERROR_HTTP_STATUS: Record<LecErrorCode, number> = {
+  'E-0404': 404,
+  'E-1101': 429,
+  'E-1102': 503,
+  'E-1103': 400,
+  'E-1104': 409,
+  'E-1105': 409,
+  'E-1106': 413,
+  'E-1107': 503,
+  'E-1108': 409,
+  'E-1109': 422,
+  'E-1110': 400,
+  'E-1111': 503,
+  'E-1112': 413,
+  'E-1113': 500,
+  'E-1114': 503,
+};
+
+export const ERROR_NAME: Record<LecErrorCode, string> = {
+  'E-0404': 'NOT_FOUND',
+  'E-1101': 'RATE_LIMITED',
+  'E-1102': 'QUOTA_SHED',
+  'E-1103': 'PROOF_INVALID',
+  'E-1104': 'NULLIFIER_SPENT',
+  'E-1105': 'STALE_ANCHOR_OR_BAD_PARENT',
+  'E-1106': 'PAYLOAD_TOO_LARGE',
+  'E-1107': 'NODE_PAUSED',
+  'E-1108': 'IDEMPOTENCY_CONFLICT',
+  'E-1109': 'CIRCUIT_VERSION_MISMATCH',
+  'E-1110': 'POW_INVALID',
+  'E-1111': 'PQ_CAPABILITY_MISSING',
+  'E-1112': 'BUNDLE_WEIGHT_EXCEEDED',
+  'E-1113': 'ARCHIVE_CONFLICT',
+  'E-1114': 'VERIFIER_UNAVAILABLE',
+};
+
+export interface ApiErrorBody {
+  ok: false;
+  error: {
+    lec_code: LecErrorCode;
+    name: string;
+    message: string;
+  };
+}
+
+/**
+ * Every failure in the Cloud-LEC backend is a `LecError` carrying the canonical
+ * `E-11xx` code. Nothing is swallowed and nothing degrades silently.
+ */
+export class LecError extends Error {
+  readonly lecCode: LecErrorCode;
+  readonly httpStatus: number;
+  readonly retryAfterSeconds: number | undefined;
+  readonly extraHeaders: Record<string, string>;
+
+  constructor(
+    lecCode: LecErrorCode,
+    message: string,
+    opts: { retryAfterSeconds?: number; headers?: Record<string, string>; cause?: unknown } = {},
+  ) {
+    super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
+    this.name = 'LecError';
+    this.lecCode = lecCode;
+    this.httpStatus = ERROR_HTTP_STATUS[lecCode];
+    this.retryAfterSeconds = opts.retryAfterSeconds;
+    this.extraHeaders = opts.headers ?? {};
+  }
+
+  toBody(): ApiErrorBody {
+    return {
+      ok: false,
+      error: { lec_code: this.lecCode, name: ERROR_NAME[this.lecCode], message: this.message },
+    };
+  }
+}
+
+export function errorBody(lecCode: LecErrorCode, message: string): ApiErrorBody {
+  return { ok: false, error: { lec_code: lecCode, name: ERROR_NAME[lecCode], message } };
+}
+
+// ───────────────────────────── Read/wire response shapes ─────────────────────────────
+
+export interface SnapshotInfo {
+  height: number;
+  hash: string;
+  tree_size?: number;
+  checkpoint_epoch?: number;
+  provenance?: string;
+}
+
+/** `/v1/tip` — same fields as `apps/web/packages/core/src/api.ts` + additive `qc_phase`. */
+export interface TipResponse {
+  snapshot: SnapshotInfo;
+  height: number;
+  hash: string;
+  prev_hash: string;
+  timestamp: number;
+  epoch: number;
+  finality_state: FinalityState;
+  qc_phase: QcPhase;
+  finalized_epoch: number;
+  finalized_height: number;
+  finalized_hash: string | null;
+  note_tree_size: number;
+  nullifier_tree_size: number;
+  note_root: string;
+  nullifier_root: string;
+  value_pools_root: string;
+  turnstile_root: string;
+  validator_set_root: string;
+  fee_step: number;
+  marginal_fee_lem: number;
+}
+
+export interface QuotaLedgerView {
+  day_utc: string;
+  req_reserved: number;
+  read_reserved: number;
+  write_reserved: number;
+  alarm_write_used: number;
+  ledger_writes: number;
+  active_leases: number;
+  state: LoadState;
+  updated_at: number;
+}
+
+export interface QuotaHeaderValues {
+  readPct: number;
+  writePct: number;
+  reqPct: number;
+  resetAt: number;
+  load: LoadState;
+}

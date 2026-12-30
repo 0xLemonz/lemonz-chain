@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "Lemonz Chain Cloud-LEC Groth16 verifier gate (BN254): 7-point canonical deserialization, subgroup/identity checks, trailing-byte rejection, exact public-input count, non-canonical Fr rejection, gamma!=delta, runtime pinned-VK SHA-256"
 
+[lib]
+# `rlib` for the native workspace tests, `cdylib` for the wasm32 edge verifier
+# (`wasm32-unknown-unknown --release` → `lec_groth16_gate.wasm`).
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5.0", default-features = false }

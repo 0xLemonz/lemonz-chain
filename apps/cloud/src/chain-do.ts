@@ -49,14 +49,21 @@ import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
 import { LeaseManager, QUOTA_LEASE_DDL, utcDay } from './quota-lease';
 import {
   CLOUD_HEADER_BYTES,
+  EMPTY_BLOCK_STARVATION_LIMIT,
   GENESIS_TARGET_U64,
   LWMA1_N,
   MAX_TARGET_U64,
   assertEmptyBlockAllowed,
+  chooseForkTip,
   decodeLightPowHeader,
   lwma1NextTarget,
+  validateBlockTimestamp,
   verifyLightPow,
+  workForTarget,
+  type ForkCandidate,
+  type LightPowHeader,
 } from './light-pow';
+import { deriveValuePools } from './tokenomics';
 import { parseBundle, assertBlockShape, computeTxid, type ParsedBundle } from './bundle';
 import { ArchiveConflictError, verifyArchiveReadBack, type ReadBackRow } from './archive-receipt';
 import { validatePeerCard, validatePeerCardWithSignature, type PeerCard } from './peer-card';
@@ -124,6 +131,16 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     finality TEXT NOT NULL DEFAULT 'POW_UNFINALIZED' CHECK (finality IN ('FINALIZED_QC','POW_UNFINALIZED')),
     qc_phase TEXT NOT NULL DEFAULT 'bootstrap_5_7' CHECK (qc_phase IN ('bootstrap_5_7','bft_43_64')),
     compact BLOB
+  )`,
+  `CREATE TABLE IF NOT EXISTS orphan_blocks (
+    hash BLOB PRIMARY KEY,
+    height INTEGER NOT NULL,
+    prev_hash BLOB NOT NULL,
+    header BLOB NOT NULL,
+    ts INTEGER NOT NULL,
+    cumulative_work TEXT NOT NULL,
+    orphaned_at INTEGER NOT NULL,
+    reason TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS nullifiers (
     nf BLOB PRIMARY KEY,
@@ -658,6 +675,49 @@ export interface OutboxReceiptView {
   halt_reason: string | null;
 }
 
+// ───────────────────────────── Sync (node-to-node) public types ─────────────────────────────
+
+export interface SyncBlockInput {
+  /** Canonical 316-byte Light-PoW header (hex); hash/height/prev/target/nonce are read from it. */
+  header_hex: string;
+  bundles: Array<{ bytes_hex: string }>;
+  qc?: QuorumCertificate | null;
+  transition?: ValidatorSetTransition | null;
+}
+
+export interface SyncBlockView {
+  height: number;
+  hash: string;
+  prev_hash: string;
+  timestamp: number;
+  cumulative_work: string;
+  header_hex: string;
+  bundles: Array<{ bytes_hex: string }>;
+}
+
+export interface SyncBranchResult {
+  ok: true;
+  action: 'noop' | 'extended' | 'reorged';
+  chosen: 'local' | 'branch';
+  forkHeight: number;
+  previousHeight: number;
+  previousHash: string;
+  height: number;
+  hash: string;
+  cumulativeWork: string;
+  appliedBlocks: number;
+  orphanedBlocks: number;
+  orphanedTipHashes: string[];
+  requeuedTxs: number;
+  reason: string | null;
+}
+
+function cumulativeFromBytes(v: unknown): string {
+  const hex = toHex(toBytes(v));
+  if (hex === '') return '0';
+  return BigInt(`0x${hex}`).toString(10);
+}
+
 // ───────────────────────────── ChainDO ─────────────────────────────
 
 export class ChainDO {
@@ -855,6 +915,7 @@ export class ChainDO {
         }
       }
       // Nullifier checks: spent or already reserved in the mempool.
+      const expiredReservationTxids: string[] = [];
       for (const nf of bundle.nullifiers) {
         const spent = queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf));
         if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain');
@@ -865,6 +926,12 @@ export class ChainDO {
         );
         if (reserved && reserved.expires_at > now) {
           throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending transaction');
+        }
+        // Suçuk #575 P2: an expired reservation is replaced — remember the stale txid so
+        // its orphaned pending_txs row is cleaned up (no ghost entries in the 1,024 cap).
+        if (reserved && reserved.expires_at <= now && reserved.txid) {
+          const staleHex = toHex(toBytes(reserved.txid));
+          if (staleHex !== txidHex) expiredReservationTxids.push(staleHex);
         }
       }
       const pendingCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM pending_txs`)?.c ?? 0;
@@ -889,6 +956,13 @@ export class ChainDO {
           toBlob(txidBytes),
           now + 3600,
         );
+      }
+      // Suçuk #575 P2: remove stale pending_txs rows whose expired nullifier reservations
+      // were just replaced (their remaining pending_nullifiers go too).
+      for (const staleHex of expiredReservationTxids) {
+        const staleBlob = toBlob(fromHex(staleHex));
+        this.sql.exec(`DELETE FROM pending_txs WHERE txid = ?1`, staleBlob);
+        this.sql.exec(`DELETE FROM pending_nullifiers WHERE txid = ?1`, staleBlob);
       }
       if (opts.idempotencyKey) {
         this.sql.exec(
@@ -1280,6 +1354,841 @@ export class ChainDO {
     };
   }
 
+  // ─────────── Sync: export, dry-run fork choice, reorg ───────────
+
+  private blockRow(height: number): {
+    height: number;
+    hash: Uint8Array;
+    prev_hash: Uint8Array;
+    header: Uint8Array;
+    ts: number;
+    cumulative_work: string;
+    action_count: number;
+  } | null {
+    const r = queryOne<{
+      height: number;
+      hash: unknown;
+      prev_hash: unknown;
+      header: unknown;
+      ts: number;
+      cumulative_work: unknown;
+      action_count: number;
+    }>(
+      this.sql,
+      `SELECT height, hash, prev_hash, header, ts, cumulative_work, action_count FROM blocks WHERE height = ?1`,
+      height,
+    );
+    if (!r) return null;
+    return {
+      height: Number(r.height),
+      hash: toBytes(r.hash),
+      prev_hash: toBytes(r.prev_hash),
+      header: toBytes(r.header),
+      ts: Number(r.ts),
+      cumulative_work: cumulativeFromBytes(r.cumulative_work),
+      action_count: Number(r.action_count),
+    };
+  }
+
+  /**
+   * Reconstructed chain state after block `height` (0 = genesis): the pre-state encoded in
+   * block `height+1`'s canonical header, or the live meta when `height` is the tip.
+   */
+  private stateAt(
+    height: number,
+    meta: ChainMeta,
+  ): {
+    hash: string;
+    prevHash: string;
+    timestamp: number;
+    note_root: string;
+    nullifier_root: string;
+    value_pools_root: string;
+    turnstile_root: string;
+    validator_set_root: string;
+    note_tree_size: number;
+    nullifier_tree_size: number;
+    fee_step: number;
+    cumulative_work: string;
+    target: bigint;
+  } {
+    const genesisTarget = BigInt(this.env.LIGHT_POW_GENESIS_TARGET ?? GENESIS_TARGET_U64.toString());
+    if (height === meta.tip_height) {
+      let target = genesisTarget;
+      if (meta.tip_height > 0) {
+        const tipRow = this.blockRow(meta.tip_height);
+        if (!tipRow) throw new LecError('E-1102', `state@${height}: tip block missing`);
+        target = decodeLightPowHeader(tipRow.header).target;
+      }
+      return {
+        hash: meta.tip_hash,
+        prevHash: meta.tip_prev_hash,
+        timestamp: meta.tip_timestamp,
+        note_root: meta.note_root,
+        nullifier_root: meta.nullifier_root,
+        value_pools_root: meta.value_pools_root,
+        turnstile_root: meta.turnstile_root,
+        validator_set_root: meta.validator_set_root,
+        note_tree_size: meta.note_tree_size,
+        nullifier_tree_size: meta.nullifier_tree_size,
+        fee_step: meta.fee_step,
+        cumulative_work: meta.cumulative_work,
+        target,
+      };
+    }
+    const nextRow = this.blockRow(height + 1);
+    if (!nextRow) throw new LecError('E-1102', `state@${height}: block ${height + 1} missing`);
+    const pre = decodeLightPowHeader(nextRow.header);
+    if (height === 0) {
+      return {
+        hash: meta.genesis_hash,
+        prevHash: '00'.repeat(32),
+        timestamp: 0,
+        note_root: toHex(pre.noteRoot),
+        nullifier_root: toHex(pre.nullifierRoot),
+        value_pools_root: toHex(pre.valuePoolsRoot),
+        turnstile_root: toHex(pre.turnstileRoot),
+        validator_set_root: toHex(pre.validatorSetRoot),
+        note_tree_size: Number(pre.noteTreeSize),
+        nullifier_tree_size: Number(pre.nullifierTreeSize),
+        fee_step: Number(pre.feeStep),
+        cumulative_work: '0',
+        target: genesisTarget,
+      };
+    }
+    const row = this.blockRow(height);
+    if (!row) throw new LecError('E-1102', `state@${height}: block ${height} missing`);
+    return {
+      hash: toHex(row.hash),
+      prevHash: toHex(row.prev_hash),
+      timestamp: row.ts,
+      note_root: toHex(pre.noteRoot),
+      nullifier_root: toHex(pre.nullifierRoot),
+      value_pools_root: toHex(pre.valuePoolsRoot),
+      turnstile_root: toHex(pre.turnstileRoot),
+      validator_set_root: toHex(pre.validatorSetRoot),
+      note_tree_size: Number(pre.noteTreeSize),
+      nullifier_tree_size: Number(pre.nullifierTreeSize),
+      fee_step: Number(pre.feeStep),
+      cumulative_work: row.cumulative_work,
+      target: decodeLightPowHeader(row.header).target,
+    };
+  }
+
+  /** Export the canonical chain (heights 1..tip) with canonical headers + bundles for peer sync. */
+  getSyncBlocks(): SyncBlockView[] {
+    const rows = queryAll<{
+      height: number;
+      hash: unknown;
+      prev_hash: unknown;
+      header: unknown;
+      ts: number;
+      cumulative_work: unknown;
+    }>(
+      this.sql,
+      `SELECT height, hash, prev_hash, header, ts, cumulative_work FROM blocks ORDER BY height ASC`,
+    );
+    const out: SyncBlockView[] = [];
+    for (const r of rows) {
+      const height = Number(r.height);
+      const bundles = queryAll<{ payload: unknown }>(
+        this.sql,
+        `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
+        String(height),
+      );
+      out.push({
+        height,
+        hash: toHex(toBytes(r.hash)),
+        prev_hash: toHex(toBytes(r.prev_hash)),
+        timestamp: Number(r.ts),
+        cumulative_work: cumulativeFromBytes(r.cumulative_work),
+        header_hex: toHex(toBytes(r.header)),
+        bundles: bundles.map((b) => ({ bytes_hex: toHex(toBytes(b.payload)) })),
+      });
+    }
+    return out;
+  }
+
+  /** List orphaned blocks kept for audit (newest first). */
+  listOrphanBlocks(limit = 100): Array<{
+    hash: string;
+    height: number;
+    prev_hash: string;
+    ts: number;
+    cumulative_work: string;
+    orphaned_at: number;
+    reason: string;
+  }> {
+    const rows = queryAll<{
+      hash: unknown;
+      height: number;
+      prev_hash: unknown;
+      ts: number;
+      cumulative_work: string;
+      orphaned_at: number;
+      reason: string;
+    }>(
+      this.sql,
+      `SELECT hash, height, prev_hash, ts, cumulative_work, orphaned_at, reason FROM orphan_blocks ORDER BY orphaned_at DESC, height DESC LIMIT ?1`,
+      Math.max(1, Math.min(1000, Math.floor(limit))),
+    );
+    return rows.map((r) => ({
+      hash: toHex(toBytes(r.hash)),
+      height: Number(r.height),
+      prev_hash: toHex(toBytes(r.prev_hash)),
+      ts: Number(r.ts),
+      cumulative_work: String(r.cumulative_work),
+      orphaned_at: Number(r.orphaned_at),
+      reason: String(r.reason),
+    }));
+  }
+
+  /**
+   * Converge this node to a peer's branch (`height 1..branchTip`, full canonical chain).
+   *
+   *  1. whole branch is re-verified (canonical header / PoW / LWMA / timestamp / shape / nullifiers)
+   *     against a dry-run simulation that starts at the common ancestor with the local chain;
+   *  2. **sticky finalized**: a branch that forks below `meta.finalized_height` is HARD-REJECTED
+   *     (`E-1105 FINALIZED_REORG_REJECTED`) before any state change;
+   *  3. fork choice: `chooseForkTip` on `cumulative_work` (heaviest wins; equal work breaks
+   *     deterministically on the lexicographically smaller block hash);
+   *  4. on a winning branch: local blocks above the fork go to `orphan_blocks` (never silently
+   *     deleted), their bundles are returned to `pending_txs` + `pending_nullifiers`, their
+   *     nullifiers are freed, then the branch suffix is admitted through `admitBlock`.
+   */
+  syncBranch(branch: SyncBlockInput[], nowSec?: number): SyncBranchResult {
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    const mkNoop = (
+      forkHeight: number,
+      chosen: 'local' | 'branch',
+      reason: string,
+    ): SyncBranchResult => ({
+      ok: true,
+      action: 'noop',
+      chosen,
+      forkHeight,
+      previousHeight: meta.tip_height,
+      previousHash: meta.tip_hash,
+      height: meta.tip_height,
+      hash: meta.tip_hash,
+      cumulativeWork: meta.cumulative_work,
+      appliedBlocks: 0,
+      orphanedBlocks: 0,
+      orphanedTipHashes: [],
+      requeuedTxs: 0,
+      reason,
+    });
+    if (!Array.isArray(branch) || branch.length === 0) return mkNoop(meta.tip_height, 'local', 'empty branch');
+    if (branch.length > 1_000_000) throw new LecError('E-1106', 'SYNC_BRANCH: branch too large');
+
+    const domain = { genesisHash: meta.genesis_hash, chainId: meta.chain_id };
+    const branchHeaders: LightPowHeader[] = [];
+    const branchBytes: Uint8Array[] = [];
+    const branchHashes: string[] = [];
+    for (let i = 0; i < branch.length; i++) {
+      const item = branch[i]!;
+      const raw = fromHex(item.header_hex ?? '');
+      if (raw.length !== CLOUD_HEADER_BYTES) {
+        throw new LecError('E-1103', `CANONICAL_HEADER: branch block ${i + 1} header must be ${CLOUD_HEADER_BYTES} B, got ${raw.length}`);
+      }
+      const h = decodeLightPowHeader(raw);
+      if (h.height !== BigInt(i + 1)) {
+        throw new LecError('E-1105', `BAD_PARENT: branch block at index ${i} has height ${h.height.toString()} != ${i + 1}`);
+      }
+      const expectedPrev = i === 0 ? meta.genesis_hash.toLowerCase() : branchHashes[i - 1]!;
+      if (toHex(h.prevHash) !== expectedPrev) {
+        throw new LecError(
+          'E-1105',
+          i === 0
+            ? 'GENESIS_MISMATCH: branch block 1 prev_hash does not match this node genesis_hash'
+            : `BAD_PARENT: branch block ${i + 1} prev_hash does not chain to block ${i}`,
+        );
+      }
+      const pow = verifyLightPow(h, raw, domain);
+      branchHeaders.push(h);
+      branchBytes.push(raw);
+      branchHashes.push(pow.powHashHex);
+    }
+
+    // Common ancestor with the local canonical chain.
+    const localRows = queryAll<{ height: number; hash: unknown }>(
+      this.sql,
+      `SELECT height, hash FROM blocks ORDER BY height ASC`,
+    );
+    const localHashes = new Map<number, string>();
+    for (const r of localRows) localHashes.set(Number(r.height), toHex(toBytes(r.hash)));
+    let forkHeight = 0;
+    const maxCommon = Math.min(meta.tip_height, branch.length);
+    for (let h = 1; h <= maxCommon; h++) {
+      if (localHashes.get(h) === branchHashes[h - 1]) forkHeight = h;
+      else break;
+    }
+
+    // Sticky finalized: never roll back below (or fork away from) the latest finalized checkpoint.
+    const finalizedH = meta.finalized_height;
+    if (finalizedH > 0) {
+      if (branch.length < finalizedH) {
+        throw new LecError(
+          'E-1105',
+          `FINALIZED_REORG_REJECTED: branch height ${branch.length} is below finalized height ${finalizedH}`,
+        );
+      }
+      const atFinalized = branchHashes[finalizedH - 1]!;
+      if (atFinalized !== meta.finalized_hash.toLowerCase()) {
+        throw new LecError(
+          'E-1105',
+          `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}… != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}… (fork at ${forkHeight} < finalized ${finalizedH})`,
+        );
+      }
+    }
+
+    // Dry-run state at the fork point.
+    const st = this.stateAt(forkHeight, meta);
+    let simMeta: ChainMeta = {
+      ...meta,
+      tip_height: forkHeight,
+      tip_hash: st.hash,
+      tip_prev_hash: st.prevHash,
+      tip_timestamp: st.timestamp,
+      note_root: st.note_root,
+      nullifier_root: st.nullifier_root,
+      value_pools_root: st.value_pools_root,
+      turnstile_root: st.turnstile_root,
+      validator_set_root: st.validator_set_root,
+      note_tree_size: st.note_tree_size,
+      nullifier_tree_size: st.nullifier_tree_size,
+      fee_step: st.fee_step,
+      cumulative_work: st.cumulative_work,
+      epoch: Math.floor(forkHeight / EPOCH_BLOCKS),
+    };
+    const forkMeta: ChainMeta = { ...simMeta };
+    let simTarget = st.target;
+    const winRows = queryAll<{ height: number; ts: number }>(
+      this.sql,
+      `SELECT height, ts FROM blocks WHERE height <= ?1 ORDER BY height DESC LIMIT ?2`,
+      forkHeight,
+      LWMA1_N + 1,
+    )
+      .slice()
+      .reverse();
+    const simTimestamps: bigint[] = winRows.map((r) => BigInt(r.ts));
+
+    const forkNullifiers = new Set<string>();
+    for (const r of queryAll<{ nf: unknown }>(this.sql, `SELECT nf FROM nullifiers WHERE height <= ?1`, forkHeight)) {
+      forkNullifiers.add(toHex(toBytes(r.nf)));
+    }
+
+    // Local blocks that would be orphaned by a winning branch (kept for audit + tx re-injection).
+    const orphanedAsc: number[] = [];
+    for (let h = forkHeight + 1; h <= meta.tip_height; h++) orphanedAsc.push(h);
+    const orphanBundles = new Map<number, Uint8Array[]>();
+    for (const h of orphanedAsc) {
+      const rows = queryAll<{ payload: unknown }>(
+        this.sql,
+        `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
+        String(h),
+      );
+      if (rows.length > 0) orphanBundles.set(h, rows.map((r) => toBytes(r.payload)));
+    }
+
+    // Predicted pending pool after reorg (existing verified pending + orphaned txs re-injected).
+    interface PoolEntry {
+      txid: string;
+      nfs: string[];
+    }
+    const pendingPool: PoolEntry[] = [];
+    for (const r of queryAll<{ txid: unknown; payload: unknown }>(
+      this.sql,
+      `SELECT txid, payload FROM pending_txs WHERE verified = 1`,
+    )) {
+      try {
+        const b = parseBundle(toBytes(r.payload));
+        const nfs = b.nullifiers.map((nf) => toHex(nf));
+        if (!nfs.some((n) => forkNullifiers.has(n))) {
+          pendingPool.push({ txid: toHex(toBytes(r.txid)), nfs });
+        }
+      } catch {
+        /* unparsable pending row cannot be part of a block */
+      }
+    }
+    for (const h of orphanedAsc) {
+      for (const bytes of orphanBundles.get(h) ?? []) {
+        try {
+          const b = parseBundle(bytes);
+          const txid = toHex(computeTxid(b));
+          const nfs = b.nullifiers.map((nf) => toHex(nf));
+          if (nfs.some((n) => forkNullifiers.has(n))) continue;
+          if (!pendingPool.some((e) => e.txid === txid)) pendingPool.push({ txid, nfs });
+        } catch {
+          /* malformed outbox payload is skipped */
+        }
+      }
+    }
+
+    // Dry-run the suffix (forkHeight+1 .. branch.length).
+    const spentSuffix = new Set<string>();
+    interface PlanEntry {
+      height: number;
+      header: LightPowHeader;
+      bytes: Uint8Array;
+      hashHex: string;
+      bundles: Uint8Array[];
+      qc: QuorumCertificate | null;
+      transition: ValidatorSetTransition | null;
+    }
+    const plan: PlanEntry[] = [];
+    const lastNonEmptyRow = queryOne<{ h: number | null }>(
+      this.sql,
+      `SELECT MAX(height) AS h FROM blocks WHERE action_count > 0 AND height <= ?1`,
+      forkHeight,
+    );
+    let streak = Math.max(0, forkHeight - Number(lastNonEmptyRow?.h ?? 0));
+    for (let i = forkHeight + 1; i <= branch.length; i++) {
+      const item = branch[i - 1]!;
+      const h = branchHeaders[i - 1]!;
+      const raw = branchBytes[i - 1]!;
+      const hashHex = branchHashes[i - 1]!;
+      const prevHashHex = toHex(h.prevHash);
+      if (prevHashHex !== simMeta.tip_hash.toLowerCase()) {
+        throw new LecError('E-1105', `BAD_PARENT: branch block ${i} prev_hash does not match simulated parent ${simMeta.tip_hash.slice(0, 16)}…`);
+      }
+      if (h.networkId !== simMeta.network_id) {
+        throw new LecError('E-1110', `POW_INVALID: branch block ${i} network_id ${h.networkId} != chain ${simMeta.network_id}`);
+      }
+      if (h.circuitVersion !== simMeta.circuit_version) {
+        throw new LecError('E-1109', `CIRCUIT_VERSION_MISMATCH: branch block ${i} circuit_version != active ${simMeta.circuit_version}`);
+      }
+      const rootsMatch =
+        toHex(h.noteRoot) === simMeta.note_root.toLowerCase() &&
+        toHex(h.nullifierRoot) === simMeta.nullifier_root.toLowerCase() &&
+        toHex(h.valuePoolsRoot) === simMeta.value_pools_root.toLowerCase() &&
+        toHex(h.turnstileRoot) === simMeta.turnstile_root.toLowerCase() &&
+        toHex(h.validatorSetRoot) === simMeta.validator_set_root.toLowerCase() &&
+        h.noteTreeSize === BigInt(simMeta.note_tree_size) &&
+        h.nullifierTreeSize === BigInt(simMeta.nullifier_tree_size) &&
+        h.feeStep === BigInt(simMeta.fee_step);
+      if (!rootsMatch) {
+        throw new LecError('E-1105', `BAD_PARENT: branch block ${i} header state commitment does not match the simulated parent state`);
+      }
+      const expectedTarget = lwma1NextTarget(simTarget, simTimestamps);
+      if (h.target !== expectedTarget) {
+        throw new LecError(
+          'E-1110',
+          `POW_INVALID: branch block ${i} target ${h.target.toString()} != LWMA expected_target ${expectedTarget.toString()}`,
+        );
+      }
+      validateBlockTimestamp({
+        timestamp: h.timestamp,
+        parentTimestamp: BigInt(simMeta.tip_timestamp),
+        recentTimestampsAsc: simTimestamps,
+        nowSec: now,
+      });
+
+      const bundles: Uint8Array[] = (item.bundles ?? []).map((b) => {
+        if (typeof b.bytes_hex !== 'string') throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i} bundle without bytes_hex`);
+        return fromHex(b.bytes_hex);
+      });
+      if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError('E-1112', `branch block ${i} carries ${bundles.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
+      }
+      const parsed = bundles.map((b) => parseBundle(b));
+      for (const p of parsed) {
+        if (p.circuitVersion !== simMeta.circuit_version) {
+          throw new LecError('E-1109', `CIRCUIT_VERSION_MISMATCH: branch block ${i} bundle circuit_version ${p.circuitVersion} != active ${simMeta.circuit_version}`);
+        }
+      }
+      const actionWeight = assertBlockShape(parsed);
+      const seenNf = new Set<string>();
+      for (const p of parsed) {
+        for (const nf of p.nullifiers) {
+          const hex = toHex(nf);
+          if (seenNf.has(hex)) throw new LecError('E-1104', `NULLIFIER_SPENT: duplicate nullifier inside branch block ${i}`);
+          if (forkNullifiers.has(hex) || spentSuffix.has(hex)) {
+            throw new LecError('E-1104', `NULLIFIER_SPENT: branch block ${i} spends a nullifier already spent on the surviving chain`);
+          }
+          seenNf.add(hex);
+        }
+      }
+      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length;
+      assertEmptyBlockAllowed({
+        bundleCount: parsed.length,
+        consecutiveEmptyBlocks: streak,
+        verifiedPendingTxs: verifiedPending,
+      });
+
+      // QC / validator-transition handling mirrors admitBlock exactly.
+      let nextMeta: ChainMeta = { ...simMeta };
+      const epoch = Math.floor(i / EPOCH_BLOCKS);
+      const isBoundary = i % EPOCH_BLOCKS === 0;
+      const qc = item.qc ?? null;
+      const transition = item.transition ?? null;
+      let qcValidated = false;
+      if (transition) {
+        if (!qc) throw new LecError('E-1103', 'QC_INVALID: transition requires a bootstrap 5/7 QC');
+        nextMeta = applyValidatorSetTransition(nextMeta, transition, qc, { nowSec: now });
+        qcValidated = true;
+      }
+      if (nextMeta.qc_phase === 'bootstrap_5_7' && epoch >= nextMeta.bootstrap_epoch_end) {
+        const win = evaluateBootstrapWindow(nextMeta, epoch);
+        if (win.extended) nextMeta.bootstrap_epoch_end = win.endEpoch;
+      }
+      let finalized = false;
+      if (qc && !qcValidated) {
+        const qcCheck = validateQcForMeta(qc, nextMeta);
+        if (!qcCheck.ok) {
+          throw new LecError('E-1103', `QC_INVALID: ${qcCheck.reason ?? 'quorum not met'} (${qcCheck.count}/${qcCheck.required})`);
+        }
+        qcValidated = true;
+      }
+      if (qc && qcValidated) {
+        if (qc.checkpoint_hash.toLowerCase() !== hashHex) {
+          throw new LecError('E-1103', 'QC_INVALID: QC checkpoint_hash must equal block hash');
+        }
+        if (isBoundary) finalized = true;
+      }
+
+      const nullCount = parsed.reduce((acc, p) => acc + p.nullifiers.length, 0);
+      const cumulative = (BigInt(simMeta.cumulative_work || '0') + workForTarget(h.target)).toString(10);
+      nextMeta.tip_height = i;
+      nextMeta.tip_hash = hashHex;
+      nextMeta.tip_prev_hash = prevHashHex;
+      nextMeta.tip_timestamp = Number(h.timestamp);
+      nextMeta.epoch = epoch;
+      nextMeta.note_tree_size = simMeta.note_tree_size + actionWeight;
+      nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
+      nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
+      nextMeta.cumulative_work = cumulative;
+      if (finalized && qc) {
+        nextMeta.finalized_height = i;
+        nextMeta.finalized_hash = hashHex;
+        nextMeta.finalized_epoch = epoch;
+      }
+      for (const nf of seenNf) spentSuffix.add(nf);
+      if (parsed.length > 0) streak = 0;
+      else streak += 1;
+      simMeta = nextMeta;
+      simTarget = h.target;
+      simTimestamps.push(h.timestamp);
+      plan.push({ height: i, header: h, bytes: raw, hashHex, bundles, qc, transition });
+    }
+
+    // Fork choice: heaviest cumulative work, deterministic tie-break on lower block hash.
+    const localTip: ForkCandidate = {
+      hash: meta.tip_hash.toLowerCase(),
+      height: meta.tip_height,
+      cumulativeWork: BigInt(meta.cumulative_work || '0'),
+      stickyFinalized: true,
+    };
+    const branchTip: ForkCandidate = {
+      hash: simMeta.tip_hash.toLowerCase(),
+      height: branch.length,
+      cumulativeWork: BigInt(simMeta.cumulative_work || '0'),
+      stickyFinalized: true,
+    };
+    const chosen = chooseForkTip([localTip, branchTip]);
+    if (branchTip.hash === localTip.hash && branchTip.height === localTip.height) {
+      return mkNoop(forkHeight, 'local', 'branch tip identical to local tip');
+    }
+    if (chosen !== branchTip) {
+      return mkNoop(
+        forkHeight,
+        'local',
+        `local tip wins fork choice (work ${localTip.cumulativeWork.toString()} >= branch ${branchTip.cumulativeWork.toString()}; equal work breaks on lower hash)`,
+      );
+    }
+
+    // ── Apply: orphan local blocks (audit + mempool re-injection) → rollback meta → admit suffix.
+    const previousHeight = meta.tip_height;
+    const previousHash = meta.tip_hash;
+    const orphanedTipHashes: string[] = [];
+    let requeuedTxs = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const h of orphanedAsc) {
+        const row = this.blockRow(h);
+        if (!row) continue;
+        const hashHex = toHex(row.hash);
+        orphanedTipHashes.push(hashHex);
+        this.sql.exec(
+          `INSERT INTO orphan_blocks (hash, height, prev_hash, header, ts, cumulative_work, orphaned_at, reason)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(hash) DO NOTHING`,
+          toBlob(row.hash),
+          h,
+          toBlob(row.prev_hash),
+          toBlob(row.header),
+          row.ts,
+          row.cumulative_work,
+          now,
+          `REORG: branch tip ${branchTip.hash.slice(0, 16)}… (work ${branchTip.cumulativeWork.toString()}) beats local tip ${localTip.hash.slice(0, 16)}… (work ${localTip.cumulativeWork.toString()})`,
+        );
+        for (const bytes of orphanBundles.get(h) ?? []) {
+          let b: ParsedBundle;
+          try {
+            b = parseBundle(bytes);
+          } catch {
+            continue;
+          }
+          const nfs = b.nullifiers;
+          if (nfs.some((nf) => forkNullifiers.has(toHex(nf)) || spentSuffix.has(toHex(nf)))) continue; // conflicts with the surviving chain
+          const txidBytes = computeTxid(b);
+          const txidHex = toHex(txidBytes);
+          const already = queryOne<{ txid: unknown }>(this.sql, `SELECT txid FROM pending_txs WHERE txid = ?1`, toBlob(txidBytes));
+          this.sql.exec(
+            `INSERT INTO pending_txs (txid, wtxid, received_at, fee_lem, payload, verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(txid) DO UPDATE SET received_at = excluded.received_at, verified = MAX(verified, excluded.verified)`,
+            toBlob(txidBytes),
+            toBlob(sha256(bytes)),
+            now,
+            0,
+            toBlob(bytes),
+            1,
+          );
+          for (const nf of nfs) {
+            this.sql.exec(
+              `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              toBlob(nf),
+              toBlob(txidBytes),
+              now + 3600,
+            );
+          }
+          if (!already) requeuedTxs += 1;
+          this.dataWrites += 1 + nfs.length;
+          void txidHex;
+        }
+        this.sql.exec(`DELETE FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1`, String(h));
+        this.sql.exec(`DELETE FROM nullifiers WHERE height = ?1`, h);
+        this.sql.exec(`DELETE FROM blocks WHERE height = ?1`, h);
+        this.dataWrites += 4;
+      }
+      this.sql.exec(`DELETE FROM epoch_finality WHERE checkpoint_height > ?1`, forkHeight);
+      this.replaceMeta(forkMeta);
+    });
+
+    let appliedBlocks = 0;
+    for (const p of plan) {
+      const candidate: BlockCandidateInput = {
+        height: p.height,
+        hash: p.hashHex,
+        prevHash: toHex(p.header.prevHash),
+        timestamp: Number(p.header.timestamp),
+        target: (p.header.target << 192n).toString(),
+        nonce: p.header.nonce.toString(),
+        header: p.bytes,
+        bundles: p.bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        qc: p.qc,
+        transition: p.transition,
+      };
+      this.admitBlock(candidate, now);
+      appliedBlocks += 1;
+    }
+
+    // Drop any pending tx whose nullifier became spent on the new canonical branch.
+    const spentPending = queryAll<{ txid: unknown }>(
+      this.sql,
+      `SELECT DISTINCT txid FROM pending_nullifiers WHERE nf IN (SELECT nf FROM nullifiers)`,
+    );
+    for (const r of spentPending) {
+      const txidBlob = toBlob(toBytes(r.txid));
+      this.sql.exec(`DELETE FROM pending_txs WHERE txid = ?1`, txidBlob);
+      this.sql.exec(`DELETE FROM pending_nullifiers WHERE txid = ?1`, txidBlob);
+    }
+    this.sql.exec(`DELETE FROM pending_nullifiers WHERE nf IN (SELECT nf FROM nullifiers)`);
+
+    const after = this.readMeta();
+    return {
+      ok: true,
+      action: orphanedAsc.length > 0 ? 'reorged' : 'extended',
+      chosen: 'branch',
+      forkHeight,
+      previousHeight,
+      previousHash,
+      height: after.tip_height,
+      hash: after.tip_hash,
+      cumulativeWork: after.cumulative_work,
+      appliedBlocks,
+      orphanedBlocks: orphanedAsc.length,
+      orphanedTipHashes,
+      requeuedTxs,
+      reason: null,
+    };
+  }
+
+  // ─────────── Read views for the explorer: compact / header / value-pools ───────────
+
+  getCompactPage(start: number, count: number) {
+    const m = this.readMeta();
+    const from = Math.max(0, Math.floor(start));
+    const lim = Math.min(Math.max(1, Math.floor(count)), 64);
+    const end = Math.min(m.tip_height, from + lim - 1);
+    const blocks: Array<Record<string, unknown>> = [];
+    for (let h = from; h <= end; h++) {
+      if (h === 0) {
+        const st = this.stateAt(0, m);
+        blocks.push({
+          height: 0,
+          hash: m.genesis_hash,
+          prev_hash: '00'.repeat(32),
+          timestamp: 0,
+          finality: 'FINALIZED_QC',
+          finality_state: 'FINALIZED_QC',
+          metadata: {
+            note_tree_size: st.note_tree_size,
+            nullifier_tree_size: st.nullifier_tree_size,
+            note_root: st.note_root,
+            nullifier_root: st.nullifier_root,
+            value_pools_root: st.value_pools_root,
+            turnstile_root: st.turnstile_root,
+            validator_set_root: st.validator_set_root,
+          },
+          txs: [],
+        });
+        continue;
+      }
+      const row = this.blockRow(h);
+      if (!row) continue;
+      const post = this.stateAt(h, m);
+      const finality = h <= m.finalized_height ? 'FINALIZED_QC' : 'POW_UNFINALIZED';
+      const txs: Array<Record<string, unknown>> = [];
+      const bundleRows = queryAll<{ payload: unknown }>(
+        this.sql,
+        `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
+        String(h),
+      );
+      for (const br of bundleRows) {
+        try {
+          const b = parseBundle(toBytes(br.payload));
+          txs.push({
+            txid: toHex(computeTxid(b)),
+            wtxid: toHex(sha256(b.raw)),
+            fee_lem: 0,
+            action_slots: b.kind,
+            actions: b.actions.map((a) => ({
+              cmx: toHex(a.slice(0, 32)),
+              nullifier: toHex(a.slice(32, 64)),
+              ephemeral_key: toHex(a.slice(128, 160)),
+              view_tag: a[160],
+            })),
+          });
+        } catch {
+          /* malformed archive payload is omitted from the feed */
+        }
+      }
+      blocks.push({
+        height: h,
+        hash: toHex(row.hash),
+        prev_hash: toHex(row.prev_hash),
+        timestamp: row.ts,
+        finality,
+        finality_state: finality,
+        metadata: {
+          note_tree_size: post.note_tree_size,
+          nullifier_tree_size: post.nullifier_tree_size,
+          note_root: post.note_root,
+          nullifier_root: post.nullifier_root,
+          value_pools_root: post.value_pools_root,
+          turnstile_root: post.turnstile_root,
+          validator_set_root: post.validator_set_root,
+        },
+        txs,
+      });
+    }
+    return {
+      snapshot: {
+        height: m.tip_height,
+        hash: m.tip_hash,
+        tree_size: m.note_tree_size,
+        checkpoint_epoch: m.finalized_epoch,
+        provenance: 'state',
+      },
+      start: from,
+      count: blocks.length,
+      blocks,
+    };
+  }
+
+  getHeaderView(height: number) {
+    const m = this.readMeta();
+    if (!Number.isSafeInteger(height) || height < 0 || height > m.tip_height) return null;
+    if (height === 0) {
+      const st = this.stateAt(0, m);
+      return {
+        snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
+        height: 0,
+        hash: m.genesis_hash,
+        prev_hash: '00'.repeat(32),
+        timestamp: 0,
+        epoch: 0,
+        note_root: st.note_root,
+        nullifier_root: st.nullifier_root,
+        value_pools_root: st.value_pools_root,
+        turnstile_root: st.turnstile_root,
+        validator_set_root: st.validator_set_root,
+        note_tree_size: st.note_tree_size,
+        nullifier_tree_size: st.nullifier_tree_size,
+        finalized_epoch: m.finalized_epoch,
+        finalized_hash: m.finalized_hash,
+        finality_state: 'FINALIZED_QC',
+        provenance: 'state',
+        cumulative_work: '0',
+      };
+    }
+    const row = this.blockRow(height);
+    if (!row) return null;
+    const h = decodeLightPowHeader(row.header);
+    const finality = height <= m.finalized_height ? 'FINALIZED_QC' : 'POW_UNFINALIZED';
+    return {
+      snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
+      height,
+      hash: toHex(row.hash),
+      prev_hash: toHex(row.prev_hash),
+      timestamp: row.ts,
+      epoch: Math.floor(height / EPOCH_BLOCKS),
+      note_root: toHex(h.noteRoot),
+      nullifier_root: toHex(h.nullifierRoot),
+      value_pools_root: toHex(h.valuePoolsRoot),
+      turnstile_root: toHex(h.turnstileRoot),
+      validator_set_root: toHex(h.validatorSetRoot),
+      note_tree_size: Number(h.noteTreeSize),
+      nullifier_tree_size: Number(h.nullifierTreeSize),
+      finalized_epoch: m.finalized_epoch,
+      finalized_hash: m.finalized_hash,
+      finality_state: finality,
+      provenance: 'state',
+      cumulative_work: row.cumulative_work,
+      target: h.target.toString(),
+      nonce: h.nonce.toString(),
+    };
+  }
+
+  getValuePoolsView() {
+    const m = this.readMeta();
+    const vp = deriveValuePools(m.tip_height, m.bootstrap_epoch_end * EPOCH_BLOCKS);
+    return {
+      snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
+      transparent_supply: vp.transparent_supply,
+      shielded_pool_supply: vp.shielded_pool_supply,
+      lockbox_supply: vp.lockbox_supply,
+      total_supply: vp.total_supply,
+      cumulative_issuance: vp.cumulative_issuance,
+      cumulative_fees: vp.cumulative_fees,
+      turnstile_root: m.turnstile_root,
+      value_pools_root: m.value_pools_root,
+      height: m.tip_height,
+      epoch: m.epoch,
+    };
+  }
+
+  getFeeScheduleView() {
+    const m = this.readMeta();
+    return {
+      snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
+      step: m.fee_step,
+      marginal_fee_lem: m.marginal_fee_lem,
+      blocks_in_interval: m.blocks_in_interval,
+    };
+  }
+
   private medianTimePast11(): number {
     const rows = queryAll<{ ts: number }>(this.sql, `SELECT ts FROM blocks ORDER BY height DESC LIMIT 11`);
     if (rows.length === 0) return 0;
@@ -1301,16 +2210,75 @@ export class ChainDO {
     const check = validateQcForMeta(qc, meta);
     if (!check.ok) throw new LecError('E-1103', `QC_INVALID: ${check.reason} (${check.count}/${check.required})`);
     if (qc.epoch !== epoch) throw new LecError('E-1103', 'QC_INVALID: qc.epoch mismatch');
-    if (qc.checkpoint_hash.toLowerCase() !== checkpoint.hash.toLowerCase()) {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) throw new LecError('E-1103', 'epoch must be a non-negative integer');
+    if (!Number.isSafeInteger(checkpoint.height) || checkpoint.height < 0) {
+      throw new LecError('E-1103', 'QC_INVALID: checkpoint.height must be a non-negative integer');
+    }
+    if (!isHexOfLength(checkpoint.hash, 32)) throw new LecError('E-1103', 'QC_INVALID: checkpoint.hash must be 32-byte hex');
+    const checkpointHash = checkpoint.hash.toLowerCase();
+    if (qc.checkpoint_hash.toLowerCase() !== checkpointHash) {
       throw new LecError('E-1103', 'QC_INVALID: qc checkpoint_hash mismatch');
     }
     return this.ctx.storage.transactionSync(() => {
+      // Suçuk #575 P1-1: sticky finalized — a conflicting QC for an already-finalized
+      // height is FINALITY_EQUIVOCATION and can never rewrite finalized_hash.
+      if (
+        meta.finalized_height > 0 &&
+        checkpoint.height === meta.finalized_height &&
+        checkpointHash !== meta.finalized_hash.toLowerCase()
+      ) {
+        throw new LecError(
+          'E-1103',
+          `FINALITY_EQUIVOCATION: height ${checkpoint.height} is already finalized as ${meta.finalized_hash.slice(0, 16)}… — conflicting hash ${checkpointHash.slice(0, 16)}… rejected`,
+        );
+      }
+      // Suçuk #575 P1-3: a conflicting checkpoint for an already-finalized epoch is rejected.
+      const existingEpoch = queryOne<{ checkpoint_height: number; checkpoint_hash: unknown }>(
+        this.sql,
+        `SELECT checkpoint_height, checkpoint_hash FROM epoch_finality WHERE epoch = ?1`,
+        epoch,
+      );
+      if (existingEpoch) {
+        const existingHash = toHex(toBytes(existingEpoch.checkpoint_hash));
+        if (existingHash !== checkpointHash || Number(existingEpoch.checkpoint_height) !== checkpoint.height) {
+          throw new LecError(
+            'E-1103',
+            `FINALITY_EQUIVOCATION: epoch ${epoch} already finalized at ${existingEpoch.checkpoint_height} ${existingHash.slice(0, 16)}… — conflicting checkpoint ${checkpoint.height} ${checkpointHash.slice(0, 16)}… rejected`,
+          );
+        }
+      }
+      // Suçuk #575 P1-2: the checkpoint must exist on the canonical chain.
+      if (checkpoint.height > meta.tip_height) {
+        throw new LecError(
+          'E-1105',
+          `STALE_ANCHOR_OR_BAD_PARENT: checkpoint height ${checkpoint.height} is above local tip ${meta.tip_height}`,
+        );
+      }
+      if (checkpoint.height === 0) {
+        if (checkpointHash !== meta.genesis_hash.toLowerCase()) {
+          throw new LecError('E-1105', 'STALE_ANCHOR_OR_BAD_PARENT: height 0 checkpoint must be the genesis hash');
+        }
+      } else {
+        const cpRow = this.blockRow(checkpoint.height);
+        if (!cpRow || toHex(cpRow.hash) !== checkpointHash) {
+          throw new LecError(
+            'E-1105',
+            `STALE_ANCHOR_OR_BAD_PARENT: checkpoint ${checkpoint.height} ${checkpointHash.slice(0, 16)}… is not on the canonical chain`,
+          );
+        }
+      }
+      if (checkpoint.height < meta.finalized_height) {
+        throw new LecError(
+          'E-1105',
+          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}`,
+        );
+      }
       this.sql.exec(
         `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(epoch) DO NOTHING`,
         epoch,
         checkpoint.height,
-        toBlob(fromHex(checkpoint.hash)),
+        toBlob(fromHex(checkpointHash)),
         toBlob(sha256(utf8Encode(`${meta.note_root}:${meta.nullifier_root}`))),
         toBlob(fromHex(qc.signer_bitmap)),
         toBlob(fromHex(qc.aggregate_sig || '00')),
@@ -1320,7 +2288,7 @@ export class ChainDO {
       const next: ChainMeta = { ...meta };
       if (checkpoint.height >= meta.finalized_height) {
         next.finalized_height = checkpoint.height;
-        next.finalized_hash = checkpoint.hash.toLowerCase();
+        next.finalized_hash = checkpointHash;
         next.finalized_epoch = epoch;
         this.writeMeta(next);
       }
@@ -1696,7 +2664,13 @@ export class ChainDO {
           }
         } catch (err) {
           if (err instanceof ArchiveConflictError) {
-            // applyArchiveReadBack already halted sync; do not rethrow out of alarm.
+            // The adapter read-back itself halts (applyArchiveReadBack); but when
+            // adapter.putEpochBundle throws the conflict directly (no read-back applied yet),
+            // halt here so the halt persists and nothing is pruned (Phase 4 fix, E2E-MN-04 / ZK-06).
+            if (this.syncState().halted === 0) {
+              this.haltSync(`ARCHIVE_CONFLICT ${row.kind}:${row.ref_id}: ${err.message}`);
+              this.dataWrites += 1;
+            }
             archived = 0;
           } else {
             // Transient storage failure: release the sync lease, try next tick.
@@ -1829,6 +2803,31 @@ export class ChainDO {
       if (request.method === 'POST' && path === '/internal/note-bundle') {
         const body = (await request.json()) as { epoch: number; data_hex: string };
         return jsonResponse(this.putNoteBundle(body.epoch, fromHex(body.data_hex)), 201);
+      }
+      if (request.method === 'POST' && path === '/internal/sync') {
+        const body = (await request.json()) as { branch?: SyncBlockInput[]; nowSec?: number };
+        if (!Array.isArray(body.branch)) throw new LecError('E-1103', 'branch required');
+        return jsonResponse(this.syncBranch(body.branch, body.nowSec), 202);
+      }
+      if (request.method === 'GET' && path === '/internal/sync/blocks') {
+        return jsonResponse({ blocks: this.getSyncBlocks() });
+      }
+      if (request.method === 'GET' && path === '/internal/compact') {
+        const start = Number(url.searchParams.get('start') ?? '0');
+        const count = Number(url.searchParams.get('count') ?? '20');
+        return jsonResponse(this.getCompactPage(start, count));
+      }
+      const headerM = /^\/internal\/headers\/(\d+)$/.exec(path);
+      if (request.method === 'GET' && headerM) {
+        const view = this.getHeaderView(Number(headerM[1]));
+        if (!view) throw new LecError('E-0404', `header for height ${headerM[1]} not found`);
+        return jsonResponse(view);
+      }
+      if (request.method === 'GET' && path === '/internal/value-pools') {
+        return jsonResponse(this.getValuePoolsView());
+      }
+      if (request.method === 'GET' && path === '/internal/fee-schedule') {
+        return jsonResponse(this.getFeeScheduleView());
       }
       return jsonResponse({ ok: false, error: { lec_code: 'E-0404', message: `unknown DO route ${request.method} ${path}` } }, 404);
     } catch (err) {

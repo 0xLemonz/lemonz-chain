@@ -228,6 +228,25 @@ describe('X-LEC-Load / X-LEC-Quota / X-LEC-Failover parser + backoff', () => {
     expect(LOAD_LIMIT_PCT).toBe(85);
   });
 
+  it('Agent #572: rejects X-LEC-Failover values that are not a bare https origin (path, query, hash, creds)', () => {
+    for (const value of [
+      'https://evil.example/api',
+      'https://evil.example/api?foo=1',
+      'https://evil.example/?q=1',
+      'https://evil.example/#frag',
+      'https://user:pass@evil.example',
+      'http://insecure.example',
+      'javascript:alert(1)',
+    ]) {
+      const info = parseLoadHeaders({ 'x-lec-load': 'limit', 'x-lec-failover': value });
+      expect(info.failoverUrl, value).toBeNull();
+      expect(info.failoverRejected, value).toBe(true);
+    }
+    // A bare origin (with or without the trailing slash) is accepted and normalized to origin.
+    expect(parseLoadHeaders({ 'x-lec-failover': 'https://node2.example/' }).failoverUrl).toBe('https://node2.example');
+    expect(parseLoadHeaders({ 'x-lec-failover': 'https://node2.example:8443' }).failoverUrl).toBe('https://node2.example:8443');
+  });
+
   it('computes the locked backoff policy (ok<65 · warn≥65 2×±20% jitter · limit≥85 failover · unknown fail-closed)', () => {
     expect(computeLoadPolicy('ok', 1000)).toMatchObject({ kind: 'proceed', delayMs: 0 });
     expect(computeLoadPolicy(null, 1000)).toMatchObject({ kind: 'proceed' });

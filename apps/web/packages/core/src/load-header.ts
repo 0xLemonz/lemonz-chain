@@ -61,12 +61,17 @@ function readHeader(src: HeaderSource, name: string): string | null {
   return null;
 }
 
-/** Strict https origin check used for `X-LEC-Failover` (no credentials, no path tricks). */
+/**
+ * Strict https origin check used for `X-LEC-Failover` (no credentials, no path tricks).
+ * Agent #572 catch: a value like `https://evil.example/api?foo=1` is NOT an origin and
+ * must be rejected (pathname must be `/` or empty, and no search/hash).
+ */
 export function isHttpsOrigin(value: string): boolean {
   try {
     const u = new URL(value);
     if (u.protocol !== 'https:') return false;
     if (u.username || u.password) return false;
+    if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return false;
     return Boolean(u.hostname);
   } catch {
     return false;
@@ -130,7 +135,7 @@ export function parseLoadHeaders(src: HeaderSource): LoadHeaderInfo {
   let failoverRejected = false;
   if (failoverRaw !== null && failoverRaw.trim() !== '') {
     const trimmed = failoverRaw.trim();
-    if (isHttpsOrigin(trimmed)) failoverUrl = trimmed.replace(/\/+$/, '');
+    if (isHttpsOrigin(trimmed)) failoverUrl = new URL(trimmed).origin;
     else failoverRejected = true;
   }
   const node = readHeader(src, 'x-lec-node');

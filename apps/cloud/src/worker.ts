@@ -8,6 +8,10 @@
  *   POST /v1/submit                 (P0-04 pre-verify weight gate → 413 E-1112)
  *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate)
  *   GET  /v1/pow                    (LWMA window + expected next target for miners)
+ *   GET  /v1/compact?start&count     (compact block feed for the explorer, count ≤ 64)
+ *   GET  /v1/headers/:height        (canonical header + state commitment at a height)
+ *   GET  /v1/value-pools            (derived supply buckets + turnstile/value-pools roots)
+ *   GET  /v1/fee-schedule           (fee step / marginal fee / interval)
  *   GET  /v1/bundles/:height        (edge Cache API: immutable hit / short negative 404 TTL)
  *   GET  /v1/archive/receipt/:epoch
  *   GET  /v1/peers
@@ -1036,6 +1040,98 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
           headerCtx,
         );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/compact?start&count ----
+    if (method === 'GET' && path === '/v1/compact') {
+      const startRaw = url.searchParams.get('start');
+      const countRaw = url.searchParams.get('count');
+      const start = startRaw === null ? 0 : Number(startRaw);
+      const count = countRaw === null ? 20 : Number(countRaw);
+      if (!Number.isSafeInteger(start) || start < 0) {
+        throw new LecError('E-1103', `compact: start must be a non-negative safe integer (got ${String(startRaw)})`);
+      }
+      if (!Number.isSafeInteger(count) || count < 1 || count > 64) {
+        throw new LecError('E-1103', `compact: count must be in [1, 64] (got ${String(countRaw)})`);
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/compact?start=${start}&count=${count}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify(r.body);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=5', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/headers/:height ----
+    const headerMatch = /^\/v1\/headers\/(\d+)$/.exec(path);
+    if (method === 'GET' && headerMatch) {
+      const heightParam = headerMatch[1]!;
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/headers/${heightParam}`);
+      if (r.status === 404) {
+        const err = new LecError('E-0404', `header for height ${heightParam} not found`);
+        return finalize(errorResponse(err, baseCtx()), headerCtx);
+      }
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ok: true, ...(r.body as Record<string, unknown>) });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=30', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/value-pools (alias /v1/turnstile) ----
+    if (method === 'GET' && (path === '/v1/value-pools' || path === '/v1/turnstile')) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, '/internal/value-pools');
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ok: true, ...(r.body as Record<string, unknown>) });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=15', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/fee-schedule ----
+    if (method === 'GET' && path === '/v1/fee-schedule') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, '/internal/fee-schedule');
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ok: true, ...(r.body as Record<string, unknown>) });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=15', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
       }
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }

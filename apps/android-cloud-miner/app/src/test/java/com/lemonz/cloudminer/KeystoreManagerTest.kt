@@ -25,7 +25,7 @@ class KeystoreManagerTest {
         }
         val body = intBytes(r) + intBytes(s)
         return if (body.size < 0x80) byteArrayOf(0x30, body.size.toByte()) + body
-        else byteArrayOf(0x30, 0x81, body.size.toByte()) + body
+        else byteArrayOf(0x30, 0x81.toByte(), body.size.toByte()) + body
     }
 
     @Test
@@ -34,7 +34,7 @@ class KeystoreManagerTest {
         val s = BigInteger("7f", 16) // very short → left padded
         val raw = DerEcdsa.toRaw64(derSig(r, s))
         assertEquals(64, raw.size)
-        assertEquals("0100" + "00".repeat(31).dropLast(2) + "ab", Hex.encode(raw.copyOfRange(0, 32)))
+        assertEquals("01" + "00".repeat(30) + "ab", Hex.encode(raw.copyOfRange(0, 32)))
         assertEquals("00".repeat(31) + "7f", Hex.encode(raw.copyOfRange(32, 64)))
     }
 
@@ -79,12 +79,11 @@ class KeystoreManagerTest {
         val s = BigInteger(1, sig.copyOfRange(32, 64))
         val x = BigInteger(1, pub.copyOfRange(1, 33))
         val y = BigInteger(1, pub.copyOfRange(33, 65))
+        val ecParams = java.security.AlgorithmParameters.getInstance("EC").apply {
+            init(java.security.spec.ECGenParameterSpec("secp256r1"))
+        }.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
         val ecPub = KeyFactory.getInstance("EC").generatePublic(
-            ECPublicKeySpec(ECPoint(x, y), java.security.spec.ECParameterSpec(
-                java.security.AlgorithmParameters.getInstance("EC").apply {
-                    init(java.security.spec.ECGenParameterSpec("secp256r1"))
-                }.getParameterSpec(java.security.spec.ECParameterSpec::class.java),
-            )),
+            ECPublicKeySpec(ECPoint(x, y), ecParams),
         )
         val v = Signature.getInstance("SHA256withECDSA")
         v.initVerify(ecPub)

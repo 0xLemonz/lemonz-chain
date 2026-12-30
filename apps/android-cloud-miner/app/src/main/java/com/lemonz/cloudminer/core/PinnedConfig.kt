@@ -83,8 +83,9 @@ data class PinnedConfig(
     fun nextPin(now: Long): TlsSpkiPin? =
         tlsSpkiPins.filter { it.notBefore > now }.minByOrNull { it.notBefore }
 
+    /** Active (current) HPKE config: the one expiring soonest among overlapping configs. */
     fun activeHpke(now: Long): OhttpHpkeConfig? =
-        ohttpHpkeConfigs.filter { it.activeAt(now) }.maxByOrNull { it.configId }
+        ohttpHpkeConfigs.filter { it.activeAt(now) }.minByOrNull { it.notAfter }
 
     companion object {
         const val MIN_PIN_OVERLAP_SECONDS = 14L * 86_400L

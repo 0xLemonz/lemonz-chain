@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Bootstrap-only network security config (Blueprint §8.6.3).
-  * Cleartext traffic is forbidden everywhere.
+  * Cleartext traffic is forbidden everywhere (https only; remote http is never allowed).
+  * Loopback http (127.0.0.1 / localhost) is only ever permitted in a debug build via a
+  * debug-only override that this release config intentionally does NOT contain.
   * Only the pinned bootstrap gateway is allowed, with its SPKI pin set in XML.
   * NO user-installed CAs (no <certificates src="user"/>), NO debug overrides that
     trust user CAs.

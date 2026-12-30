@@ -1,5 +1,6 @@
 package com.lemonz.cloudminer.feature.dashboard
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -18,11 +21,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.lemonz.cloudminer.R
 import com.lemonz.cloudminer.core.LecFormat
 import com.lemonz.cloudminer.core.LeaseState
+import com.lemonz.cloudminer.core.LoadLevel
+import com.lemonz.cloudminer.core.sanitizeLabel
+import com.lemonz.cloudminer.core.stripDangerousBidi
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
 import com.lemonz.cloudminer.ui.components.LecCard
@@ -60,14 +69,23 @@ fun DashboardScreen(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text("Lemonz Cloud Miner", style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    "Control plane only — zero local PoW",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LecColors.TextTertiary,
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(R.drawable.ic_zk_eclipse),
+                    contentDescription = "ZK Eclipse logo",
+                    modifier = Modifier.size(44.dp),
                 )
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text("Lemonz Cloud Miner", style = MaterialTheme.typography.headlineSmall)
+                    Text(
+                        "Control plane only — zero local PoW",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LecColors.TextTertiary,
+                    )
+                }
             }
             StatePill(state.leaseState)
         }
@@ -79,6 +97,40 @@ fun DashboardScreen(
                     "No requests are sent until the signed pin manifest is refreshed.",
                 color = LecColors.Danger,
             )
+        }
+        if (state.edgeLevel != LoadLevel.UNKNOWN || state.edgeQuota != null) {
+            LecCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Cloud-LEC edge load", style = MaterialTheme.typography.titleMedium)
+                        StatusPill(
+                            state.edgeLevel.wire.uppercase(),
+                            when (state.edgeLevel) {
+                                LoadLevel.OK -> LecColors.Success
+                                LoadLevel.WARN -> LecColors.Warning
+                                LoadLevel.LIMIT, LoadLevel.SHED -> LecColors.Danger
+                                LoadLevel.UNKNOWN -> LecColors.TextTertiary
+                            },
+                        )
+                    }
+                    state.edgeQuota?.let { q ->
+                        DotRow("Quota read / write / req", "${q.read}% / ${q.write}% / ${q.req}%")
+                        DotRow("Quota resets at (unix)", q.reset.toString())
+                    }
+                    state.edgeFailoverUrl?.let { DotRow("Failover gateway", it, LecColors.Warning) }
+                    if (state.edgeFailoverRejected) {
+                        DotRow("Failover header", "rejected (not a strict https origin)", LecColors.Danger)
+                    }
+                    state.edgeNodeId?.let { DotRow("Edge node", sanitizeLabel(it, 32)) }
+                    if (state.edgePollingStopped) {
+                        Banner(
+                            title = "Automatic polling stopped (limit/shed >=85%)",
+                            body = "Polling resumes only when you press Refresh status, or after the edge load drops.",
+                            color = LecColors.Warning,
+                        )
+                    }
+                }
+            }
         }
         if (state.leaseState == LeaseState.BLOCKED_AUTH) {
             Banner(
@@ -121,7 +173,7 @@ fun DashboardScreen(
                     Button(
                         onClick = onConnect,
                         enabled = !state.busy && state.payoutAddressInput.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.Canvas),
+                        colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (state.busy) "Signing…" else "Sign in / Register device") }
                 }
@@ -212,7 +264,7 @@ fun DashboardScreen(
         Button(
             onClick = onRequestPayout,
             enabled = !state.busy && (state.leaseState == LeaseState.LEASE_ACTIVE || state.leaseState == LeaseState.LEASE_DEGRADED || state.leaseState == LeaseState.READY),
-            colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.Canvas),
+            colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Request shielded payout → zu…") }
 
@@ -255,8 +307,10 @@ private fun StatePill(state: LeaseState) {
 }
 
 /** Show only prefix + last 6 chars of an address (full value never rendered in logs). */
-fun maskAddress(addr: String): String =
-    if (addr.length <= 16) addr else "${addr.take(10)}…${addr.takeLast(6)}"
+fun maskAddress(addr: String): String {
+    val clean = stripDangerousBidi(addr)
+    return if (clean.length <= 16) clean else "${clean.take(10)}…${clean.takeLast(6)}"
+}
 
 @Suppress("unused")
 private val numericKeyboard = KeyboardOptions(keyboardType = KeyboardType.Number)

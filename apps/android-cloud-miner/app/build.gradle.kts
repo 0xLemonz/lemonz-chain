@@ -17,6 +17,9 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Control-plane only: zero local PoW, zero analytics/Ad ID.
         buildConfigField("String", "POOL_API_DEFAULT_URL", "\"https://gw1.pool.lemonz.example\"")
+        // Bootstrap SPKI SHA-256 pins (comma-separated hex) for the first /v1/pool/pins fetch.
+        // Provisioned per release; empty ⇒ fail-closed E-0510 until pinning is configured.
+        buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"\"")
     }
 
     buildTypes {

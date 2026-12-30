@@ -1,14 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- ZK Eclipse mark — exact locked Bezier paths (research/logos/zk-eclipse/zk-eclipse.svg), centered in the 66dp adaptive safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Stylized lemon / cloud-shield mark in accent orange. -->
-    <path
-        android:fillColor="#F69C0A"
-        android:pathData="M54,30 C42,30 33,39 33,51 C33,64 42,75 54,78 C66,75 75,64 75,51 C75,39 66,30 54,30 Z" />
-    <path
-        android:fillColor="#171516"
-        android:pathData="M54,40 C49,44 46,49 46,55 C46,61 49,66 54,68 C59,66 62,61 62,55 C62,49 59,44 54,40 Z" />
+    <group
+        android:scaleX="0.9"
+        android:scaleY="0.9"
+        android:translateX="25.2"
+        android:translateY="25.2">
+        <path
+            android:fillColor="#D8FF3E"
+            android:pathData="M35.83 5.02 C12.28 10.15 2.83 34.26 10.84 54.98 C30.75 55.09 45.93 40.41 44.23 20.69 C43.12 34.88 32.37 43.91 19.78 44.32 C15.47 28.36 21.43 12.76 35.83 5.02 Z" />
+        <path
+            android:fillColor="#F5F7F1"
+            android:pathData="M28.17 58.98 C51.72 53.85 61.17 29.74 53.16 9.02 C33.25 8.91 18.07 23.59 19.77 43.31 C20.88 29.12 31.63 20.09 44.22 19.68 C48.53 35.64 42.57 51.24 28.17 58.98 Z" />
+    </group>
 </vector>

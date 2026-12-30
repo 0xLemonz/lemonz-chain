@@ -135,6 +135,17 @@ pub unsafe extern "C" fn lec_mobile_ffi_ohttp_seal(
     }
 }
 
+/// Abort the pending OHTTP exchange on the calling thread (`1` if one was cleared).
+///
+/// Panic-safe; never fails the caller. Mirrors the browser `ohttp_abort_request`.
+#[no_mangle]
+pub extern "C" fn lec_mobile_ffi_ohttp_abort() -> u32 {
+    match catch_unwind(AssertUnwindSafe(ohttp_ffi::abort_ohttp_request)) {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+
 /// Decapsulate an OHTTP response and render a plain HTTP/1.1 text response.
 ///
 /// # Safety

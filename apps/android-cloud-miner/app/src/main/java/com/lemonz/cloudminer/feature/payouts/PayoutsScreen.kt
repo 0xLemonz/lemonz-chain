@@ -28,6 +28,7 @@ import com.lemonz.cloudminer.core.PAYOUT_STATE_FINALIZED_QC
 import com.lemonz.cloudminer.core.PAYOUT_STATE_POW_UNFINALIZED
 import com.lemonz.cloudminer.core.PayoutRecord
 import com.lemonz.cloudminer.feature.dashboard.MinerUiState
+import com.lemonz.cloudminer.feature.dashboard.maskAddress
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
 import com.lemonz.cloudminer.ui.components.LecCard
@@ -64,9 +65,9 @@ fun PayoutsScreen(
             Column(Modifier.padding(16.dp)) {
                 Text("Your payout address", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
-                DotRow("Current (effective)", device?.payoutAddress ?: "—")
-                DotRow("Registered", device?.payoutAddress ?: "—")
-                DotRow("Pending change", device?.pendingAddressChange?.newAddress ?: "none", LecColors.Warning)
+                DotRow("Current (effective)", device?.payoutAddress?.let { maskAddress(it) } ?: "—")
+                DotRow("Registered", device?.payoutAddress?.let { maskAddress(it) } ?: "—")
+                DotRow("Pending change", device?.pendingAddressChange?.newAddress?.let { maskAddress(it) } ?: "none", LecColors.Warning)
                 device?.pendingAddressChange?.let {
                     DotRow("Pending effective at", it.effectiveAt.toString(), LecColors.Warning)
                 }
@@ -90,7 +91,7 @@ fun PayoutsScreen(
                     Button(
                         onClick = { onChangeAddress(newAddress.trim()) },
                         enabled = !state.busy && newAddress.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.Canvas),
+                        colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Schedule address change (24 h cooldown)") }
                 } else {

@@ -16,10 +16,32 @@ data class HttpResponse(
     val status: Int,
     val headers: Map<String, String>,
     val body: ByteArray,
-)
+) {
+    /** Case-insensitive header lookup. */
+    fun header(name: String): String? {
+        headers[name.lowercase()]?.let { return it }
+        for ((k, v) in headers) if (k.equals(name, ignoreCase = true)) return v
+        return null
+    }
+}
 
 /** Transport blocked fail-closed (pin mismatch, expired config, missing FFI…). */
 class TransportBlockedException(val code: String, message: String) : IOException(message)
+
+/**
+ * Redirect safety: a 3xx response is never followed and never treated as success.
+ * Both the outer pinned TLS response and the inner OHTTP response are checked.
+ */
+object RedirectGuard {
+    fun isRedirect(status: Int): Boolean = status in 300..399
+
+    /** Throws [TransportBlockedException] `E-0202` when [status] is a 3xx redirect. */
+    fun assertNotRedirect(status: Int) {
+        if (isRedirect(status)) {
+            throw TransportBlockedException("E-0202", "redirect rejected (HTTP $status): redirects are never followed")
+        }
+    }
+}
 
 /** Fail-closed transport abstraction (real pinned TLS in production, fake in tests). */
 interface HttpTransport {
@@ -100,6 +122,14 @@ class PinnedTlsTransport(
         if (!url.startsWith("https://")) {
             throw TransportBlockedException("E-0202", "cleartext URL rejected: $url")
         }
+        val parsed: URL = try {
+            URL(url)
+        } catch (e: Exception) {
+            throw TransportBlockedException("E-0202", "malformed URL rejected")
+        }
+        if (parsed.userInfo != null || parsed.host.isNullOrEmpty()) {
+            throw TransportBlockedException("E-0202", "credentials or empty host in URL rejected")
+        }
         if (allowedSpkiPinsHex.isEmpty()) {
             throw TransportBlockedException("E-0510", "no active SPKI pin")
         }
@@ -124,6 +154,8 @@ class PinnedTlsTransport(
                 conn.outputStream.use { it.write(body) }
             }
             val status = conn.responseCode
+            // Redirect safety: never follow (instanceFollowRedirects=false) and fail closed on 3xx.
+            RedirectGuard.assertNotRedirect(status)
             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
             val bytes = stream?.use { readCapped(it, 65_536) } ?: ByteArray(0)
             val headerMap = HashMap<String, String>()
@@ -206,6 +238,19 @@ object MobileFfi {
             ?: throw TransportBlockedException("E-0202", "OHTTP open failed")
     }
 
+    /**
+     * AbortController equivalent: clears the pending (sealed but unopened) OHTTP exchange
+     * held on the calling thread. Safe to call when no FFI / no pending exchange exists.
+     */
+    fun abortOhttpRequest(): Boolean {
+        if (loadResult != null) return false
+        return try {
+            nativeAbortOhttpRequest()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @JvmStatic
     private external fun nativeSealOhttpRequest(
         encodedConfigListHex: String,
@@ -219,4 +264,7 @@ object MobileFfi {
 
     @JvmStatic
     private external fun nativeOpenOhttpResponse(sealedResponse: ByteArray): ByteArray?
+
+    @JvmStatic
+    private external fun nativeAbortOhttpRequest(): Boolean
 }

@@ -16,7 +16,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.lemonz.cloudminer.core.LoadLevel
 import com.lemonz.cloudminer.core.PinCheck
+import com.lemonz.cloudminer.core.sanitizeLabel
 import com.lemonz.cloudminer.feature.dashboard.MinerUiState
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
@@ -85,10 +87,30 @@ fun SecurityScreen(
                     if (ohttpAvailable) "available (lec-mobile-ffi)" else "native FFI unavailable — pinned TLS only",
                     if (ohttpAvailable) LecColors.Success else LecColors.Warning,
                 )
+                DotRow("OHTTP relay !== gateway", "enforced (fail-closed E-0501)", LecColors.Success)
+                DotRow(
+                    "Edge load (X-LEC-Load)",
+                    state.edgeLevel.wire,
+                    when (state.edgeLevel) {
+                        LoadLevel.OK -> LecColors.Success
+                        LoadLevel.WARN -> LecColors.Warning
+                        LoadLevel.LIMIT, LoadLevel.SHED -> LecColors.Danger
+                        LoadLevel.UNKNOWN -> LecColors.TextTertiary
+                    },
+                )
+                state.edgeQuota?.let { q ->
+                    DotRow("Edge quota (read/write/req)", "${q.read}% / ${q.write}% / ${q.req}%")
+                }
+                state.edgeFailoverUrl?.let { DotRow("Failover gateway (signed)", it, LecColors.Warning) }
+                if (state.edgeFailoverRejected) {
+                    DotRow("Failover header", "rejected (not a strict https origin)", LecColors.Danger)
+                }
+                state.edgeNodeId?.let { DotRow("Edge node", sanitizeLabel(it, 32)) }
+                state.edgeGenesis?.let { DotRow("Edge genesis", it.take(16) + "…") }
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = onRefreshPins,
-                    colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.Canvas),
+                    colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Refresh signed pin manifest") }
             }

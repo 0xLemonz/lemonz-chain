@@ -9,9 +9,9 @@ import androidx.compose.ui.text.TextStyle
 
 private val DarkScheme = darkColorScheme(
     primary = LecColors.Accent,
-    onPrimary = LecColors.Canvas,
+    onPrimary = LecColors.OnAccent,
     secondary = LecColors.Info,
-    onSecondary = LecColors.Canvas,
+    onSecondary = LecColors.OnAccent,
     tertiary = LecColors.TrustTor,
     background = LecColors.Canvas,
     onBackground = LecColors.TextPrimary,
@@ -19,18 +19,19 @@ private val DarkScheme = darkColorScheme(
     onSurface = LecColors.TextPrimary,
     surfaceVariant = LecColors.Surface2,
     onSurfaceVariant = LecColors.TextSecondary,
-    outline = LecColors.BorderStrong,
+    outline = LecColors.BorderSubtle,
+    outlineVariant = LecColors.BorderSubtle,
     error = LecColors.Danger,
-    onError = LecColors.Canvas,
+    onError = LecColors.OnAccent,
 )
 
 // The app is dark-first: the light scheme is only a high-contrast fallback, keeping the
 // brand accent and semantic colors identical.
 private val LightScheme = lightColorScheme(
     primary = LecColors.Accent,
-    onPrimary = LecColors.Canvas,
+    onPrimary = LecColors.OnAccent,
     secondary = LecColors.Info,
-    onSecondary = LecColors.Canvas,
+    onSecondary = LecColors.OnAccent,
     background = LecColors.Canvas,
     onBackground = LecColors.TextPrimary,
     surface = LecColors.Surface1,

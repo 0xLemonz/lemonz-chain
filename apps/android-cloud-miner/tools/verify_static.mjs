@@ -62,11 +62,18 @@ const required = [
   "app/src/main/res/xml/network_security_config.xml",
   "app/src/main/res/xml/backup_rules.xml",
   "app/src/main/res/xml/data_extraction_rules.xml",
+  "app/src/main/res/drawable/ic_zk_eclipse.xml",
+  "app/src/main/res/drawable/ic_launcher_foreground.xml",
+  "app/src/main/res/drawable/ic_launcher_background.xml",
   "app/src/main/java/com/lemonz/cloudminer/MainActivity.kt",
   "app/src/main/java/com/lemonz/cloudminer/LemonzApp.kt",
   "app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/KeystoreManager.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/DualPinningClient.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/EdgeHeaders.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/NodeUrlPolicy.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/BidiSanitizer.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/PaymentUriGuard.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/ShieldedAddressValidator.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/PoolApiClient.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/Blake3.kt",
@@ -91,6 +98,11 @@ const required = [
   "app/src/test/java/com/lemonz/cloudminer/LecHashTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/ShieldedAddressValidatorTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/DualPinningClientTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/EdgeHeadersTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/NodeUrlPolicyTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/BidiSanitizerTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/PaymentUriGuardTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/PoolApiClientTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/LeaseStateMachineTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/KeystoreManagerTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/LogScrubberTest.kt",
@@ -195,7 +207,7 @@ for (const f of ktFiles) {
   ok(!/\bTODO\b|\btodo\s*\(|NotImplementedError|not implemented/i.test(src), `no TODO/stubs in ${f}`);
 }
 ok(ktFiles.length >= 30, `kotlin file count (${ktFiles.length})`);
-ok(testCount >= 30, `unit test count (@Test = ${testCount})`);
+ok(testCount >= 65, `unit test count (@Test = ${testCount})`);
 
 // ------------------------------------------------------------------------------------------
 // 3. Manifest / gradle / network config
@@ -258,12 +270,86 @@ for (const sym of [
 ]) {
   ok(allKt.includes(sym), `symbol present: ${sym}`);
 }
-// UI tokens must use the dark-first palette.
-for (const hex of ["0xFF171516", "0xFF211E1F", "0xFF2B2728", "0xFFF5F4F4", "0xFFF69C0A", "0xFF32D583", "0xFFFDB022", "0xFFF97066", "0xFF53B1FD", "0xFFB692F6", "0xFF7A7475"]) {
+// UI tokens must use the dark-obsidian / citrine palette (parity with apps/web tokens.css).
+for (const hex of ["0xFF0D0E10", "0xFF17191D", "0xFF1E2126", "0xFF262A30", "0xFFF5F7F1", "0xFFD8FF3E", "0xFF101204", "0xFF3DDC97", "0xFFFFB84D", "0xFFFF7A6E", "0xFF6AC8FF", "0xFFB9A2FF", "0xFF343941", "0xFF7C8477"]) {
   ok(allKt.includes(hex), `palette token ${hex}`);
 }
 ok(/FINALIZED_QC/.test(allKt) && /POW_UNFINALIZED/.test(allKt), "FINALIZED_QC vs POW_UNFINALIZED split shown in UI");
 ok(/zu…/.test(allKt) && /E-0401/.test(allKt), "shielded-only zu… payout trigger + E-0401 present");
+
+// ---- Cloud-LEC v2.0 alignment (X-LEC headers, OHTTP relay, BYOC, bidi, identity pins) ----
+for (const sym of [
+  "object EdgeHeaders",
+  "object NodeUrlPolicy",
+  "object TextSanitizer",
+  "object PaymentUriGuard",
+  "object RedirectGuard",
+  "object MobileFfiConfig",
+  "sealed class ByocNodeValidation",
+  "fun validateByocNodeUrl",
+  "fun stripDangerousBidi",
+  "fun sanitizeLabel",
+  "fun sanitizeAddressInput",
+  "abortOhttpRequest",
+  "fetchPinsManifest",
+]) {
+  ok(allKt.includes(sym), `alignment symbol present: ${sym}`);
+}
+for (const s of ["x-lec-load", "x-lec-quota", "x-lec-failover", "x-lec-node", "x-lec-genesis", "LOAD_WARN_PCT", "LOAD_LIMIT_PCT"]) {
+  ok(allKt.toLowerCase().includes(s.toLowerCase()), `X-LEC header handling: ${s}`);
+}
+ok(allKt.includes("LOAD_WARN_PCT: Int = 65") && allKt.includes("LOAD_LIMIT_PCT: Int = 85"), "locked thresholds ok<65 · warn>=65 · limit>=85");
+ok(allKt.includes("OHTTP relay must differ from gateway origin") && allKt.includes("E-0501"), "OHTTP relay !== gateway fail-closed");
+ok(allKt.includes("E-0205") && allKt.includes("redirect rejected"), "OHTTP 422→E-0205 + redirect guard");
+ok(allKt.includes("GENESIS_PIN_MISMATCH") && allKt.includes("PVK_PIN_MISMATCH"), "genesis_hash + pvk_sha256 pinning");
+ok(allKt.includes("KEM_X25519_HKDF_SHA256") && allKt.includes("encodedListHex"), "RFC 9458 key-config list with pinned key_id");
+ok(allKt.includes("FLAG_SECURE") && allKt.includes("filterTouchesWhenObscured"), "FLAG_SECURE + filterTouchesWhenObscured anti-tapjacking");
+ok(allKt.includes("setRecentsScreenshotEnabled(false)"), "recents screenshot disabled (API 33+)");
+ok(allKt.includes("Session locked") && allKt.includes("ON_STOP"), "privacy lock veil on backgrounding");
+ok(/Arrays\.fill\(der, 0\)/.test(allKt), "temporary DER signature buffer zeroized");
+ok(allKt.includes("abortOhttpRequest()"), "OHTTP abort on pause / failed exchange");
+ok(allKt.includes("multi-payment URI rejected"), "ZIP-321 >1 payment rejected");
+ok(allKt.includes("enableEdgeToEdge") && allKt.includes("WindowInsets.safeDrawing"), "edge-to-edge safeDrawing insets");
+// No WebView anywhere: the app is native Compose (checklist #578 WebView risks are N/A).
+ok(!/android\.webkit\.|WebViewClient|WebChromeClient|loadUrl\(/.test(allKt), "no WebView usage in Kotlin sources");
+ok(!/webview/i.test(manifest), "no WebView in manifest");
+// No secrets / external CDN endpoints hardcoded in the app.
+const mainSrc = ktFiles.filter((f) => f.includes("/src/main/java/")).map(read).join("\n");
+ok(!/DATABASE_URL|service_role|serviceRoleKey/i.test(mainSrc), "no hardcoded DATABASE_URL / service_role");
+ok(!/fonts\.googleapis|fonts\.gstatic|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare|googleapis\.com/i.test(mainSrc), "zero external CDN references");
+// No keystore/signing material committed in the Android project tree.
+const allFiles = [...walk("app"), ...walk("gradle"), ...walk("tools")];
+ok(!allFiles.some((f) => /\.(jks|keystore|p12|pfx)$/i.test(f)), "no keystore/signing files in tree");
+
+// ---- ZK Eclipse locked logo drawables (exact Bezier paths) ----
+const leafA = "M35.83 5.02 C12.28 10.15 2.83 34.26 10.84 54.98 C30.75 55.09 45.93 40.41 44.23 20.69 C43.12 34.88 32.37 43.91 19.78 44.32 C15.47 28.36 21.43 12.76 35.83 5.02 Z";
+const leafB = "M28.17 58.98 C51.72 53.85 61.17 29.74 53.16 9.02 C33.25 8.91 18.07 23.59 19.77 43.31 C20.88 29.12 31.63 20.09 44.22 19.68 C48.53 35.64 42.57 51.24 28.17 58.98 Z";
+const zkDrawable = read("app/src/main/res/drawable/ic_zk_eclipse.xml");
+ok(zkDrawable.includes(leafA), "ic_zk_eclipse.xml contains locked leaf A Bezier");
+ok(zkDrawable.includes(leafB), "ic_zk_eclipse.xml contains locked leaf B Bezier");
+ok(zkDrawable.includes("#D8FF3E") && zkDrawable.includes("#F5F7F1") && zkDrawable.includes("#0D0E10"), "ic_zk_eclipse.xml uses locked brand colors");
+const fgDrawable = read("app/src/main/res/drawable/ic_launcher_foreground.xml");
+ok(fgDrawable.includes(leafA) && fgDrawable.includes(leafB), "launcher foreground uses locked ZK Eclipse paths");
+ok(read("app/src/main/res/drawable/ic_launcher_background.xml").includes("#0D0E10"), "launcher background is obsidian #0D0E10");
+
+// ---- Security hardening checks (checklists #577/#578) ----
+ok((manifest.match(/android:exported="true"/g) || []).length === 1, "only the launcher activity is exported");
+ok(/<activity[^>]*android:name="\.MainActivity"[^>]*android:exported="true"/s.test(manifest), "MainActivity exported=true for launcher only");
+const detRules = stripXmlComments(read("app/src/main/res/xml/data_extraction_rules.xml"));
+ok((detRules.match(/<exclude domain=/g) || []).length >= 10, "data_extraction_rules excludes every domain (cloud-backup + device-transfer)");
+ok(detRules.includes('domain="external"'), "data_extraction_rules excludes external domain");
+const backupRules = stripXmlComments(read("app/src/main/res/xml/backup_rules.xml"));
+ok(backupRules.includes('domain="root"') && backupRules.includes('domain="external"'), "backup_rules excludes all domains");
+
+// ---- JS mirror drift checks for X-LEC thresholds and bidi sanitizer ----
+const DANGEROUS_BIDI_ZW = /[\u200B\u200D\u200E\u200F\u061C\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+const stripDangerousBidi = (s) => s.replace(DANGEROUS_BIDI_ZW, "");
+ok(stripDangerousBidi("x\u202Ey\u200Bz") === "xyz", "bidi mirror: RLO + ZWSP stripped");
+ok(stripDangerousBidi("می\u200Cرود") === "می\u200Cرود", "bidi mirror: Persian ZWNJ preserved");
+const levelFromPct = (p) => (p >= 85 ? "limit" : p >= 65 ? "warn" : "ok");
+ok(levelFromPct(64) === "ok" && levelFromPct(65) === "warn" && levelFromPct(84) === "warn" && levelFromPct(85) === "limit", "threshold mirror: 64 ok · 65 warn · 84 warn · 85 limit");
+const warnDelay = (base, r) => Math.round(base * 2 * (0.8 + 0.4 * r));
+ok(warnDelay(10000, 0) === 16000 && warnDelay(10000, 0.5) === 20000 && warnDelay(10000, 1) === 24000, "backoff mirror: 2x ±20% jitter");
 
 // ------------------------------------------------------------------------------------------
 // 4. BLAKE3 JS mirror (must match Blake3.kt byte for byte) vs Rust vectors

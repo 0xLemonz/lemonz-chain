@@ -3,6 +3,7 @@ package com.lemonz.cloudminer.feature.dashboard
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lemonz.cloudminer.BuildConfig
 import com.lemonz.cloudminer.core.AndroidKeystoreManager
 import com.lemonz.cloudminer.core.ApiResult
 import com.lemonz.cloudminer.core.DualPinningClient
@@ -13,11 +14,15 @@ import com.lemonz.cloudminer.core.Lease
 import com.lemonz.cloudminer.core.LeaseEvent
 import com.lemonz.cloudminer.core.LeaseState
 import com.lemonz.cloudminer.core.LeaseStateMachine
+import com.lemonz.cloudminer.core.LoadLevel
+import com.lemonz.cloudminer.core.LoadQuota
 import com.lemonz.cloudminer.core.PayoutTicket
 import com.lemonz.cloudminer.core.PinCheck
 import com.lemonz.cloudminer.core.PoolApiClient
 import com.lemonz.cloudminer.core.PoolStatus
 import com.lemonz.cloudminer.core.ShieldedAddressValidator
+import com.lemonz.cloudminer.core.sanitizeAddressInput
+import com.lemonz.cloudminer.core.stripDangerousBidi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 
 data class MinerUiState(
     val leaseState: LeaseState = LeaseState.SIGNED_OUT,
@@ -44,7 +50,19 @@ data class MinerUiState(
     val securityLabel: String = "…",
     val polling: Boolean = false,
     val busy: Boolean = false,
+    // Cloud-LEC v2.0 edge telemetry (`X-LEC-Load / X-LEC-Quota / X-LEC-Failover / ...`).
+    val edgeLevel: LoadLevel = LoadLevel.UNKNOWN,
+    val edgeQuota: LoadQuota? = null,
+    val edgeFailoverUrl: String? = null,
+    val edgeFailoverRejected: Boolean = false,
+    val edgeNodeId: String? = null,
+    val edgeGenesis: String? = null,
+    val edgeCache: String? = null,
+    val edgePollingStopped: Boolean = false,
 )
+
+/** Polling base interval (ms) when the edge reports `ok` or sends no load headers. */
+const val POLL_BASE_MS: Long = 10_000L
 
 /**
  * Dashboard / lease / payout controller. Polls the pool only while a screen is resumed
@@ -54,7 +72,13 @@ data class MinerUiState(
 class MinerViewModel(app: Application) : AndroidViewModel(app) {
     private val keystore = AndroidKeystoreManager(app)
     private val store = EncryptedConfigStore(app)
-    private val client = DualPinningClient(rootPublicKey = BOOTSTRAP_ROOT_PUBKEY, verifier = JcaEd25519Verifier(), store = store)
+    private val client = DualPinningClient(
+        rootPublicKey = BOOTSTRAP_ROOT_PUBKEY,
+        verifier = JcaEd25519Verifier(),
+        store = store,
+        bootstrapPinsHex = BOOTSTRAP_SPKI_PINS,
+        bootstrapGatewayUrl = BuildConfig.POOL_API_DEFAULT_URL,
+    )
     private val api = PoolApiClient(client, keystore, ShieldedAddressValidator.LecNetwork.DEVNET)
     private val machine = LeaseStateMachine()
 
@@ -63,6 +87,7 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
 
     private var pollJob: Job? = null
     private var welcomeTried = false
+    private val rng = Random(System.nanoTime())
 
     init {
         _ui.value = _ui.value.copy(
@@ -110,7 +135,7 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun connect(deviceName: String = "android-cloud-miner") = launchIo {
         val s0 = _ui.value
-        val address = s0.payoutAddressInput.trim()
+        val address = sanitizeAddressInput(s0.payoutAddressInput)
         machine.transition(LeaseEvent.BeginAuth)
         publish(_ui.value)
         val reg = api.register(deviceName, address)
@@ -164,8 +189,17 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
                     heartbeatBlocking()
                     refreshStatusBlocking()
                 }
-                publish(_ui.value.copy(polling = true))
-                delay(10_000L)
+                publishEdge()
+                // Adaptive polling on the Cloud-LEC edge headers:
+                //   ok/unknown -> base · warn (>=65%) -> 2x ±20% jitter · limit/shed (>=85%) -> STOP
+                val decision = api.edgePollingDecision(POLL_BASE_MS) { rng.nextDouble() }
+                if (decision.stop) {
+                    publish(_ui.value.copy(polling = false, edgePollingStopped = true))
+                    pollJob = null
+                    break
+                }
+                publish(_ui.value.copy(polling = true, edgePollingStopped = false))
+                delay(decision.delayMs)
             }
         }
     }
@@ -173,6 +207,8 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     fun onScreenPaused() {
         pollJob?.cancel()
         pollJob = null
+        // AbortController equivalent: no in-flight OHTTP exchange survives backgrounding.
+        com.lemonz.cloudminer.core.MobileFfi.abortOhttpRequest()
         publish(_ui.value.copy(polling = false))
     }
 
@@ -180,6 +216,27 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
         refreshPinsBlocking()
         heartbeatBlocking()
         refreshStatusBlocking()
+        publishEdge()
+        publish(_ui.value.copy(edgePollingStopped = false))
+        if (pollJob?.isActive != true) {
+            onScreenResumed()
+        }
+    }
+
+    /** Copy the latest `X-LEC-*` edge headers into the UI state. */
+    private fun publishEdge() {
+        val info = api.lastEdge
+        publish(
+            _ui.value.copy(
+                edgeLevel = info?.level ?: LoadLevel.UNKNOWN,
+                edgeQuota = info?.quota,
+                edgeFailoverUrl = info?.failoverUrl,
+                edgeFailoverRejected = info?.failoverRejected ?: false,
+                edgeNodeId = info?.nodeId,
+                edgeGenesis = info?.genesis,
+                edgeCache = info?.cache,
+            )
+        )
     }
 
     private fun refreshPinsBlocking() {
@@ -202,7 +259,7 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun connectBlocking() {
-        val address = _ui.value.payoutAddressInput.trim()
+        val address = sanitizeAddressInput(_ui.value.payoutAddressInput)
         machine.transition(LeaseEvent.BeginAuth)
         when (val reg = api.register("android-cloud-miner", address)) {
             is ApiResult.Ok -> {
@@ -305,7 +362,9 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     // ---- user actions ------------------------------------------------------------------
 
     fun onAddressChanged(v: String) {
-        publish(_ui.value.copy(payoutAddressInput = v))
+        // Strip dangerous bidi / invisible chars from a pasted address before it is shown
+        // or validated; the validator still rejects any non-ASCII input fail-closed (E-0804).
+        publish(_ui.value.copy(payoutAddressInput = stripDangerousBidi(v)))
     }
 
     /**
@@ -313,14 +372,14 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
      * address, otherwise a displayable error message (e.g. `E-0401` for `tu…`).
      */
     fun validateAddress(input: String): String? {
-        return when (val v = ShieldedAddressValidator.validate(input.trim(), ShieldedAddressValidator.LecNetwork.DEVNET)) {
+        return when (val v = ShieldedAddressValidator.validate(sanitizeAddressInput(input), ShieldedAddressValidator.LecNetwork.DEVNET)) {
             is ShieldedAddressValidator.Result.Valid -> null
             is ShieldedAddressValidator.Result.Invalid -> "${v.code}: ${v.message}"
         }
     }
 
     fun startLease(workerPoolId: String, requestedHps: Long, durationEpochs: Long, ackPoolFeeBps: Int) = launchIo {
-        val address = _ui.value.payoutAddressInput.trim()
+        val address = sanitizeAddressInput(_ui.value.payoutAddressInput)
         val err = validateAddress(address)
         if (err != null) {
             publish(_ui.value.copy(errorCode = err.substringBefore(':'), errorMessage = err))
@@ -451,6 +510,7 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     private fun launchIo(block: suspend () -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             block()
+            publishEdge()
             withContext(Dispatchers.Main) { publish(_ui.value) }
         }
     }
@@ -463,5 +523,16 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         /** Bootstrap root Ed25519 public key (32 bytes) provisioned per network at release. */
         val BOOTSTRAP_ROOT_PUBKEY: ByteArray = ByteArray(32) { 0x4C }
+
+        /**
+         * Bootstrap SPKI SHA-256 pins for the first `GET /v1/pool/pins` fetch (hex, 64 chars
+         * each), provisioned per release via BuildConfig and mirrored in
+         * `network_security_config.xml`. Empty ⇒ fail-closed `E-0510` until provisioned.
+         */
+        val BOOTSTRAP_SPKI_PINS: Set<String> = BuildConfig.BOOTSTRAP_SPKI_PINS
+            .split(',')
+            .map { it.trim().lowercase() }
+            .filter { it.length == 64 }
+            .toSet()
     }
 }

@@ -1,7 +1,10 @@
 # Lemonz Cloud Miner — Android control-plane app
 
-Jetpack Compose + Material 3, dark-first (`#171516` canvas, `#F69C0A` accent), package
-`com.lemonz.cloudminer`, minSdk 29 / targetSdk 36 / compileSdk 36.
+Jetpack Compose + Material 3, dark-obsidian / citrine palette matching `apps/web/`
+(`#0D0E10` rail · `#17191D` canvas · `#1E2126` surface1 · `#262A30` surface2 · accent `#D8FF3E` ·
+onAccent `#101204`), package `com.lemonz.cloudminer`, minSdk 29 / targetSdk 36 / compileSdk 36.
+Brand mark: locked **`02 · ZK Eclipse`** vector drawable (`res/drawable/ic_zk_eclipse.xml`,
+launcher foreground/background) with the exact Bezier paths from `research/logos/zk-eclipse/`.
 
 > **This app performs ZERO local proof-of-work.** There is no dependency on `lec-equihash`,
 > `lec-miner`, RandomX or any hashing library. The phone is a control plane: it requests
@@ -12,47 +15,76 @@ Jetpack Compose + Material 3, dark-first (`#171516` canvas, `#F69C0A` accent), p
 
 | File | Responsibility |
 |---|---|
-| `core/KeystoreManager.kt` | Android Keystore hardware-backed (StrongBox → TEE) ECDSA P-256 identity; signs `SHA-256(digest)` → 64-byte `r‖s` (DER→raw). `DerEcdsa` is pure Kotlin and unit-tested. |
-| `core/DualPinningClient.kt` | Fail-closed client: signed pin manifest (`/v1/pool/pins`), `config_sequence` rollback rejection, `valid_until` expiry, dual SPKI pins + dual OHTTP HPKE configs (current + next, ≥14-day overlap), **24 h rotation cooldown**, `PinRotationGate`. OHTTP path goes through `lec-mobile-ffi`; without it the client is pinned-TLS only and never downgrades. |
-| `core/Transport.kt` | `PinnedTlsTransport` over `HttpsURLConnection` with `SpkiPinningTrustManager` (platform chain validation **and** SPKI SHA-256 pin match), no redirects, no cookies, 64 KiB body cap. `MobileFfi` JNI bridge (fail-closed `E-0202` when the native library is absent). |
+| `core/EdgeHeaders.kt` | Cloud-LEC v2.0 edge parser + policy: `X-LEC-Load / X-LEC-Quota / X-LEC-Failover / X-LEC-Node / X-LEC-Genesis / X-LEC-Cache` + `Retry-After`. Locked thresholds: `ok < 65%`, `warn >= 65%` → 2× backoff ±20% jitter, `limit/shed >= 85%` → stop polling / failover (unknown load value = fail-closed failover). Strict `isHttpsOrigin` (no creds/path/query/hash), `assertSafeApiPath` (`E-0404`). |
+| `core/NodeUrlPolicy.kt` | `validateByocNodeUrl`: `https://host…` or loopback (`127.0.0.1` / `localhost` / `[::1]`) only; remote `http://` → `insecure`; credentials → `invalid`. |
+| `core/BidiSanitizer.kt` | `stripDangerousBidi` / `sanitizeLabel` / `sanitizeMemoText` / `sanitizeAddressInput` — strips RLO/LRO/isolates/ZWSP/ZWJ/BOM while **preserving Persian ZWNJ (U+200C)**. |
+| `core/PaymentUriGuard.kt` | Incoming `lemonz:` / ZIP-321 URI guard: bidi-stripped before display, control chars rejected, **>1 recipient rejected** (`E-0404`), transparent `tu…` rejected (`E-0401`). |
+| `core/KeystoreManager.kt` | Android Keystore hardware-backed (StrongBox → TEE, honest status label) ECDSA P-256 identity; signs `SHA-256(digest)` → 64-byte `r‖s` (DER→raw, DER buffer zeroized). `DerEcdsa` is pure Kotlin and unit-tested. |
+| `core/DualPinningClient.kt` | Fail-closed client: signed pin manifest (`/v1/pool/pins`), bootstrap fetch with compiled bootstrap pins (`E-0510` when unconfigured), `config_sequence` rollback rejection, `valid_until` expiry, dual SPKI pins + dual OHTTP HPKE configs (current + next, ≥14-day overlap), **24 h rotation cooldown**, `PinRotationGate`. OHTTP goes through a **distinct https relay** (`relay origin !== gateway origin`, `E-0501`) with RFC 9458 key-config list + pinned `key_id`, `422 → E-0205`, inner header allowlist, redirect guard. BYOC node URL must be https. |
+| `core/Transport.kt` | `PinnedTlsTransport` over `HttpsURLConnection` with `SpkiPinningTrustManager` (platform chain validation **and** SPKI SHA-256 pin match), no redirects (3xx → `E-0202` via `RedirectGuard`), no cookies, 64 KiB body cap. `MobileFfi` JNI bridge (fail-closed `E-0202` when the native library is absent; `abortOhttpRequest` clears a pending exchange). |
+| `core/PoolApiClient.kt` | `{auth, payload}` envelope builder: canonical payload → BLAKE3 request digest → Keystore ECDSA signature → POST. Wraps `register`, `status`, `lease`, `payout`. Tracks `X-LEC-*` telemetry, signed-gateway failover (only origins listed in the signed manifest), and pins `genesis_hash` + `pvk_sha256` (`E-1109` on change). |
 | `core/ShieldedAddressValidator.kt` | Strict `zu/zut/zud/zur` bech32m decoder: lowercase only, checksum `0x2bc830a3`, strict 5→8 bit conversion, version 1, network id, TLV receivers 1/2/3 mandatory in ascending order (+ optional 4 last). Any `tu/tut/tud/tur` ⇒ **`E-0401`** (Shielded Payout Only). |
-| `core/Blake3.kt`, `core/LecHash.kt` | Pure-Kotlin BLAKE3 (plain + keyed, multi-chunk) and LEC domain digests that match `lec-pool` byte for byte: `registrationDigest`, `requestDigest`, `deriveDeviceId`, canonical payload bytes. |
-| `core/Json.kt` | Strict JSON model with canonical writer (sorted keys, compact) → identical to Rust `lec-json`. |
-| `core/PoolApiClient.kt` | `{auth, payload}` envelope builder: canonical payload → BLAKE3 request digest → Keystore ECDSA signature → POST. Wraps `register`, `status`, `lease` (request/heartbeat/stop/change address/cancel), `payout` (request/flush). |
-| `core/LeaseStateMachine.kt` | Blueprint §8.6.5 states: SIGNED_OUT, AUTHENTICATING, READY, LEASE_REQUESTED, LEASE_ACTIVE, LEASE_DEGRADED, LEASE_STOPPING, LEASE_STOPPED, PAYOUT_QUEUED, PAYOUT_BROADCAST, PAID, PAYOUT_UNKNOWN, ADDRESS_CHANGE_PENDING, BLOCKED_AUTH, BLOCKED_TRANSPORT. Fail-closed transitions; `PAYOUT_UNKNOWN` never auto-retries; address change gated by `effective_at` (24 h). |
-| `core/PoolModels.kt` | Typed parsers for `/v1/pool/*` JSON, including the `FINALIZED_QC` vs `POW_UNFINALIZED` balance split. |
-| `core/LogScrubber.kt` | Scrubs bech32 addresses, ≥32-char hex and `key=secret` pairs from any log line. |
-| `feature/dashboard/MinerViewModel.kt` | State holder: pin refresh, register / re-auth, lease + payout actions, polling **only while a screen is resumed** (10 s; no foreground service, no FCM). |
-| `feature/.../*Screen.kt`, `ui/...` | Dashboard (live hashrate, lease status, balance split, shielded payout trigger), Leases, Payouts (address change cooldown), Security (device key + pin state). |
+| `core/Blake3.kt`, `core/LecHash.kt`, `core/Json.kt` | Pure-Kotlin BLAKE3 (plain + keyed), LEC domain digests matching `lec-pool` byte for byte, strict canonical JSON writer. |
+| `core/LeaseStateMachine.kt` | Blueprint §8.6.5 states; fail-closed transitions; `PAYOUT_UNKNOWN` never auto-retries; address change gated by `effective_at` (24 h). |
+| `core/PoolModels.kt`, `core/LogScrubber.kt`, `core/EncryptedConfigStore.kt` | Typed `/v1/pool/*` parsers (incl. `FINALIZED_QC` vs `POW_UNFINALIZED`, optional `genesis_hash`/`pvk_sha256`), log scrubber, AES-256-GCM encrypted pin store. |
+| `feature/dashboard/MinerViewModel.kt` | State holder: bootstrap pin refresh, register / re-auth, lease + payout actions, adaptive polling only while resumed (base 10 s; `warn` → 2× ±20% jitter; `limit/shed` → stop + failover banner; no foreground service, no FCM; OHTTP abort on pause). |
+| `feature/.../*Screen.kt`, `ui/...` | Dashboard (ZK Eclipse header, live hashrate, edge load/quota card, balance split, shielded payout), Leases, Payouts (address change cooldown), Security (device key, pin state, edge telemetry). |
+| `MainActivity.kt` | `FLAG_SECURE` (blocks screenshots / app-switcher capture), `filterTouchesWhenObscured = true` (anti-tapjacking), `setRecentsScreenshotEnabled(false)` (API 33+), edge-to-edge insets, launch-URI `PaymentUriGuard`. **No WebView anywhere.** |
+
+## Security rules honoured (Phase 5 checklists #577/#578)
+
+- `android:allowBackup="false"` + `backup_rules.xml` / `data_extraction_rules.xml` exclude **all domains**
+  (`root`, `file`, `database`, `sharedpref`, `external`) from cloud backup and device transfer.
+- `usesCleartextTraffic="false"`, `network_security_config.xml`: https only, only the bootstrap gateway with
+  two SPKI pins, **no user CAs, no debug overrides**; loopback is never permitted in release.
+- Single exported component: the launcher `MainActivity`; no services, no receivers, no widgets.
+- **No WebView** (native Compose): WebView hardening items (asset loader, permission requests, file access,
+  URL overrides) are not applicable and statically asserted absent.
+- Shielded payout only (`zu…`), `tu…` rejected `E-0401`; payout address change has a 24 h cooldown.
+- StrongBox requested when advertised → transparent TEE fallback → explicit `software (warning)` label;
+  temporary DER signature buffers zeroized after conversion.
+- No exportable keys, no cookies, no client-IP logging, no analytics/Ad ID, zero external CDN references,
+  no hardcoded `DATABASE_URL` / `service_role`, no keystore/signing files in the repository.
 
 ## Build
 
 ```bash
-# Requires JDK 17 + Android SDK 36 (not installed on the CI host that produced this tree)
+# Requires JDK 17 + Android SDK 36 (not installed on this build host)
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
 
 The Gradle wrapper JAR is fetched by the Android build environment (`gradle/wrapper/gradle-wrapper.properties`
 pins Gradle 8.14.2; AGP 8.10.1, Kotlin 2.1.21, Compose BOM 2025.05.01 in `gradle/libs.versions.toml`).
+CI (`.github/workflows/release.yml` → `android-apk`) runs `verify_static.mjs`, `:app:testDebugUnitTest`,
+`assembleDebug`, then the APK gate (`aapt2 dump badging/xmltree/permissions`, SHA-256, size,
+secret/CDN scan; the APK is explicitly **debug-signed** — no release keystore is committed).
 
-## Static verification (run on this host — no JVM needed)
+## Verification on this host (no Android SDK / Gradle)
+
+### 1) Real Kotlin compiler + JUnit suite (JVM harness)
+
+```bash
+tools/run_unit_tests_jvm.sh
+```
+
+Compiles all pure-JVM core sources (16 non-Compose files + the two Android-dependent core files
+against tiny compile-time stubs in `tools/jvm-harness/stubs/`) and **all 14 test files** with the
+pinned **Kotlin 2.1.21** compiler and runs **69 JUnit 4.13.2 tests in 13 classes** — including
+`EdgeHeadersTest`, `NodeUrlPolicyTest`, `BidiSanitizerTest`, `PaymentUriGuardTest`,
+`PoolApiClientTest`, `DualPinningClientTest`, plus the Rust-vector tests (`Blake3Test`, `LecHashTest`,
+`ShieldedAddressValidatorTest`). Compose UI files are not part of this harness (they need AGP/Compose);
+they are checked structurally by `verify_static.mjs` and compiled by CI.
+
+### 2) Static verification
 
 ```bash
 node tools/verify_static.mjs
 ```
 
-Checks: required files, balanced Kotlin delimiters, **no Equihash/RandomX/miner symbols or
-dependencies**, no `TODO`/stubs, manifest permissions (INTERNET + ACCESS_NETWORK_STATE only),
-cleartext blocked / no user CAs, SDK levels, and — using a JS mirror of the Kotlin code —
-all BLAKE3 (plain + keyed) / domain-digest / device-id / canonical-JSON / bech32m vectors
-generated by Rust (`tools/vectors.json`). 37 `@Test` unit tests are embedded in
-`app/src/test/java/com/lemonz/cloudminer/` and assert the same vectors on a JVM.
-
-## Security rules honoured
-
-- Device-bound Ed25519/ECDSA P-256 identity; nonce replay protection client-side (monotonic nonce).
-- **Shielded payout only**: `zu…` addresses validated locally before any request; `tu…` rejected `E-0401`.
-- Payout address change is scheduled with a **24 h cooldown** (`effective_at`); the old address stays effective until then.
-- **No exportable keys, no cookies, no client-IP logging, no analytics/Ad ID, backup disabled.**
-- OHTTP HPKE sealing/opening is delegated to `lec-mobile-ffi` (Blueprint §8.6.1); absent FFI ⇒ fail-closed.
+Checks required files, balanced Kotlin delimiters, no PoW symbols, no `TODO`/stubs, manifest permissions
+(INTERNET + ACCESS_NETWORK_STATE only), cleartext blocked / no user CAs, SDK levels, all required
+`X-LEC-*` / `relay !== gateway` / BYOC / bidi / identity-pin / hardening symbols, the ZK Eclipse locked
+Bezier paths in the drawables, obsidian/citrine palette tokens, no WebView, no hardcoded secrets/CDN,
+no keystore files, backup rules covering every domain, and JS mirrors of the BLAKE3/digest/bech32m
+vectors, X-LEC thresholds and the bidi sanitizer. Current: **348/348 checks PASS**.

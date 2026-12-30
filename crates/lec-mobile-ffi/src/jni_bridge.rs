@@ -80,3 +80,18 @@ pub extern "system" fn Java_com_lemonz_cloudminer_core_MobileFfi_nativeOpenOhttp
     });
     outcome.resolve::<ThrowRuntimeExAndDefault>()
 }
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_lemonz_cloudminer_core_MobileFfi_nativeAbortOhttpRequest<
+    'caller,
+>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jni::sys::jboolean {
+    if ohttp_ffi::abort_ohttp_request() {
+        jni::sys::JNI_TRUE
+    } else {
+        jni::sys::JNI_FALSE
+    }
+}

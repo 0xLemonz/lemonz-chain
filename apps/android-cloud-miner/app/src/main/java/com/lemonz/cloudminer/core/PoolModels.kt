@@ -168,6 +168,9 @@ data class PoolStatus(
     val finalizedLem: Long,
     val unfinalizedLem: Long,
     val now: Long,
+    /** Optional chain identity pins echoed by the pool status (`genesis_hash`, `pvk_sha256`). */
+    val genesisHash: String? = null,
+    val pvkSha256: String? = null,
 ) {
     /** Finalized (BFT · FINALIZED_QC) balance, in lem. */
     val finalizedBalanceLem: Long get() = finalizedLem
@@ -200,6 +203,8 @@ data class PoolStatus(
                 finalizedLem = v.long("finalized_lem"),
                 unfinalizedLem = v.long("unfinalized_lem"),
                 now = v.long("now"),
+                genesisHash = v.strOrNull("genesis_hash"),
+                pvkSha256 = v.strOrNull("pvk_sha256"),
             )
         }
     }

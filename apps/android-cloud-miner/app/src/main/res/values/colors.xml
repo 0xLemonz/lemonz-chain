@@ -1,17 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Blueprint §8.1 dark-first design tokens. -->
-    <color name="lec_canvas">#171516</color>
-    <color name="lec_surface_1">#211E1F</color>
-    <color name="lec_surface_2">#2B2728</color>
-    <color name="lec_text">#F5F4F4</color>
-    <color name="lec_text_secondary">#CFCBCC</color>
-    <color name="lec_text_tertiary">#A9A4A5</color>
-    <color name="lec_accent">#F69C0A</color>
-    <color name="lec_success">#32D583</color>
-    <color name="lec_warning">#FDB022</color>
-    <color name="lec_danger">#F97066</color>
-    <color name="lec_info">#53B1FD</color>
-    <color name="lec_trust_tor">#B692F6</color>
-    <color name="lec_border_strong">#7A7475</color>
+    <!-- Lemonz Chain dark-obsidian / citrine tokens — parity with apps/web tokens.css. -->
+    <color name="lec_rail">#0D0E10</color>
+    <color name="lec_sidebar">#141619</color>
+    <color name="lec_canvas">#17191D</color>
+    <color name="lec_surface_1">#1E2126</color>
+    <color name="lec_surface_2">#262A30</color>
+    <color name="lec_surface_3">#2E333A</color>
+    <color name="lec_inset">#0A0B0D</color>
+    <color name="lec_text">#F5F7F1</color>
+    <color name="lec_text_secondary">#CED4C7</color>
+    <color name="lec_text_tertiary">#A4AC9D</color>
+    <color name="lec_on_accent">#101204</color>
+    <color name="lec_accent">#D8FF3E</color>
+    <color name="lec_accent_hover">#E4FF66</color>
+    <color name="lec_accent_press">#C2EA1C</color>
+    <color name="lec_ember">#F69C0A</color>
+    <color name="lec_success">#3DDC97</color>
+    <color name="lec_warning">#FFB84D</color>
+    <color name="lec_danger">#FF7A6E</color>
+    <color name="lec_info">#6AC8FF</color>
+    <color name="lec_trust_tor">#B9A2FF</color>
+    <color name="lec_border_subtle">#343941</color>
+    <color name="lec_border_strong">#7C8477</color>
+    <color name="lec_eclipse_leaf">#D8FF3E</color>
+    <color name="lec_eclipse_white">#F5F7F1</color>
+    <color name="lec_eclipse_obsidian">#0D0E10</color>
 </resources>

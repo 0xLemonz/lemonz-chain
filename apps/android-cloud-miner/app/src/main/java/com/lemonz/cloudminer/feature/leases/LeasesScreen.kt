@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import com.lemonz.cloudminer.core.LecFormat
 import com.lemonz.cloudminer.core.Lease
 import com.lemonz.cloudminer.core.LeaseState
+import com.lemonz.cloudminer.core.sanitizeLabel
 import com.lemonz.cloudminer.feature.dashboard.MinerUiState
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
@@ -100,7 +101,7 @@ fun LeasesScreen(
                         )
                     },
                     enabled = !state.busy && (state.leaseState == LeaseState.READY || state.leaseState == LeaseState.LEASE_STOPPED),
-                    colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.Canvas),
+                    colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Request lease") }
                 if (state.errorCode != null) {
@@ -147,7 +148,7 @@ private fun LeaseCard(lease: Lease) {
                 )
             }
             Spacer(Modifier.height(8.dp))
-            DotRow("Pool", lease.workerPoolId)
+            DotRow("Pool", sanitizeLabel(lease.workerPoolId, 64))
             DotRow("Workers allocated", lease.allocatedWorkers.size.toString())
             DotRow("Requested / nominal", "${LecFormat.hps(lease.requestedHps)} → ${LecFormat.hps(lease.nominalHps)}")
             DotRow("Effective (5 min)", LecFormat.hps(lease.effectiveHps5m), LecColors.Accent)

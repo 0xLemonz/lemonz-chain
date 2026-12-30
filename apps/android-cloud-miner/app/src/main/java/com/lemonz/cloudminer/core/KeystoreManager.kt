@@ -166,7 +166,13 @@ class AndroidKeystoreManager(
         val sig = Signature.getInstance("SHA256withECDSA")
         sig.initSign(entry.privateKey as PrivateKey)
         sig.update(digest)
-        return DerEcdsa.toRaw64(sig.sign())
+        val der = sig.sign()
+        return try {
+            DerEcdsa.toRaw64(der)
+        } finally {
+            // Zeroize the temporary DER signature buffer after conversion.
+            java.util.Arrays.fill(der, 0)
+        }
     }
 
     /** True when the key material resides in TEE/StrongBox (not software). */

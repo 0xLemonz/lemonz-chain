@@ -74,6 +74,42 @@ fn ohttp_seal_open_roundtrip_real_hpke() {
 }
 
 #[test]
+fn ohttp_abort_clears_pending_exchange() {
+    use lec_mobile_ffi::ohttp_ffi::abort_ohttp_request;
+    let bundle = generate_key_bundle(11).unwrap();
+    let sealed = seal_ohttp_request(
+        &bundle.encoded_list,
+        BUCKET_16K,
+        "GET",
+        "gw.example",
+        "/v1/pool/health",
+        "",
+        b"",
+    )
+    .unwrap();
+    assert_eq!(sealed.len(), BUCKET_16K);
+    // AbortController equivalent clears the pending HPKE context (true once).
+    assert!(abort_ohttp_request());
+    assert!(!abort_ohttp_request());
+    // Opening after abort is fail-closed (no pending exchange).
+    assert!(open_ohttp_response(&vec![0u8; BUCKET_16K]).is_err());
+    // C ABI abort returns 0 when nothing is pending.
+    assert_eq!(lec_mobile_ffi_ohttp_abort(), 0);
+    let _ = seal_ohttp_request(
+        &bundle.encoded_list,
+        BUCKET_16K,
+        "GET",
+        "gw.example",
+        "/v1/pool/health",
+        "",
+        b"",
+    )
+    .unwrap();
+    assert_eq!(lec_mobile_ffi_ohttp_abort(), 1);
+    assert_eq!(lec_mobile_ffi_ohttp_abort(), 0);
+}
+
+#[test]
 fn ohttp_fail_closed_cases() {
     let bundle = generate_key_bundle(9).unwrap();
     let list = bundle.encoded_list.clone();

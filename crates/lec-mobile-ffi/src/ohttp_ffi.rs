@@ -223,6 +223,16 @@ pub fn seal_ohttp_request(
     Ok(enc_request)
 }
 
+/// Abort the pending (sealed but unopened) OHTTP exchange on the calling thread.
+///
+/// Returns `true` when a pending exchange existed and was cleared. This is the native
+/// counterpart of the browser client's `AbortController` / `ohttp_abort_request`:
+/// cancellation, `onPause` and failed responses call this so no stale HPKE context
+/// stays live. Fail-closed and side-effect free when nothing is pending.
+pub fn abort_ohttp_request() -> bool {
+    PENDING.with(|slot| slot.borrow_mut().take().is_some())
+}
+
 /// Decapsulate an OHTTP response of the same bucket and render a plain HTTP/1.1 text
 /// response: `HTTP/1.1 <status> <reason>\r\n<headers>\r\n\r\n<body>`.
 pub fn open_ohttp_response(enc_response: &[u8]) -> Result<Vec<u8>, FfiError> {

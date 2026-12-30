@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Lemonz Chain (LEC) locked brand mark — "02 · ZK Eclipse" (research/logos/zk-eclipse/zk-eclipse-mark.svg).
+  Exact locked Bezier paths: two interlocked crescent blades (citrine #D8FF3E + matte white #F5F7F1)
+  on obsidian #0D0E10. Do not alter path coordinates or colors.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="128dp"
+    android:height="128dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path
+        android:fillColor="#0D0E10"
+        android:pathData="M116 0 L396 0 C460.07 0 512 51.93 512 116 L512 396 C512 460.07 460.07 512 396 512 L116 512 C51.93 512 0 460.07 0 396 L0 116 C0 51.93 51.93 0 116 0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.10"
+        android:fillType="evenOdd"
+        android:pathData="M116 1.5 L396 1.5 C459.24 1.5 510.5 52.76 510.5 116 L510.5 396 C510.5 459.24 459.24 510.5 396 510.5 L116 510.5 C52.76 510.5 1.5 459.24 1.5 396 L1.5 116 C1.5 52.76 52.76 1.5 116 1.5 Z M116 4.5 L396 4.5 C457.58 4.5 507.5 54.42 507.5 116 L507.5 396 C507.5 457.58 457.58 507.5 396 507.5 L116 507.5 C54.42 507.5 4.5 457.58 4.5 396 L4.5 116 C4.5 54.42 54.42 4.5 116 4.5 Z" />
+    <group
+        android:scaleX="6"
+        android:scaleY="6"
+        android:translateX="64"
+        android:translateY="64">
+        <path
+            android:fillColor="#D8FF3E"
+            android:pathData="M35.83 5.02 C12.28 10.15 2.83 34.26 10.84 54.98 C30.75 55.09 45.93 40.41 44.23 20.69 C43.12 34.88 32.37 43.91 19.78 44.32 C15.47 28.36 21.43 12.76 35.83 5.02 Z" />
+        <path
+            android:fillColor="#F5F7F1"
+            android:pathData="M28.17 58.98 C51.72 53.85 61.17 29.74 53.16 9.02 C33.25 8.91 18.07 23.59 19.77 43.31 C20.88 29.12 31.63 20.09 44.22 19.68 C48.53 35.64 42.57 51.24 28.17 58.98 Z" />
+    </group>
+</vector>

@@ -29,7 +29,7 @@ fun LecCard(
         modifier = modifier,
         shape = RoundedCornerShape(16.dp),
         color = LecColors.Surface1,
-        border = BorderStroke(1.dp, LecColors.Surface2),
+        border = BorderStroke(1.dp, LecColors.BorderSubtle),
         content = content,
     )
 }

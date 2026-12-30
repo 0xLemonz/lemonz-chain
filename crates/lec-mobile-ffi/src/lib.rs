@@ -20,4 +20,6 @@ pub mod ohttp_ffi;
 pub mod jni_bridge;
 
 pub use ffi::FFI_ABI_VERSION;
-pub use ohttp_ffi::{open_ohttp_response, seal_ohttp_request, FfiError, BUCKET_16K, BUCKET_32K};
+pub use ohttp_ffi::{
+    abort_ohttp_request, open_ohttp_response, seal_ohttp_request, FfiError, BUCKET_16K, BUCKET_32K,
+};

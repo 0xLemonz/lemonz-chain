@@ -194,11 +194,37 @@ impl IndexedMerkleTree {
         if leaves[0].value != Fp::zero() || leaves[1].value != high_sentinel_value() {
             return Err(StateError::InvalidHeader("IMT sentinel mismatch"));
         }
+        if leaves[0].next_index == 0 || leaves[1].next_index != 0 {
+            return Err(StateError::InvalidHeader("IMT sentinel next_index"));
+        }
         let mut ordered = BTreeMap::new();
         for (i, leaf) in leaves.iter().enumerate() {
             if ordered.insert(leaf.value, i as u32).is_some() {
                 return Err(StateError::InvalidHeader("duplicate IMT leaf"));
             }
+            if i >= 2 && (leaf.value <= Fp::zero() || leaf.value >= high_sentinel_value()) {
+                return Err(StateError::InvalidHeader("IMT nullifier out of range"));
+            }
+            if leaf.next_index as usize >= leaves.len() {
+                return Err(StateError::InvalidHeader("IMT next_index out of range"));
+            }
+        }
+        // Validate the sorted linked-list chain: every leaf's next_index must point at the
+        // next-greater value (or the high sentinel); the high sentinel points back to 0.
+        let sorted: Vec<(Fp, u32)> = ordered.iter().map(|(v, i)| (*v, *i)).collect();
+        for w in sorted.windows(2) {
+            let (v, idx) = w[0];
+            let (v_next, idx_next) = w[1];
+            if v_next <= v || leaves[idx as usize].next_index != idx_next {
+                return Err(StateError::InvalidHeader("IMT next_index chain mismatch"));
+            }
+        }
+        if sorted.len() < 2
+            || sorted[0].1 != 0
+            || sorted[sorted.len() - 1].1 != 1
+            || leaves[1].next_index != 0
+        {
+            return Err(StateError::InvalidHeader("IMT sentinel chain mismatch"));
         }
         let mut layers: Vec<HashMap<u64, Fp>> = Vec::with_capacity(NULLIFIER_TREE_DEPTH + 1);
         for _ in 0..=NULLIFIER_TREE_DEPTH {
@@ -378,6 +404,13 @@ impl IndexedMerkleTree {
     }
 
     /// Verify a non-membership proof against `root`.
+    ///
+    /// S-1 fix: every path's `leaf_index` must equal the index bound in the proof
+    /// (`low_path.leaf_index == low_index`, `next_path.leaf_index == next_index`). Without
+    /// these bindings a forged proof could claim `next_index` points at the spent leaf while
+    /// supplying the high sentinel's (valid) path for a different index, making any spent
+    /// nullifier look absent (`verify_non_membership == true`). Sentinel shapes and bounds
+    /// are also enforced explicitly.
     pub fn verify_non_membership(
         root: &[u8; 32],
         nf: &[u8; 32],
@@ -389,7 +422,17 @@ impl IndexedMerkleTree {
         let Ok(nf_fp) = fp_from_repr(nf) else {
             return false;
         };
+        // Nullifiers must lie strictly inside the sentinels: 1 <= nf <= p-2.
+        if nf_fp <= Fp::zero() || nf_fp >= high_sentinel_value() {
+            return false;
+        }
         if proof.low_index == proof.next_index {
+            return false;
+        }
+        // S-1: bind the Merkle paths to the proof's leaf indexes.
+        if proof.low_path.leaf_index != proof.low_index
+            || proof.next_path.leaf_index != proof.next_index
+        {
             return false;
         }
         if proof.low_leaf.next_index != proof.next_index {
@@ -398,8 +441,27 @@ impl IndexedMerkleTree {
         if !(proof.low_leaf.value < nf_fp && nf_fp < proof.next_leaf.value) {
             return false;
         }
-        // Enforce sentinel bounds: only (0, ...) may be the low sentinel; only p-1 the high.
-        if proof.low_leaf.value != Fp::zero() && proof.low_index < 2 {
+        // Sentinel shape checks: index 0 is the low sentinel (value 0, next 1); index 1 is
+        // the high sentinel (value p-1, next 0). The high sentinel can never be a predecessor
+        // of a valid nf (< p-1) and the low sentinel can never be a successor.
+        if proof.low_index == 1 || proof.next_index == 0 {
+            return false;
+        }
+        if proof.low_index == 0 {
+            if proof.low_leaf.value != Fp::zero() {
+                return false;
+            }
+        } else if proof.low_leaf.value <= Fp::zero() || proof.low_leaf.value >= high_sentinel_value()
+        {
+            return false;
+        }
+        if proof.next_index == 1 {
+            if proof.next_leaf.value != high_sentinel_value() || proof.next_leaf.next_index != 0 {
+                return false;
+            }
+        } else if proof.next_leaf.value <= Fp::zero()
+            || proof.next_leaf.value >= high_sentinel_value()
+        {
             return false;
         }
         Self::verify_path(root_fp, proof.low_leaf.hash(), &proof.low_path)

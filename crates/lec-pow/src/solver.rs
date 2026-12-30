@@ -15,7 +15,7 @@
 //! compiled into Android cloud-miner code (`lec-pow` stays out of `lec-mobile-ffi`).
 
 use crate::equihash::{
-    encode_solution, inspect_solution, leaf_params, prefix24, xor_and_shift_16,
+    encode_solution, inspect_solution, leaf_params, prefix24, verify_solution, xor_and_shift_16,
     xor_and_shift_18_to_16, EquihashError, HASH_BYTES, INITIAL_INDICES, SOLUTION_INDICES,
 };
 use core::fmt;
@@ -352,14 +352,67 @@ fn solve_inner(input: &[u8]) -> Result<Option<Vec<u8>>, EquihashError> {
         if indices.len() != SOLUTION_INDICES {
             continue;
         }
+        // Canonicalize the Wagner-tree child order (W-1): every internal node must have
+        // left < right by (node hash, leaf-index slice) so each solution set has exactly
+        // one accepted byte encoding.
+        let mut leaf_hashes: Vec<(u32, [u8; HASH_BYTES])> = indices
+            .iter()
+            .map(|&idx| {
+                let mut state = params.to_state();
+                state.update(input);
+                state.update(&idx.to_le_bytes());
+                let h = state.finalize();
+                let mut out = [0u8; HASH_BYTES];
+                out.copy_from_slice(h.as_bytes());
+                (idx, out)
+            })
+            .collect();
+        canonicalize_tree(&mut leaf_hashes);
         let mut arr = [0u32; SOLUTION_INDICES];
-        arr.copy_from_slice(&indices);
+        for (slot, (idx, _)) in arr.iter_mut().zip(leaf_hashes.iter()) {
+            *slot = *idx;
+        }
         let solution = encode_solution(&arr);
-        if inspect_solution(&solution).is_ok() {
+        if inspect_solution(&solution).is_ok() && verify_solution(input, &solution).is_ok() {
             return Ok(Some(solution));
         }
     }
     Ok(None)
+}
+
+/// Recursively order the binary tree of leaves in canonical form: at each internal node
+/// the left subtree precedes the right subtree by `(node hash bytes, leaf-index slice)`.
+/// Returns the node hash (18 bytes for a leaf, 16-byte residual for internal nodes).
+fn canonicalize_tree(node: &mut [(u32, [u8; HASH_BYTES])]) -> Vec<u8> {
+    if node.len() == 1 {
+        return node[0].1.to_vec();
+    }
+    let mid = node.len() / 2;
+    let (left, right) = node.split_at_mut(mid);
+    let hl = canonicalize_tree(left);
+    let hr = canonicalize_tree(right);
+    let ord = hl.cmp(&hr).then_with(|| {
+        left.iter()
+            .map(|e| e.0)
+            .cmp(right.iter().map(|e| e.0))
+    });
+    let parent = if hl.len() == HASH_BYTES {
+        let mut a = [0u8; HASH_BYTES];
+        let mut b = [0u8; HASH_BYTES];
+        a.copy_from_slice(&hl);
+        b.copy_from_slice(&hr);
+        xor_and_shift_18_to_16(&a, &b).to_vec()
+    } else {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        a.copy_from_slice(&hl);
+        b.copy_from_slice(&hr);
+        xor_and_shift_16(&a, &b).to_vec()
+    };
+    if ord == core::cmp::Ordering::Greater {
+        node.rotate_left(mid);
+    }
+    parent
 }
 
 /// Recursively expand a round-`round` entry ID into its leaf indices using the temp store.

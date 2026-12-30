@@ -247,11 +247,24 @@ fn slash_tx_evidence_and_field_tampering_fuzz() {
         reporter
     )
     .is_err());
-    // SurroundVote with different rounds is valid.
+    // F-7: consecutive rounds (0 → 1) are NOT slashable — an honest validator may commit
+    // in round 0 and legitimately precommit a different checkpoint in round 1.
+    assert!(verify_equivocation(
+        &SlashEvidence::SurroundVote {
+            inner: v1.clone(),
+            outer: v_round.clone(),
+        },
+        &snap,
+        &policy,
+        reporter,
+    )
+    .is_err());
+    // A properly nested SurroundVote (inner round 0 < X=1 < outer round 2) is slashable.
+    let v_round2 = make_vote(0x44, 1, 2, [0xcc; 32], [0x11; 32], &snap, signer, idx);
     let stx = verify_equivocation(
         &SlashEvidence::SurroundVote {
             inner: v1.clone(),
-            outer: v_round,
+            outer: v_round2,
         },
         &snap,
         &policy,
@@ -538,4 +551,50 @@ fn reorg_and_finality_book_adversarial() {
         let buf = vec![0xA5u8; len];
         let _ = decode_finality_book(&buf);
     }
+}
+
+#[test]
+fn test_two_honest_precommits_in_consecutive_rounds_not_slashed() {
+    // F-7 regression: an honest validator precommitting checkpoint A in round r and
+    // checkpoint B in round r+1 must NOT be slashed.
+    let s = signers(64);
+    let snap = normal_snapshot(1, 64, &s);
+    let policy = normal_policy();
+    let signer = &s[7];
+    let idx = snap
+        .members
+        .iter()
+        .position(|m| m.pubkey == signer.pubkey)
+        .unwrap() as u8;
+    let r = make_vote(0x44, 1, 3, [0xaa; 32], [0x11; 32], &snap, signer, idx);
+    let r1 = make_vote(0x44, 1, 4, [0xbb; 32], [0x11; 32], &snap, signer, idx);
+    let reporter = [0x77u8; 20];
+    assert!(r.verify(&snap, &policy).is_ok());
+    assert!(r1.verify(&snap, &policy).is_ok());
+    // Surround with consecutive rounds → rejected (not slashable).
+    assert_eq!(
+        verify_equivocation(
+            &SlashEvidence::SurroundVote {
+                inner: r.clone(),
+                outer: r1.clone()
+            },
+            &snap,
+            &policy,
+            reporter
+        ),
+        Err(FinalityError::InvalidEvidence(
+            "SurroundVote requires a nested intermediate round (consecutive rounds are not slashable)"
+        ))
+    );
+    // Reversed order (inner round > outer round) is also rejected.
+    assert!(verify_equivocation(
+        &SlashEvidence::SurroundVote {
+            inner: r1,
+            outer: r
+        },
+        &snap,
+        &policy,
+        reporter
+    )
+    .is_err());
 }

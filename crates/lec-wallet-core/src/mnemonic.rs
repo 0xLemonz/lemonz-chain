@@ -5,6 +5,7 @@ use crate::error::WalletError;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use std::sync::OnceLock;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Standard BIP-39 English wordlist (2,048 words).
 const WORDLIST_TXT: &str = include_str!("bip39-english.txt");
@@ -91,7 +92,7 @@ pub fn generate_24_words() -> Result<String, WalletError> {
     getrandom::getrandom(&mut entropy)
         .map_err(|_| WalletError::Crypto("E-0304: OS RNG unavailable"))?;
     let phrase = entropy_to_mnemonic(&entropy)?;
-    entropy.iter_mut().for_each(|b| *b = 0);
+    entropy.zeroize();
     Ok(phrase)
 }
 
@@ -114,6 +115,8 @@ pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, out: &m
             }
         }
         chunk.copy_from_slice(&t[..chunk.len()]);
+        u.zeroize();
+        t.zeroize();
         block_index = block_index.wrapping_add(1);
     }
 }
@@ -130,10 +133,25 @@ pub fn mnemonic_seed(phrase: &str, passphrase: &str) -> Result<[u8; 64], WalletE
     Ok(out)
 }
 
-/// Derive the 32-byte wallet seed from a 24-word recovery phrase.
+/// Derive the 32-byte wallet seed from a BIP-39 recovery phrase of any standard length
+/// (12/15/18/21/24 words).
+///
+/// * 24-word phrases (256-bit entropy) keep the legacy mapping `seed = entropy[..32]`.
+/// * 12/15/18/21-word phrases (128/160/192/224-bit entropy) use the standard BIP-39
+///   PBKDF2-HMAC-SHA512 seed with an empty passphrase and take its first 32 bytes.
+///   (Previously `&entropy[..32]` panicked for every non-24-word phrase — LW-1.)
 pub fn wallet_seed_from_mnemonic(phrase: &str) -> Result<[u8; 32], WalletError> {
-    let entropy = mnemonic_to_entropy(phrase)?;
+    let mut entropy = Zeroizing::new(mnemonic_to_entropy(phrase)?);
+    if entropy.len() == 32 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&entropy[..32]);
+        return Ok(seed);
+    }
+    // Standard BIP-39 PBKDF2 derivation for shorter phrases.
+    let mut full = Zeroizing::new(mnemonic_seed(phrase, "")?);
     let mut seed = [0u8; 32];
-    seed.copy_from_slice(&entropy[..32]);
+    seed.copy_from_slice(&full[..32]);
+    entropy.zeroize();
+    full.zeroize();
     Ok(seed)
 }

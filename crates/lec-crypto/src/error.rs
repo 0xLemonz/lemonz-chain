@@ -26,6 +26,8 @@ pub enum CryptoError {
     InvalidRecipient(&'static str),
     /// Invalid key derivation input.
     InvalidKeyMaterial(&'static str),
+    /// Low-order / non-contributory ephemeral X25519 key (C-3/E-1).
+    InvalidEphemeralKey,
 }
 
 impl CryptoError {
@@ -37,7 +39,9 @@ impl CryptoError {
             | CryptoError::InvalidScalar => "E-0302",
             CryptoError::KemeleonInvalid(_) => "E-0303",
             CryptoError::KemFailure | CryptoError::AeadFailure => "E-0301",
-            CryptoError::InvalidRecipient(_) | CryptoError::InvalidKeyMaterial(_) => "E-0304",
+            CryptoError::InvalidRecipient(_)
+            | CryptoError::InvalidKeyMaterial(_)
+            | CryptoError::InvalidEphemeralKey => "E-0304",
         }
     }
 }
@@ -54,6 +58,9 @@ impl fmt::Display for CryptoError {
             CryptoError::AeadFailure => write!(f, "E-0301: AEAD failure"),
             CryptoError::InvalidRecipient(s) => write!(f, "E-0304: invalid recipient: {s}"),
             CryptoError::InvalidKeyMaterial(s) => write!(f, "E-0304: invalid key material: {s}"),
+            CryptoError::InvalidEphemeralKey => {
+                write!(f, "E-0304: non-contributory ephemeral X25519 key")
+            }
         }
     }
 }

@@ -111,30 +111,66 @@ pub fn pre_sign(
     }
 }
 
-/// Verify a pre-signature: `s'·G == R + T + e·P`.
+/// Verify a pre-signature with detailed errors (SW-1).
+///
+/// The pre-signature's own `adaptor_pubkey` MUST equal the expected `adaptor_point`
+/// (previously it was ignored and only the function argument entered the challenge, so a
+/// verified pre-signature could later be adapted with an attacker-chosen point).
+pub fn verify_pre_signature_checked(
+    pre: &AdaptorPreSignature,
+    adaptor_point: &pallas::Point,
+    pubkey: &[u8; 32],
+    message: &[u8],
+) -> Result<(), ComplianceError> {
+    if pre.pubkey != *pubkey || pre.msg_hash != msg_hash(message) {
+        return Err(ComplianceError::Adaptor("pubkey/message mismatch"));
+    }
+    // SW-1: adaptor_pubkey must be the exact expected adaptor point.
+    if pre.adaptor_pubkey != point_to_bytes(adaptor_point) {
+        return Err(ComplianceError::AdaptorMismatch);
+    }
+    let Ok(r) = point_from_bytes(&pre.r) else {
+        return Err(ComplianceError::Adaptor("bad R"));
+    };
+    let Ok(p) = point_from_bytes(pubkey) else {
+        return Err(ComplianceError::Adaptor("bad pubkey"));
+    };
+    let Ok(t_pt) = point_from_bytes(&pre.adaptor_pubkey) else {
+        return Err(ComplianceError::Adaptor("bad adaptor pubkey"));
+    };
+    let Ok(s_prime) = fq_of(&pre.s_prime) else {
+        return Err(ComplianceError::Adaptor("bad s'"));
+    };
+    if crate::swap::is_identity_point(adaptor_point)
+        || crate::swap::is_identity_point(&r)
+        || crate::swap::is_identity_point(&p)
+        || crate::swap::is_identity_point(&t_pt)
+    {
+        return Err(ComplianceError::IdentityPoint);
+    }
+    // Pre-signature verifies as s'·G == R + e·P where e folds in the adaptor point T.
+    let e = pre_e(&r, adaptor_point, pubkey, &pre.msg_hash);
+    if scalar_mul_base(s_prime) == r + p * e {
+        Ok(())
+    } else {
+        Err(ComplianceError::Adaptor("pre-signature equation failed"))
+    }
+}
+
+/// Verify a pre-signature: `s'·G == R + e·P` with `pre.adaptor_pubkey == adaptor_point`.
 pub fn verify_pre_signature(
     pre: &AdaptorPreSignature,
     adaptor_point: &pallas::Point,
     pubkey: &[u8; 32],
     message: &[u8],
 ) -> bool {
-    if pre.pubkey != *pubkey || pre.msg_hash != msg_hash(message) {
-        return false;
-    }
-    let Ok(r) = point_from_bytes(&pre.r) else {
-        return false;
-    };
-    let Ok(p) = point_from_bytes(pubkey) else {
-        return false;
-    };
-    let Ok(s_prime) = fq_of(&pre.s_prime) else {
-        return false;
-    };
-    // Pre-signature verifies as s'·G == R + e·P (the adaptor T is folded into R* = R + T
-    // only when the signature is completed: s·G == R* + e·P).
-    let e = pre_e(&r, adaptor_point, pubkey, &pre.msg_hash);
-    let _ = adaptor_point;
-    scalar_mul_base(s_prime) == r + p * e
+    verify_pre_signature_checked(pre, adaptor_point, pubkey, message).is_ok()
+}
+
+/// True if a Pallas point is the identity element (encoded as all-zero coordinates (0,0)).
+pub(crate) fn is_identity_point(p: &pallas::Point) -> bool {
+    use group::Group as _;
+    *p == pallas::Point::identity() || point_to_bytes(p) == [0u8; 32]
 }
 
 /// Adapt a pre-signature with the secret `t` → completed signature `(R*, s = s' + t)`.
@@ -177,19 +213,32 @@ pub fn verify_signature(sig: &AdaptorSignature, pubkey: &[u8; 32], message: &[u8
     scalar_mul_base(s) == r_eff + p * e
 }
 
-/// Extract the adaptor secret `t = s − s'` and check `t·G == T`.
+/// Extract the adaptor secret `t = s − s'` and check `t·G == T` **and** that the
+/// completed signature's `r_effective` is exactly `R + T` (SW-1c).
+///
+/// Without the `r_effective` binding a forged `(R*, s)` with the correct scalar
+/// difference but an arbitrary nonce point would be accepted as a completed signature.
 pub fn extract_adaptor_secret(
     pre: &AdaptorPreSignature,
     sig: &AdaptorSignature,
 ) -> Result<Fq, ComplianceError> {
     let s = fq_of(&sig.s)?;
     let s_prime = fq_of(&pre.s_prime)?;
-    let t = s - s_prime;
+    let r = point_from_bytes(&pre.r).map_err(|_| ComplianceError::Adaptor("bad R"))?;
     let t_point =
         point_from_bytes(&pre.adaptor_pubkey).map_err(|_| ComplianceError::Adaptor("bad T"))?;
+    if is_identity_point(&r) || is_identity_point(&t_point) {
+        return Err(ComplianceError::IdentityPoint);
+    }
+    let t = s - s_prime;
     if scalar_mul_base(t) != t_point {
         return Err(ComplianceError::Adaptor(
             "extracted secret does not match adaptor point",
+        ));
+    }
+    if sig.r_effective != point_to_bytes(&(r + t_point)) {
+        return Err(ComplianceError::Adaptor(
+            "r_effective does not match R + T",
         ));
     }
     Ok(t)
@@ -240,7 +289,8 @@ impl DleqProof {
 }
 
 fn dleq_challenge(base1: &[u8; 32], base2: &[u8; 32], p: &DleqProof) -> Fq {
-    let mut data = Vec::with_capacity(160);
+    // 6 × 32-byte fields = 192 bytes (exact; no reallocation).
+    let mut data = Vec::with_capacity(192);
     data.extend_from_slice(base1);
     data.extend_from_slice(base2);
     data.extend_from_slice(&p.t1);
@@ -269,8 +319,22 @@ pub fn dleq_prove(secret: Fq, r: Fq, base1: &pallas::Point, base2: &pallas::Poin
     p
 }
 
-/// Verify a DLEQ proof: `z·base1 == A1 + c·T1` and `z·base2 == A2 + c·T2`.
-pub fn dleq_verify(base1: &pallas::Point, base2: &pallas::Point, p: &DleqProof) -> bool {
+/// Verify a DLEQ proof with detailed errors (SW-1): `z·base1 == A1 + c·T1` and
+/// `z·base2 == A2 + c·T2`, rejecting identity on ALL six points (base1/base2/t1/t2/a1/a2).
+pub fn dleq_verify_checked(
+    base1: &pallas::Point,
+    base2: &pallas::Point,
+    p: &DleqProof,
+) -> Result<(), ComplianceError> {
+    if is_identity_point(base1) || is_identity_point(base2) {
+        return Err(ComplianceError::IdentityPoint);
+    }
+    // A DLEQ statement over the same base twice is degenerate: the second equation adds
+    // no cross-domain binding and a proof over `(G, G)` would satisfy both equations
+    // trivially. Require two distinct generators.
+    if base1 == base2 {
+        return Err(ComplianceError::Adaptor("DLEQ base points must be distinct"));
+    }
     let (Ok(t1), Ok(t2), Ok(a1), Ok(a2), Ok(z)) = (
         point_from_bytes(&p.t1),
         point_from_bytes(&p.t2),
@@ -278,12 +342,28 @@ pub fn dleq_verify(base1: &pallas::Point, base2: &pallas::Point, p: &DleqProof) 
         point_from_bytes(&p.a2),
         fq_of(&p.z),
     ) else {
-        return false;
+        return Err(ComplianceError::Adaptor("DLEQ decode failure"));
     };
+    if is_identity_point(&t1)
+        || is_identity_point(&t2)
+        || is_identity_point(&a1)
+        || is_identity_point(&a2)
+    {
+        return Err(ComplianceError::IdentityPoint);
+    }
     let b1 = point_to_bytes(base1);
     let b2 = point_to_bytes(base2);
     let c = dleq_challenge(&b1, &b2, p);
-    *base1 * z == a1 + t1 * c && *base2 * z == a2 + t2 * c
+    if *base1 * z == a1 + t1 * c && *base2 * z == a2 + t2 * c {
+        Ok(())
+    } else {
+        Err(ComplianceError::Adaptor("DLEQ equation failed"))
+    }
+}
+
+/// Verify a DLEQ proof: `z·base1 == A1 + c·T1` and `z·base2 == A2 + c·T2`.
+pub fn dleq_verify(base1: &pallas::Point, base2: &pallas::Point, p: &DleqProof) -> bool {
+    dleq_verify_checked(base1, base2, p).is_ok()
 }
 
 /// Convenience: adaptor point `T = t·G` on LEC Pallas.

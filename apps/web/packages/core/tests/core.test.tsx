@@ -268,12 +268,15 @@ describe('trust & fail-closed transport', () => {
     const frame = '00'.repeat(OHTTP_BUCKET);
     let sealedArgs: unknown[] = [];
     let openedArg = '';
+    let openedId = -1;
+    const abortedIds: number[] = [];
     const sealer = {
       async seal(...args: unknown[]) {
         sealedArgs = args;
-        return { ok: true, request_hex: frame };
+        return { ok: true, request_id: 7, request_hex: frame };
       },
-      async open(hex: string) {
+      async open(requestId: number, hex: string) {
+        openedId = requestId;
         openedArg = hex;
         return {
           ok: true,
@@ -281,6 +284,9 @@ describe('trust & fail-closed transport', () => {
           headers: [['content-type', 'application/json']] as Array<[string, string]>,
           body_hex: Buffer.from('{"height":42}').toString('hex'),
         };
+      },
+      async abort(requestId: number) {
+        abortedIds.push(requestId);
       },
     };
     let relayRequest: RequestInit | undefined;
@@ -313,6 +319,7 @@ describe('trust & fail-closed transport', () => {
     expect(relayRequest?.redirect).toBe('error');
     expect((relayRequest?.body as Uint8Array).length).toBe(16384);
     expect(openedArg.length).toBe(OHTTP_BUCKET * 2);
+    expect(openedId).toBe(7);
     // Wrong-size response is rejected (single-frame contract).
     const bad = new TransportController(
       {
@@ -334,6 +341,10 @@ describe('trust & fail-closed transport', () => {
     );
     await expect(down.fetch('/v1/tip')).rejects.toMatchObject({ code: 'E-0501' });
     expect(down.trustState).toBe('blocked');
+    // Relay failure aborts the pending wasm exchange (frees the 16-slot map).
+    expect(abortedIds).toContain(7);
+    // Wrong-size response also aborts the pending exchange.
+    expect(abortedIds.length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -642,7 +653,7 @@ describe('WASM capabilities & real WASM OHTTP export presence', () => {
     const bad = JSON.parse(wasm.ohttp_seal_request_json('aa', 1000, 'GET', 'a', '/x', '', ''));
     expect(bad.ok).toBe(false);
     expect(bad.code).toBe('E-0201');
-    const missing = JSON.parse(wasm.ohttp_open_response_json('00'.repeat(16384)));
+    const missing = JSON.parse(wasm.ohttp_open_response_json(1, '00'.repeat(16384)));
     expect(missing.ok).toBe(false);
     expect(missing.code).toBe('E-0202');
   });

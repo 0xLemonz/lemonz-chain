@@ -280,7 +280,8 @@ pub(crate) fn crypto_err(e: lec_crypto::CryptoError) -> WalletError {
     match e {
         lec_crypto::CryptoError::DecryptionFailed
         | lec_crypto::CryptoError::AeadFailure
-        | lec_crypto::CryptoError::KemFailure => WalletError::DecryptionFailed,
+        | lec_crypto::CryptoError::KemFailure
+        | lec_crypto::CryptoError::InvalidEphemeralKey => WalletError::DecryptionFailed,
         lec_crypto::CryptoError::InvalidEncoding(s) => WalletError::Crypto(s),
         lec_crypto::CryptoError::InvalidPoint => WalletError::Crypto("invalid curve point"),
         lec_crypto::CryptoError::InvalidScalar => WalletError::Crypto("invalid scalar"),

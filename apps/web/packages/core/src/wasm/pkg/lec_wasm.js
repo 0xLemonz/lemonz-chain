@@ -599,18 +599,27 @@ export function format_observed_json(known, value, code) {
 
 /**
  * Generate a fresh BIP-39 24-word recovery phrase from OS randomness.
+ *
+ * Fail-closed: returns `Err("E-0304: …")` if the OS CSPRNG is unavailable (never an
+ * empty string or a predictable phrase). `wasm-bindgen` turns `Err` into a JS exception.
  * @returns {string}
  */
 export function generate_recovery_phrase() {
-    let deferred1_0;
-    let deferred1_1;
+    let deferred2_0;
+    let deferred2_1;
     try {
         const ret = wasm.generate_recovery_phrase();
-        deferred1_0 = ret[0];
-        deferred1_1 = ret[1];
-        return getStringFromWasm0(ret[0], ret[1]);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
     } finally {
-        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
     }
 }
 
@@ -658,17 +667,29 @@ export function lec_wasm_version() {
 }
 
 /**
- * Open a single-frame OHTTP response into `{ok, status, headers, body_hex}`.
+ * Abort/discard the pending OHTTP exchange `request_id` (network timeout/cancel) so it
+ * frees its slot (max 16 pending) and drops/zeroizes its HPKE context.
+ * @param {number} request_id
+ * @returns {boolean}
+ */
+export function ohttp_abort_request(request_id) {
+    const ret = wasm.ohttp_abort_request(request_id);
+    return ret !== 0;
+}
+
+/**
+ * Open a single-frame OHTTP response for `request_id` into `{ok, status, headers, body_hex}`.
+ * @param {number} request_id
  * @param {string} enc_response_hex
  * @returns {string}
  */
-export function ohttp_open_response_json(enc_response_hex) {
+export function ohttp_open_response_json(request_id, enc_response_hex) {
     let deferred2_0;
     let deferred2_1;
     try {
         const ptr0 = passStringToWasm0(enc_response_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.ohttp_open_response_json(ptr0, len0);
+        const ret = wasm.ohttp_open_response_json(request_id, ptr0, len0);
         deferred2_0 = ret[0];
         deferred2_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
@@ -679,7 +700,7 @@ export function ohttp_open_response_json(enc_response_hex) {
 
 /**
  * Seal one HTTP request into a single-frame OHTTP encapsulated request (16,384 or
- * 32,768 bytes). Returns `{ok, request_hex}` or `{ok:false, code}`.
+ * 32,768 bytes). Returns `{ok, request_id, request_hex}` or `{ok:false, code}`.
  * @param {string} config_list_hex
  * @param {number} bucket
  * @param {string} method
@@ -706,6 +727,44 @@ export function ohttp_seal_request_json(config_list_hex, bucket, method, authori
         const ptr5 = passStringToWasm0(payload_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len5 = WASM_VECTOR_LEN;
         const ret = wasm.ohttp_seal_request_json(ptr0, len0, bucket, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+        deferred7_0 = ret[0];
+        deferred7_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    }
+}
+
+/**
+ * Seal one HTTP request while pinning the gateway `key_id` (fail-closed `E-0510` on a
+ * config list that does not advertise that key id).
+ * @param {string} config_list_hex
+ * @param {number} pinned_key_id
+ * @param {number} bucket
+ * @param {string} method
+ * @param {string} authority
+ * @param {string} path
+ * @param {string} content_type
+ * @param {string} payload_hex
+ * @returns {string}
+ */
+export function ohttp_seal_request_pinned_json(config_list_hex, pinned_key_id, bucket, method, authority, path, content_type, payload_hex) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        const ptr0 = passStringToWasm0(config_list_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(method, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(authority, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ptr4 = passStringToWasm0(content_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len4 = WASM_VECTOR_LEN;
+        const ptr5 = passStringToWasm0(payload_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len5 = WASM_VECTOR_LEN;
+        const ret = wasm.ohttp_seal_request_pinned_json(ptr0, len0, pinned_key_id, bucket, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
         deferred7_0 = ret[0];
         deferred7_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);

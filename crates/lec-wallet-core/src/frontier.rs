@@ -158,7 +158,7 @@ impl<const SUBTREE_D: usize> GraftFrontierT<SUBTREE_D> {
         self.verified.len()
     }
 
-    fn node_value(&self, depth: usize, index: u64) -> Fp {
+    fn node_value_at(&self, depth: usize, index: u64, size: u64) -> Fp {
         if let Some(v) = self.layers[depth].get(&index) {
             return *v;
         }
@@ -166,12 +166,16 @@ impl<const SUBTREE_D: usize> GraftFrontierT<SUBTREE_D> {
             return Fp::from(0u64);
         }
         let start = index.checked_shl(depth as u32);
-        if start.map(|s| s >= self.size).unwrap_or(true) {
+        if start.map(|s| s >= size).unwrap_or(true) {
             return empty_subtree(depth);
         }
-        let left = self.node_value(depth - 1, index * 2);
-        let right = self.node_value(depth - 1, index * 2 + 1);
+        let left = self.node_value_at(depth - 1, index * 2, size);
+        let right = self.node_value_at(depth - 1, index * 2 + 1, size);
         hash_nct_node(left, right)
+    }
+
+    fn node_value(&self, depth: usize, index: u64) -> Fp {
+        self.node_value_at(depth, index, self.size)
     }
 
     /// Insert `value` at `(d0, i0)` and re-hash the path to the root, caching each
@@ -191,6 +195,77 @@ impl<const SUBTREE_D: usize> GraftFrontierT<SUBTREE_D> {
             self.layers[d + 1].insert(idx, cur);
         }
         self.root = cur;
+    }
+
+    /// Append a batch of note commitments in order, returning the leaf index of the first.
+    ///
+    /// Uses the same bottom-up batch recompute as `lec_state::frontier::BatchFrontier`:
+    /// at each level only the parents of changed nodes are hashed (once each), so a block
+    /// with `A` actions costs `≈ 2A + (32 − log2 A)` Poseidon hashes instead of `32·A`
+    /// single-leaf `append_leaf` calls. Atomic: every leaf is validated before mutation.
+    /// `root()`, `size()`, `witness(i)` and newly completed subtree roots are identical to
+    /// appending the same leaves one-by-one via [`Self::append_leaf`].
+    pub fn append_batch(&mut self, cms: &[[u8; 32]]) -> Result<u64, WalletError> {
+        let start = self.size;
+        let n = cms.len() as u64;
+        let end = start
+            .checked_add(n)
+            .ok_or(WalletError::Build("note commitment tree is full"))?;
+        if end > (1u64 << TREE_DEPTH) - 1 {
+            return Err(WalletError::Build("note commitment tree is full"));
+        }
+        if cms.is_empty() {
+            return Ok(start);
+        }
+        // Validate every leaf BEFORE mutating (atomicity).
+        let mut parsed: Vec<Fp> = Vec::with_capacity(cms.len());
+        for cm in cms {
+            parsed.push(
+                fp_from_repr(cm).map_err(|_| WalletError::Codec("non-canonical note commitment"))?,
+            );
+        }
+        let mut changed: Vec<u64> = Vec::with_capacity(parsed.len());
+        for (i, v) in parsed.into_iter().enumerate() {
+            let idx = start + i as u64;
+            self.layers[0].insert(idx, v);
+            changed.push(idx);
+        }
+        // Bottom-up: dedupe parents of changed nodes per level, hash each parent once.
+        let new_size = end;
+        let mut depth = 0usize;
+        while depth < TREE_DEPTH && !changed.is_empty() {
+            let mut parents: Vec<u64> = changed.iter().map(|i| i >> 1).collect();
+            parents.sort_unstable();
+            parents.dedup();
+            let mut next: Vec<u64> = Vec::with_capacity(parents.len());
+            for p in parents {
+                let l = self.node_value_at(depth, p * 2, new_size);
+                let r = self.node_value_at(depth, p * 2 + 1, new_size);
+                self.layers[depth + 1].insert(p, hash_nct_node(l, r));
+                next.push(p);
+            }
+            changed = next;
+            depth += 1;
+        }
+        self.size = new_size;
+        self.root = self.node_value_at(TREE_DEPTH, 0, new_size);
+        // Record every subtree completed by this batch (same effect as `append_leaf`).
+        let leaves = self.leaves_per_subtree();
+        let mut si = (start / leaves) as u32;
+        while ((si as u64) + 1).saturating_mul(leaves) <= new_size {
+            if !self.subtree_roots.contains_key(&si) {
+                let sub = self.layers[SUBTREE_D]
+                    .get(&(si as u64))
+                    .copied()
+                    .unwrap_or_else(|| self.node_value_at(SUBTREE_D, si as u64, new_size));
+                self.subtree_roots.insert(si, fp_to_repr(sub));
+                self.verified.insert(si);
+            }
+            si = si
+                .checked_add(1)
+                .ok_or(WalletError::Build("subtree index overflow"))?;
+        }
+        Ok(start)
     }
 
     /// Append one note commitment leaf, returning its leaf index.

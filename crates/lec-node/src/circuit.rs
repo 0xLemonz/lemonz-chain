@@ -24,8 +24,8 @@ pub struct CircuitVerifier2 {
 impl CircuitVerifier2 {
     /// Deterministic setup (real VK/PK, no trusted setup) for `action_bundle_2_v1`.
     pub fn load() -> Result<Self, CircuitError> {
-        let (params, vk, _pk) = setup::<2>(13)?;
-        let vk_id = vk_digest(&vk, ACTION_BUNDLE_2_NAME, CIRCUIT_VERSION, 13)?;
+        let (params, vk, _pk) = setup::<2>(14)?;
+        let vk_id = vk_digest(&vk, ACTION_BUNDLE_2_NAME, CIRCUIT_VERSION, 14)?;
         Ok(CircuitVerifier2 { params, vk, vk_id })
     }
 
@@ -69,11 +69,11 @@ impl CircuitVerifier8 {
 pub fn prove_bundle_2(
     witness: BundleWitness,
 ) -> Result<(Vec<Fp>, Vec<u8>, VkDigest), CircuitError> {
-    let params = params_for::<2>(13);
-    let (_p, vk, pk) = setup::<2>(13)?;
+    let params = params_for::<2>(14);
+    let (_p, vk, pk) = setup::<2>(14)?;
     let instances = witness.instance_values();
     let proof = prove::<2>(&params, &pk, witness)?;
-    let vk_id = vk_digest(&vk, ACTION_BUNDLE_2_NAME, CIRCUIT_VERSION, 13)?;
+    let vk_id = vk_digest(&vk, ACTION_BUNDLE_2_NAME, CIRCUIT_VERSION, 14)?;
     Ok((instances, proof, vk_id))
 }
 

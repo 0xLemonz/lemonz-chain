@@ -97,9 +97,13 @@ export default function App() {
         const w = await loadWasm();
         return parseJson(w.ohttp_seal_request_json(configListHex, bucket, method, authority, path, contentType, payloadHex));
       },
-      async open(encResponseHex) {
+      async open(requestId, encResponseHex) {
         const w = await loadWasm();
-        return parseJson(w.ohttp_open_response_json(encResponseHex));
+        return parseJson(w.ohttp_open_response_json(requestId, encResponseHex));
+      },
+      async abort(requestId) {
+        const w = await loadWasm();
+        w.ohttp_abort_request(requestId);
       },
     };
   }, [wasmReady]);

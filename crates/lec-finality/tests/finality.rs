@@ -389,8 +389,19 @@ fn double_vote_and_surround_slashing_50_50() {
         reporter
     )
     .is_err());
-    // Surround vote (different rounds, different checkpoints).
-    let v_round = make_vote(0x44, 1, 1, [0xcc; 32], [0x11; 32], &snap, signer, idx);
+    // F-7: consecutive rounds are not slashable; a nested (round 0 < 1 < 2) surround is.
+    let v_round_consecutive = make_vote(0x44, 1, 1, [0xcc; 32], [0x11; 32], &snap, signer, idx);
+    assert!(verify_equivocation(
+        &SlashEvidence::SurroundVote {
+            inner: v1.clone(),
+            outer: v_round_consecutive,
+        },
+        &snap,
+        &policy,
+        reporter,
+    )
+    .is_err());
+    let v_round = make_vote(0x44, 1, 2, [0xcc; 32], [0x11; 32], &snap, signer, idx);
     let stx = verify_equivocation(
         &SlashEvidence::SurroundVote {
             inner: v1.clone(),

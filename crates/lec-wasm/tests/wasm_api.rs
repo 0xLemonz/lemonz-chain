@@ -337,6 +337,12 @@ fn ohttp_exports_roundtrip_with_real_gateway() {
     ))
     .unwrap();
     assert_eq!(sealed_resp.get("ok").unwrap().as_bool(), Some(true));
+    let request_id = sealed_resp.get("request_id").unwrap().as_u64().unwrap() as u32;
+    assert!(request_id >= 1);
+    assert_eq!(
+        sealed_resp.get("request_overhead").unwrap().as_u64(),
+        Some(55)
+    );
     let sealed = hex::decode(sealed_resp.get("request_hex").unwrap().as_str().unwrap()).unwrap();
     assert_eq!(sealed.len(), 16_384);
     let response = gateway
@@ -346,13 +352,14 @@ fn ohttp_exports_roundtrip_with_real_gateway() {
             lec_net::ohttp::OhttpHttpResponse::json(200, br#"{"lease_id":"ls_1"}"#.to_vec())
         })
         .unwrap();
-    let opened = jparse(&ohttp_open_response_json(&hex::encode(&response))).unwrap();
+    let opened =
+        jparse(&ohttp_open_response_json(request_id, &hex::encode(&response))).unwrap();
     assert_eq!(opened.get("ok").unwrap().as_bool(), Some(true));
     assert_eq!(opened.get("status").unwrap().as_u64(), Some(200));
     let body = hex::decode(opened.get("body_hex").unwrap().as_str().unwrap()).unwrap();
     assert_eq!(body, br#"{"lease_id":"ls_1"}"#);
-    // Second open without pending exchange fails closed.
-    let again = jparse(&ohttp_open_response_json(&hex::encode(&response))).unwrap();
+    // Second open for the same request id (already consumed) fails closed.
+    let again = jparse(&ohttp_open_response_json(request_id, &hex::encode(&response))).unwrap();
     assert_eq!(again.get("ok").unwrap().as_bool(), Some(false));
     assert_eq!(again.get("code").unwrap().as_str(), Some("E-0202"));
     // Non-bucket bucket rejected.
@@ -367,6 +374,207 @@ fn ohttp_exports_roundtrip_with_real_gateway() {
     ))
     .unwrap();
     assert_eq!(bad.get("code").unwrap().as_str(), Some("E-0201"));
+}
+
+/// `#537` bug 1: two (or more) in-flight OHTTP exchanges must not clobber each other's
+/// HPKE response context; opening in reverse order must succeed for both.
+#[test]
+fn ohttp_concurrent_two_exchanges_both_open_ok() {
+    let bundle = lec_net::ohttp::generate_key_bundle(6).unwrap();
+    let config_hex = hex::encode(&bundle.encoded_list);
+    let gateway = lec_net::ohttp::OhttpGateway::new(bundle).unwrap();
+
+    let s1 = jparse(&ohttp_seal_request_json(
+        &config_hex,
+        16_384,
+        "GET",
+        "gw.lemonz.example",
+        "/v1/tip",
+        "",
+        "",
+    ))
+    .unwrap();
+    let s2 = jparse(&ohttp_seal_request_json(
+        &config_hex,
+        16_384,
+        "POST",
+        "gw.lemonz.example",
+        "/v1/submit",
+        "application/json",
+        &hex::encode(br#"{"tx":"abc"}"#),
+    ))
+    .unwrap();
+    assert_eq!(s1.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(s2.get("ok").unwrap().as_bool(), Some(true));
+    let id1 = s1.get("request_id").unwrap().as_u64().unwrap() as u32;
+    let id2 = s2.get("request_id").unwrap().as_u64().unwrap() as u32;
+    assert_ne!(id1, id2);
+    let req1 = hex::decode(s1.get("request_hex").unwrap().as_str().unwrap()).unwrap();
+    let req2 = hex::decode(s2.get("request_hex").unwrap().as_str().unwrap()).unwrap();
+
+    let resp1 = gateway
+        .handle(&req1, |req| {
+            assert_eq!(req.path, "/v1/tip");
+            lec_net::ohttp::OhttpHttpResponse::json(200, br#"{"height":1}"#.to_vec())
+        })
+        .unwrap();
+    let resp2 = gateway
+        .handle(&req2, |req| {
+            assert_eq!(req.path, "/v1/submit");
+            lec_net::ohttp::OhttpHttpResponse::json(200, br#"{"accepted":true}"#.to_vec())
+        })
+        .unwrap();
+
+    // Reverse-order open: previously the second seal overwrote the first context.
+    let o2 = jparse(&ohttp_open_response_json(id2, &hex::encode(&resp2))).unwrap();
+    let o1 = jparse(&ohttp_open_response_json(id1, &hex::encode(&resp1))).unwrap();
+    assert_eq!(o2.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(o1.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(
+        hex::decode(o1.get("body_hex").unwrap().as_str().unwrap()).unwrap(),
+        br#"{"height":1}"#
+    );
+    assert_eq!(
+        hex::decode(o2.get("body_hex").unwrap().as_str().unwrap()).unwrap(),
+        br#"{"accepted":true}"#
+    );
+}
+
+/// Pending map is bounded at `MAX_PENDING = 16` and fails closed (never overwrites).
+#[test]
+fn ohttp_pending_capacity_fails_closed_and_clears() {
+    lec_wasm::ohttp_export::ohttp_clear_pending();
+    let bundle = lec_net::ohttp::generate_key_bundle(7).unwrap();
+    let config_hex = hex::encode(&bundle.encoded_list);
+    let mut ids = Vec::new();
+    for _ in 0..lec_wasm::ohttp_export::MAX_PENDING_EXCHANGES {
+        let s = jparse(&ohttp_seal_request_json(
+            &config_hex,
+            16_384,
+            "GET",
+            "gw",
+            "/v1/tip",
+            "",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(s.get("ok").unwrap().as_bool(), Some(true));
+        ids.push(s.get("request_id").unwrap().as_u64().unwrap() as u32);
+    }
+    assert_eq!(
+        lec_wasm::ohttp_export::pending_count(),
+        lec_wasm::ohttp_export::MAX_PENDING_EXCHANGES
+    );
+    let over = jparse(&ohttp_seal_request_json(
+        &config_hex,
+        16_384,
+        "GET",
+        "gw",
+        "/v1/tip",
+        "",
+        "",
+    ))
+    .unwrap();
+    assert_eq!(over.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(over.get("code").unwrap().as_str(), Some("E-0202"));
+    // The 16 original ids are still distinct and pending (none overwritten).
+    let mut uniq = ids.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    assert_eq!(uniq.len(), ids.len());
+    assert_eq!(
+        lec_wasm::ohttp_export::pending_count(),
+        lec_wasm::ohttp_export::MAX_PENDING_EXCHANGES
+    );
+    lec_wasm::ohttp_export::ohttp_clear_pending();
+    assert_eq!(lec_wasm::ohttp_export::pending_count(), 0);
+}
+
+/// `#537` bug 5: X-Wing readiness (dynamic 1,143 B overhead) + key_id pinning.
+#[test]
+fn ohttp_xwing_bundle_and_key_id_pinning_roundtrip() {
+    let bundle = lec_net::ohttp::generate_key_bundle_for_kem(9, lec_net::ohttp::OhttpKem::XWing)
+        .unwrap();
+    let config_hex = hex::encode(&bundle.encoded_list);
+    let gateway = lec_net::ohttp::OhttpGateway::new(bundle).unwrap();
+
+    // Pin mismatch fails closed before any crypto.
+    let wrong_pin = jparse(&ohttp_seal_request_pinned_json(
+        &config_hex,
+        8,
+        16_384,
+        "GET",
+        "gw",
+        "/v1/tip",
+        "",
+        "",
+    ))
+    .unwrap();
+    assert_eq!(wrong_pin.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(wrong_pin.get("code").unwrap().as_str(), Some("E-0510"));
+
+    let sealed = jparse(&ohttp_seal_request_pinned_json(
+        &config_hex,
+        9,
+        16_384,
+        "POST",
+        "gw.lemonz.example",
+        "/v1/pool/lease",
+        "application/json",
+        &hex::encode(br#"{"xwing":true}"#),
+    ))
+    .unwrap();
+    assert_eq!(sealed.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(
+        sealed.get("request_overhead").unwrap().as_u64(),
+        Some(1_143)
+    );
+    let id = sealed.get("request_id").unwrap().as_u64().unwrap() as u32;
+    let req = hex::decode(sealed.get("request_hex").unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(req.len(), 16_384);
+    let resp = gateway
+        .handle(&req, |r| {
+            assert_eq!(r.path, "/v1/pool/lease");
+            assert_eq!(r.body, br#"{"xwing":true}"#);
+            lec_net::ohttp::OhttpHttpResponse {
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("cf-connecting-ip".into(), "1.2.3.4".into()),
+                    ("true-client-ip".into(), "5.6.7.8".into()),
+                    ("x-real-ip".into(), "9.9.9.9".into()),
+                    ("set-cookie2".into(), "a=b".into()),
+                    ("x-custom".into(), "kept".into()),
+                ],
+                body: br#"{"ok":1}"#.to_vec(),
+            }
+        })
+        .unwrap();
+    let opened = jparse(&ohttp_open_response_json(id, &hex::encode(&resp))).unwrap();
+    assert_eq!(opened.get("ok").unwrap().as_bool(), Some(true));
+    let headers = opened.get("headers").unwrap().as_array().unwrap();
+    let names: Vec<String> = headers
+        .iter()
+        .map(|h| {
+            h.as_array().unwrap()[0]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(names.contains(&"x-custom".to_string()));
+    for banned in [
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-real-ip",
+        "set-cookie2",
+    ] {
+        assert!(!names.contains(&banned.to_string()), "{banned} leaked");
+    }
+    assert_eq!(
+        hex::decode(opened.get("body_hex").unwrap().as_str().unwrap()).unwrap(),
+        br#"{"ok":1}"#
+    );
 }
 
 #[test]
@@ -406,7 +614,7 @@ fn scrubbed_diagnostics_and_vault_info_exports() {
     assert_eq!(info.get("has_recovery").unwrap().as_bool(), Some(false));
 
     // Recovery phrase generation + validation + LecVault session flow.
-    let phrase = generate_recovery_phrase();
+    let phrase = generate_recovery_phrase().unwrap();
     assert_eq!(phrase.split_whitespace().count(), 24);
     assert!(validate_recovery_phrase(&phrase));
     assert!(!validate_recovery_phrase("not a valid phrase"));
@@ -453,4 +661,54 @@ fn scrubbed_diagnostics_and_vault_info_exports() {
     let new_body = hex::encode(b"{\"notes\":[1]}");
     v1.seal_body(&new_body).unwrap();
     assert_eq!(v1.decrypt_body_hex().unwrap(), new_body);
+}
+
+/// `#547`: aborted exchanges free their slot; a bad/mismatched response CONSUMES the
+/// pending entry (replay-safe: an attacker cannot probe the same request_id repeatedly).
+#[test]
+fn ohttp_abort_frees_slot_and_bad_response_consumes_entry() {
+    lec_wasm::ohttp_export::ohttp_clear_pending();
+    let bundle = lec_net::ohttp::generate_key_bundle(8).unwrap();
+    let config_hex = hex::encode(&bundle.encoded_list);
+
+    let s = jparse(&ohttp_seal_request_json(
+        &config_hex, 16_384, "GET", "gw", "/v1/tip", "", "",
+    ))
+    .unwrap();
+    let id = s.get("request_id").unwrap().as_u64().unwrap() as u32;
+    assert_eq!(lec_wasm::ohttp_export::pending_count(), 1);
+    assert!(ohttp_abort_request(id));
+    assert!(!ohttp_abort_request(id));
+    assert_eq!(lec_wasm::ohttp_export::pending_count(), 0);
+
+    // Corrupt (all-zero) bucket-sized response → decapsulation error AND entry consumed.
+    let s2 = jparse(&ohttp_seal_request_json(
+        &config_hex, 16_384, "GET", "gw", "/v1/tip", "", "",
+    ))
+    .unwrap();
+    let id2 = s2.get("request_id").unwrap().as_u64().unwrap() as u32;
+    let garbage = "00".repeat(16_384);
+    let bad = jparse(&ohttp_open_response_json(id2, &garbage)).unwrap();
+    assert_eq!(bad.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(lec_wasm::ohttp_export::pending_count(), 0);
+    let replay = jparse(&ohttp_open_response_json(id2, &garbage)).unwrap();
+    assert_eq!(replay.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(
+        replay.get("message").unwrap().as_str(),
+        Some("no pending OHTTP exchange for request_id")
+    );
+
+    // Response bucket mismatch also consumes the entry.
+    let s3 = jparse(&ohttp_seal_request_json(
+        &config_hex, 16_384, "GET", "gw", "/v1/tip", "", "",
+    ))
+    .unwrap();
+    let id3 = s3.get("request_id").unwrap().as_u64().unwrap() as u32;
+    let wrong_bucket = "00".repeat(32_768);
+    let mismatch = jparse(&ohttp_open_response_json(id3, &wrong_bucket)).unwrap();
+    assert_eq!(
+        mismatch.get("message").unwrap().as_str(),
+        Some("OHTTP response bucket != request bucket")
+    );
+    assert_eq!(lec_wasm::ohttp_export::pending_count(), 0);
 }

@@ -29,7 +29,7 @@ pub const ACTION_BUNDLE_2_NAME: &str = "action_bundle_2_v1";
 pub const ACTION_BUNDLE_8_NAME: &str = "action_bundle_8_v1";
 /// Circuit version (bump on any circuit change = hard fork).
 /// v2: in-circuit Pedersen `cv = [out_value]·V + [out_rcv]·R` ECC gadget (Phase F).
-pub const CIRCUIT_VERSION: u16 = 2;
+pub const CIRCUIT_VERSION: u16 = 3; // v3: CKT-1 key-chain constraints (ivk/pk_d/rk/nk)
 /// VK_ID registry entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkDigest {
@@ -152,11 +152,18 @@ pub fn verify<const N: usize>(
         return Err(CircuitError::Shape("wrong number of public inputs"));
     }
     let strategy = SingleVerifier::new(params);
-    let mut transcript = Blake2bRead::<_, EqAffine, Challenge255<EqAffine>>::init(proof);
+    // P1 (#536): reject trailing bytes after a valid proof (proof malleability / txid
+    // dedup games). We wrap the proof in a Cursor and check it was fully consumed.
+    let mut cursor = std::io::Cursor::new(proof);
+    let mut transcript = Blake2bRead::<_, EqAffine, Challenge255<EqAffine>>::init(&mut cursor);
     let proof_instances: &[&[Fp]] = &[instances];
     let instances_arg: &[&[&[Fp]]] = &[proof_instances];
     verify_proof(params, vk, strategy, instances_arg, &mut transcript)
-        .map_err(|_| CircuitError::Verify)
+        .map_err(|_| CircuitError::Verify)?;
+    if cursor.position() as usize != proof.len() {
+        return Err(CircuitError::Shape("trailing bytes in proof"));
+    }
+    Ok(())
 }
 
 /// Compute the `VK_ID` for a verifying key (pinned in genesis/activation registry).

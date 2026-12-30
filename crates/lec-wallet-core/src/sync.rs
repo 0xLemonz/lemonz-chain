@@ -738,12 +738,24 @@ impl WalletScanner {
                     ));
                 }
             }
+            // Batch-append every action commitment of this block through the same
+            // bottom-up recompute as `lec_state::BatchFrontier` (one Poseidon hash per
+            // changed parent instead of 32 hashes per leaf). Leaf indices assigned to
+            // each action are identical to single-leaf appends in scan order.
+            let block_cms: Vec<[u8; 32]> = block
+                .txs
+                .iter()
+                .flat_map(|tx| tx.actions.iter().map(|a| a.cmx))
+                .collect();
+            let block_start = self.frontier.append_batch(&block_cms)?;
+            let mut next_leaf_index = block_start;
             for tx in &block.txs {
                 for nf in &tx.nullifiers {
                     self.seen_nullifiers.insert(*nf);
                 }
                 for action in &tx.actions {
-                    let leaf_index = self.frontier.append_leaf(action.cmx)?;
+                    let leaf_index = next_leaf_index;
+                    next_leaf_index += 1;
                     self.counters.actions_scanned += 1;
                     report.actions_scanned += 1;
 

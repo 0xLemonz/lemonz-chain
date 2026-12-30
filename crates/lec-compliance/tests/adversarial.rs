@@ -13,7 +13,7 @@ use lec_compliance::por::{
     ReserveProof,
 };
 use lec_crypto::field::{fp_from_uniform_bytes, fp_to_repr, fq_from_uniform_bytes};
-use lec_crypto::note::{compute_cm, NotePlaintext};
+use lec_crypto::note::{compute_cm, compute_nf, NotePlaintext};
 use lec_crypto::pedersen::{rcv_to_repr, value_commit_bytes};
 use lec_primitives::constants::Network;
 use lec_primitives::hash;
@@ -75,7 +75,11 @@ fn por_fixture(insert_spent_nullifier: bool) -> PorFixture {
     for (i, v) in values.iter().enumerate() {
         let (note, cmx) = make_note((20 + i) as u8, *v, &[i as u8; 8]);
         let leaf_index = tree.append(cmx).unwrap();
-        let nf_fp = fp_from_uniform(&format!("lec-adv-nf-{i}"));
+        // CM-1: derive the nullifier from the note's own nk (same seed as make_note).
+        let keys = lec_crypto::keys::derive_account_keys(&[(20 + i) as u8; 32]).unwrap();
+        let nk_fp = keys.spending.nk;
+        let cm_fp = lec_crypto::field::fp_from_repr(&cmx).unwrap();
+        let nf_fp = compute_nf(nk_fp, &note, cm_fp).unwrap();
         let nf = fp_to_repr(nf_fp);
         if insert_spent_nullifier && i == 0 {
             imt.insert(nf_fp).unwrap();
@@ -87,6 +91,7 @@ fn por_fixture(insert_spent_nullifier: bool) -> PorFixture {
             rho: note.rho,
             diversifier: note.diversifier,
             pk_d: note.pk_d,
+            nk: fp_to_repr(nk_fp),
             nullifier: nf,
             pedersen_blinding: rcv_to_repr(blinding),
             leaf_index,
@@ -589,4 +594,228 @@ fn asp_rate_fee_and_attestation_adversarial() {
     // Ragequit for an unknown deposit is rejected.
     assert!(plugin2.ragequit(&[0xAA; 32], 100, None, now).is_err());
     let _ = dep;
+}
+
+/// CM-1 regression: a note's nullifier must be derived from (nk, rho, cm). Replacing the
+/// nullifier with any other unspent value (and supplying a genuine IMT non-membership proof
+/// for it) must fail with `NullifierMismatch` instead of forging solvency for a spent note.
+#[test]
+fn test_por_reject_unbound_nullifier() {
+    let now = 1_800_000_000u64;
+    let f = por_fixture(false);
+    let proof = build_valid_por(&f, 800_000_000, now);
+    verify_reserves(&proof, now).expect("honest proof verifies");
+
+    // Attack 1: arbitrary unspent nullifier with a REAL non-membership proof from the IMT.
+    let forged_fp = fp_from_uniform("lec-adv-forged-nf-unspent");
+    let forged_nf = fp_to_repr(forged_fp);
+    let forged_proof = f.imt.non_membership(forged_fp).expect("unspent value");
+    let mut p = proof.clone();
+    p.notes[0].nullifier = forged_nf;
+    p.notes[0].nf_proof = forged_proof;
+    assert_eq!(
+        verify_reserves(&p, now),
+        Err(ComplianceError::NullifierMismatch),
+        "nullifier not bound to (nk, rho, cm) must be rejected"
+    );
+
+    // Attack 2: tampered nk (keeping the original nullifier) must also fail the binding.
+    let mut p = proof.clone();
+    p.notes[0].nk[0] ^= 0x01;
+    assert!(matches!(
+        verify_reserves(&p, now),
+        Err(ComplianceError::NullifierMismatch) | Err(ComplianceError::InvalidPor(_))
+    ));
+
+    // Attack 3 (full CM-1+CM-2 scenario): spend note 0 (its true nullifier is inserted in a
+    // clone of the IMT so the statement commits to the spent root), then forge a fresh
+    // nullifier + non-membership proof for that spent note.
+    let mut spent_imt = f.imt.clone();
+    let spent_fp = lec_crypto::field::fp_from_repr(&f.nullifiers[0]).unwrap();
+    spent_imt.insert(spent_fp).unwrap();
+    let spent_root = spent_imt.root();
+    // The honest proof (true nullifier, original unspent-root proof) now fails SpentNote.
+    let mut p_truth = proof.clone();
+    p_truth.statement.nullifier_root = spent_root;
+    assert_eq!(
+        verify_reserves(&p_truth, now),
+        Err(ComplianceError::SpentNote)
+    );
+    // Forged nullifier with a genuine non-membership proof under the SPENT root: CM-1
+    // rejects it because the nullifier is not derived from (nk, rho, cm).
+    let unspent_fp = fp_from_uniform("lec-adv-forged-nf-2");
+    let mut p_forged = proof.clone();
+    p_forged.statement.nullifier_root = spent_root;
+    p_forged.notes[0].nullifier = fp_to_repr(unspent_fp);
+    p_forged.notes[0].nf_proof = spent_imt.non_membership(unspent_fp).unwrap();
+    assert_eq!(
+        verify_reserves(&p_forged, now),
+        Err(ComplianceError::NullifierMismatch)
+    );
+}
+
+#[test]
+fn test_swap_reject_mismatched_adaptor_point() {
+    use lec_compliance::swap::{
+        adaptor_point, pre_sign, verify_pre_signature, verify_pre_signature_checked,
+    };
+    let wide = |a: &str, b: &str| -> [u8; 64] {
+        let mut w = [0u8; 64];
+        w[..32].copy_from_slice(&hash::domain_hash(a, &[b.as_bytes()]));
+        w[32..].copy_from_slice(&hash::domain_hash(b, &[a.as_bytes()]));
+        w
+    };
+    let w_s = wide("swap-adv-sk", "swap-adv-sk2");
+    let w_n = wide("swap-adv-n", "swap-adv-n2");
+    let secret_fq = lec_crypto::field::fq_from_uniform_bytes(&w_s);
+    let nonce = lec_crypto::field::fq_from_uniform_bytes(&w_n);
+    let t_pt = adaptor_point(secret_fq);
+    let other_pt = adaptor_point(secret_fq + pasta_curves::Fq::one());
+    let pk = lec_crypto::redpallas::public_key(secret_fq);
+    let pk_bytes = lec_crypto::field::point_to_bytes(&pk);
+    let msg = b"swap-adv-message";
+    let pre = pre_sign(secret_fq, nonce, &t_pt, msg);
+    // Honest pre-signature verifies.
+    assert!(verify_pre_signature(&pre, &t_pt, &pk_bytes, msg));
+    assert!(verify_pre_signature_checked(&pre, &t_pt, &pk_bytes, msg).is_ok());
+    // SW-1: a pre-signature whose adaptor_pubkey is a different point must be rejected even
+    // if that other point is passed as the argument (previously `pre.adaptor_pubkey` was
+    // never compared with the argument).
+    let mut forged = pre.clone();
+    forged.adaptor_pubkey = lec_crypto::field::point_to_bytes(&other_pt);
+    assert!(
+        verify_pre_signature_checked(&forged, &other_pt, &pk_bytes, msg).is_err(),
+        "pre-signature bound to a different adaptor point must fail"
+    );
+    assert!(!verify_pre_signature(&forged, &other_pt, &pk_bytes, msg));
+    assert_eq!(
+        verify_pre_signature_checked(&forged, &t_pt, &pk_bytes, msg),
+        Err(ComplianceError::AdaptorMismatch)
+    );
+    // Identity adaptor point must be rejected (IdentityPoint).
+    use group::Group as _;
+    let id = pasta_curves::pallas::Point::identity();
+    let id_bytes = lec_crypto::field::point_to_bytes(&id);
+    let mut id_pre = pre.clone();
+    id_pre.adaptor_pubkey = id_bytes;
+    assert_eq!(
+        verify_pre_signature_checked(&id_pre, &id, &pk_bytes, msg),
+        Err(ComplianceError::IdentityPoint)
+    );
+}
+
+#[test]
+fn test_dleq_reject_identity_points() {
+    use lec_compliance::swap::{dleq_base1, dleq_base2, dleq_prove, dleq_verify_checked};
+    let wide = |a: &str, b: &str| -> [u8; 64] {
+        let mut w = [0u8; 64];
+        w[..32].copy_from_slice(&hash::domain_hash(a, &[b.as_bytes()]));
+        w[32..].copy_from_slice(&hash::domain_hash(b, &[a.as_bytes()]));
+        w
+    };
+    let w_s = wide("dleq-adv-s", "dleq-adv-s2");
+    let w_r = wide("dleq-adv-r", "dleq-adv-r2");
+    let secret = lec_crypto::field::fq_from_uniform_bytes(&w_s);
+    let r = lec_crypto::field::fq_from_uniform_bytes(&w_r);
+    let b1 = dleq_base1();
+    let b2 = dleq_base2();
+    let proof = dleq_prove(secret, r, &b1, &b2);
+    assert!(dleq_verify_checked(&b1, &b2, &proof).is_ok());
+    use group::Group as _;
+    let id = pasta_curves::pallas::Point::identity();
+    let id_bytes = lec_crypto::field::point_to_bytes(&id);
+    // Identity base rejected.
+    assert_eq!(
+        dleq_verify_checked(&id, &b2, &proof),
+        Err(ComplianceError::IdentityPoint)
+    );
+    assert_eq!(
+        dleq_verify_checked(&b1, &id, &proof),
+        Err(ComplianceError::IdentityPoint)
+    );
+    // Identity in any of t1/t2/a1/a2 rejected.
+    for field in 0..4 {
+        let mut bad = proof.clone();
+        match field {
+            0 => bad.t1 = id_bytes,
+            1 => bad.t2 = id_bytes,
+            2 => bad.a1 = id_bytes,
+            _ => bad.a2 = id_bytes,
+        }
+        assert_eq!(
+            dleq_verify_checked(&b1, &b2, &bad),
+            Err(ComplianceError::IdentityPoint),
+            "identity field {field} must be rejected"
+        );
+    }
+    // The old all-identity / z=0 forgery (t1=t2=a1=a2=O, z=0) is rejected.
+    let forged = lec_compliance::swap::DleqProof {
+        t1: id_bytes,
+        t2: id_bytes,
+        a1: id_bytes,
+        a2: id_bytes,
+        z: [0u8; 32],
+    };
+    assert_eq!(
+        dleq_verify_checked(&b1, &b2, &forged),
+        Err(ComplianceError::IdentityPoint)
+    );
+    // Equal base points are degenerate (a proof over (G, G) proves no cross-domain link).
+    assert_eq!(
+        dleq_verify_checked(&b1, &b1, &proof),
+        Err(ComplianceError::Adaptor("DLEQ base points must be distinct"))
+    );
+    assert!(!lec_compliance::swap::dleq_verify(&b1, &b1, &proof));
+}
+
+/// SW-1c: `extract_adaptor_secret` must bind the completed signature's `r_effective`
+/// to `R + T` (not only check the scalar difference `s − s'`), and must reject identity
+/// nonce/adaptor points.
+#[test]
+fn test_extract_adaptor_secret_binds_r_effective() {
+    use group::Group as _;
+    use lec_compliance::swap::{
+        adaptor_point, adaptor_roundtrip, extract_adaptor_secret,
+    };
+    let signer_secret = fq_from_seed("extract-secret");
+    let nonce = fq_from_seed("extract-nonce");
+    let adaptor_secret = fq_from_seed("extract-t");
+    let msg = b"extract-adaptor-message";
+    let (pre, sig, extracted) =
+        adaptor_roundtrip(signer_secret, nonce, adaptor_secret, msg).unwrap();
+    assert_eq!(extracted, adaptor_secret);
+    assert_eq!(extract_adaptor_secret(&pre, &sig).unwrap(), adaptor_secret);
+
+    // Keep the scalar difference s − s' = t intact (so the old t·G == T check would have
+    // passed) but replace R* with R (an unrelated valid point).
+    let mut forged = sig.clone();
+    forged.r_effective = pre.r;
+    assert_eq!(
+        extract_adaptor_secret(&pre, &forged),
+        Err(ComplianceError::Adaptor("r_effective does not match R + T"))
+    );
+
+    // Also reject a wrong-but-valid r_effective pointing at another multiple of G.
+    let mut forged2 = sig.clone();
+    forged2.r_effective = lec_crypto::field::point_to_bytes(&adaptor_point(adaptor_secret + Fq::one()));
+    assert!(matches!(
+        extract_adaptor_secret(&pre, &forged2),
+        Err(ComplianceError::Adaptor(_))
+    ));
+
+    // Identity R (nonce point) is rejected even when s − s' = t.
+    let id = pasta_curves::pallas::Point::identity();
+    let id_bytes = lec_crypto::field::point_to_bytes(&id);
+    let mut id_pre = pre.clone();
+    id_pre.r = id_bytes;
+    assert_eq!(
+        extract_adaptor_secret(&id_pre, &sig),
+        Err(ComplianceError::IdentityPoint)
+    );
+    let mut id_t = pre.clone();
+    id_t.adaptor_pubkey = id_bytes;
+    assert_eq!(
+        extract_adaptor_secret(&id_t, &sig),
+        Err(ComplianceError::IdentityPoint)
+    );
 }

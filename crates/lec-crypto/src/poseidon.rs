@@ -4,7 +4,8 @@
 //!
 //! Domain separation: capacity element = `Fp` from the 64-byte BLAKE3 XOF of
 //! `"LEC_POSEIDON:" || tag_name`, where `tag_name ∈ {LEC_POSEIDON_CM, LEC_POSEIDON_IVK,
-//! LEC_POSEIDON_NCT, LEC_POSEIDON_IMT}`. No fifth tag exists.
+//! LEC_POSEIDON_NCT, LEC_POSEIDON_IMT, LEC_POSEIDON_NF}` (the fifth tag `Nf` separates
+//! nullifiers from note commitments — CKT-1 fix).
 //!
 //! Sponge convention (shared bit-for-bit with `lec-circuits`):
 //! * state = `[rate0, rate1, capacity]`, capacity = tag value, initial rate = 0.
@@ -34,10 +35,10 @@ pub const PREFIX_CM: u64 = 1;
 /// `nf` inner prefix (first sponge word) — not a fifth tag.
 pub const PREFIX_NF: u64 = 2;
 
-/// The four and only four permitted Poseidon domain tags.
+/// The five permitted Poseidon domain tags (`Nf` added for CKT-1 domain separation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DomainTag {
-    /// `LEC_POSEIDON_CM` — NoteCommit (`cm`) and `PRF_nf` (`nf`).
+    /// `LEC_POSEIDON_CM` — NoteCommit (`cm`).
     Cm,
     /// `LEC_POSEIDON_IVK` — `ivk` derivation.
     Ivk,
@@ -45,15 +46,18 @@ pub enum DomainTag {
     Nct,
     /// `LEC_POSEIDON_IMT` — Nullifier Indexed Merkle Tree leaves / nodes.
     Imt,
+    /// `LEC_POSEIDON_NF` — Nullifier derivation (`nf = Poseidon(Nf, nk, rho, cm)`).
+    Nf,
 }
 
 impl DomainTag {
-    /// All four tags in normative order.
-    pub const ALL: [DomainTag; 4] = [
+    /// All five tags in normative order (CM/IVK/NCT/IMT unchanged; NF appended).
+    pub const ALL: [DomainTag; 5] = [
         DomainTag::Cm,
         DomainTag::Ivk,
         DomainTag::Nct,
         DomainTag::Imt,
+        DomainTag::Nf,
     ];
 
     /// Normative tag string.
@@ -63,15 +67,16 @@ impl DomainTag {
             DomainTag::Ivk => "LEC_POSEIDON_IVK",
             DomainTag::Nct => "LEC_POSEIDON_NCT",
             DomainTag::Imt => "LEC_POSEIDON_IMT",
+            DomainTag::Nf => "LEC_POSEIDON_NF",
         }
     }
 
     /// Tag field element: wide reduction of the 64-byte BLAKE3 XOF of
     /// `"LEC_POSEIDON:" || name`.
     pub fn value(self) -> Fp {
-        static CACHE: OnceLock<[Fp; 4]> = OnceLock::new();
+        static CACHE: OnceLock<[Fp; 5]> = OnceLock::new();
         let cache = CACHE.get_or_init(|| {
-            let mut out = [Fp::zero(); 4];
+            let mut out = [Fp::zero(); 5];
             for (i, tag) in DomainTag::ALL.iter().enumerate() {
                 let mut msg = Vec::with_capacity(13 + tag.name().len());
                 msg.extend_from_slice(b"LEC_POSEIDON:");
@@ -234,9 +239,10 @@ pub fn hash_cm(rcm: Fp, d: Fp, pk_d_x: Fp, pk_d_y: Fp, value: u64, rho: Fp) -> F
     )
 }
 
-/// Convenience: canonical `nf` hash (4 words: `PREFIX_NF, nk, rho, cm`).
+/// Convenience: canonical `nf` hash (4 words: `PREFIX_NF, nk, rho, cm`) under the dedicated
+/// `LEC_POSEIDON_NF` domain tag (CKT-1: no longer shares `DomainTag::Cm` with `cm`).
 pub fn hash_nf(nk: Fp, rho: Fp, cm: Fp) -> Fp {
-    hash(DomainTag::Cm, &[Fp::from(PREFIX_NF), nk, rho, cm])
+    hash(DomainTag::Nf, &[Fp::from(PREFIX_NF), nk, rho, cm])
 }
 
 /// Convenience: `ivk` hash (3 words: `ak_x, ak_y, nk`) under `LEC_POSEIDON_IVK`.

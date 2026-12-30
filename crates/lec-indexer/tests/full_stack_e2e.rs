@@ -611,7 +611,7 @@ fn full_stack_pool_mining_indexer_wallet_k13_transfer_e2e() {
     assert_eq!(built.bundle.actions.len(), 2);
     assert!(
         built.proof_bytes > 4_000 && built.proof_bytes <= MAX_PROOF_2_ACTION_BYTES,
-        "k=13 Halo2 proof with in-circuit Pedersen cv: {} bytes",
+        "k=14 Halo2 proof (CKT-1 key chain + Pedersen cv): {} bytes",
         built.proof_bytes
     );
     built.bundle.check_frame_budget().unwrap();

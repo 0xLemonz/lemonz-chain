@@ -166,6 +166,85 @@ impl Action {
     }
 }
 
+/// Cloud-LEC v2.0 canonical Action (`ACTION_V1_WIRE = 1,529 B`, Blueprint §5.5, `#523`).
+///
+/// Byte layout (exact):
+/// `cmx[0..32] || nf[32..64] || cv[64..96] || rk[96..128] || epk[128..160] ||
+/// view_tag[160] || enc_ct[161..1465] (X-Wing ct 1,120 + AEAD 184) || out_ct[1465..1529]`.
+/// `spend_auth_sig` is NOT part of Cloud-LEC actions (the proof binds `rk = ak + [alpha]G`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionV1 {
+    /// Output note commitment `cmx` (canonical field, 32 B).
+    pub cmx: [u8; 32],
+    /// Spend nullifier `nf` (canonical field, 32 B).
+    pub nullifier: [u8; 32],
+    /// Pedersen value commitment `cv` (compressed Pallas point, 32 B).
+    pub cv: [u8; 32],
+    /// Randomized spend-auth key `rk = ak + [alpha]·G` (32 B).
+    pub rk: [u8; 32],
+    /// X-Wing ephemeral public key (X25519 component of the X-Wing ciphertext, 32 B).
+    pub epk: [u8; 32],
+    /// 1-byte view tag.
+    pub view_tag: u8,
+    /// Per-output independent X-Wing ct (1,120) || AEAD tag+ct (184) = 1,304 B.
+    pub enc_ct: [u8; ACTION_V1_ENC_CT_BYTES],
+    /// Sender recovery: AEAD tag (16) || ct (48) = 64 B.
+    pub out_ct: [u8; OUT_CIPHERTEXT_BYTES],
+}
+
+impl ActionV1 {
+    /// Wire size constant for readability.
+    pub const WIRE_BYTES: usize = ACTION_V1_WIRE_BYTES;
+
+    /// Canonical 1,529-byte encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ACTION_V1_WIRE_BYTES);
+        out.extend_from_slice(&self.cmx);
+        out.extend_from_slice(&self.nullifier);
+        out.extend_from_slice(&self.cv);
+        out.extend_from_slice(&self.rk);
+        out.extend_from_slice(&self.epk);
+        out.push(self.view_tag);
+        out.extend_from_slice(&self.enc_ct);
+        out.extend_from_slice(&self.out_ct);
+        debug_assert_eq!(out.len(), ACTION_V1_WIRE_BYTES);
+        out
+    }
+
+    /// Strict decode of exactly one canonical `ActionV1` (1,529 B). Any other length
+    /// (1,528 / 1,530 / shorter / longer) is rejected.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TxError> {
+        if bytes.len() != ACTION_V1_WIRE_BYTES {
+            return Err(TxError::InvalidLength);
+        }
+        let mut cmx = [0u8; 32];
+        cmx.copy_from_slice(&bytes[0..32]);
+        let mut nullifier = [0u8; 32];
+        nullifier.copy_from_slice(&bytes[32..64]);
+        let mut cv = [0u8; 32];
+        cv.copy_from_slice(&bytes[64..96]);
+        let mut rk = [0u8; 32];
+        rk.copy_from_slice(&bytes[96..128]);
+        let mut epk = [0u8; 32];
+        epk.copy_from_slice(&bytes[128..160]);
+        let view_tag = bytes[160];
+        let mut enc_ct = [0u8; ACTION_V1_ENC_CT_BYTES];
+        enc_ct.copy_from_slice(&bytes[161..161 + ACTION_V1_ENC_CT_BYTES]);
+        let mut out_ct = [0u8; OUT_CIPHERTEXT_BYTES];
+        out_ct.copy_from_slice(&bytes[161 + ACTION_V1_ENC_CT_BYTES..ACTION_V1_WIRE_BYTES]);
+        Ok(ActionV1 {
+            cmx,
+            nullifier,
+            cv,
+            rk,
+            epk,
+            view_tag,
+            enc_ct,
+            out_ct,
+        })
+    }
+}
+
 /// ActionBundle with fixed, padded action count `{2, 8}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionBundle {

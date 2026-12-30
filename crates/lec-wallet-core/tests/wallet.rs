@@ -1264,3 +1264,225 @@ fn account_convenience_builder_is_exposed() {
     let _sm = SenderMaterial::from_account(&a);
     let _ = point_to_bytes;
 }
+
+#[test]
+fn test_bip39_all_word_counts_no_panic() {
+    use lec_wallet_core::mnemonic::{
+        entropy_to_mnemonic, mnemonic_seed, mnemonic_to_entropy, wallet_seed_from_mnemonic,
+    };
+    // LW-1: valid 12/15/18/21-word phrases used to panic on `&entropy[..32]`.
+    for (words, len) in [(12usize, 16usize), (15, 20), (18, 24), (21, 28), (24, 32)] {
+        let entropy = vec![0x11u8 + len as u8; len];
+        let phrase = entropy_to_mnemonic(&entropy).unwrap();
+        assert_eq!(phrase.split_whitespace().count(), words);
+        assert_eq!(mnemonic_to_entropy(&phrase).unwrap(), entropy);
+        // Must never panic; deterministic across calls.
+        let seed = wallet_seed_from_mnemonic(&phrase).expect("valid phrase must derive a seed");
+        let seed2 = wallet_seed_from_mnemonic(&phrase).unwrap();
+        assert_eq!(seed, seed2);
+        if len == 32 {
+            // 24-word legacy mapping preserved: seed == entropy.
+            assert_eq!(seed.to_vec(), entropy);
+        } else {
+            // Shorter phrases use standard BIP-39 PBKDF2 seed[:32].
+            let full = mnemonic_seed(&phrase, "").unwrap();
+            assert_eq!(seed, full[..32]);
+        }
+    }
+    // Official BIP-39 24-word vector: "abandon × 23 + art" → zero entropy seed.
+    let abandon24 = format!("{} art", vec!["abandon"; 23].join(" "));
+    assert_eq!(wallet_seed_from_mnemonic(&abandon24).unwrap(), [0u8; 32]);
+    // Invalid word count (23 words) and bad checksum must return Err, never panic.
+    let words: Vec<&str> = abandon24.split_whitespace().collect();
+    let bad23 = words[..23].join(" ");
+    assert!(wallet_seed_from_mnemonic(&bad23).is_err());
+    let mut bad = words.clone();
+    bad[0] = "ability";
+    assert!(wallet_seed_from_mnemonic(&bad.join(" ")).is_err());
+    // 12-word official vector ("abandon × 11 + about") derives cleanly too.
+    let abandon12 = format!("{} about", ["abandon"; 11].join(" "));
+    let seed12 = wallet_seed_from_mnemonic(&abandon12).unwrap();
+    assert_eq!(seed12[..16], mnemonic_seed(&abandon12, "").unwrap()[..16]);
+}
+
+/// `Wave 2 item 6`: the wallet's batch append path (`GraftFrontierT::append_batch`, used by
+/// `WalletScanner::scan_page`) must be bit-for-bit equivalent to single-leaf `append_leaf`
+/// and to `lec_state::frontier::BatchFrontier` (root / size / witnesses / completed subtree
+/// roots), including batches that complete or cross a subtree boundary.
+#[test]
+fn wallet_graft_frontier_append_batch_matches_single_leaf_and_batch_frontier() {
+    use lec_state::frontier::BatchFrontier;
+
+    const D: usize = 4; // 16 leaves per subtree → boundary is cheap to exercise
+    const L: u64 = 1 << D;
+    type F = GraftFrontierT<D>;
+
+    let leaf = |i: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&(i + 1).to_le_bytes());
+        b[8] = 0x5A;
+        b
+    };
+    let total = 99usize;
+    let all: Vec<[u8; 32]> = (0..total as u64).map(leaf).collect();
+
+    let mut batch_f = F::new();
+    let mut single_f = F::new();
+    let mut state_bf = BatchFrontier::new();
+
+    let plan = [1usize, 3, 7, 16, 20, 2, 30, 20];
+    let mut offset = 0usize;
+    for &take in &plan {
+        let end = (offset + take).min(total);
+        if offset >= end {
+            break;
+        }
+        let chunk = &all[offset..end];
+        let s1 = batch_f.append_batch(chunk).unwrap();
+        assert_eq!(s1, offset as u64);
+        for cm in chunk {
+            single_f.append_leaf(*cm).unwrap();
+        }
+        state_bf.append_batch(chunk).unwrap();
+        assert_eq!(batch_f.size(), single_f.size());
+        assert_eq!(batch_f.root(), single_f.root(), "root differs from single-leaf at {end}");
+        assert_eq!(batch_f.root(), state_bf.root(), "root differs from BatchFrontier at {end}");
+        for idx in [0u64, 1, 15, 16, 33] {
+            if idx < end as u64 {
+                assert_eq!(batch_f.witness(idx), single_f.witness(idx));
+                assert_eq!(batch_f.witness(idx), state_bf.witness(idx));
+            }
+        }
+        // Complete subtree roots (auto-recorded when a subtree fills) must match.
+        let completed = (end as u64) / L;
+        for si in 0..completed as u32 {
+            let slice = &all[(si as usize) * (L as usize)..(si as usize + 1) * (L as usize)];
+            let expected = compute_subtree_root::<D>(slice).unwrap();
+            assert_eq!(batch_f.subtree_root_at(si), Some(expected));
+            assert!(batch_f.is_verified(si));
+        }
+        offset = end;
+    }
+    assert_eq!(offset, total);
+    assert_eq!(batch_f.size(), total as u64);
+    assert_eq!(batch_f.root(), state_bf.root());
+
+    // Atomicity: a batch with one non-canonical leaf leaves the frontier untouched.
+    let before_root = batch_f.root();
+    let before_size = batch_f.size();
+    let bad = [0xFFu8; 32]; // >= Fp modulus (non-canonical)
+    let err = batch_f
+        .append_batch(&[leaf(1001), bad, leaf(1002)])
+        .unwrap_err();
+    assert_eq!(err.code(), "E-0201");
+    assert_eq!(batch_f.root(), before_root);
+    assert_eq!(batch_f.size(), before_size);
+    // Empty batch is a no-op.
+    assert_eq!(batch_f.append_batch(&[]).unwrap(), before_size);
+    assert_eq!(batch_f.root(), before_root);
+}
+
+/// `Wave 2 item 6`: `WalletScanner::scan_page` batch-syncs every block's actions through
+/// `append_batch`; the scanner frontier must equal `BatchFrontier` over the same sequence.
+#[test]
+fn wallet_scanner_batch_sync_matches_batch_frontier() {
+    use lec_state::frontier::BatchFrontier;
+
+    let network = Network::Mainnet;
+    let branch = 1u32;
+    let alice = account(&SEED_A, 0);
+
+    let cm = |i: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&(i + 7).to_le_bytes());
+        b[8] = 0x33;
+        b
+    };
+    let batch_plan = [3usize, 7, 20, 5, 1];
+    let total: usize = batch_plan.iter().sum();
+    let mut all_cms = Vec::new();
+    let mut blocks = Vec::new();
+    let mut prev_hash = [0u8; 32];
+    let mut running = 0usize;
+    for (bi, &count) in batch_plan.iter().enumerate() {
+        let start = running;
+        running += count;
+        let block_cms: Vec<[u8; 32]> = (start..running).map(|i| cm(i as u64)).collect();
+        all_cms.extend_from_slice(&block_cms);
+        let mut bf_prefix = BatchFrontier::new();
+        bf_prefix.append_batch(&all_cms).unwrap();
+        let height = bi as u64 + 1;
+        let hash = [0xA0u8 + bi as u8; 32];
+        // Split the block's actions into two transactions to exercise multi-tx ordering.
+        let split = block_cms.len() / 2;
+        let mk_tx = |tx_i: u8, cms: &[[u8; 32]]| CompactTx {
+            txid: [0xB0u8 + tx_i; 32],
+            wtxid: [0xC0u8 + tx_i; 32],
+            fee_lem: 0,
+            action_slots: cms.len() as u32,
+            actions: cms
+                .iter()
+                .map(|c| CompactAction {
+                    cmx: *c,
+                    nullifier: [0u8; 32],
+                    ephemeral_key: [0u8; 32],
+                    view_tag: 0,
+                    enc_ciphertext: Vec::new(),
+                    out_ciphertext: None,
+                    rk: None,
+                    cv: None,
+                })
+                .collect(),
+            nullifiers: vec![],
+            transparent_inputs: 0,
+            transparent_outputs: 0,
+        };
+        let txs = if split == 0 {
+            vec![mk_tx(0, &block_cms)]
+        } else {
+            vec![
+                mk_tx(0, &block_cms[..split]),
+                mk_tx(1, &block_cms[split..]),
+            ]
+        };
+        blocks.push(CompactBlock {
+            height,
+            hash,
+            prev_hash,
+            timestamp: 1000 + height,
+            note_tree_size: running as u64,
+            note_root: bf_prefix.root(),
+            nullifier_tree_size: 0,
+            nullifier_root: [0u8; 32],
+            finality: WalletFinality::FinalizedQc,
+            txs,
+        });
+        prev_hash = hash;
+    }
+    let page = CompactPage {
+        snapshot: None,
+        blocks,
+    };
+    // Round-trip through the compact JSON serializer like the real sync path.
+    let parsed = parse_compact_response(&compact_page_to_json(&page)).unwrap();
+    let vh = alice.viewing_handle();
+    let mut scanner = WalletScanner::new(vh.material.clone(), vh.material.nk, network, branch);
+    scanner.target_height = batch_plan.len() as u64;
+    let rep = scanner.scan_page(&parsed).unwrap();
+    assert_eq!(rep.actions_scanned, total as u64);
+    assert_eq!(rep.notes_found, 0);
+    assert_eq!(scanner.frontier.size(), total as u64);
+
+    let mut bf = BatchFrontier::new();
+    bf.append_batch(&all_cms).unwrap();
+    assert_eq!(scanner.frontier.root(), bf.root());
+    // Compare a GraftFrontier built one leaf at a time (pre-batch reference).
+    let mut single = GraftFrontierT::<16>::new();
+    for c in &all_cms {
+        single.append_leaf(*c).unwrap();
+    }
+    assert_eq!(scanner.frontier.root(), single.root());
+    for idx in [0u64, 2, 3, 9, 10, 35] {
+        assert_eq!(scanner.frontier.witness(idx), bf.witness(idx));
+    }
+}

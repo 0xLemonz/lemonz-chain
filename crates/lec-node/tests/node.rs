@@ -458,7 +458,7 @@ fn node_sticky_fork_choice_and_bootstrap_handoff_policy() {
 fn circuit_verifier_wiring_uses_real_halo2_vk() {
     let v = CircuitVerifier2::load().unwrap();
     assert_eq!(v.vk_id.circuit_name, "action_bundle_2_v1");
-    assert_eq!(v.vk_id.k, 13);
+    assert_eq!(v.vk_id.k, 14); // CKT-1 k bump
     assert_eq!(v.instance_len(), 7 + 2 * 8);
     // Invalid proof bytes must fail closed.
     let instances = vec![halo2_proofs::pasta::Fp::from(0u64); 7 + 2 * 8];

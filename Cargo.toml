@@ -17,6 +17,7 @@ members = [
     "crates/lec-wallet-core",
     "crates/lec-wasm",
     "crates/lec-mobile-ffi",
+    "crates/lec-groth16-gate",
     "bin/lemonzd",
     "bin/lemonz-miner",
     "bin/lec-indexer",

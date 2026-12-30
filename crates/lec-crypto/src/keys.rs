@@ -23,6 +23,7 @@ use crate::kem::{mlkem_keypair_from_seed_deterministic, KEMELEON_EK_BYTES};
 use crate::note::{compute_ivk, compute_pk_d, derive_diversifier};
 use crate::redpallas::public_key;
 use core::fmt;
+use core::sync::atomic::{compiler_fence, Ordering};
 use lec_primitives::address::{
     OrchardReceiver, PqHybridReceiver, TransparentAddress, UnifiedAddress,
     RECEIVER_ORCHARD_SHIELDED_V1,
@@ -83,6 +84,20 @@ pub fn master_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key(D_MASTER, seed)
 }
 
+/// Wipe a secret field-element scalar in place (canonical bytes zeroized + value reset).
+fn wipe_fq(v: &mut Fq) {
+    let mut repr = crate::field::fq_to_repr(*v);
+    repr.zeroize();
+    *v = Fq::zero();
+}
+
+/// Wipe a secret field-element base scalar in place.
+fn wipe_fp(v: &mut Fp) {
+    let mut repr = crate::field::fp_to_repr(*v);
+    repr.zeroize();
+    *v = Fp::zero();
+}
+
 /// Spending authority (signer-side). Debug is redacted.
 pub struct SpendingKey {
     /// Spend authorization secret scalar `ask`.
@@ -93,6 +108,16 @@ pub struct SpendingKey {
     pub nk: Fp,
     /// ZIP-2005 PQ recovery secret `qsk` (secret; 32 B).
     pub qsk: [u8; 32],
+}
+
+impl SpendingKey {
+    /// Zeroize every secret field in place (idempotent). Called from `Drop`.
+    pub fn zeroize_secrets(&mut self) {
+        self.qsk.zeroize();
+        wipe_fq(&mut self.ask);
+        wipe_fp(&mut self.nk);
+        compiler_fence(Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for SpendingKey {
@@ -108,7 +133,7 @@ impl fmt::Debug for SpendingKey {
 
 impl Drop for SpendingKey {
     fn drop(&mut self) {
-        self.qsk.zeroize();
+        self.zeroize_secrets();
     }
 }
 
@@ -145,11 +170,21 @@ impl fmt::Debug for ViewingKey {
     }
 }
 
-impl Drop for ViewingKey {
-    fn drop(&mut self) {
+impl ViewingKey {
+    /// Zeroize every secret field in place (idempotent). Called from `Drop`.
+    pub fn zeroize_secrets(&mut self) {
         self.ovk.zeroize();
         self.x25519_sk.zeroize();
         self.mlkem_seed.zeroize();
+        wipe_fq(&mut self.ivk);
+        wipe_fp(&mut self.nk);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl Drop for ViewingKey {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -175,13 +210,24 @@ impl fmt::Debug for AccountKeys {
     }
 }
 
+impl AccountKeys {
+    /// Zeroize all secret material in place (idempotent): spending authority (`ask`,
+    /// `nk`, `qsk`), viewing authority (`ivk`, `nk`, `ovk`, `x25519_sk`, `mlkem_seed`) and
+    /// the transparent/stake scalar. Called from `Drop`.
+    ///
+    /// Replaces the previous no-op Drop that only zeroized temporary copies returned by
+    /// `fq_to_repr` (`#536`).
+    pub fn zeroize_secrets(&mut self) {
+        self.spending.zeroize_secrets();
+        self.viewing.zeroize_secrets();
+        wipe_fq(&mut self.transparent_sk);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 impl Drop for AccountKeys {
     fn drop(&mut self) {
-        // Secret scalar bytes in transit are wiped on drop as well.
-        let mut buf = crate::field::fq_to_repr(self.transparent_sk);
-        buf.zeroize();
-        let mut ask_buf = crate::field::fq_to_repr(self.spending.ask);
-        ask_buf.zeroize();
+        self.zeroize_secrets();
     }
 }
 

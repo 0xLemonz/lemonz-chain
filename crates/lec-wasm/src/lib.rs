@@ -37,7 +37,6 @@ pub mod ohttp_export;
 pub mod ohttp_support;
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroize;
 
 fn network_from_id(id: u8) -> Result<Network, WalletError> {
     match id {
@@ -49,13 +48,17 @@ fn network_from_id(id: u8) -> Result<Network, WalletError> {
     }
 }
 
-fn parse_seed_hex(seed_hex: &str) -> Result<[u8; 32], WalletError> {
-    let b = hex::decode(seed_hex.trim())
-        .map_err(|_| WalletError::Crypto("E-0304: seed must be hex"))?;
+fn parse_seed_hex(seed_hex: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, WalletError> {
+    // Both the decoded Vec and the fixed 32-byte seed are Zeroizing so no copy of the
+    // seed survives on the heap/stack after use across the JS→WASM boundary.
+    let b = zeroize::Zeroizing::new(
+        hex::decode(seed_hex.trim())
+            .map_err(|_| WalletError::Crypto("E-0304: seed must be hex"))?,
+    );
     if b.len() != 32 {
         return Err(WalletError::Crypto("E-0304: seed must be 32 bytes"));
     }
-    let mut out = [0u8; 32];
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&b);
     Ok(out)
 }
@@ -364,7 +367,7 @@ pub fn derive_keys_json(
         Ok(n) => n,
         Err(e) => return err_obj(&e),
     };
-    let mut seed = match parse_seed_hex(seed_hex) {
+    let seed = match parse_seed_hex(seed_hex) {
         Ok(s) => s,
         Err(e) => return err_obj(&e),
     };
@@ -380,7 +383,7 @@ pub fn derive_keys_json(
             ("path", j_str(acc.path().render())),
         ]))
     })();
-    seed.zeroize();
+    drop(seed); // Zeroizing: wiped on drop (also on error paths)
     match result {
         Ok(s) => s,
         Err(e) => err_obj(&e),
@@ -405,7 +408,7 @@ pub fn view_tag_scan_json(
         Ok(n) => n,
         Err(e) => return err_obj(&e),
     };
-    let mut seed = match parse_seed_hex(seed_hex) {
+    let seed = match parse_seed_hex(seed_hex) {
         Ok(s) => s,
         Err(e) => return err_obj(&e),
     };
@@ -455,7 +458,7 @@ pub fn view_tag_scan_json(
             ]),
         })
     })();
-    seed.zeroize();
+    drop(seed); // Zeroizing: wiped on drop (also on error paths)
     match result {
         Ok(s) => s,
         Err(e) => err_obj(&e),
@@ -560,9 +563,9 @@ impl LecWallet {
     ) -> Result<LecWallet, String> {
         let net = network_from_id(network_id).map_err(|e| e.to_string())?;
         let _ = net;
-        let mut seed = parse_seed_hex(seed_hex).map_err(|e| e.to_string())?;
+        let seed = parse_seed_hex(seed_hex).map_err(|e| e.to_string())?;
         let account = WalletAccount::from_seed(&seed, account_index).map_err(|e| e.to_string())?;
-        seed.zeroize();
+        drop(seed); // Zeroizing: wiped on drop (also when from_seed fails early)
         let _ = account_index;
         Ok(LecWallet {
             network_id,
@@ -583,10 +586,12 @@ impl LecWallet {
     ) -> Result<LecWallet, String> {
         let net = network_from_id(network_id).map_err(|e| e.to_string())?;
         let _ = net;
-        let mut seed = lec_wallet_core::mnemonic::wallet_seed_from_mnemonic(phrase)
-            .map_err(|e| e.to_string())?;
+        let seed = zeroize::Zeroizing::new(
+            lec_wallet_core::mnemonic::wallet_seed_from_mnemonic(phrase)
+                .map_err(|e| e.to_string())?,
+        );
         let account = WalletAccount::from_seed(&seed, account_index).map_err(|e| e.to_string())?;
-        seed.zeroize();
+        drop(seed); // Zeroizing: wiped on drop (also when from_seed fails early)
         Ok(LecWallet {
             network_id,
             branch: consensus_branch,
@@ -1001,9 +1006,12 @@ fn progress_json(p: &lec_wallet_core::SyncProgress) -> JsonValue {
 }
 
 /// Generate a fresh BIP-39 24-word recovery phrase from OS randomness.
+///
+/// Fail-closed: returns `Err("E-0304: …")` if the OS CSPRNG is unavailable (never an
+/// empty string or a predictable phrase). `wasm-bindgen` turns `Err` into a JS exception.
 #[wasm_bindgen]
-pub fn generate_recovery_phrase() -> String {
-    lec_wallet_core::mnemonic::generate_24_words().unwrap_or_default()
+pub fn generate_recovery_phrase() -> Result<String, String> {
+    lec_wallet_core::mnemonic::generate_24_words().map_err(|e| e.to_string())
 }
 
 /// Validate a recovery phrase (checksum + 24 words).
@@ -1070,8 +1078,8 @@ impl LecVault {
         credential_id: &str,
         body_hex: &str,
     ) -> Result<LecVault, String> {
-        let mut dek = [0u8; 32];
-        getrandom::getrandom(&mut dek).map_err(|_| "E-0304: OS RNG unavailable".to_string())?;
+        let mut dek = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(dek.as_mut()).map_err(|_| "E-0304: OS RNG unavailable".to_string())?;
         let mut vault = VaultFile::new(created_at).map_err(|e| e.to_string())?;
         if !password.is_empty() {
             vault
@@ -1084,7 +1092,7 @@ impl LecVault {
                 .map_err(|e| e.to_string())?;
         }
         if !prf_out_hex.is_empty() {
-            let prf = parse_prf(prf_out_hex).map_err(|e| e.to_string())?;
+            let prf = zeroize::Zeroizing::new(parse_prf(prf_out_hex).map_err(|e| e.to_string())?);
             vault
                 .add_webauthn_prf_wrap(&dek, &prf, credential_id.as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -1093,7 +1101,7 @@ impl LecVault {
         vault.seal_body(&dek, &body).map_err(|e| e.to_string())?;
         Ok(LecVault {
             vault,
-            dek: Some(zeroize::Zeroizing::new(dek)),
+            dek: Some(dek),
         })
     }
 
@@ -1140,7 +1148,7 @@ impl LecVault {
 
     #[wasm_bindgen(js_name = openPrf)]
     pub fn open_prf(&mut self, prf_out_hex: &str, credential_id: &str) -> Result<(), String> {
-        let prf = parse_prf(prf_out_hex).map_err(|e| e.to_string())?;
+        let prf = zeroize::Zeroizing::new(parse_prf(prf_out_hex).map_err(|e| e.to_string())?);
         let dek = self
             .vault
             .open_with_prf(&prf, credential_id.as_bytes())
@@ -1175,7 +1183,7 @@ impl LecVault {
             .dek
             .clone()
             .ok_or_else(|| "E-0701: vault is locked".to_string())?;
-        let prf = parse_prf(prf_out_hex).map_err(|e| e.to_string())?;
+        let prf = zeroize::Zeroizing::new(parse_prf(prf_out_hex).map_err(|e| e.to_string())?);
         self.vault
             .add_webauthn_prf_wrap(&dek, &prf, credential_id.as_bytes())
             .map_err(|e| e.to_string())
@@ -1314,7 +1322,7 @@ pub fn sync_progress_json(height: u64, target_height: u64, started_ms: u64, now_
 }
 
 /// Seal one HTTP request into a single-frame OHTTP encapsulated request (16,384 or
-/// 32,768 bytes). Returns `{ok, request_hex}` or `{ok:false, code}`.
+/// 32,768 bytes). Returns `{ok, request_id, request_hex}` or `{ok:false, code}`.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn ohttp_seal_request_json(
@@ -1337,10 +1345,43 @@ pub fn ohttp_seal_request_json(
     )
 }
 
-/// Open a single-frame OHTTP response into `{ok, status, headers, body_hex}`.
+/// Seal one HTTP request while pinning the gateway `key_id` (fail-closed `E-0510` on a
+/// config list that does not advertise that key id).
 #[wasm_bindgen]
-pub fn ohttp_open_response_json(enc_response_hex: &str) -> String {
-    ohttp_export::ohttp_open_response_json(enc_response_hex)
+#[allow(clippy::too_many_arguments)]
+pub fn ohttp_seal_request_pinned_json(
+    config_list_hex: &str,
+    pinned_key_id: u8,
+    bucket: u32,
+    method: &str,
+    authority: &str,
+    path: &str,
+    content_type: &str,
+    payload_hex: &str,
+) -> String {
+    ohttp_export::ohttp_seal_request_pinned_json(
+        config_list_hex,
+        pinned_key_id,
+        bucket,
+        method,
+        authority,
+        path,
+        content_type,
+        payload_hex,
+    )
+}
+
+/// Open a single-frame OHTTP response for `request_id` into `{ok, status, headers, body_hex}`.
+#[wasm_bindgen]
+pub fn ohttp_open_response_json(request_id: u32, enc_response_hex: &str) -> String {
+    ohttp_export::ohttp_open_response_json(request_id, enc_response_hex)
+}
+
+/// Abort/discard the pending OHTTP exchange `request_id` (network timeout/cancel) so it
+/// frees its slot (max 16 pending) and drops/zeroizes its HPKE context.
+#[wasm_bindgen]
+pub fn ohttp_abort_request(request_id: u32) -> bool {
+    ohttp_export::ohttp_abort_request(request_id)
 }
 
 /// `Observed` view helper for the UI: format a balance bucket, `—` when unknown.

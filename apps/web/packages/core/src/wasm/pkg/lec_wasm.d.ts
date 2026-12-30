@@ -143,6 +143,9 @@ export function format_observed_json(known: boolean, value: bigint, code: string
 
 /**
  * Generate a fresh BIP-39 24-word recovery phrase from OS randomness.
+ *
+ * Fail-closed: returns `Err("E-0304: …")` if the OS CSPRNG is unavailable (never an
+ * empty string or a predictable phrase). `wasm-bindgen` turns `Err` into a JS exception.
  */
 export function generate_recovery_phrase(): string;
 
@@ -157,15 +160,27 @@ export function graft_entries_json(entries_json: string, dirty_json: string, loc
 export function lec_wasm_version(): string;
 
 /**
- * Open a single-frame OHTTP response into `{ok, status, headers, body_hex}`.
+ * Abort/discard the pending OHTTP exchange `request_id` (network timeout/cancel) so it
+ * frees its slot (max 16 pending) and drops/zeroizes its HPKE context.
  */
-export function ohttp_open_response_json(enc_response_hex: string): string;
+export function ohttp_abort_request(request_id: number): boolean;
+
+/**
+ * Open a single-frame OHTTP response for `request_id` into `{ok, status, headers, body_hex}`.
+ */
+export function ohttp_open_response_json(request_id: number, enc_response_hex: string): string;
 
 /**
  * Seal one HTTP request into a single-frame OHTTP encapsulated request (16,384 or
- * 32,768 bytes). Returns `{ok, request_hex}` or `{ok:false, code}`.
+ * 32,768 bytes). Returns `{ok, request_id, request_hex}` or `{ok:false, code}`.
  */
 export function ohttp_seal_request_json(config_list_hex: string, bucket: number, method: string, authority: string, path: string, content_type: string, payload_hex: string): string;
+
+/**
+ * Seal one HTTP request while pinning the gateway `key_id` (fail-closed `E-0510` on a
+ * config list that does not advertise that key id).
+ */
+export function ohttp_seal_request_pinned_json(config_list_hex: string, pinned_key_id: number, bucket: number, method: string, authority: string, path: string, content_type: string, payload_hex: string): string;
 
 /**
  * Strict ZIP-321 (`lec-uri`) parser.
@@ -220,7 +235,7 @@ export interface InitOutput {
     readonly derive_keys_json: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly echo_compact_page_json: (a: number, b: number) => [number, number];
     readonly format_observed_json: (a: number, b: bigint, c: number, d: number) => [number, number];
-    readonly generate_recovery_phrase: () => [number, number];
+    readonly generate_recovery_phrase: () => [number, number, number, number];
     readonly graft_entries_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly lec_wasm_version: () => [number, number];
     readonly lecvault_addPrfWrap: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -249,8 +264,10 @@ export interface InitOutput {
     readonly lecwallet_scan_compact_page: (a: number, b: number, c: number, d: bigint) => [number, number];
     readonly lecwallet_tu_address: (a: number) => [number, number, number, number];
     readonly lecwallet_zu_address: (a: number, b: number) => [number, number, number, number];
-    readonly ohttp_open_response_json: (a: number, b: number) => [number, number];
+    readonly ohttp_abort_request: (a: number) => number;
+    readonly ohttp_open_response_json: (a: number, b: number, c: number) => [number, number];
     readonly ohttp_seal_request_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
+    readonly ohttp_seal_request_pinned_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number];
     readonly parse_uri_json: (a: number, b: number, c: number) => [number, number];
     readonly scrub_diagnostics_json: (a: number, b: number, c: number, d: number) => [number, number];
     readonly subtree_root_hex: (a: number, b: number, c: number) => [number, number];

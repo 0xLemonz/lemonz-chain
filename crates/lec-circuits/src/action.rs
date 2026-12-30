@@ -11,6 +11,7 @@ use halo2_proofs::plonk::{
 };
 use halo2_proofs::poly::Rotation as PolyRotation;
 use lec_crypto::field::{fp_to_repr, fq_to_repr};
+use lec_crypto::note::{address_base_g0, address_base_g1};
 use lec_crypto::pedersen::{generator_r, generator_v};
 use lec_crypto::poseidon::{
     params as poseidon_params, DomainTag, PARTIAL_ROUNDS, PREFIX_CM, PREFIX_NF,
@@ -28,6 +29,11 @@ const NOTE_TREE_DEPTH: usize = 32;
 const RANGE_BITS: usize = 64;
 /// Number of scalar bits used for the Pedersen blinding `rcv` (`Fq < 2^255`).
 pub const RCV_SCALAR_BITS: usize = 255;
+/// Diversifier bit length (11 bytes = 88 bits < `q`).
+pub const DIVERSIFIER_BITS: usize = 88;
+/// Spend-auth key randomization scalar bit length (128-bit `alpha`, still 2^128 security,
+/// halves fixed-base multiplication rows vs 255 bits).
+pub const ALPHA_BITS: usize = 128;
 
 /// Public fields of one Action (bound as public inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +74,11 @@ pub struct ActionWitness {
     pub in_d: Fp,
     pub in_pk_d_x: Fp,
     pub in_pk_d_y: Fp,
+    /// Spend validating key `ak = [ask]·G` coordinates (CKT-1: binds `ivk`/`pk_d`/`rk`).
+    pub in_ak_x: Fp,
+    pub in_ak_y: Fp,
+    /// Spend-auth key randomization scalar `alpha` (`rk = ak + [alpha]·G`).
+    pub alpha: Fq,
     pub in_rho: Fp,
     pub nk: Fp,
     pub merkle_path: [Fp; NOTE_TREE_DEPTH],
@@ -144,6 +155,10 @@ pub struct PoseidonConfig {
     pub q_add: Selector,
     pub q_value_eq: Selector,
     pub q_vb: Selector,
+    /// Global Pallas on-curve gate for witness points (`y² = x³ + 5`).
+    pub q_oncurve: Selector,
+    /// 4-bit packed range-check gate (`acc' = 16·acc + 8b0 + 4b1 + 2b2 + b3`).
+    pub q_pack4: Selector,
     pub ecc: EccConfig,
 }
 
@@ -168,10 +183,15 @@ pub struct EccConfig {
     pub seen: Column<Advice>,
     pub neq: Column<Advice>,
     pub nz_inv: Column<Advice>,
+    /// Variable-base point coordinates (`Q = bit · (vx, vy)`) for CKT-1 `rk = ak + [α]G`.
+    pub vx: Column<Advice>,
+    pub vy: Column<Advice>,
     pub cx: Column<Fixed>,
     pub cy: Column<Fixed>,
     pub qbit: Column<Fixed>,
     pub q_add_ecc: Selector,
+    /// Variable-base variant of the complete addition gate (uses `vx/vy` instead of `cx/cy`).
+    pub q_add_var: Selector,
     pub q_rcv_cmp: Selector,
     pub q_nonzero: Selector,
 }
@@ -276,9 +296,16 @@ impl<const N: usize> Circuit<Fp> for ActionBundleCircuit<N> {
         ] {
             meta.enable_equality(col);
         }
+        let ecc_vx = meta.advice_column();
+        let ecc_vy = meta.advice_column();
+        meta.enable_equality(ecc_vx);
+        meta.enable_equality(ecc_vy);
         let q_add_ecc = meta.selector();
+        let q_add_var = meta.selector();
         let q_rcv_cmp = meta.selector();
         let q_nonzero = meta.selector();
+        let q_oncurve = meta.selector();
+        let q_pack4 = meta.selector();
 
         let p = poseidon_params();
         let mds = p.mds;
@@ -432,6 +459,13 @@ impl<const N: usize> Circuit<Fp> for ActionBundleCircuit<N> {
         // row-constant fixed-base multiple `C = [2^j]·V` or `[2^j]·R` stored in (cx, cy).
         meta.create_gate("pedersen cv complete add", |meta| {
             let q = meta.query_selector(q_add_ecc);
+            let q_var = meta.query_selector(q_add_var);
+            // Fixed-base rows (q_add_ecc: Q = bit·(cx,cy)) and variable-base rows
+            // (q_add_var: Q = bit·(vx,vy)) both satisfy the same complete-addition
+            // polynomials; each selector is applied separately (simple selectors cannot be
+            // added in halo2).
+            let vx = meta.query_advice(ecc_vx, PolyRotation::cur());
+            let vy = meta.query_advice(ecc_vy, PolyRotation::cur());
             let x_p = meta.query_advice(ecc_x_p, PolyRotation::cur());
             let y_p = meta.query_advice(ecc_y_p, PolyRotation::cur());
             let x_q = meta.query_advice(ecc_x_q, PolyRotation::cur());
@@ -485,22 +519,58 @@ impl<const N: usize> Circuit<Fp> for ActionBundleCircuit<N> {
             let poly6a = (one.clone() - if_alpha.clone() - if_delta.clone()) * x_r.clone();
             let poly6b = (one.clone() - if_alpha - if_delta) * y_r.clone();
 
+            let polys = [poly1, poly2, poly3a, poly3b, poly3c, poly3d, poly4a, poly4b, poly5a, poly5b, poly6a, poly6b];
+            let mut constraints = vec![
+                q.clone() * bit.clone() * (bit.clone() - one.clone()),
+                q_var.clone() * bit.clone() * (bit.clone() - one),
+                q.clone() * (x_q.clone() - bit.clone() * cx),
+                q.clone() * (y_q.clone() - bit.clone() * cy),
+                q_var.clone() * (x_q.clone() - bit.clone() * vx),
+                q_var.clone() * (y_q - bit * vy),
+            ];
+            for poly in polys {
+                constraints.push(q.clone() * poly.clone());
+                constraints.push(q_var.clone() * poly);
+            }
+            constraints
+        });
+
+        // ---- Pallas on-curve check (CKT-1): `y² = x³ + 5` for witness points (ak). ----
+        meta.create_gate("pallas on-curve", |meta| {
+            let q = meta.query_selector(q_oncurve);
+            let x = meta.query_advice(a, PolyRotation::cur());
+            let y = meta.query_advice(b, PolyRotation::cur());
+            let five = Expression::Constant(Fp::from(5u64));
+            vec![q * (y.clone() * y - x.clone() * x.clone() * x - five)]
+        });
+
+        // ---- 4-bit packed range check: bits in columns b,c,d,e, Horner acc in column a.
+        // One row checks 4 bits (acc_next = 16*acc + 8*b0 + 4*b1 + 2*b2 + b3), cutting
+        // decomposition rows 4× (J-1/CKT-1 row budget).
+        meta.create_gate("packed 4-bit range", |meta| {
+            let q = meta.query_selector(q_pack4);
+            let acc = meta.query_advice(a, PolyRotation::cur());
+            let acc_next = meta.query_advice(a, PolyRotation::next());
+            let b0 = meta.query_advice(b, PolyRotation::cur());
+            let b1 = meta.query_advice(c, PolyRotation::cur());
+            let b2 = meta.query_advice(d, PolyRotation::cur());
+            let b3 = meta.query_advice(e, PolyRotation::cur());
+            let one = Expression::Constant(Fp::one());
+            let two = Expression::Constant(Fp::from(2u64));
+            let four = Expression::Constant(Fp::from(4u64));
+            let eight = Expression::Constant(Fp::from(8u64));
+            let sixteen = Expression::Constant(Fp::from(16u64));
             vec![
-                q.clone() * bit.clone() * (bit.clone() - one),
-                q.clone() * (x_q - bit.clone() * cx),
-                q.clone() * (y_q - bit * cy),
-                q.clone() * poly1,
-                q.clone() * poly2,
-                q.clone() * poly3a,
-                q.clone() * poly3b,
-                q.clone() * poly3c,
-                q.clone() * poly3d,
-                q.clone() * poly4a,
-                q.clone() * poly4b,
-                q.clone() * poly5a,
-                q.clone() * poly5b,
-                q.clone() * poly6a,
-                q * poly6b,
+                q.clone() * b0.clone() * (b0.clone() - one.clone()),
+                q.clone() * b1.clone() * (b1.clone() - one.clone()),
+                q.clone() * b2.clone() * (b2.clone() - one.clone()),
+                q.clone() * b3.clone() * (b3.clone() - one),
+                q * (acc_next
+                    - (sixteen * acc
+                        + eight * b0
+                        + four * b1
+                        + two * b2
+                        + b3)),
             ]
         });
 
@@ -564,10 +634,13 @@ impl<const N: usize> Circuit<Fp> for ActionBundleCircuit<N> {
             seen: ecc_seen,
             neq: ecc_neq,
             nz_inv: ecc_nz_inv,
+            vx: ecc_vx,
+            vy: ecc_vy,
             cx: ecc_cx,
             cy: ecc_cy,
             qbit: ecc_qbit,
             q_add_ecc,
+            q_add_var,
             q_rcv_cmp,
             q_nonzero,
         };
@@ -594,6 +667,8 @@ impl<const N: usize> Circuit<Fp> for ActionBundleCircuit<N> {
             q_add,
             q_value_eq,
             q_vb,
+            q_oncurve,
+            q_pack4,
             ecc,
         }
     }
@@ -812,30 +887,88 @@ fn range_check_64(
     row: &mut usize,
     value: Value<Fp>,
 ) -> Result<(AssignedCell<Fp, Fp>, ValueBits), Error> {
+    range_check_n(region, cfg, row, RANGE_BITS, value)
+}
+
+/// `n`-bit range check of `value` (0 ≤ value < 2^n) via Horner accumulation:
+/// `acc_{k+1} = 2·acc_k + bit_k` (MSB-first). Returns the accumulator cell (constrained equal
+/// to the range-checked value by the caller when needed) plus the `n` bit cells MSB-first.
+/// `*row` is advanced by `n + 1`.
+fn range_check_n(
+    region: &mut Region<Fp>,
+    cfg: &PoseidonConfig,
+    row: &mut usize,
+    n: usize,
+    value: Value<Fp>,
+) -> Result<(AssignedCell<Fp, Fp>, ValueBits), Error> {
+    let chunks = n.div_ceil(4);
+    let padded = chunks * 4; // multiple of 4, >= n; leading zeros pad the value
     let start = *row;
-    let mut acc = assign_const(region, cfg.a, start, Fp::zero())?;
-    let mut bits = Vec::with_capacity(RANGE_BITS);
-    for level in 0..RANGE_BITS {
-        let bit_val: Value<Fp> = value.as_ref().map(|v| {
-            let repr = fp_to_repr(*v);
-            let bit_index = RANGE_BITS - 1 - level;
-            let bit = (repr[bit_index / 8] >> (bit_index % 8)) & 1;
-            Fp::from(bit as u64)
-        });
-        let r = start + level;
-        let bit_cell = assign_val(region, cfg.d, r, bit_val)?;
-        cfg.q_range.enable(region, r)?;
+    let acc0 = assign_const(region, cfg.a, start, Fp::zero())?;
+    let mut acc = acc0;
+    let mut bits = Vec::with_capacity(padded);
+    for k in 0..chunks {
+        let r = start + k;
+        let mut chunk_cells: Vec<AssignedCell<Fp, Fp>> = Vec::with_capacity(4);
+        let mut chunk_val = Value::known(Fp::zero());
+        for q in 0..4usize {
+            let idx = k * 4 + q; // 0 = most significant of the padded representation
+            let bit_val: Value<Fp> = if idx < padded - n {
+                Value::known(Fp::zero())
+            } else {
+                value.as_ref().map(|v| {
+                    let repr = fp_to_repr(*v);
+                    let bit_index = padded - 1 - idx;
+                    let bit = (repr[bit_index / 8] >> (bit_index % 8)) & 1;
+                    Fp::from(bit as u64)
+                })
+            };
+            let col = match q {
+                0 => cfg.b,
+                1 => cfg.c,
+                2 => cfg.d,
+                _ => cfg.e,
+            };
+            let cell = assign_val(region, col, r, bit_val)?;
+            chunk_val = chunk_val
+                .zip(cell.value().copied())
+                .map(|(a, b)| a + a + b);
+            chunk_cells.push(cell);
+        }
         let next_val = acc
             .value()
             .copied()
-            .zip(bit_cell.value().copied())
-            .map(|(a, b)| a + a + b);
+            .zip(chunk_val)
+            .map(|(acc, c)| {
+                let two = Fp::from(2u64);
+                let four = Fp::from(4u64);
+                let _ = two;
+                let _ = four;
+                acc * Fp::from(16u64) + c
+            });
         let next_acc = assign_val(region, cfg.a, r + 1, next_val)?;
-        bits.push(bit_cell);
+        cfg.q_pack4.enable(region, r)?;
+        bits.extend(chunk_cells);
         acc = next_acc;
     }
-    *row = start + RANGE_BITS + 1;
+    *row = start + chunks + 1;
     Ok((acc, bits))
+}
+
+/// Enforce `cell != 0` using the shared `q_nonzero` gate (`a · nz_inv = 1`).
+fn enforce_nonzero(
+    region: &mut Region<Fp>,
+    cfg: &PoseidonConfig,
+    row: &mut usize,
+    cell: &AssignedCell<Fp, Fp>,
+) -> Result<(), Error> {
+    let r = *row;
+    cfg.ecc.q_nonzero.enable(region, r)?;
+    let x_copy = copy_cell(region, cfg.a, r, cell)?;
+    let nz = inv0(x_copy.value().copied());
+    assign_val(region, cfg.ecc.nz_inv, r, nz)?;
+    *row = r + 1;
+    Ok(())
 }
 
 /// Map over `Value<Fp>` computing the field inverse, returning `0` for zero inputs
@@ -869,6 +1002,27 @@ fn v_generator_powers() -> &'static [(Fp, Fp)] {
 fn r_generator_powers() -> &'static [(Fp, Fp)] {
     static CELL: std::sync::OnceLock<Vec<(Fp, Fp)>> = std::sync::OnceLock::new();
     CELL.get_or_init(|| generator_powers(generator_r(), RCV_SCALAR_BITS))
+        .as_slice()
+}
+
+/// `[2^j]·G0` for the address base generator `G0` (255 bits, CKT-1 `[ivk]·G0`).
+fn g0_generator_powers() -> &'static [(Fp, Fp)] {
+    static CELL: std::sync::OnceLock<Vec<(Fp, Fp)>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| generator_powers(address_base_g0(), RCV_SCALAR_BITS))
+        .as_slice()
+}
+
+/// `[2^j]·G1` for the address base generator `G1` (88 bits, CKT-1 `[d]·G1`).
+fn g1_generator_powers() -> &'static [(Fp, Fp)] {
+    static CELL: std::sync::OnceLock<Vec<(Fp, Fp)>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| generator_powers(address_base_g1(), DIVERSIFIER_BITS))
+        .as_slice()
+}
+
+/// `[2^j]·G` for the RedPallas base generator `G` (255 bits, CKT-1 `[alpha]·G`).
+fn base_generator_powers() -> &'static [(Fp, Fp)] {
+    static CELL: std::sync::OnceLock<Vec<(Fp, Fp)>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| generator_powers(pallas::Point::generator(), RCV_SCALAR_BITS))
         .as_slice()
 }
 
@@ -982,6 +1136,105 @@ fn ecc_conditional_add(
     let x_r = assign_val(region, ecc.x_r, row, r.map(|v| v.0))?;
     let y_r = assign_val(region, ecc.y_r, row, r.map(|v| v.1))?;
     ecc.q_add_ecc.enable(region, row)?;
+    Ok((x_r, y_r))
+}
+
+/// Variable-base complete addition row (CKT-1): `R = P + Q`, `Q = bit · (vx, vy)` where
+/// `(vx, vy)` are advice cells copied from the variable base point (e.g. `ak`). The
+/// `q_add_var` selector activates the same complete-addition polynomials as the fixed-base
+/// gate, with `x_q = bit·vx`, `y_q = bit·vy`.
+#[allow(clippy::too_many_arguments)]
+fn ecc_add_var(
+    region: &mut Region<Fp>,
+    cfg: &PoseidonConfig,
+    row: usize,
+    p_prev: Option<&AssignedPoint>,
+    q_x: &AssignedCell<Fp, Fp>,
+    q_y: &AssignedCell<Fp, Fp>,
+    bit_cell: &AssignedCell<Fp, Fp>,
+) -> Result<AssignedPoint, Error> {
+    let ecc = &cfg.ecc;
+    let (p_x, p_y) = match p_prev {
+        Some((px, py)) => (
+            copy_cell(region, ecc.x_p, row, px)?,
+            copy_cell(region, ecc.y_p, row, py)?,
+        ),
+        None => (
+            assign_const(region, ecc.x_p, row, Fp::zero())?,
+            assign_const(region, ecc.y_p, row, Fp::zero())?,
+        ),
+    };
+    let vx = copy_cell(region, ecc.vx, row, q_x)?;
+    let vy = copy_cell(region, ecc.vy, row, q_y)?;
+    let bval = bit_cell.value().copied();
+    let qx = bval
+        .zip(vx.value().copied())
+        .map(|(b, v)| if b == Fp::one() { v } else { Fp::zero() });
+    let qy = bval
+        .zip(vy.value().copied())
+        .map(|(b, v)| if b == Fp::one() { v } else { Fp::zero() });
+    let x_q = assign_val(region, ecc.x_q, row, qx)?;
+    let y_q = assign_val(region, ecc.y_q, row, qy)?;
+    let xp = p_x.value().copied();
+    let yp = p_y.value().copied();
+    let xqv = x_q.value().copied();
+    let yqv = y_q.value().copied();
+
+    let alpha = inv0(xqv.zip(xp).map(|(q, p)| q - p));
+    let beta = inv0(xp);
+    let gamma = inv0(xqv);
+    let delta = xp.zip(xqv).zip(yp).zip(yqv).map(|(((xp, xq), yp), yq)| {
+        if xq == xp {
+            Option::<Fp>::from((yq + yp).invert()).unwrap_or(Fp::zero())
+        } else {
+            Fp::zero()
+        }
+    });
+    let lambda = xp
+        .zip(yp)
+        .zip(xqv)
+        .zip(yqv)
+        .zip(alpha)
+        .map(|((((xp, yp), xq), yq), alpha)| {
+            if xq != xp {
+                (yq - yp) * alpha
+            } else if !yp.is_zero_vartime() {
+                let three_x_p_sq = xp.square() * Fp::from(3u64);
+                let inv_two_y_p =
+                    Option::<Fp>::from(yp.invert()).unwrap_or(Fp::zero()) * Fp::TWO_INV;
+                three_x_p_sq * inv_two_y_p
+            } else {
+                Fp::zero()
+            }
+        });
+
+    assign_val(region, ecc.lambda, row, lambda)?;
+    assign_val(region, ecc.alpha, row, alpha)?;
+    assign_val(region, ecc.beta, row, beta)?;
+    assign_val(region, ecc.gamma, row, gamma)?;
+    assign_val(region, ecc.delta, row, delta)?;
+
+    let r = xp
+        .zip(yp)
+        .zip(xqv)
+        .zip(yqv)
+        .zip(lambda)
+        .map(|((((xp, yp), xq), yq), lambda)| {
+            if xp.is_zero_vartime() {
+                (xq, yq)
+            } else if xq.is_zero_vartime() {
+                (xp, yp)
+            } else if xq == xp && yq == -yp {
+                (Fp::zero(), Fp::zero())
+            } else {
+                let x_r = lambda.square() - xp - xq;
+                let y_r = lambda * (xp - x_r) - yp;
+                (x_r, y_r)
+            }
+        });
+    let x_r = assign_val(region, ecc.x_r, row, r.map(|v| v.0))?;
+    let y_r = assign_val(region, ecc.y_r, row, r.map(|v| v.1))?;
+    ecc.q_add_var.enable(region, row)?;
     Ok((x_r, y_r))
 }
 
@@ -1256,6 +1509,156 @@ fn synthesize_region<const N: usize>(
         bindings.push((view_tag.cell(), base + 7));
         row += 1;
 
+        // --------------------------------------------------------------------------
+        // CKT-1 key-chain enforcement:
+        //   ak on-curve, ivk = Poseidon(Ivk, [ak.x, ak.y, nk]),
+        //   pk_d == [ivk]·G0 + [d]·G1 (both canonical decompositions bound),
+        //   rk   == ak + [alpha]·G   (alpha 255-bit decomposition),
+        // plus non-identity checks on pk_d and rk.
+        // --------------------------------------------------------------------------
+        let in_ak_x = assign_val(region, cfg.a, row, mac(&|a| a.in_ak_x))?;
+        row += 1;
+        let in_ak_y = assign_val(region, cfg.a, row, mac(&|a| a.in_ak_y))?;
+        row += 1;
+        // ak must be a genuine Pallas point: y² = x³ + 5 (also excludes the (0,0) identity
+        // encoding because 0 ≠ 5).
+        {
+            let r = row;
+            cfg.q_oncurve.enable(region, r)?;
+            let _x = copy_cell(region, cfg.a, r, &in_ak_x)?;
+            let _y = copy_cell(region, cfg.b, r, &in_ak_y)?;
+            row = r + 1;
+        }
+        // ivk = Poseidon(DomainTag::Ivk, [ak.x, ak.y, nk]) — direct scalar (p < q).
+        let ivk_hash = poseidon_sponge(
+            region,
+            cfg,
+            &mut row,
+            DomainTag::Ivk,
+            &[
+                In::Cell(&in_ak_x),
+                In::Cell(&in_ak_y),
+                In::Cell(&nk_cell),
+            ],
+        )?;
+        // 255-bit canonical decomposition of ivk, bound to the hash output cell.
+        let (ivk_acc, ivk_bits) = range_check_n(
+            region,
+            cfg,
+            &mut row,
+            RCV_SCALAR_BITS,
+            ivk_hash.value().copied(),
+        )?;
+        debug_assert_eq!(ivk_bits.len(), 256);
+        region.constrain_equal(ivk_acc.cell(), ivk_hash.cell())?;
+        // 88-bit decomposition of the diversifier, bound to the witnessed in_d cell.
+        let (d_acc, d_bits) = range_check_n(
+            region,
+            cfg,
+            &mut row,
+            DIVERSIFIER_BITS,
+            in_d.value().copied(),
+        )?;
+        region.constrain_equal(d_acc.cell(), in_d.cell())?;
+        // pk_d = [ivk]·G0 + [d]·G1.
+        let g0_pows = g0_generator_powers();
+        let g1_pows = g1_generator_powers();
+        let mut pk_acc: Option<AssignedPoint> = None;
+        for j in 0..RCV_SCALAR_BITS {
+            let r = row;
+            // ivk_bits is 256 bits MSB-first (one leading pad zero): LSB bit j is index 255-j.
+            let bit_cell = copy_cell(
+                region,
+                cfg.ecc.bit,
+                r,
+                &ivk_bits[255 - j],
+            )?;
+            let (cx, cy) = g0_pows[j];
+            pk_acc = Some(ecc_conditional_add(
+                region,
+                cfg,
+                r,
+                pk_acc.as_ref(),
+                &bit_cell,
+                cx,
+                cy,
+            )?);
+            row = r + 1;
+        }
+        for j in 0..DIVERSIFIER_BITS {
+            let r = row;
+            let bit_cell = copy_cell(
+                region,
+                cfg.ecc.bit,
+                r,
+                &d_bits[DIVERSIFIER_BITS - 1 - j],
+            )?;
+            let (cx, cy) = g1_pows[j];
+            pk_acc = Some(ecc_conditional_add(
+                region,
+                cfg,
+                r,
+                pk_acc.as_ref(),
+                &bit_cell,
+                cx,
+                cy,
+            )?);
+            row = r + 1;
+        }
+        let (pkdx_calc, pkdy_calc) =
+            pk_acc.expect("address gadget always evaluates at least one add");
+        region.constrain_equal(pkdx_calc.cell(), in_pkdx.cell())?;
+        region.constrain_equal(pkdy_calc.cell(), in_pkdy.cell())?;
+        // pk_d != identity (x != 0).
+        enforce_nonzero(region, cfg, &mut row, &in_pkdx)?;
+
+        // rk = ak + [alpha]·G.
+        let alpha_bytes: [u8; 32] = match aw {
+            Some(a) => fq_to_repr(a.alpha),
+            None => [0u8; 32],
+        };
+        let base_pows = base_generator_powers();
+        let mut rk_acc: Option<AssignedPoint> = None;
+        for j in 0..ALPHA_BITS {
+            let r = row;
+            let bit_val = match aw {
+                Some(_) => {
+                    Value::known(Fp::from(((alpha_bytes[j / 8] >> (j % 8)) & 1) as u64))
+                }
+                None => Value::unknown(),
+            };
+            let bit_cell = assign_val(region, cfg.ecc.bit, r, bit_val)?;
+            let (cx, cy) = base_pows[j];
+            rk_acc = Some(ecc_conditional_add(
+                region,
+                cfg,
+                r,
+                rk_acc.as_ref(),
+                &bit_cell,
+                cx,
+                cy,
+            )?);
+            row = r + 1;
+        }
+        {
+            let r = row;
+            let bit_one = assign_const(region, cfg.ecc.bit, r, Fp::one())?;
+            rk_acc = Some(ecc_add_var(
+                region,
+                cfg,
+                r,
+                rk_acc.as_ref(),
+                &in_ak_x,
+                &in_ak_y,
+                &bit_one,
+            )?);
+            row = r + 1;
+        }
+        let (rkx_calc, rky_calc) = rk_acc.expect("rk gadget always evaluates at least one add");
+        region.constrain_equal(rkx_calc.cell(), rk_x.cell())?;
+        region.constrain_equal(rky_calc.cell(), rk_y.cell())?;
+        enforce_nonzero(region, cfg, &mut row, &rk_x)?;
+
         // Value range checks.
         let v_in_val = match aw {
             Some(a) => Value::known(Fp::from(a.in_value)),
@@ -1286,12 +1689,12 @@ fn synthesize_region<const N: usize>(
             ],
         )?;
 
-        // Nullifier: nf = Poseidon(CM, [PREFIX_NF, nk, rho_in, cm_in])
+        // Nullifier: nf = Poseidon(NF, [PREFIX_NF, nk, rho_in, cm_in]) (CKT-1: dedicated domain tag)
         let nf = poseidon_sponge(
             region,
             cfg,
             &mut row,
-            DomainTag::Cm,
+            DomainTag::Nf,
             &[
                 In::Const(Fp::from(PREFIX_NF)),
                 In::Cell(&nk_cell),

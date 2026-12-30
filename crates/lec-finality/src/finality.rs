@@ -639,6 +639,12 @@ impl FinalityBook {
         snapshot: &ValidatorSnapshot,
     ) -> Result<bool, FinalityError> {
         let policy = self.policy.clone();
+        // F-1: bind the certificate to this chain's network id (cross-network replay).
+        if cert.network_id != self.network_id {
+            return Err(FinalityError::InvalidCertificate(
+                "certificate network_id != book network_id",
+            ));
+        }
         verify_certificate(cert, snapshot, &policy)?;
         if let Some(fin) = &self.finalized {
             if cert.epoch < fin.epoch {

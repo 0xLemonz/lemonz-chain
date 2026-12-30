@@ -15,13 +15,32 @@ use ohttp::hpke::{Aead, Kdf, Kem};
 use ohttp::{ClientRequest, KeyConfig, Server, SymmetricSuite};
 use std::io::Cursor;
 
-/// RFC 9458 request overhead for X25519/ChaCha20Poly1305:
+/// Re-export of the ohttp KEM enum (used by callers wanting a specific KEM bundle).
+pub use ohttp::hpke::Kem as OhttpKem;
+
+/// RFC 9458 fixed request header (`key_id` 1 + kem 2 + kdf 2 + aead 2 = 7 B) + tag (16 B).
+/// The KEM encapsulated-key length (`Kem::n_enc`: 32 for X25519, 1,120 for X-Wing) is
+/// added per selected configuration.
+pub const OHTTP_FIXED_REQUEST_OVERHEAD: usize = 7 + 16;
+/// Legacy RFC 9458 request overhead for X25519/ChaCha20Poly1305:
 /// key_id(1)+kem(2)+kdf(2)+aead(2) + enc(32) + AEAD tag(16) = 55 bytes.
-pub const OHTTP_REQUEST_OVERHEAD: usize = 7 + 32 + 16;
-/// RFC 9458 response overhead: response_nonce(32 for ChaCha) + AEAD tag(16) = 48.
+pub const OHTTP_REQUEST_OVERHEAD: usize = 55;
+/// RFC 9458 response overhead for 32-byte-key AEADs (ChaCha20/AES-256): nonce(32) + tag(16).
 pub const OHTTP_RESPONSE_OVERHEAD: usize = 32 + 16;
 /// Length prefix inside encrypted content: `u32 actual_len || payload || zeros`.
 pub const PAD_PREFIX_BYTES: usize = 4;
+
+/// Request overhead for a specific KEM (`7 + kem.n_enc() + 16`).
+pub fn request_overhead_for_kem(kem: Kem) -> usize {
+    OHTTP_FIXED_REQUEST_OVERHEAD + kem.n_enc()
+}
+
+/// Response overhead for an AEAD: response nonce = `max(n_n, n_k)` + 16-byte tag.
+pub fn response_overhead_for_aead(aead: Aead) -> usize {
+    let n_n = aead.n_n();
+    let n_k = aead.n_k();
+    (if n_n > n_k { n_n } else { n_k }) + 16
+}
 
 #[derive(Clone)]
 pub struct OhttpKeyBundle {
@@ -39,10 +58,11 @@ impl std::fmt::Debug for OhttpKeyBundle {
     }
 }
 
-/// Generate a fresh X25519/HKDF-SHA256/ChaCha20Poly1305 OHTTP key configuration.
-pub fn generate_key_bundle(key_id: u8) -> Result<OhttpKeyBundle, NetError> {
+/// Generate a fresh OHTTP key configuration for the given HPKE KEM
+/// (`Kem::X25519Sha256` or `Kem::XWing`) with HKDF-SHA256 + ChaCha20Poly1305.
+pub fn generate_key_bundle_for_kem(key_id: u8, kem: Kem) -> Result<OhttpKeyBundle, NetError> {
     let suite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305);
-    let config = KeyConfig::new(key_id, Kem::X25519Sha256, vec![suite])
+    let config = KeyConfig::new(key_id, kem, vec![suite])
         .map_err(|_| NetError::Ohttp("key config generation failed"))?;
     let encoded_list = KeyConfig::encode_list(&[&config])
         .map_err(|_| NetError::Ohttp("key config encode failed"))?;
@@ -50,6 +70,11 @@ pub fn generate_key_bundle(key_id: u8) -> Result<OhttpKeyBundle, NetError> {
         config,
         encoded_list,
     })
+}
+
+/// Generate a fresh X25519/HKDF-SHA256/ChaCha20Poly1305 OHTTP key configuration.
+pub fn generate_key_bundle(key_id: u8) -> Result<OhttpKeyBundle, NetError> {
+    generate_key_bundle_for_kem(key_id, Kem::X25519Sha256)
 }
 
 /// Deterministically derive a key config from 32 bytes of keying material (tests/rotation).
@@ -359,9 +384,33 @@ fn build_response_exact(
     Err(NetError::Ohttp("response padding did not converge"))
 }
 
+/// Decode the advertised `application/ohttp-keys` list once and select the preferred
+/// config (X-Wing > X25519 > P-256 > P-384 > P-521 — matching ohttp's own priority).
+fn select_preferred_config(pinned_config_list: &[u8]) -> Result<KeyConfig, NetError> {
+    let configs = KeyConfig::decode_list(pinned_config_list)
+        .map_err(|_| NetError::Ohttp("pinned config decode failed"))?;
+    fn rank(kem: Kem) -> u8 {
+        match kem {
+            Kem::XWing => 0,
+            Kem::X25519Sha256 => 1,
+            Kem::P256Sha256 => 2,
+            Kem::P384Sha384 => 3,
+            Kem::P521Sha512 => 4,
+        }
+    }
+    configs
+        .into_iter()
+        .filter(|c| !c.symmetric().is_empty())
+        .min_by_key(|c| rank(c.kem()))
+        .ok_or(NetError::Ohttp("no usable OHTTP config"))
+}
+
 /// Seal an HTTP request body/path/headers into an OHTTP encapsulated request of
 /// exactly `bucket` bytes. Payload is re-padded with zero bytes inside the encrypted
 /// binary HTTP content (no fragmentation, no exact payload-size leak).
+///
+/// The request overhead is derived from the selected config's KEM (`55 B` for X25519,
+/// `1,143 B` for X-Wing) and the config list is decoded exactly once.
 pub fn seal_http_request(
     pinned_config_list: &[u8],
     bucket: usize,
@@ -373,18 +422,17 @@ pub fn seal_http_request(
     if !is_bucket_size(bucket) {
         return Err(NetError::InvalidFrameSize { got: bucket });
     }
-    let desired_plaintext =
-        bucket
-            .checked_sub(OHTTP_REQUEST_OVERHEAD)
-            .ok_or(NetError::PayloadTooLarge {
-                bucket,
-                needed: bucket,
-            })?;
+    let mut config = select_preferred_config(pinned_config_list)?;
+    let overhead = request_overhead_for_kem(config.kem());
+    let desired_plaintext = bucket.checked_sub(overhead).ok_or(NetError::PayloadTooLarge {
+        bucket,
+        needed: overhead,
+    })?;
     let plaintext = build_request_exact(method, path, headers, body, desired_plaintext)?;
     if plaintext.len() != desired_plaintext {
         return Err(NetError::Ohttp("request plaintext length mismatch"));
     }
-    let client = ClientRequest::from_encoded_config_list(pinned_config_list)
+    let client = ClientRequest::from_config(&mut config)
         .map_err(|_| NetError::Ohttp("pinned config decode failed"))?;
     let (enc_request, client_response) = client
         .encapsulate(&plaintext)
@@ -461,10 +509,29 @@ pub fn open_frame(
     parse_bhttp_frame(&plaintext, exchange.bucket)
 }
 
+/// Response headers that must never be forwarded to a client (cookies, proxy/client IP echo).
+pub fn is_stripped_response_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "set-cookie"
+            | "set-cookie2"
+            | "x-forwarded-for"
+            | "forwarded"
+            | "cf-connecting-ip"
+            | "true-client-ip"
+            | "x-real-ip"
+    )
+}
+
 fn parse_bhttp_frame(plaintext: &[u8], _bucket: usize) -> Result<(u8, Vec<u8>), NetError> {
     let mut cursor = Cursor::new(plaintext);
     let msg = BhttpMessage::read_bhttp(&mut cursor)
         .map_err(|_| NetError::Ohttp("binary HTTP parse failed"))?;
+    if cursor.position() as usize != plaintext.len() {
+        return Err(NetError::InvalidFrame(
+            "trailing bytes after binary HTTP frame",
+        ));
+    }
     let content = unpad_content(msg.content())?;
     if content.is_empty() {
         return Err(NetError::InvalidFrame("empty OHTTP payload"));
@@ -478,15 +545,23 @@ fn parse_bhttp_frame(plaintext: &[u8], _bucket: usize) -> Result<(u8, Vec<u8>), 
 pub struct OhttpGateway {
     server: Server,
     encoded_list: Vec<u8>,
+    response_overhead: usize,
 }
 
 impl OhttpGateway {
     pub fn new(bundle: OhttpKeyBundle) -> Result<Self, NetError> {
+        let response_overhead = bundle
+            .config
+            .symmetric()
+            .first()
+            .map(|s| response_overhead_for_aead(s.aead()))
+            .unwrap_or(OHTTP_RESPONSE_OVERHEAD);
         let server =
             Server::new(bundle.config).map_err(|_| NetError::Ohttp("gateway key setup failed"))?;
         Ok(OhttpGateway {
             server,
             encoded_list: bundle.encoded_list,
+            response_overhead,
         })
     }
 
@@ -512,6 +587,11 @@ impl OhttpGateway {
         let mut cursor = Cursor::new(&plaintext[..]);
         let msg = BhttpMessage::read_bhttp(&mut cursor)
             .map_err(|_| NetError::Ohttp("binary HTTP request parse failed"))?;
+        if cursor.position() as usize != plaintext.len() {
+            return Err(NetError::InvalidFrame(
+                "trailing bytes after binary HTTP request",
+            ));
+        }
         let method = msg
             .control()
             .method()
@@ -543,8 +623,7 @@ impl OhttpGateway {
         };
         let mut response = handler(req);
         response.headers.retain(|(k, _)| {
-            let lk = k.to_ascii_lowercase();
-            lk != "set-cookie" && lk != "x-forwarded-for" && lk != "forwarded"
+            !is_stripped_response_header(&k.to_ascii_lowercase())
         });
         // Statelessness headers on every response.
         if !response
@@ -558,10 +637,10 @@ impl OhttpGateway {
         }
         let desired_plaintext =
             bucket
-                .checked_sub(OHTTP_RESPONSE_OVERHEAD)
+                .checked_sub(self.response_overhead)
                 .ok_or(NetError::PayloadTooLarge {
                     bucket,
-                    needed: bucket,
+                    needed: self.response_overhead,
                 })?;
         match build_response_exact(&response, desired_plaintext) {
             Ok(pt) => {
@@ -603,7 +682,17 @@ pub fn parse_bhttp_response(plaintext: &[u8]) -> Result<OhttpHttpResponse, NetEr
     let mut cursor = Cursor::new(plaintext);
     let msg = BhttpMessage::read_bhttp(&mut cursor)
         .map_err(|_| NetError::Ohttp("binary HTTP response parse failed"))?;
-    let status = msg.control().status().map(|s| s.code()).unwrap_or(500);
+    if cursor.position() as usize != plaintext.len() {
+        return Err(NetError::InvalidFrame(
+            "trailing bytes after binary HTTP response",
+        ));
+    }
+    // A non-response frame must fail closed — never fabricate an HTTP 500.
+    let status = msg
+        .control()
+        .status()
+        .map(|s| s.code())
+        .ok_or(NetError::InvalidFrame("not a binary HTTP response"))?;
     let headers = msg
         .header()
         .fields()
@@ -614,6 +703,7 @@ pub fn parse_bhttp_response(plaintext: &[u8]) -> Result<OhttpHttpResponse, NetEr
                 String::from_utf8_lossy(f.value()).to_string(),
             )
         })
+        .filter(|(k, _)| !is_stripped_response_header(k))
         .collect();
     let body = unpad_content(msg.content())?;
     Ok(OhttpHttpResponse {

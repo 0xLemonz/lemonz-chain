@@ -7,16 +7,17 @@ use lec_circuits::prover::{
     num_instances, prove, setup, verify, vk_digest, ACTION_BUNDLE_2_NAME, ACTION_BUNDLE_8_NAME,
     CIRCUIT_VERSION,
 };
-use lec_crypto::field::fp_to_repr;
+use lec_crypto::field::{fp_from_repr, fp_to_repr, point_from_bytes};
+use lec_crypto::note::{compute_ivk, compute_pk_d};
 use lec_crypto::pedersen::{generator_r, generator_v, value_commit};
-use lec_crypto::poseidon::{hash_cm, hash_nf};
+use lec_crypto::poseidon::{hash, hash_cm, hash_nf, DomainTag, PREFIX_NF};
 use lec_state::merkle::NoteCommitmentTree;
 use pasta_curves::arithmetic::CurveAffine as _;
 use pasta_curves::{pallas, Fp, Fq};
 use std::sync::OnceLock;
 
-const K2: u32 = 13;
-const K8: u32 = 15;
+const K2: u32 = 14; // CKT-1: +~1,080 rows/action
+const K8: u32 = 15; // CKT-1 + 4-bit packed range/128-bit alpha fits k=15 (32,715 rows)
 
 type Keys2 = (
     halo2_proofs::poly::commitment::Params<halo2_proofs::pasta::EqAffine>,
@@ -48,6 +49,9 @@ struct TestAction {
     d_in: Fp,
     pkd_x_in: Fp,
     pkd_y_in: Fp,
+    in_ak_x: Fp,
+    in_ak_y: Fp,
+    alpha: Fq,
     rho_in: Fp,
     rcm_out: Fp,
     d_out: Fp,
@@ -58,9 +62,32 @@ struct TestAction {
     cv_x: Fp,
     cv_y: Fp,
     out_rcv: Fq,
+    rk_x: Fp,
+    rk_y: Fp,
 }
 
-/// Build `N` actions with real Poseidon cm/nf and a real depth-32 NCT membership path.
+pub fn point_coords(p: &pallas::Point) -> (Fp, Fp) {
+    let aff = p.to_affine();
+    let c = aff.coordinates().expect("test point is non-identity");
+    (*c.x(), *c.y())
+}
+
+/// Compute `pk_d` coordinates from `(ivk, 11-byte diversifier)` as the circuit expects.
+fn pk_d_for(ivk: Fq, d_bytes: &[u8; 11]) -> (Fp, Fp) {
+    let bytes = compute_pk_d(ivk, d_bytes);
+    let p = point_from_bytes(&bytes).expect("valid pk_d");
+    point_coords(&p)
+}
+
+fn d_to_fp(d_bytes: &[u8; 11]) -> Fp {
+    let mut buf = [0u8; 32];
+    buf[..11].copy_from_slice(d_bytes);
+    fp_from_repr(&buf).expect("diversifier < p")
+}
+
+/// Build `N` actions with real Poseidon cm/nf, a real depth-32 NCT membership path, and a
+/// **valid CKT-1 key chain**: `ivk = Poseidon(Ivk, ak, nk)`, `pk_d = [ivk]·G0 + [d]·G1`,
+/// `rk = ak + [alpha]·G`.
 fn build_witness<const N: usize>(
     fee_lem: u64,
     in_values: &[u64],
@@ -68,19 +95,31 @@ fn build_witness<const N: usize>(
 ) -> BundleWitness {
     assert_eq!(in_values.len(), N);
     assert_eq!(out_values.len(), N);
+    let ask = Fq::from(0x1234_5678u64);
+    let ak = lec_crypto::redpallas::public_key(ask);
+    let (ak_x, ak_y) = point_coords(&ak);
     let nk = f(0xDEAD_BEEF);
+    let ivk = compute_ivk(&ak, nk).expect("ivk");
+    // Output recipient account (not constrained by the spend key chain; bound via cmx).
+    let ask_out = Fq::from(0x8765_4321u64);
+    let ak_out = lec_crypto::redpallas::public_key(ask_out);
+    let ivk_out = compute_ivk(&ak_out, f(0xBEEF)).expect("ivk_out");
+
     let mut acts = Vec::with_capacity(N);
     for i in 0..N {
         let b = (i as u64 + 1) * 17;
         let rcm_in = f(1_000 + b);
-        let d_in = f(2_000 + b);
-        let pkd_x_in = f(3_000 + b);
-        let pkd_y_in = f(4_000 + b);
+        let d_in_bytes = [b as u8; 11];
+        let d_in = d_to_fp(&d_in_bytes);
+        let (pkd_x_in, pkd_y_in) = pk_d_for(ivk, &d_in_bytes);
         let rho_in = f(5_000 + b);
         let rcm_out = f(6_000 + b);
-        let d_out = f(7_000 + b);
-        let pkd_x_out = f(8_000 + b);
-        let pkd_y_out = f(9_000 + b);
+        let d_out_bytes = [0x80u8 ^ (b as u8); 11];
+        let d_out = d_to_fp(&d_out_bytes);
+        let (pkd_x_out, pkd_y_out) = pk_d_for(ivk_out, &d_out_bytes);
+        let alpha = Fq::from(20_000u64 + b);
+        let rk = lec_crypto::redpallas::randomize_public(&ak, alpha);
+        let (rk_x, rk_y) = point_coords(&rk);
         let in_value = in_values[i];
         let out_value = out_values[i];
         let cm_in = hash_cm(rcm_in, d_in, pkd_x_in, pkd_y_in, in_value, rho_in);
@@ -98,6 +137,9 @@ fn build_witness<const N: usize>(
             d_in,
             pkd_x_in,
             pkd_y_in,
+            in_ak_x: ak_x,
+            in_ak_y: ak_y,
+            alpha,
             rho_in,
             rcm_out,
             d_out,
@@ -108,6 +150,8 @@ fn build_witness<const N: usize>(
             cv_x: *cv_coords.x(),
             cv_y: *cv_coords.y(),
             out_rcv,
+            rk_x,
+            rk_y,
         });
     }
     // Real NCT with all input note commitments as leaves.
@@ -127,8 +171,8 @@ fn build_witness<const N: usize>(
                     cv_x: a.cv_x,
                     cv_y: a.cv_y,
                     nullifier: a.nf,
-                    rk_x: f(13_000 + i as u64),
-                    rk_y: f(14_000 + i as u64),
+                    rk_x: a.rk_x,
+                    rk_y: a.rk_y,
                     cmx: a.cm_out,
                     epk_x: f(15_000 + i as u64),
                     view_tag: f((i as u64) % 256),
@@ -138,6 +182,9 @@ fn build_witness<const N: usize>(
                 in_d: a.d_in,
                 in_pk_d_x: a.pkd_x_in,
                 in_pk_d_y: a.pkd_y_in,
+                in_ak_x: a.in_ak_x,
+                in_ak_y: a.in_ak_y,
+                alpha: a.alpha,
                 in_rho: a.rho_in,
                 nk,
                 merkle_path: path.siblings,
@@ -270,6 +317,10 @@ fn action_circuit_negative_value_balance_and_tamper_checks() {
     let mid = bad_proof.len() / 2;
     bad_proof[mid] ^= 0x01;
     assert!(verify::<2>(params, vk, &instances, &bad_proof).is_err());
+    // Trailing bytes after a valid proof are rejected (P1 proof malleability).
+    let mut trailing = proof.clone();
+    trailing.push(0x00);
+    assert!(verify::<2>(params, vk, &instances, &trailing).is_err());
     // Wrong instance count rejected.
     let mut short = instances.clone();
     short.pop();
@@ -552,4 +603,91 @@ fn action_circuit_rejects_tampered_nullifier_cmx_anchor_and_index() {
         );
     }
     verify::<2>(params, vk, &instances, &proof).expect("honest instance verifies");
+}
+
+// ---------------------------------------------------------------------------------------------
+// CKT-1 key-chain constraints: ivk / pk_d / rk / ak on-curve / domain-tag separation
+// ---------------------------------------------------------------------------------------------
+
+fn point_from_coords(x: Fp, y: Fp) -> pallas::Point {
+    let aff = pallas::Affine::from_xy(x, y).expect("valid Pallas point");
+    pallas::Point::from(aff)
+}
+
+#[test]
+fn test_reject_tampered_nk_same_note() {
+    let mut w = witness2();
+    // Same note, same public nullifier, but tampered nk: the in-circuit nf = Poseidon(Nf,
+    // nk, rho, cm) and ivk/pk_d key chain both change → proof must be rejected.
+    w.actions[0].nk += Fp::one();
+    assert!(!try_prove_verify_2(w), "tampered nk must be rejected");
+}
+
+#[test]
+fn test_reject_forged_rk_without_alpha() {
+    let mut w = witness2();
+    let ak = point_from_coords(w.actions[0].in_ak_x, w.actions[0].in_ak_y);
+    // Forge rk from a DIFFERENT alpha while leaving witness `alpha` unchanged.
+    let forged_rk = lec_crypto::redpallas::randomize_public(&ak, w.actions[0].alpha + Fq::one());
+    let (fx, fy) = point_coords(&forged_rk);
+    w.actions[0].public.rk_x = fx;
+    w.actions[0].public.rk_y = fy;
+    assert!(
+        !try_prove_verify_2(w),
+        "rk not equal to ak + [alpha]·G must be rejected"
+    );
+}
+
+#[test]
+fn test_reject_wrong_ak_for_pk_d() {
+    let mut w = witness2();
+    let alpha = w.actions[0].alpha;
+    // Replace ak with another valid on-curve point, and recompute rk honestly from it so the
+    // ONLY violated constraint is ivk = Poseidon(ak, nk) → pk_d = [ivk]G0 + [d]G1.
+    let other_ak = lec_crypto::redpallas::public_key(Fq::from(999u64));
+    let (ox, oy) = point_coords(&other_ak);
+    w.actions[0].in_ak_x = ox;
+    w.actions[0].in_ak_y = oy;
+    let rk = lec_crypto::redpallas::randomize_public(&other_ak, alpha);
+    let (rx, ry) = point_coords(&rk);
+    w.actions[0].public.rk_x = rx;
+    w.actions[0].public.rk_y = ry;
+    assert!(
+        !try_prove_verify_2(w),
+        "pk_d inconsistent with (ak, nk, d) must be rejected"
+    );
+}
+
+#[test]
+fn test_reject_offcurve_ak() {
+    let mut w = witness2();
+    w.actions[0].in_ak_x += Fp::one();
+    assert!(!try_prove_verify_2(w), "off-curve ak must be rejected");
+}
+
+#[test]
+fn test_action_reject_domain_tag_confusion() {
+    // nf must use LEC_POSEIDON_NF, not LEC_POSEIDON_CM. A forged public nullifier computed
+    // with the CM tag for the same inputs must not verify (it was accepted before CKT-1).
+    assert_ne!(DomainTag::Nf.value(), DomainTag::Cm.value());
+    let mut w = witness2();
+    let nk = w.actions[0].nk;
+    let rho = w.actions[0].in_rho;
+    let cm_in = hash_cm(
+        w.actions[0].in_rcm,
+        w.actions[0].in_d,
+        w.actions[0].in_pk_d_x,
+        w.actions[0].in_pk_d_y,
+        w.actions[0].in_value,
+        rho,
+    );
+    let true_nf = hash_nf(nk, rho, cm_in);
+    assert_eq!(true_nf, w.actions[0].public.nullifier);
+    let confused_nf = hash(DomainTag::Cm, &[Fp::from(PREFIX_NF), nk, rho, cm_in]);
+    assert_ne!(confused_nf, true_nf);
+    w.actions[0].public.nullifier = confused_nf;
+    assert!(
+        !try_prove_verify_2(w),
+        "nf computed under the CM domain tag must be rejected (CKT-1 domain separation)"
+    );
 }

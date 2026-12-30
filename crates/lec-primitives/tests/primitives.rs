@@ -928,3 +928,160 @@ fn tx_envelope_frame_budget_with_memo() {
     transparent_only.memo_bundle = Some(MemoBundle::from_body(2, b"x", [0u8; 16]).unwrap());
     assert!(transparent_only.check_frame_budget().is_err());
 }
+
+#[test]
+fn test_action_v1_wire_len_exact() {
+    // Cloud-LEC v2.0 lock (#523): ACTION_V1_WIRE = 1,529 B = 160 + 1 + 1,304 + 64.
+    let a = ActionV1 {
+        cmx: [0x11; 32],
+        nullifier: [0x22; 32],
+        cv: [0x33; 32],
+        rk: [0x44; 32],
+        epk: [0x55; 32],
+        view_tag: 0x66,
+        enc_ct: [0x77; ACTION_V1_ENC_CT_BYTES],
+        out_ct: [0x88; OUT_CIPHERTEXT_BYTES],
+    };
+    assert_eq!(ACTION_V1_WIRE_BYTES, 1_529);
+    assert_eq!(ACTION_V1_PREFIX_BYTES + 1 + ACTION_V1_ENC_CT_BYTES + OUT_CIPHERTEXT_BYTES, 1_529);
+    assert_eq!(160 + 1 + 1_304 + 64, 1_529);
+    assert_eq!(XWING_CT_BYTES + 184, ACTION_V1_ENC_CT_BYTES);
+    let bytes = a.to_bytes();
+    assert_eq!(bytes.len(), 1_529);
+    // Exact field offsets (§5.5 table).
+    assert_eq!(&bytes[0..32], &[0x11; 32]); // cmx
+    assert_eq!(&bytes[32..64], &[0x22; 32]); // nf
+    assert_eq!(&bytes[64..96], &[0x33; 32]); // cv
+    assert_eq!(&bytes[96..128], &[0x44; 32]); // rk
+    assert_eq!(&bytes[128..160], &[0x55; 32]); // epk
+    assert_eq!(bytes[160], 0x66); // view_tag (1 B)
+    assert_eq!(&bytes[161..1465], &[0x77; 1304]); // enc_ct (X-Wing 1,120 + AEAD 184)
+    assert_eq!(&bytes[1465..1529], &[0x88; 64]); // out_ct
+    // Round-trip.
+    assert_eq!(ActionV1::from_bytes(&bytes).unwrap(), a);
+    // Reject non-exact lengths: 1,528 and 1,530 (and truncated/empty).
+    let mut short = bytes.clone();
+    short.pop();
+    assert_eq!(short.len(), 1_528);
+    assert_eq!(ActionV1::from_bytes(&short), Err(TxError::InvalidLength));
+    let mut long = bytes.clone();
+    long.push(0);
+    assert_eq!(long.len(), 1_530);
+    assert_eq!(ActionV1::from_bytes(&long), Err(TxError::InvalidLength));
+    assert!(ActionV1::from_bytes(&[]).is_err());
+    assert!(ActionV1::from_bytes(&bytes[..161]).is_err());
+
+    // Bundle size arithmetic locked in the same spec table.
+    assert_eq!(BUNDLE_HEADER_BYTES, 74);
+    assert_eq!(BUNDLE_FIXED_OVERHEAD_BYTES, 206);
+    assert_eq!(BUNDLE_FIXED_OVERHEAD_BYTES + 2 * ACTION_V1_WIRE_BYTES + 1_024, BUNDLE_2_MAXMEMO_BYTES);
+    assert_eq!(BUNDLE_2_MAXMEMO_BYTES, 4_288);
+    assert_eq!(BUNDLE_FIXED_OVERHEAD_BYTES + 8 * ACTION_V1_WIRE_BYTES + 4_096, BUNDLE_8_MAXMEMO_BYTES);
+    assert_eq!(BUNDLE_8_MAXMEMO_BYTES, 16_534);
+    assert_eq!(MAX_ACTION_WEIGHT, 8);
+    assert_eq!(MAX_BUNDLES_PER_BLOCK, 2);
+}
+
+/// `#545`/Bob final check 1: the real field sizes must sum exactly to
+/// `ACTION_V1_WIRE_LEN = 1,529` with zero silent padding at the frame tail, and the
+/// one-byte view tag / 1,120 B X-Wing ct / 184 B AEAD split must be exact.
+#[test]
+fn action_v1_wire_field_math_has_zero_padding() {
+    // Note plaintext = version(1)+pool(1)+value(8)+rseed(32)+rho(32)+div(11)+pk_d(32)+reserved(51).
+    assert_eq!(1 + 1 + 8 + 32 + 32 + 11 + 32 + 51, NOTE_PLAINTEXT_BYTES);
+    assert_eq!(NOTE_PLAINTEXT_BYTES, 168);
+    // AEAD = 168 B plaintext + 16 B Poly1305 tag = 184 B (Bob #545 confirms 184 B).
+    assert_eq!(NOTE_PLAINTEXT_BYTES + 16, 184);
+    assert_eq!(ACTION_V1_ENC_CT_BYTES, XWING_CT_BYTES + 184);
+    assert_eq!(ACTION_V1_ENC_CT_BYTES, 1_304);
+    // Sum of actual serialized fields:
+    let cmx = 32;
+    let nf = 32;
+    let cv = 32;
+    let rk = 32;
+    let epk = 32;
+    let view_tag = ACTION_V1_VIEW_TAG_BYTES;
+    let enc_ct = ACTION_V1_ENC_CT_BYTES;
+    let out_ct = OUT_CIPHERTEXT_BYTES;
+    assert_eq!(cmx + nf + cv + rk + epk, ACTION_V1_PREFIX_BYTES);
+    assert_eq!(
+        cmx + nf + cv + rk + epk + view_tag + enc_ct + out_ct,
+        ACTION_V1_WIRE_BYTES
+    );
+    assert_eq!(ACTION_V1_WIRE_BYTES, 1_529);
+
+    let a = ActionV1 {
+        cmx: [0x01; 32],
+        nullifier: [0x02; 32],
+        cv: [0x03; 32],
+        rk: [0x04; 32],
+        epk: [0x05; 32],
+        view_tag: 0x6A,
+        enc_ct: [0x6B; ACTION_V1_ENC_CT_BYTES],
+        out_ct: [0x6C; OUT_CIPHERTEXT_BYTES],
+    };
+    let bytes = a.to_bytes();
+    assert_eq!(bytes.len(), 1_529);
+    // No silent padding: every tail byte is out_ct; re-encoding the strict decode is
+    // byte-identical to the input (canonical serialization is an involution here).
+    assert_eq!(&bytes[1_529 - 64..], &[0x6C; 64]);
+    let decoded = ActionV1::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.out_ct, [0x6C; 64]);
+    assert_eq!(decoded.to_bytes(), bytes);
+    // The AEAD part sits at enc_ct[1120..1304] (184 B) right after the X-Wing ct.
+    assert_eq!(&bytes[161 + XWING_CT_BYTES..161 + ACTION_V1_ENC_CT_BYTES], &[0x6B; 184]);
+    assert_eq!(&bytes[161..161 + XWING_CT_BYTES], &[0x6B; 1_120]);
+}
+
+/// Wave 2 fuzz: random mutations of the 1,529-byte ActionV1 wire frame never panic;
+/// exact-length inputs always decode canonically, any other length is InvalidLength.
+#[test]
+fn action_v1_wire_decode_random_mutations_never_panic() {
+    let a = ActionV1 {
+        cmx: [0x11; 32],
+        nullifier: [0x22; 32],
+        cv: [0x33; 32],
+        rk: [0x44; 32],
+        epk: [0x55; 32],
+        view_tag: 0x66,
+        enc_ct: [0x77; ACTION_V1_ENC_CT_BYTES],
+        out_ct: [0x88; OUT_CIPHERTEXT_BYTES],
+    };
+    let base = a.to_bytes();
+    let mut x: u64 = 0xDEAD_BEEF_CAFE_1234;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for _ in 0..2_000 {
+        let mut m = base.clone();
+        let flips = 1 + (next() % 4) as usize;
+        for _ in 0..flips {
+            let pos = (next() as usize) % m.len();
+            m[pos] ^= (1 + next() % 255) as u8;
+        }
+        let dec = ActionV1::from_bytes(&m).expect("exact 1,529 B always decodes");
+        // The decoder must not ignore or pad any byte: re-encode is byte-identical.
+        assert_eq!(dec.to_bytes(), m);
+    }
+    // Lengths other than 1,529 are rejected purely by length check; exact length with
+    // arbitrary bytes decodes unmodified.
+    for len in [0usize, 1, 160, 161, 1284, 1464, 1_528, 1_530, 2_048] {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next() & 0xff) as u8;
+        }
+        assert!(matches!(
+            ActionV1::from_bytes(&buf),
+            Err(TxError::InvalidLength)
+        ));
+    }
+    let mut random_exact = vec![0u8; ACTION_V1_WIRE_BYTES];
+    for b in &mut random_exact {
+        *b = (next() & 0xff) as u8;
+    }
+    let dec = ActionV1::from_bytes(&random_exact).unwrap();
+    assert_eq!(dec.to_bytes(), random_exact);
+}

@@ -17,7 +17,7 @@ use group::Group as _;
 use lec_crypto::field::{
     fp_from_repr, fp_to_repr, fq_from_uniform_bytes, fq_to_repr, point_from_bytes, point_to_bytes,
 };
-use lec_crypto::note::{compute_cm, NotePlaintext};
+use lec_crypto::note::{compute_cm, compute_nf, NotePlaintext};
 use lec_crypto::pedersen::{generator_r, generator_v, value_commit};
 use lec_primitives::hash;
 use lec_state::imt::{IndexedMerkleTree, NonMembershipProof};
@@ -98,7 +98,10 @@ pub struct PorNoteWitness {
     pub cmx: [u8; 32],
     pub leaf_index: u64,
     pub merkle_path: MerklePath,
-    /// Spend nullifier of this note (private artifact only).
+    /// Nullifier deriving key `nk` (canonical `Fp`). Required by CM-1: the nullifier is
+    /// no longer a free witness — it must equal `Poseidon(Nf, nk, rho, cm)`.
+    pub nk: [u8; 32],
+    /// Spend nullifier of this note (private artifact only), derived from `(nk, rho, cm)`.
     pub nullifier: [u8; 32],
     /// IMT non-membership proof of `nullifier` under `nullifier_root`.
     pub nf_proof: NonMembershipProof,
@@ -333,6 +336,9 @@ pub struct ReserveNoteSpec {
     pub rho: [u8; 32],
     pub diversifier: [u8; 11],
     pub pk_d: [u8; 32],
+    /// Nullifier deriving key `nk` (canonical `Fp`).
+    pub nk: [u8; 32],
+    /// Expected nullifier; must equal the canonical `compute_nf(nk, rho, cm)`.
     pub nullifier: [u8; 32],
     pub pedersen_blinding: [u8; 32],
     pub leaf_index: u64,
@@ -390,6 +396,14 @@ pub fn prove_reserves(
         }
         let nf_fp = fp_from_repr(&spec.nullifier)
             .map_err(|_| ComplianceError::InvalidPor("non-canonical nullifier"))?;
+        // CM-1: the nullifier is derived from (nk, rho, cm) — never a free witness.
+        let nk_fp = fp_from_repr(&spec.nk)
+            .map_err(|_| ComplianceError::InvalidPor("non-canonical nullifier key"))?;
+        let expected_nf = compute_nf(nk_fp, &note, cm)
+            .map_err(|_| ComplianceError::InvalidPor("nullifier derivation failed"))?;
+        if fp_to_repr(expected_nf) != spec.nullifier {
+            return Err(ComplianceError::NullifierMismatch);
+        }
         // A spent note has its nullifier inside the IMT: non_membership() yields None.
         let nf_proof = imt
             .non_membership(nf_fp)
@@ -411,6 +425,7 @@ pub fn prove_reserves(
             cmx,
             leaf_index,
             merkle_path,
+            nk: spec.nk,
             nullifier: spec.nullifier,
             nf_proof,
             pedersen_blinding: spec.pedersen_blinding,
@@ -422,7 +437,8 @@ pub fn prove_reserves(
     witness_index_sanity(&witnesses)?;
     let c_res = point_to_bytes(&c_res_sum);
     let c_liab = point_to_bytes(&value_commit(liability_lem, liability_blinding));
-    let surplus = (total_value - liability_lem as u128) as u64;
+    let surplus = u64::try_from(total_value - liability_lem as u128)
+        .map_err(|_| ComplianceError::InvalidPor("surplus overflows u64"))?;
     let surplus_blinding = total_liability_blinding - liability_blinding;
     let surplus_commit = value_commit(surplus, surplus_blinding);
     let statement = ReserveStatement {
@@ -453,9 +469,14 @@ pub fn prove_reserves(
 }
 
 fn witness_index_sanity(witnesses: &[PorNoteWitness]) -> Result<(), ComplianceError> {
-    for (i, w) in witnesses.iter().enumerate() {
-        if witnesses[..i].iter().any(|o| o.leaf_index == w.leaf_index) {
+    let mut seen_leaves = std::collections::HashSet::with_capacity(witnesses.len());
+    let mut seen_nfs = std::collections::HashSet::with_capacity(witnesses.len());
+    for w in witnesses {
+        if !seen_leaves.insert(w.leaf_index) {
             return Err(ComplianceError::InvalidPor("duplicate reserve leaf"));
+        }
+        if !seen_nfs.insert(w.nullifier) {
+            return Err(ComplianceError::InvalidPor("duplicate reserve nullifier"));
         }
     }
     Ok(())
@@ -488,12 +509,14 @@ pub fn verify_reserves(proof: &ReserveProof, now: u64) -> Result<(), ComplianceE
     let mut digest_entries: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(proof.notes.len());
     let mut sum_c = pallas::Point::identity();
     let mut total_value: u128 = 0;
-    for (i, w) in proof.notes.iter().enumerate() {
-        if proof.notes[..i]
-            .iter()
-            .any(|o| o.leaf_index == w.leaf_index)
-        {
+    let mut seen_leaves = std::collections::HashSet::with_capacity(proof.notes.len());
+    let mut seen_nfs = std::collections::HashSet::with_capacity(proof.notes.len());
+    for w in proof.notes.iter() {
+        if !seen_leaves.insert(w.leaf_index) {
             return Err(ComplianceError::InvalidPor("duplicate reserve leaf"));
+        }
+        if !seen_nfs.insert(w.nullifier) {
+            return Err(ComplianceError::InvalidPor("duplicate reserve nullifier"));
         }
         let note =
             NotePlaintext::new_with_rseed(w.value_lem, w.rseed, w.rho, w.diversifier, w.pk_d)
@@ -503,6 +526,15 @@ pub fn verify_reserves(proof: &ReserveProof, now: u64) -> Result<(), ComplianceE
             return Err(ComplianceError::InvalidPor(
                 "cmx does not match note opening",
             ));
+        }
+        // CM-1: bind the nullifier to the note via nf = Poseidon(Nf, nk, rho, cm).
+        // Without this a prover could supply any unspent-looking nullifier for a spent note.
+        let nk_fp = fp_from_repr(&w.nk)
+            .map_err(|_| ComplianceError::InvalidPor("non-canonical nullifier key"))?;
+        let expected_nf = compute_nf(nk_fp, &note, cm)
+            .map_err(|_| ComplianceError::InvalidPor("nullifier derivation failed"))?;
+        if fp_to_repr(expected_nf) != w.nullifier {
+            return Err(ComplianceError::NullifierMismatch);
         }
         if w.merkle_path.leaf_index != w.leaf_index {
             return Err(ComplianceError::InvalidPor("merkle path index mismatch"));
@@ -547,7 +579,8 @@ pub fn verify_reserves(proof: &ReserveProof, now: u64) -> Result<(), ComplianceE
         if value_commit(*liab, r_l) != c_liab {
             return Err(ComplianceError::InvalidPor("liability opening mismatch"));
         }
-        let surplus = (total_value - *liab as u128) as u64;
+        let surplus = u64::try_from(total_value - *liab as u128)
+            .map_err(|_| ComplianceError::InvalidPor("surplus overflows u64"))?;
         let reserve_blinding = fq_of(&proof.reserve_blinding)?;
         let expect_surplus = value_commit(surplus, reserve_blinding - r_l);
         if c_res - c_liab != expect_surplus {

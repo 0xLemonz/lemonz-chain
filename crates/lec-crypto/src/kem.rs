@@ -173,28 +173,61 @@ pub fn compress_d(x: u16, d: u32) -> u16 {
     (v & ((1u32 << d) - 1)) as u16
 }
 
-/// Sample a uniformly random preimage `x ∈ [0, q)` such that `Compress_d(x) == y`.
-pub fn sample_preimage_with_rng(y: u16, d: u32, rng: &mut dyn RngCore) -> u16 {
-    let denom = 1i64 << d;
+/// Complete preimage set `{x ∈ [0, q) : Compress_d(x, d) == y}` as inclusive integer intervals.
+///
+/// `Compress_d(x) = floor((x·2^d + floor(q/2)) / q) mod 2^d`. Because of the `mod 2^d`
+/// the function wraps: for `d = 5` (ML-KEM-1024 `dv`), `y = 0` has preimages in BOTH
+/// `[0, 52]` and `[3277, 3328]` (105 values). The old sampler only covered the first
+/// interval, which produced a ~98.22% single-sample distinguisher (C-1). This function
+/// enumerates every target value `t = y + k·2^d ≤ max_f`.
+pub fn preimage_intervals(y: u16, d: u32) -> Vec<(u16, u16)> {
     let qq = MLKEM_Q as i64;
+    let denom = 1i64 << d;
     let c = (MLKEM_Q / 2) as i64;
-    let yy = y as i64;
-    // Compress_d(x) = y  <=>  q*y <= denom*x + c < q*(y+1)
-    let lo_num = qq * yy - c;
-    let lo = if lo_num <= 0 {
-        0i64
-    } else {
-        (lo_num + denom - 1) / denom
-    };
-    let hi_num = qq * (yy + 1) - c; // exclusive: denom*x < hi_num
-    let hi = ((hi_num + denom - 1) / denom - 1).min(qq - 1);
-    let lo = lo.max(0).min(qq - 1);
-    debug_assert!(hi >= lo, "empty preimage set for y={y} d={d}");
-    let range = (hi - lo + 1) as u32;
-    let offset = sample_u32_below(range, rng);
-    let x = lo as u16 + offset as u16;
-    debug_assert_eq!(compress_d(x, d), y);
-    x
+    let max_f = (((qq - 1) << d) + c) / qq;
+    let mut out = Vec::new();
+    let mut t = y as i64;
+    while t <= max_f {
+        let lo_num = t * qq - c;
+        let lo = if lo_num <= 0 {
+            0
+        } else {
+            (lo_num + denom - 1) / denom
+        };
+        let hi_num = (t + 1) * qq - c; // exclusive upper bound on denom*x
+        let hi = ((hi_num + denom - 1) / denom - 1).min(qq - 1);
+        let lo = lo.max(0).min(qq - 1);
+        if hi >= lo {
+            out.push((lo as u16, hi as u16));
+        }
+        t += denom;
+    }
+    out
+}
+
+/// Sample a uniformly random preimage `x ∈ [0, q)` such that `Compress_d(x) == y`.
+///
+/// C-1 fix: samples uniformly over the **complete** preimage set (union of all intervals
+/// returned by [`preimage_intervals`]), so the encoded coefficient distribution is uniform
+/// over `[0, q)` as Kemeleon requires.
+pub fn sample_preimage_with_rng(y: u16, d: u32, rng: &mut dyn RngCore) -> u16 {
+    let intervals = preimage_intervals(y, d);
+    let total: u32 = intervals
+        .iter()
+        .map(|&(lo, hi)| hi as u32 - lo as u32 + 1)
+        .sum();
+    assert!(total > 0, "empty preimage set for y={y} d={d}");
+    let mut pick = sample_u32_below(total, rng);
+    for (lo, hi) in intervals {
+        let len = hi as u32 - lo as u32 + 1;
+        if pick < len {
+            let x = lo + pick as u16;
+            debug_assert_eq!(compress_d(x, d), y);
+            return x;
+        }
+        pick -= len;
+    }
+    unreachable!("preimage interval count covers total")
 }
 
 /// FIPS 203 `ByteEncode_d`.
@@ -523,3 +556,116 @@ const _: () = {
         _assert_kem_params::<MlKem1024>();
     }
 };
+
+#[cfg(test)]
+mod preimage_tests {
+    use super::*;
+
+    fn brute_preimage(y: u16, d: u32) -> Vec<u16> {
+        (0..MLKEM_Q as u16)
+            .filter(|&x| compress_d(x, d) == y)
+            .collect()
+    }
+
+    #[test]
+    fn preimage_intervals_are_exact_for_dv5_and_du11() {
+        for d in [DV, DU] {
+            for y in 0..(1u16 << d) {
+                let mut from_ivs: Vec<u16> = Vec::new();
+                for (lo, hi) in preimage_intervals(y, d) {
+                    assert!(lo <= hi);
+                    assert!(hi < MLKEM_Q as u16);
+                    from_ivs.extend(lo..=hi);
+                }
+                let brute = brute_preimage(y, d);
+                assert_eq!(from_ivs, brute, "preimage mismatch y={y} d={d}");
+                assert!(!brute.is_empty(), "non-rejecting compress must cover y={y} d={d}");
+            }
+        }
+        // Exact dv=5 wrap structure documented in the audit (C-1):
+        // y=0 preimages = [0,52] ∪ [3277,3328] (53 + 52 = 105 values).
+        assert_eq!(preimage_intervals(0, 5), vec![(0, 52), (3277, 3328)]);
+        assert_eq!(
+            preimage_intervals(0, 5)
+                .iter()
+                .map(|&(lo, hi)| hi as u32 - lo as u32 + 1)
+                .sum::<u32>(),
+            105
+        );
+        // DU=11 has no wrap: every y has 1-2 preimages in one interval.
+        assert_eq!(preimage_intervals(0, 11).len(), 1);
+    }
+
+    #[test]
+    fn sample_preimage_dv5_is_uniform_over_full_preimage() {
+        // Draw many samples for y=0, d=5 (105 preimages split 53/52 over two intervals).
+        // Before the fix the wrap interval [3277,3328] was NEVER sampled (0%).
+        let mut rng = XofRng::new([0x5Au8; 32]);
+        let n = 20_000usize;
+        let mut in_wrap = 0usize;
+        let mut counts = vec![0u32; MLKEM_Q as usize];
+        for _ in 0..n {
+            let x = sample_preimage_with_rng(0, 5, &mut rng);
+            assert_eq!(compress_d(x, 5), 0);
+            counts[x as usize] += 1;
+            if (3277..=3328).contains(&x) {
+                in_wrap += 1;
+            }
+        }
+        let frac = in_wrap as f64 / n as f64;
+        let expected = 52.0 / 105.0;
+        assert!(
+            (frac - expected).abs() < 0.03,
+            "wrap interval fraction {frac:.4} != expected {expected:.4}"
+        );
+        // Both intervals are populated; every x in each interval is hit (with 20k draws
+        // over 105 values, expected ~190 per value; unseen probability is negligible).
+        assert!(counts[0] > 0 && counts[52] > 0 && counts[3277] > 0 && counts[3328] > 0);
+        // Simple chi-square over the 105 preimage values (df=104). A very generous bound
+        // (~4.5 sigma) avoids any flake while catching gross bias.
+        let exp = n as f64 / 105.0;
+        let mut chi = 0.0f64;
+        for (lo, hi) in preimage_intervals(0, 5) {
+            for x in lo..=hi {
+                let o = counts[x as usize] as f64;
+                chi += (o - exp) * (o - exp) / exp;
+            }
+        }
+        assert!(chi < 220.0, "chi-square {chi:.2} indicates non-uniform preimage sampling");
+    }
+
+    #[test]
+    fn encoded_ct_v_block_no_longer_distinguishable() {
+        // Build a synthetic raw ML-KEM-1024 ciphertext whose dv=5 (v) block encodes all
+        // y = 0. Before the fix the encoded v-block coefficients were all in [0,52];
+        // after the fix ~49.5% must fall in the wrapped interval [3277,3328], matching the
+        // uniform distribution (single-sample distinguisher destroyed).
+        let ct_raw = [0u8; MLKEM_CT_BYTES];
+        // v block is the last 160 bytes (256 * 5 bits); zero bytes => all y = 0.
+        let mut rng = XofRng::new([0x7Cu8; 32]);
+        let mut any_wrap = false;
+        for trial in 0..8 {
+            let ct_kem = kemeleon_encode_ct_with_rng(&ct_raw, &mut rng).unwrap();
+            // The v polynomial is the 5th 384-byte block; VectorDecode recovers x ∈ Z_q^256.
+            let mut block = [0u8; KEMELEON_BLOCK_BYTES];
+            block.copy_from_slice(&ct_kem[MLKEM_K * KEMELEON_BLOCK_BYTES..]);
+            let poly = vector_decode(&block);
+            let wrap = poly.iter().filter(|&&x| (3277..=3328).contains(&x)).count();
+            assert!(
+                (60..=220).contains(&wrap),
+                "trial {trial}: wrapped dv=5 coefficients {wrap}/256 not ~127 (mean 256*52/105)"
+            );
+            for &x in &poly {
+                assert_eq!(compress_d(x, 5), 0);
+                assert!((x as u32) < MLKEM_Q, "coefficient >= q");
+            }
+            if wrap > 0 {
+                any_wrap = true;
+            }
+            // Re-decoding produces the same compressed ciphertext (correctness preserved).
+            let decoded = kemeleon_decode_ct(&ct_kem);
+            assert_eq!(&decoded[MLKEM_K * 352..], &ct_raw[MLKEM_K * 352..]);
+        }
+        assert!(any_wrap);
+    }
+}

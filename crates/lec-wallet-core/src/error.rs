@@ -41,6 +41,8 @@ pub enum WalletError {
     Codec(&'static str),
     /// Arithmetic overflow / out-of-range.
     Overflow,
+    /// OS CSPRNG unavailable after retries — fail closed, never all-zero (LW-2).
+    RngUnavailable,
 }
 
 impl WalletError {
@@ -65,6 +67,7 @@ impl WalletError {
             WalletError::VaultPolicy(_) => "E-0702",
             WalletError::PrfUnsupported => "E-0703",
             WalletError::Overflow => "E-0611",
+            WalletError::RngUnavailable => "E-0304",
         }
     }
 
@@ -98,6 +101,9 @@ impl fmt::Display for WalletError {
             WalletError::VaultPolicy(s) => write!(f, "E-0702: vault policy: {s}"),
             WalletError::PrfUnsupported => write!(f, "E-0703: WebAuthn PRF unsupported"),
             WalletError::Overflow => write!(f, "E-0611: arithmetic overflow"),
+            WalletError::RngUnavailable => {
+                write!(f, "E-0304: OS CSPRNG unavailable (fail-closed)")
+            }
         }
     }
 }

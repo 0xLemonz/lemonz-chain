@@ -141,8 +141,8 @@ export interface OhttpSealer {
     path: string,
     contentType: string,
     payloadHex: string,
-  ): Promise<{ ok: boolean; request_hex?: string; code?: string; message?: string }>;
-  open(encResponseHex: string): Promise<{
+  ): Promise<{ ok: boolean; request_id?: number; request_hex?: string; code?: string; message?: string }>;
+  open(requestId: number, encResponseHex: string): Promise<{
     ok: boolean;
     status?: number;
     headers?: Array<[string, string]>;
@@ -150,6 +150,8 @@ export interface OhttpSealer {
     code?: string;
     message?: string;
   }>;
+  /** Abort/discard a pending exchange (timeout/cancel) so its wasm slot is freed. */
+  abort?(requestId: number): Promise<void>;
 }
 
 export const OHTTP_BUCKET = 16_384;
@@ -266,6 +268,8 @@ export class TransportController {
       bytesToHex(body),
     );
     if (!sealed.ok || !sealed.request_hex) throw new LecError(sealed.code ?? 'E-0501', sealed.message);
+    if (sealed.request_id === undefined) throw new LecError('E-0202', 'OHTTP seal returned no request_id');
+    const requestId = sealed.request_id;
     const frame = hexToBytes(sealed.request_hex);
     if (frame.length !== OHTTP_BUCKET) throw new LecError('E-0201', 'sealed request is not a single-frame bucket');
     const relayUrl = (this.config.ohttpRelay ?? this.config.ohttpGateway!).replace(/\/$/, '') + '/ohttp';
@@ -280,17 +284,20 @@ export class TransportController {
         redirect: 'error',
       });
     } catch (e) {
+      await this.ohttp.abort?.(requestId);
       this.markBlocked();
       throw new LecError('E-0501', `relay unreachable: ${(e as Error).message}`);
     }
     if (resp.status !== 200) {
+      await this.ohttp.abort?.(requestId);
       throw new LecError('E-0404', `OHTTP relay returned ${resp.status}`);
     }
     const enc = new Uint8Array(await resp.arrayBuffer());
     if (enc.length !== OHTTP_BUCKET && enc.length !== OHTTP_BUCKET_BATCH) {
+      await this.ohttp.abort?.(requestId);
       throw new LecError('E-0201', 'OHTTP response is not a single-frame bucket');
     }
-    const opened = await this.ohttp.open(bytesToHex(enc));
+    const opened = await this.ohttp.open(requestId, bytesToHex(enc));
     if (!opened.ok || opened.status === undefined || !opened.body_hex) {
       throw new LecError(opened.code ?? 'E-0501', opened.message);
     }

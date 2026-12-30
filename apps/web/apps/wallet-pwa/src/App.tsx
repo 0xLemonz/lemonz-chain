@@ -153,8 +153,11 @@ export default function App() {
       async seal(configListHex, bucket, method, authority, path, contentType, payloadHex) {
         return parseJson(wasm.ohttp_seal_request_json(configListHex, bucket, method, authority, path, contentType, payloadHex));
       },
-      async open(encResponseHex) {
-        return parseJson(wasm.ohttp_open_response_json(encResponseHex));
+      async open(requestId, encResponseHex) {
+        return parseJson(wasm.ohttp_open_response_json(requestId, encResponseHex));
+      },
+      async abort(requestId) {
+        wasm.ohttp_abort_request(requestId);
       },
     };
   }, [wasm]);

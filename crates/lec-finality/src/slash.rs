@@ -119,9 +119,20 @@ pub fn verify_equivocation(
             }
         }
         EquivocationKind::SurroundVote => {
-            if first.round == second.round {
+            // F-7: a SurroundVote is only slashable when nested with at least one
+            // intermediate round (inner.round < X.round < outer.round) and with the
+            // inner/outer fields in that order. Two honest precommits in consecutive
+            // rounds (e.g. round r then round r+1 after a legitimate unlock/advance) are
+            // NOT slashable. Until explicit Polka/lock evidence is encoded in votes, this
+            // is the conservative opt-in rule (avoids false-slashing an honest validator).
+            if first.round >= second.round {
                 return Err(FinalityError::InvalidEvidence(
-                    "SurroundVote requires different rounds",
+                    "SurroundVote requires inner.round < outer.round and nested rounds",
+                ));
+            }
+            if second.round < first.round.saturating_add(2) {
+                return Err(FinalityError::InvalidEvidence(
+                    "SurroundVote requires a nested intermediate round (consecutive rounds are not slashable)",
                 ));
             }
         }

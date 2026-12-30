@@ -31,7 +31,8 @@ use lec_circuits::{
 use lec_crypto::domains::xof;
 use lec_crypto::encryption::{encrypt_note, NoteContext};
 use lec_crypto::field::{
-    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, point_from_bytes, point_to_bytes,
+    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, fq_from_repr, fq_to_repr, point_from_bytes,
+    point_to_bytes,
 };
 use lec_crypto::note::{
     compute_cm, compute_nf, diversifier_to_fp, pk_d_coords, rcm_from_rseed, NotePlaintext,
@@ -56,7 +57,7 @@ use std::sync::OnceLock;
 use zeroize::Zeroize;
 
 /// `k` for the 2-Action Halo2 circuit (`action_bundle_2_v1`).
-pub const K_ACTION_BUNDLE_2: u32 = 13;
+pub const K_ACTION_BUNDLE_2: u32 = 14; // CKT-1: +~1,080 rows/action
 /// Domain for the wallet binding signature.
 pub const D_WALLET_BINDING: &str = "LEC-wallet-v1-binding";
 /// Domain for the `epk_x` public-input binding.
@@ -221,33 +222,47 @@ pub fn binding_message(effecting_digest: &[u8; 32]) -> [u8; 32] {
     hash::domain_hash(D_WALLET_BINDING, &[effecting_digest])
 }
 
-fn random_bytes32(seed: &mut Option<[u8; 32]>, counter: &mut u32) -> [u8; 32] {
+/// Test-only fault injection: forces the OS RNG path to fail (LW-2 adversarial test).
+#[cfg(test)]
+static FORCE_RNG_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 32 random bytes from the OS CSPRNG (or the test seed when present).
+///
+/// LW-2: fails closed with [`WalletError::RngUnavailable`] after retries — it never falls
+/// back to all-zero bytes (which would make `rseed`/`rcv`/`alpha` predictable).
+fn random_bytes32(
+    seed: &mut Option<[u8; 32]>,
+    counter: &mut u32,
+) -> Result<[u8; 32], WalletError> {
     if let Some(s) = seed {
         let c = counter.to_le_bytes();
         let h = hash::domain_hash("LEC-wallet-v1-rng", &[s, &c]);
         *counter += 1;
-        h
+        Ok(h)
     } else {
+        #[cfg(test)]
+        if FORCE_RNG_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(WalletError::RngUnavailable);
+        }
         let mut b = [0u8; 32];
-        // OS CSPRNG; retry loop is practically unreachable.
         for _ in 0..8 {
             if getrandom::getrandom(&mut b).is_ok() {
-                return b;
+                return Ok(b);
             }
         }
-        b
+        Err(WalletError::RngUnavailable)
     }
 }
 
-fn random_scalar(seed: &mut Option<[u8; 32]>, counter: &mut u32) -> pasta_curves::Fq {
-    if seed.is_some() {
-        let mut wide = [0u8; 64];
-        wide[..32].copy_from_slice(&random_bytes32(seed, counter));
-        wide[32..].copy_from_slice(&random_bytes32(seed, counter));
-        lec_crypto::field::fq_from_uniform_bytes(&wide)
-    } else {
-        redpallas::random_scalar()
-    }
+fn random_scalar(
+    seed: &mut Option<[u8; 32]>,
+    counter: &mut u32,
+) -> Result<pasta_curves::Fq, WalletError> {
+    let mut wide = [0u8; 64];
+    wide[..32].copy_from_slice(&random_bytes32(seed, counter)?);
+    wide[32..].copy_from_slice(&random_bytes32(seed, counter)?);
+    Ok(lec_crypto::field::fq_from_uniform_bytes(&wide))
 }
 
 type Setup2 = (
@@ -372,7 +387,7 @@ pub fn build_transfer_2(params: &TransferParams) -> Result<BuiltTransfer, Wallet
         let nf_fp = compute_nf(params.sender.nk, &rho_from.note, cm_fp)
             .map_err(crate::keypath::crypto_err)?;
         let rho = fp_to_repr(nf_fp);
-        let rseed = random_bytes32(seed, counter);
+        let rseed = random_bytes32(seed, counter)?;
         NotePlaintext::new_with_rseed(
             value,
             rseed,
@@ -437,6 +452,7 @@ pub fn build_transfer_2(params: &TransferParams) -> Result<BuiltTransfer, Wallet
     };
     let ak = redpallas::public_key(params.sender.ask);
     let ak_bytes = point_to_bytes(&ak);
+    let (ak_x, ak_y) = decompress_coords(&ak_bytes)?;
 
     let mut actions: Vec<Action> = Vec::with_capacity(2);
     let mut witnesses: Vec<ActionWitness> = Vec::with_capacity(2);
@@ -459,10 +475,16 @@ pub fn build_transfer_2(params: &TransferParams) -> Result<BuiltTransfer, Wallet
         )
         .map_err(crate::keypath::crypto_err)?;
 
-        let rcv = random_scalar(&mut seed, &mut counter);
+        let rcv = random_scalar(&mut seed, &mut counter)?;
         let cv = value_commit_bytes(slot.out_value, rcv);
 
-        let alpha = random_scalar(&mut seed, &mut counter);
+        // `alpha` is a 128-bit scalar (CKT-1 circuit ALPHA_BITS = 128).
+        let alpha_raw = random_scalar(&mut seed, &mut counter)?;
+        let alpha = {
+            let mut b = fq_to_repr(alpha_raw);
+            b[16..].fill(0);
+            fq_from_repr(&b).map_err(crate::keypath::crypto_err)?
+        };
         let rk_point = redpallas::randomize_public(&ak, alpha);
         let rk = point_to_bytes(&rk_point);
         let sign_msg = spend_auth_message(
@@ -511,6 +533,9 @@ pub fn build_transfer_2(params: &TransferParams) -> Result<BuiltTransfer, Wallet
             in_d,
             in_pk_d_x,
             in_pk_d_y,
+            in_ak_x: ak_x,
+            in_ak_y: ak_y,
+            alpha,
             in_rho,
             nk: params.sender.nk,
             merkle_path: slot.input.merkle_path,
@@ -938,5 +963,33 @@ mod memo_tests {
         assert_eq!(b.chunk_count, 2);
         let out = decrypt_memo_bundle(&b, &ovk, &root).unwrap();
         assert_eq!(out, b"hello bob".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod rng_failure_tests {
+    use super::*;
+
+    #[test]
+    fn test_tx_rng_failure_fails_closed() {
+        // LW-2: injected CSPRNG failure must return Err(RngUnavailable), never all-zero.
+        FORCE_RNG_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut seed = None;
+        let mut counter = 0u32;
+        assert_eq!(
+            random_bytes32(&mut seed, &mut counter),
+            Err(WalletError::RngUnavailable)
+        );
+        assert_eq!(
+            random_scalar(&mut seed, &mut counter),
+            Err(WalletError::RngUnavailable)
+        );
+        // Deterministic test seed path is unaffected by the OS RNG failure hook.
+        let mut test_seed = Some([0x55u8; 32]);
+        assert!(random_bytes32(&mut test_seed, &mut counter).is_ok());
+        // After recovery the OS path returns non-zero random bytes again.
+        FORCE_RNG_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ok = random_bytes32(&mut None, &mut counter).unwrap();
+        assert_ne!(ok, [0u8; 32]);
     }
 }

@@ -204,7 +204,10 @@ impl SnapshotPayload {
         let state_end = state_start
             .checked_add(state_len)
             .ok_or_else(|| StorageError::SnapshotMismatch("state length overflow".into()))?;
-        if state_end + 4 > bytes.len() {
+        let state_tail = state_end
+            .checked_add(4)
+            .ok_or_else(|| StorageError::SnapshotMismatch("state length overflow".into()))?;
+        if state_tail > bytes.len() {
             return Err(StorageError::SnapshotMismatch(
                 "truncated snapshot state".into(),
             ));
@@ -288,11 +291,16 @@ impl StoredBlock {
     fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
         let mut p = 0usize;
         let take = |p: &mut usize, n: usize| -> Result<&[u8], StorageError> {
-            if *p + n > bytes.len() {
+            // `checked_add` prevents usize wraparound on 32-bit (`wasm32`) targets from a
+            // corrupted huge length field (`#540`).
+            let end = p
+                .checked_add(n)
+                .ok_or_else(|| StorageError::Corrupt("block record length overflow".into()))?;
+            if end > bytes.len() {
                 return Err(StorageError::Corrupt("truncated block record".into()));
             }
-            let s = &bytes[*p..*p + n];
-            *p += n;
+            let s = &bytes[*p..end];
+            *p = end;
             Ok(s)
         };
         let height = u64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap());
@@ -305,11 +313,25 @@ impl StoredBlock {
         let body_len = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
         let body_bytes = take(&mut p, body_len)?.to_vec();
         let tx_count = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
+        // Bound the count by the remaining bytes BEFORE `with_capacity` (a corrupted
+        // `tx_count = u32::MAX` must not trigger a multi-GiB allocation abort).
+        let remaining = bytes.len() - p;
+        if tx_count > remaining / 32 {
+            return Err(StorageError::Corrupt(
+                "tx_count exceeds block record".into(),
+            ));
+        }
         let mut txids = Vec::with_capacity(tx_count);
         for _ in 0..tx_count {
             txids.push(take(&mut p, 32)?.try_into().unwrap());
         }
         let sub_count = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
+        // Every SubtreeRootRecord is exactly 85 bytes; bound the pre-allocation too.
+        if sub_count > (bytes.len() - p) / 85 {
+            return Err(StorageError::Corrupt(
+                "subtree count exceeds block record".into(),
+            ));
+        }
         let mut subtree_roots = Vec::with_capacity(sub_count);
         for _ in 0..sub_count {
             let rest = &bytes[p..];
@@ -395,6 +417,66 @@ pub struct Storage {
     repaired_tail: bool,
 }
 
+/// Parse and CRC-validate one complete WAL frame starting at `pos`.
+fn wal_frame_at(data: &[u8], pos: usize) -> Option<usize> {
+    if pos + 5 > data.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+    let kind = data[pos + 4];
+    if !matches!(kind, KIND_BLOCK | KIND_SUBTREE | KIND_FINALIZED | KIND_ROLLBACK) {
+        return None;
+    }
+    let payload_start = pos + 5;
+    let payload_end = payload_start.checked_add(len)?;
+    let record_end = payload_end.checked_add(4)?;
+    if record_end > data.len() {
+        return None;
+    }
+    let expected_crc =
+        u32::from_le_bytes(data[payload_end..payload_end + 4].try_into().unwrap());
+    let mut crc_input = Vec::with_capacity(1 + len);
+    crc_input.push(kind);
+    crc_input.extend_from_slice(&data[payload_start..payload_end]);
+    if crc32(&crc_input) != expected_crc {
+        return None;
+    }
+    Some(record_end)
+}
+
+/// True if `pos..data.len()` is a non-empty chain of valid WAL frames reaching EOF.
+fn wal_chain_valid_to_eof(data: &[u8], mut pos: usize) -> bool {
+    if pos >= data.len() {
+        return false;
+    }
+    while pos < data.len() {
+        let Some(next) = wal_frame_at(data, pos) else {
+            return false;
+        };
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    true
+}
+
+/// True if a valid WAL frame exists anywhere after `from` (used to detect mid-log
+/// corruption when the corrupted frame's own length field is untrustworthy).
+fn wal_valid_frame_exists_after(data: &[u8], from: usize) -> bool {
+    let mut pos = from;
+    while pos + 5 <= data.len() {
+        if let Some(next) = wal_frame_at(data, pos) {
+            // A valid frame whose chain reaches EOF is strong evidence of mid-log corruption.
+            if next == data.len() || wal_chain_valid_to_eof(data, next) {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
 impl Storage {
     /// Open or create storage in `dir`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -441,21 +523,31 @@ impl Storage {
         self.wal_file.seek(SeekFrom::Start(0)).map_err(io_err)?;
         let mut data = Vec::new();
         self.wal_file.read_to_end(&mut data).map_err(io_err)?;
-        if data.len() < 8 || &data[..8] != WAL_MAGIC {
+        if data.len() < WAL_MAGIC.len() || &data[..WAL_MAGIC.len()] != WAL_MAGIC {
             return Err(StorageError::Corrupt("bad WAL magic".into()));
         }
-        let mut pos = 8usize;
-        while pos + 5 <= data.len() {
+        let mut pos = WAL_MAGIC.len();
+        let mut torn = false;
+        while pos < data.len() {
+            // Truncated frame header at EOF: torn tail.
+            if pos + 5 > data.len() {
+                torn = true;
+                break;
+            }
             let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let kind = data[pos + 4];
             let payload_start = pos + 5;
-            let payload_end = match payload_start.checked_add(len) {
-                Some(e) if e + 4 <= data.len() => e,
-                _ => {
-                    self.repaired_tail = true;
-                    break;
-                }
+            let payload_end = payload_start.checked_add(len);
+            let record_end = payload_end.and_then(|e| e.checked_add(4));
+            let (Some(payload_end), Some(record_end)) = (payload_end, record_end) else {
+                torn = true;
+                break;
             };
+            if record_end > data.len() {
+                // Incomplete final record (declared length runs past EOF): torn tail.
+                torn = true;
+                break;
+            }
             let payload = &data[payload_start..payload_end];
             let expected_crc =
                 u32::from_le_bytes(data[payload_end..payload_end + 4].try_into().unwrap());
@@ -463,19 +555,35 @@ impl Storage {
             crc_input.push(kind);
             crc_input.extend_from_slice(payload);
             if crc32(&crc_input) != expected_crc {
-                self.repaired_tail = true;
+                // Distinguish a torn final record from mid-log corruption (ST-1 / ST-3):
+                // if any valid record chain exists after this boundary, fail closed instead
+                // of silently dropping subsequent committed records.
+                if wal_chain_valid_to_eof(&data, record_end)
+                    || wal_valid_frame_exists_after(&data, payload_start)
+                {
+                    return Err(StorageError::Corrupt(format!(
+                        "mid-log WAL corruption at offset {pos}"
+                    )));
+                }
+                torn = true;
                 break;
             }
             self.apply_record(kind, payload)?;
-            pos = payload_end + 4;
+            pos = record_end;
         }
-        if pos < data.len() && !(self.repaired_tail && pos + 5 > data.len()) {
-            // Only a torn tail is tolerated.
+        if torn || pos < data.len() {
             self.repaired_tail = true;
+            // ST-1: physically truncate the torn/corrupt tail so records appended after
+            // recovery are not written behind unreachable garbage (which would hide them on
+            // the next restart). `set_len` + fsync keeps the file a single valid frame chain.
+            self.wal_file
+                .set_len(pos as u64)
+                .map_err(io_err)?;
+            self.wal_file.sync_data().map_err(io_err)?;
         }
-        // Position writer at end for appends.
+        // Position the writer at the end of the last valid record.
         self.wal_file
-            .seek(SeekFrom::Start(data.len() as u64))
+            .seek(SeekFrom::Start(pos as u64))
             .map_err(io_err)?;
         Ok(())
     }
@@ -970,4 +1078,98 @@ fn parse_snapshot_height(name: &str) -> Option<u64> {
 /// Domain helper kept public for node txindex/audit contexts.
 pub fn tx_index_domain() -> [u8; 32] {
     hash::domain_key("LEC-v1-tx-index")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_block() -> StoredBlock {
+        StoredBlock {
+            height: 7,
+            hash: [0xAB; 32],
+            epoch: 0,
+            timestamp: 1_800_000_000,
+            chainwork: 12345,
+            header_bytes: vec![1, 2, 3, 4],
+            body_bytes: vec![5, 6, 7],
+            txids: vec![[0x11; 32], [0x22; 32]],
+            subtree_roots: vec![SubtreeRootRecord {
+                pool_id: 1,
+                subtree_index: 0,
+                root: [0x99; 32],
+                completing_height: 3,
+                completing_hash: [0x03; 32],
+                leaf_count: 65_536,
+            }],
+            snapshot: Some(SnapshotRef {
+                file_name: "snap-7.bin".into(),
+                checksum: [0x77; 32],
+            }),
+        }
+    }
+
+    #[test]
+    fn stored_block_decode_roundtrip_and_checked_lengths() {
+        let b = sample_block();
+        let enc = b.encode();
+        let dec = StoredBlock::decode(&enc).unwrap();
+        assert_eq!(dec, b);
+
+        // Trailing byte rejected.
+        let mut trailing = enc.clone();
+        trailing.push(0);
+        assert!(StoredBlock::decode(&trailing).is_err());
+
+        // Corrupted header_len = u32::MAX: must fail with Err, never panic/overflow.
+        // Offsets: height 8 + hash 32 + epoch 4 + timestamp 8 + chainwork 16 = 68.
+        let mut huge_header = enc.clone();
+        huge_header[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = StoredBlock::decode(&huge_header).unwrap_err();
+        assert!(matches!(err, StorageError::Corrupt(_)));
+
+        // Corrupted tx_count = u32::MAX: fails before allocating a huge Vec.
+        // offset 68: header_len(4) + header(4) + body_len(4) + body(3) = 15 → 83.
+        let mut huge_tx = enc.clone();
+        huge_tx[83..87].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = StoredBlock::decode(&huge_tx).unwrap_err();
+        assert!(matches!(err, StorageError::Corrupt(_)));
+
+        // Corrupted sub_count = u32::MAX: bounded before allocation.
+        let sub_off = 83 + 4 + 2 * 32; // tx_count(4) + 2 txids
+        let mut huge_sub = enc.clone();
+        huge_sub[sub_off..sub_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = StoredBlock::decode(&huge_sub).unwrap_err();
+        assert!(matches!(err, StorageError::Corrupt(_)));
+
+        // Truncated at every prefix must fail cleanly (never panic).
+        for cut in 0..enc.len() {
+            assert!(StoredBlock::decode(&enc[..cut]).is_err(), "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn snapshot_payload_decode_checked_lengths() {
+        let snap = SnapshotPayload {
+            height: 1,
+            hash: [1; 32],
+            state_blob: vec![2; 10],
+            finality_blob: vec![3; 4],
+        };
+        let enc = snap.encode();
+        let dec = SnapshotPayload::decode(&enc).unwrap();
+        assert_eq!(dec, snap);
+        // Huge state length with short buffer → Err (checked_add, no overflow).
+        let mut bad = enc.clone();
+        bad[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(SnapshotPayload::decode(&bad).is_err());
+        // Huge finality length → checked_add overflow guard.
+        let mut bad = enc.clone();
+        let fin_len_off = 52 + 10;
+        bad[fin_len_off..fin_len_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(SnapshotPayload::decode(&bad).is_err());
+        for cut in 0..enc.len() {
+            assert!(SnapshotPayload::decode(&enc[..cut]).is_err(), "cut={cut}");
+        }
+    }
 }

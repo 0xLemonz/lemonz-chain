@@ -7,14 +7,15 @@
 //! * `rho_new = nf_old` (output note rho is exactly the input nullifier).
 //! * `ivk = Poseidon(LEC_POSEIDON_IVK, [ak.x, ak.y, nk]) → ToScalar`; `pk_d = [ivk]·g_d`.
 
-use crate::domains::{xof, D_DIVERSIFIER, D_DIVERSIFY, D_IVK_TO_SCALAR, D_RCM};
+use crate::domains::{xof, D_DIVERSIFIER, D_DIVERSIFY, D_RCM};
 use crate::error::CryptoError;
 use crate::field::{
-    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, fq_from_uniform_bytes, point_from_bytes,
+    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, point_from_bytes,
     point_to_bytes,
 };
 use crate::poseidon::{hash_cm, hash_ivk, hash_nf};
 use core::fmt;
+use ff::PrimeField as _;
 use group::Curve as _;
 use pasta_curves::arithmetic::{CurveAffine, CurveExt};
 use pasta_curves::{pallas, Fp, Fq};
@@ -219,16 +220,17 @@ impl NoteCommitment {
     }
 }
 
-/// `ToScalar` for `ivk`: BLAKE3 XOF (64 B) over the Poseidon output, wide-reduced to `Fq`.
+/// Direct scalar mapping of the IVK Poseidon output: the canonical `Fp` representation is
+/// also a canonical `Fq` scalar because the Pallas base field `p` is strictly smaller than
+/// the Pallas scalar field order `q`. Kept for backwards API compatibility.
 pub fn ivk_to_scalar(ivk_hash: Fp) -> Fq {
-    let hb = fp_to_repr(ivk_hash);
-    let wide = xof(D_IVK_TO_SCALAR, &[&hb], 64);
-    let mut buf = [0u8; 64];
-    buf.copy_from_slice(&wide);
-    fq_from_uniform_bytes(&buf)
+    let repr = fp_to_repr(ivk_hash);
+    Option::<Fq>::from(Fq::from_repr(repr)).unwrap_or(Fq::zero())
 }
 
-/// `ivk = Poseidon(LEC_POSEIDON_IVK, [ak.x, ak.y, nk]) → ToScalar`.
+/// `ivk = Poseidon(LEC_POSEIDON_IVK, [ak.x, ak.y, nk])` mapped directly to the Pallas
+/// scalar field (CKT-1 fix: no off-circuit XOF step, so `ivk` is computable in-circuit as
+/// the Poseidon output itself).
 pub fn compute_ivk(ak: &pallas::Point, nk: Fp) -> Result<Fq, CryptoError> {
     let affine = ak.to_affine();
     let coords = affine
@@ -236,19 +238,50 @@ pub fn compute_ivk(ak: &pallas::Point, nk: Fp) -> Result<Fq, CryptoError> {
         .into_option()
         .ok_or(CryptoError::InvalidPoint)?;
     let h = hash_ivk(*coords.x(), *coords.y(), nk);
-    Ok(ivk_to_scalar(h))
+    ivk_to_scalar_checked(h)
 }
 
-/// Diversifier base point `g_d = hash_to_curve("LEC-v1-diversify")(d)`.
+fn ivk_to_scalar_checked(h: Fp) -> Result<Fq, CryptoError> {
+    Option::<Fq>::from(Fq::from_repr(fp_to_repr(h))).ok_or(CryptoError::InvalidScalar)
+}
+
+/// Fixed address generator `G0` (`LEC-v1-address-g0`).
+pub fn address_base_g0() -> pallas::Point {
+    static G0: OnceLock<pallas::Point> = OnceLock::new();
+    *G0.get_or_init(|| pallas::Point::hash_to_curve("LEC-v1-address-g0")(b""))
+}
+
+/// Fixed address generator `G1` (`LEC-v1-address-g1`).
+pub fn address_base_g1() -> pallas::Point {
+    static G1: OnceLock<pallas::Point> = OnceLock::new();
+    *G1.get_or_init(|| pallas::Point::hash_to_curve("LEC-v1-address-g1")(b""))
+}
+
+/// Legacy hash-to-curve diversifier base point (kept for reference/tests; no longer used by
+/// `compute_pk_d` because hash-to-curve is not enforceable in the Halo2 circuit).
 pub fn diversify_base_point(d: &[u8; 11]) -> pallas::Point {
     let hash = pallas::Point::hash_to_curve(D_DIVERSIFY);
     hash(d)
 }
 
-/// `pk_d = [ivk]·g_d`, compressed 32 bytes.
+/// Decode an 11-byte diversifier as its canonical integer scalar (`< 2^88 < q`).
+pub fn diversifier_scalar(d: &[u8; 11]) -> Fq {
+    let mut buf = [0u8; 32];
+    buf[..11].copy_from_slice(d);
+    Option::<Fq>::from(Fq::from_repr(buf)).unwrap_or(Fq::zero())
+}
+
+/// Circuit-friendly diversified address key (CKT-1):
+/// `pk_d = [ivk]·G0 + [d]·G1`, compressed 32 bytes.
+///
+/// Both terms are fixed-base multiplications that the action circuit can enforce
+/// (including binding `ivk = Poseidon(Ivk, ak, nk)`) without an in-circuit hash-to-curve.
+/// `d` is the 88-bit diversifier interpreted as a scalar; `ivk` is the direct Poseidon
+/// output scalar. Every account/diversifier pair still yields a fresh unlinkable `pk_d`.
 pub fn compute_pk_d(ivk: Fq, d: &[u8; 11]) -> [u8; 32] {
-    let g_d = diversify_base_point(d);
-    point_to_bytes(&(g_d * ivk))
+    let d_scalar = diversifier_scalar(d);
+    let point = address_base_g0() * ivk + address_base_g1() * d_scalar;
+    point_to_bytes(&point)
 }
 
 /// Deterministic diversified address index → 11-byte diversifier (from ivk).

@@ -36,6 +36,15 @@ pub const ARGON2_M_COST_KIB: u32 = 65_536;
 pub const ARGON2_T_COST: u32 = 3;
 /// Argon2id parallelism.
 pub const ARGON2_P_COST: u32 = 1;
+/// Lower/upper bounds accepted for stored Argon2id parameters (`#541`).
+/// A vault file cannot downgrade the password wrap to a weak KDF (e.g. `m=0`) nor
+/// demand an absurd memory cost that would OOM the device (DoS).
+pub const ARGON2_M_MIN_KIB: u32 = 65_536;
+pub const ARGON2_M_MAX_KIB: u32 = 262_144;
+pub const ARGON2_T_MIN: u32 = 3;
+pub const ARGON2_T_MAX: u32 = 10;
+pub const ARGON2_P_MIN: u32 = 1;
+pub const ARGON2_P_MAX: u32 = 4;
 /// Wrap domain for AAD.
 pub const D_WRAP: &str = "LEC-v1-vault-wrap";
 /// Body domain for AAD.
@@ -174,8 +183,23 @@ fn body_aad(vault_id: &[u8; 16], version: u16) -> Vec<u8> {
     aad
 }
 
-fn argon2id_kek(password: &[u8], salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    let params = Params::new(ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST, Some(32))
+fn argon2id_params_valid(m: u32, t: u32, p: u32) -> bool {
+    (ARGON2_M_MIN_KIB..=ARGON2_M_MAX_KIB).contains(&m)
+        && (ARGON2_T_MIN..=ARGON2_T_MAX).contains(&t)
+        && (ARGON2_P_MIN..=ARGON2_P_MAX).contains(&p)
+}
+
+fn argon2id_kek_with_params(
+    password: &[u8],
+    salt: &[u8; 32],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, WalletError> {
+    if !argon2id_params_valid(m_cost, t_cost, p_cost) {
+        return Err(WalletError::VaultAuthFailed);
+    }
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
         .map_err(|_| WalletError::VaultAuthFailed)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut kek = Zeroizing::new([0u8; 32]);
@@ -183,6 +207,16 @@ fn argon2id_kek(password: &[u8], salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>,
         .hash_password_into(password, salt, kek.as_mut())
         .map_err(|_| WalletError::VaultAuthFailed)?;
     Ok(kek)
+}
+
+fn argon2id_kek(password: &[u8], salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, WalletError> {
+    argon2id_kek_with_params(
+        password,
+        salt,
+        ARGON2_M_COST_KIB,
+        ARGON2_T_COST,
+        ARGON2_P_COST,
+    )
 }
 
 fn hkdf_kek(salt: &[u8; 32], ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>, WalletError> {
@@ -235,9 +269,9 @@ fn decrypt_with_kek(
     nonce: &[u8; 24],
     ciphertext: &[u8],
     aad: &[u8],
-) -> Result<Vec<u8>, WalletError> {
+) -> Result<Zeroizing<Vec<u8>>, WalletError> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(kek));
-    cipher
+    let pt = cipher
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
@@ -245,7 +279,10 @@ fn decrypt_with_kek(
                 aad,
             },
         )
-        .map_err(|_| WalletError::VaultAuthFailed)
+        .map_err(|_| WalletError::VaultAuthFailed)?;
+    // `Zeroizing<Vec<u8>>` wipes the decrypted DEK/body on drop (fixes the heap copy leak
+    // at vault.rs:413-419 reported in `#541`).
+    Ok(Zeroizing::new(pt))
 }
 
 impl VaultFile {
@@ -263,13 +300,13 @@ impl VaultFile {
         })
     }
 
-    fn next_slot_id(&self) -> u16 {
-        self.wraps
-            .iter()
-            .map(|w| w.slot_id)
-            .max()
-            .map(|m| m.saturating_add(1))
-            .unwrap_or(1)
+    fn next_slot_id(&self) -> Result<u16, WalletError> {
+        match self.wraps.iter().map(|w| w.slot_id).max() {
+            Some(m) => m
+                .checked_add(1)
+                .ok_or(WalletError::VaultPolicy("wrap slot id exhausted")),
+            None => Ok(1),
+        }
     }
 
     fn push_wrap(
@@ -281,7 +318,7 @@ impl VaultFile {
         credential_id_hash: Option<[u8; 32]>,
         kdf: (u32, u32, u32),
     ) -> Result<u16, WalletError> {
-        let slot_id = self.next_slot_id();
+        let slot_id = self.next_slot_id()?;
         let mut nonce = [0u8; 24];
         random_bytes(&mut nonce)?;
         let aad = wrap_aad(&self.vault_id, slot_id, slot_type, &credential_id_hash);
@@ -388,8 +425,7 @@ impl VaultFile {
             return Err(WalletError::VaultAuthFailed);
         }
         let aad = body_aad(&self.vault_id, self.version);
-        let pt = decrypt_with_kek(dek, &self.body_nonce, &self.body_ciphertext, &aad)?;
-        Ok(Zeroizing::new(pt))
+        decrypt_with_kek(dek, &self.body_nonce, &self.body_ciphertext, &aad)
     }
 
     fn open_slot(&self, slot_id: u16, kek: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, WalletError> {
@@ -423,12 +459,19 @@ impl VaultFile {
         self.wraps.iter().find(|w| w.slot_type == ty)
     }
 
-    /// Unlock with a password (tries the first Password wrap).
+    /// Unlock with a password (tries the first Password wrap) using the parameters
+    /// stored in that slot (validated by `from_bytes`; never hard-coded).
     pub fn open_with_password(&self, password: &str) -> Result<Zeroizing<[u8; 32]>, WalletError> {
         let slot = self
             .first_slot_of(WrapType::Password)
             .ok_or(WalletError::VaultAuthFailed)?;
-        let kek = argon2id_kek(password.as_bytes(), &slot.salt)?;
+        let kek = argon2id_kek_with_params(
+            password.as_bytes(),
+            &slot.salt,
+            slot.kdf_m_cost,
+            slot.kdf_t_cost,
+            slot.kdf_p_cost,
+        )?;
         self.open_slot(slot.slot_id, &kek)
     }
 
@@ -531,11 +574,14 @@ impl VaultFile {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WalletError> {
         let mut p = 0usize;
         let take = |p: &mut usize, n: usize| -> Result<&[u8], WalletError> {
-            if *p + n > bytes.len() {
+            let end = p
+                .checked_add(n)
+                .ok_or(WalletError::Codec("vault file length overflow"))?;
+            if end > bytes.len() {
                 return Err(WalletError::Codec("truncated vault file"));
             }
-            let s = &bytes[*p..*p + n];
-            *p += n;
+            let s = &bytes[*p..end];
+            *p = end;
             Ok(s)
         };
         if take(&mut p, 4)? != VAULT_MAGIC {
@@ -552,13 +598,33 @@ impl VaultFile {
             return Err(WalletError::Codec("too many wrap slots"));
         }
         let mut wraps = Vec::with_capacity(wrap_count);
+        let mut seen_slot_ids = std::collections::HashSet::with_capacity(wrap_count);
         for _ in 0..wrap_count {
             let slot_id = u16::from_le_bytes(take(&mut p, 2)?.try_into().unwrap());
+            if !seen_slot_ids.insert(slot_id) {
+                return Err(WalletError::Codec("duplicate wrap slot id"));
+            }
             let slot_type = WrapType::from_code(take(&mut p, 1)?[0])
                 .ok_or(WalletError::Codec("unknown wrap type"))?;
             let kdf_m_cost = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
             let kdf_t_cost = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
             let kdf_p_cost = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap());
+            match slot_type {
+                WrapType::Password => {
+                    if !argon2id_params_valid(kdf_m_cost, kdf_t_cost, kdf_p_cost) {
+                        return Err(WalletError::Codec(
+                            "Argon2id parameters out of accepted range",
+                        ));
+                    }
+                }
+                _ => {
+                    if (kdf_m_cost, kdf_t_cost, kdf_p_cost) != (0, 0, 0) {
+                        return Err(WalletError::Codec(
+                            "non-password wrap has non-zero KDF parameters",
+                        ));
+                    }
+                }
+            }
             let salt: [u8; 32] = take(&mut p, 32)?.try_into().unwrap();
             let has_cred = take(&mut p, 1)?[0];
             if has_cred > 1 {
@@ -569,6 +635,19 @@ impl VaultFile {
             } else {
                 None
             };
+            match (slot_type, credential_id_hash.is_some()) {
+                (WrapType::WebAuthnPrf, false) => {
+                    return Err(WalletError::Codec(
+                        "WebAuthn PRF wrap requires credential_id_hash",
+                    ));
+                }
+                (t, true) if t != WrapType::WebAuthnPrf => {
+                    return Err(WalletError::Codec(
+                        "credential_id_hash is only valid on WebAuthn PRF wraps",
+                    ));
+                }
+                _ => {}
+            }
             let nonce: [u8; 24] = take(&mut p, 24)?.try_into().unwrap();
             let aad_len = u16::from_le_bytes(take(&mut p, 2)?.try_into().unwrap()) as usize;
             if aad_len > 256 {
@@ -608,5 +687,139 @@ impl VaultFile {
             body_nonce,
             body_ciphertext,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mnemonic::entropy_to_mnemonic;
+
+    fn sample_vault() -> (VaultFile, [u8; 32], String) {
+        let dek = [0x4Du8; 32];
+        let phrase = entropy_to_mnemonic(&[0x77u8; 32]).unwrap();
+        let mut v = VaultFile::new(1_767_000_000).unwrap();
+        v.add_password_wrap(&dek, "pw-test").unwrap();
+        v.add_recovery_wrap(&dek, &phrase).unwrap();
+        (v, dek, phrase)
+    }
+
+    #[test]
+    fn vault_open_with_password_uses_stored_kdf_params() {
+        // A valid non-default Argon2id profile must be honored from the slot itself.
+        let dek = [0x5Au8; 32];
+        let mut salt = [0u8; 32];
+        salt[0] = 7;
+        let kek = argon2id_kek_with_params(b"pw-stored-params", &salt, 65_536, 4, 2).unwrap();
+        let mut vault = VaultFile::new(42).unwrap();
+        let slot_id = vault
+            .push_wrap(WrapType::Password, &kek, &dek, salt, None, (65_536, 4, 2))
+            .unwrap();
+        assert_eq!(slot_id, 1);
+        let restored = VaultFile::from_bytes(&vault.to_bytes()).unwrap();
+        assert_eq!(restored.wraps[0].kdf_m_cost, 65_536);
+        assert_eq!(restored.wraps[0].kdf_t_cost, 4);
+        assert_eq!(restored.wraps[0].kdf_p_cost, 2);
+        assert_eq!(
+            *restored.open_with_password("pw-stored-params").unwrap(),
+            dek
+        );
+        assert_eq!(
+            restored.open_with_password("wrong").unwrap_err().code(),
+            "E-0701"
+        );
+    }
+
+    #[test]
+    fn vault_from_bytes_rejects_out_of_range_argon2_params() {
+        let (vault, _, _) = sample_vault();
+        // Weak KDF (m=0/1024, t=0, p=0) or OOM-inducing m=u32::MAX must be rejected.
+        for (m, t, p) in [
+            (0u32, 0u32, 0u32),
+            (1_024, 3, 1),
+            (262_145, 3, 1),
+            (u32::MAX, 3, 1),
+            (65_536, 2, 1),
+            (65_536, 11, 1),
+            (65_536, 3, 0),
+            (65_536, 3, 5),
+        ] {
+            let mut bad = vault.clone();
+            bad.wraps[0].kdf_m_cost = m;
+            bad.wraps[0].kdf_t_cost = t;
+            bad.wraps[0].kdf_p_cost = p;
+            assert!(
+                matches!(VaultFile::from_bytes(&bad.to_bytes()), Err(WalletError::Codec(_))),
+                "Argon2 params ({m},{t},{p}) must be rejected"
+            );
+        }
+        // Non-password wraps must carry (0,0,0).
+        let mut bad = vault.clone();
+        bad.wraps[1].kdf_m_cost = 65_536;
+        assert!(matches!(
+            VaultFile::from_bytes(&bad.to_bytes()),
+            Err(WalletError::Codec(_))
+        ));
+    }
+
+    #[test]
+    fn vault_from_bytes_rejects_duplicate_slot_ids() {
+        let (mut vault, _, _) = sample_vault();
+        let dup = vault.wraps[0].slot_id;
+        vault.wraps[1].slot_id = dup;
+        assert!(matches!(
+            VaultFile::from_bytes(&vault.to_bytes()),
+            Err(WalletError::Codec("duplicate wrap slot id"))
+        ));
+    }
+
+    #[test]
+    fn vault_from_bytes_rejects_prf_without_cred_hash() {
+        let (mut vault, dek, _) = sample_vault();
+        vault
+            .add_webauthn_prf_wrap(&dek, &[0x99u8; 32], b"cred-1")
+            .unwrap();
+        vault.wraps[2].credential_id_hash = None;
+        assert!(matches!(
+            VaultFile::from_bytes(&vault.to_bytes()),
+            Err(WalletError::Codec(_))
+        ));
+        // Conversely, a non-PRF wrap carrying credential_id_hash is non-canonical.
+        let (mut vault2, _, _) = sample_vault();
+        vault2.wraps[0].credential_id_hash = Some([0x11u8; 32]);
+        assert!(matches!(
+            VaultFile::from_bytes(&vault2.to_bytes()),
+            Err(WalletError::Codec(_))
+        ));
+    }
+
+    #[test]
+    fn vault_next_slot_id_overflow_errors() {
+        let (mut vault, dek, _) = sample_vault();
+        vault.wraps[0].slot_id = u16::MAX;
+        let err = vault.add_password_wrap(&dek, "another").unwrap_err();
+        assert_eq!(err.code(), "E-0702");
+        // No wrap with a duplicate id was pushed.
+        assert_eq!(vault.wraps.len(), 2);
+        // Explicit next_slot_id path.
+        assert_eq!(vault.next_slot_id().unwrap_err().code(), "E-0702");
+    }
+
+    #[test]
+    fn vault_decrypt_with_kek_returns_zeroizing_buffer() {
+        // Type-level assertion: decrypt output is `Zeroizing<Vec<u8>>` (wiped on drop).
+        let kek = [7u8; 32];
+        let nonce = [3u8; 24];
+        let ct = encrypt_with_kek(&kek, &nonce, b"secret-material", b"aad").unwrap();
+        let pt: Zeroizing<Vec<u8>> = decrypt_with_kek(&kek, &nonce, &ct, b"aad").unwrap();
+        assert_eq!(&pt[..], b"secret-material");
+    }
+
+    #[test]
+    fn vault_open_with_recovery_rejects_short_phrase() {
+        let (vault, _, phrase) = sample_vault();
+        assert!(vault.open_with_recovery(&phrase).is_ok());
+        let short = phrase.split_whitespace().take(12).collect::<Vec<_>>().join(" ");
+        assert!(vault.open_with_recovery(&short).is_err());
     }
 }

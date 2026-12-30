@@ -272,3 +272,43 @@ impl Network {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Cloud-LEC v2.0 canonical wire constants (Blueprint §5.5, lock `#523`, L-13 / W3-1)
+// ---------------------------------------------------------------------------------------------
+
+/// Canonical Cloud-LEC action wire size: `cmx(32) + nf(32) + cv(32) + rk(32) + epk(32) +
+/// view_tag(1) + enc_ct(1,304) + out_ct(64) = 1,529 B` (`160 + 1 + 1,304 + 64`).
+pub const ACTION_V1_WIRE_BYTES: usize = 1_529;
+/// Fixed prefix before `view_tag` (`cmx || nf || cv || rk || epk` = 5 × 32 B).
+pub const ACTION_V1_PREFIX_BYTES: usize = 160;
+/// X-Wing ciphertext size (`ML-KEM-768 ct 1,088 || X25519 ct 32`).
+pub const XWING_CT_BYTES: usize = 1_120;
+/// X-Wing encapsulation key size (`ML-KEM-768 ek 1,184 || X25519 pk 32`).
+pub const XWING_PK_BYTES: usize = 1_216;
+/// `enc_ct` = X-Wing ct (1,120) + AEAD ct (184) = 1,304 B (`1 X-Wing ct / output note`).
+///
+/// Byte math (confirmed by Bob `#545`, Suçuk `#546`): the AEAD ciphertext is **184 B** =
+/// 168 B [`NOTE_PLAINTEXT_BYTES`] (`version 1 + pool 1 + value 8 + rseed 32 + rho 32 +
+/// diversifier 11 + pk_d 32 + reserved 51`) + 16 B Poly1305 tag, with a 24 B nonce derived
+/// via `HKDF-SHA256(ss, "lec-note-v1-nonce")` (not transmitted). Hence
+/// `ACTION_V1_WIRE_BYTES = 160 + 1 + (1,120 + 184) + 64 = 1,529 B` with zero padding.
+/// A 216 B AEAD (200 B plaintext + 16 B tag) would add 32 B (`ACTION_V1_WIRE = 1,561 B`)
+/// and is NOT the locked format; 184 B keeps the 1,529 B wire frame and bundle sizes
+/// (`4,288 B` / `16,534 B`) intact.
+pub const ACTION_V1_ENC_CT_BYTES: usize = 1_304;
+/// `view_tag` size (1 byte, frozen `#523`).
+pub const ACTION_V1_VIEW_TAG_BYTES: usize = 1;
+/// Bundle header: `magic(5) + version(1) + circuit_version(2) + bundle_kind(1) + reserved(1)
+/// + anchor(32) + ext_data_hash(32)` = 74 B.
+pub const BUNDLE_HEADER_BYTES: usize = 74;
+/// Fixed bundle overhead: header (74) + Groth16 proof (128) + `bundle_len u32` (4) = 206 B.
+pub const BUNDLE_FIXED_OVERHEAD_BYTES: usize = 206;
+/// Max total action weight per bundle (`#523`).
+pub const MAX_ACTION_WEIGHT: usize = 8;
+/// Max bundles per block (`[2]`, `[2,2]`, `[8]` allowed; `[2,8]`/`[8,8]` forbidden).
+pub const MAX_BUNDLES_PER_BLOCK: usize = 2;
+/// 2-action bundle with max memo: `206 + 2×1,529 + 1,024 = 4,288 B`.
+pub const BUNDLE_2_MAXMEMO_BYTES: usize = 4_288;
+/// 8-action bundle with max memo: `206 + 8×1,529 + 4,096 = 16,534 B`.
+pub const BUNDLE_8_MAXMEMO_BYTES: usize = 16_534;

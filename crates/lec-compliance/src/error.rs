@@ -20,6 +20,8 @@ pub enum ComplianceError {
     Insolvent,
     /// ZK-PoR spent note (nullifier present in IMT).
     SpentNote,
+    /// ZK-PoR nullifier is not bound to the note (CM-1: != Poseidon(Nf, nk, rho, cm)).
+    NullifierMismatch,
     /// ZK-PoR statement expired / auditor nonce mismatch.
     PorExpired,
     /// Range proof invalid.
@@ -42,6 +44,10 @@ pub enum ComplianceError {
     TimelockViolation(&'static str),
     /// Adaptor signature / DLEQ failure.
     Adaptor(&'static str),
+    /// Adaptor pre-signature is bound to a different adaptor point (SW-1).
+    AdaptorMismatch,
+    /// Identity point supplied where a non-identity group element is required (SW-1).
+    IdentityPoint,
     /// Intent state transition / commitment invalid.
     InvalidIntent(&'static str),
     /// Encoding error.
@@ -59,6 +65,7 @@ impl ComplianceError {
             ComplianceError::InvalidPor(_)
             | ComplianceError::Insolvent
             | ComplianceError::SpentNote
+            | ComplianceError::NullifierMismatch
             | ComplianceError::PorExpired
             | ComplianceError::InvalidRangeProof => "E-0902",
             ComplianceError::InvalidPolicy(_)
@@ -70,6 +77,8 @@ impl ComplianceError {
             ComplianceError::InvalidSwapTransition(_)
             | ComplianceError::TimelockViolation(_)
             | ComplianceError::Adaptor(_)
+            | ComplianceError::AdaptorMismatch
+            | ComplianceError::IdentityPoint
             | ComplianceError::InvalidIntent(_) => "E-0904",
             ComplianceError::Encoding(_) => "E-0201",
         }
@@ -92,6 +101,9 @@ impl fmt::Display for ComplianceError {
             ComplianceError::InvalidPor(s) => write!(f, "{c}: invalid ZK-PoR: {s}"),
             ComplianceError::Insolvent => write!(f, "{c}: reserves below liabilities"),
             ComplianceError::SpentNote => write!(f, "{c}: ZK-PoR includes a spent note"),
+            ComplianceError::NullifierMismatch => {
+                write!(f, "{c}: ZK-PoR nullifier is not bound to the note (nk/rho/cm)")
+            }
             ComplianceError::PorExpired => {
                 write!(f, "{c}: ZK-PoR statement expired / nonce mismatch")
             }
@@ -112,6 +124,12 @@ impl fmt::Display for ComplianceError {
             }
             ComplianceError::TimelockViolation(s) => write!(f, "{c}: timelock violation: {s}"),
             ComplianceError::Adaptor(s) => write!(f, "{c}: adaptor signature: {s}"),
+            ComplianceError::AdaptorMismatch => {
+                write!(f, "{c}: adaptor pre-signature pubkey does not match adaptor point")
+            }
+            ComplianceError::IdentityPoint => {
+                write!(f, "{c}: identity point is not allowed here")
+            }
             ComplianceError::InvalidIntent(s) => write!(f, "{c}: invalid intent: {s}"),
             ComplianceError::Encoding(s) => write!(f, "{c}: encoding: {s}"),
         }

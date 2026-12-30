@@ -211,3 +211,107 @@ fn non_contiguous_append_rejected() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn torn_tail_then_append_and_reopen() {
+    // ST-1 regression: torn tail → reopen (truncates) → append block 2 → reopen again must
+    // retain block 2 and its snapshot (previously block 2 + snapshot were silently lost).
+    let dir = tmp_dir("st1-torn-append");
+    {
+        let mut s = Storage::open(&dir).unwrap();
+        for h in 0..2u64 {
+            let hash = [0x60 + h as u8; 32];
+            let b = make_block(h, 0x60 + h as u8, vec![[0x40 + h as u8; 32]], vec![]);
+            s.commit_block(b, Some(snapshot(h, hash, h as u8))).unwrap();
+        }
+        assert_eq!(s.tip_height(), Some(1));
+    }
+    let wal_path = dir.join("blocks.wal");
+    let valid_len = std::fs::metadata(&wal_path).unwrap().len();
+    // Simulate a crash mid-append: partial record header claiming len=200 with 2 payload bytes.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let mut garbage = Vec::new();
+        garbage.extend_from_slice(&200u32.to_le_bytes());
+        garbage.push(1u8); // KIND_BLOCK
+        garbage.extend_from_slice(&[0xAA, 0xBB]);
+        f.write_all(&garbage).unwrap();
+        f.sync_all().unwrap();
+    }
+    // Reopen #1: torn tail detected, truncated to the last good offset.
+    let mut s = Storage::open(&dir).unwrap();
+    assert!(s.repaired_tail());
+    assert_eq!(s.tip_height(), Some(1));
+    assert_eq!(s.block_count(), 2);
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        valid_len,
+        "WAL must be truncated back to the last valid record on recovery"
+    );
+    // Append block 2 on the recovered tip, with a snapshot.
+    let b2 = make_block(2, 0x62, vec![[0x42; 32]], vec![]);
+    s.commit_block(b2, Some(snapshot(2, [0x62; 32], 2))).unwrap();
+    assert_eq!(s.tip_height(), Some(2));
+    assert_eq!(s.block_count(), 3);
+    drop(s);
+    // Reopen #2: block 2 and its snapshot must still be there (no garbage in front of them).
+    let s = Storage::open(&dir).unwrap();
+    assert!(!s.repaired_tail(), "clean file after truncation must not re-detect a tail");
+    assert_eq!(s.tip_height(), Some(2), "block 2 must survive the second reopen");
+    assert_eq!(s.block_count(), 3);
+    assert!(s.tip_block().is_some());
+    assert!(s.tip_block().unwrap().snapshot.is_some(), "snap2 must survive");
+    assert!(s.load_snapshot(2).unwrap().is_some(), "snap2 must load after reopen");
+    assert_eq!(s.tx_height(&[0x42; 32]), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_mid_log_corruption_fails_closed_and_huge_length_is_rejected() {
+    let dir = tmp_dir("st1-midlog");
+    let mut s = Storage::open(&dir).unwrap();
+    for h in 0..3u64 {
+        let b = make_block(h, 0x80 + h as u8, vec![[0x50 + h as u8; 32]], vec![]);
+        s.commit_block(b, Some(snapshot(h, [0x80 + h as u8; 32], h as u8))).unwrap();
+    }
+    let wal_path = s.wal_path().to_path_buf();
+    drop(s);
+    // Flip one bit in the payload of frame 2 (there is a valid frame 3 after it).
+    let mut bytes = std::fs::read(&wal_path).unwrap();
+    // Find the start of the second record after the magic: parse frame 1 length.
+    let len1 = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let frame1_end = 8 + 4 + 1 + len1 + 4;
+    let flip_off = frame1_end + 4 + 1 + 8; // inside frame 2 payload
+    bytes[flip_off] ^= 0x01;
+    std::fs::write(&wal_path, &bytes).unwrap();
+    let err = Storage::open(&dir).err().expect("mid-log corruption must fail closed");
+    assert!(
+        matches!(&err, StorageError::Corrupt(m) if m.contains("mid-log")),
+        "unexpected error: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Huge declared length header at EOF is treated as torn tail and truncated (no OOM).
+    let dir2 = tmp_dir("st1-hugelen");
+    {
+        let mut s = Storage::open(&dir2).unwrap();
+        let b = make_block(0, 0x90, vec![], vec![]);
+        s.commit_block(b, None).unwrap();
+    }
+    let wal2 = dir2.join("blocks.wal");
+    let good_len = std::fs::metadata(&wal2).unwrap().len();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal2).unwrap();
+        f.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        f.write_all(&[1u8]).unwrap();
+        f.write_all(&[0u8; 16]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let s2 = Storage::open(&dir2).unwrap();
+    assert!(s2.repaired_tail());
+    assert_eq!(s2.tip_height(), Some(0));
+    assert_eq!(std::fs::metadata(&wal2).unwrap().len(), good_len);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

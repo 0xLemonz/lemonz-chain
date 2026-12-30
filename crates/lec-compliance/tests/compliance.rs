@@ -24,7 +24,7 @@ use lec_compliance::swap::{
     SwapState, MIN_TIMELOCK_MARGIN_BLOCKS,
 };
 use lec_crypto::field::{fp_from_uniform_bytes, fp_to_repr, fq_from_uniform_bytes, fq_to_repr};
-use lec_crypto::note::{compute_cm, NotePlaintext};
+use lec_crypto::note::{compute_cm, compute_nf, NotePlaintext};
 use lec_crypto::pedersen::{rcv_to_repr, value_commit_bytes};
 use lec_crypto::redpallas;
 use lec_primitives::address::UnifiedAddress;
@@ -35,6 +35,7 @@ use lec_state::imt::IndexedMerkleTree;
 use lec_state::merkle::NoteCommitmentTree;
 use pasta_curves::Fq;
 
+#[allow(dead_code)]
 fn fp_from_uniform(label: &str) -> pasta_curves::Fp {
     let h1 = hash::domain_hash("lec-test-fp", &[label.as_bytes(), b"1"]);
     let h2 = hash::domain_hash("lec-test-fp", &[label.as_bytes(), b"2"]);
@@ -315,7 +316,11 @@ fn por_fixture(insert_spent_nullifier: bool) -> PorFixture {
     for (i, v) in values.iter().enumerate() {
         let (note, cmx, _) = make_note((20 + i) as u8, *v, &[i as u8; 8]);
         let leaf_index = tree.append(cmx).unwrap();
-        let nf_fp = fp_from_uniform(&format!("lec-test-nf-{i}"));
+        // CM-1: nullifier must be derived from (nk, rho, cm), never arbitrary.
+        let keys = lec_crypto::keys::derive_account_keys(&[(20 + i) as u8; 32]).unwrap();
+        let nk_fp = keys.spending.nk;
+        let cm_fp = lec_crypto::field::fp_from_repr(&cmx).unwrap();
+        let nf_fp = compute_nf(nk_fp, &note, cm_fp).unwrap();
         let nf = fp_to_repr(nf_fp);
         if insert_spent_nullifier && i == 0 {
             imt.insert(nf_fp).unwrap();
@@ -327,6 +332,7 @@ fn por_fixture(insert_spent_nullifier: bool) -> PorFixture {
             rho: note.rho,
             diversifier: note.diversifier,
             pk_d: note.pk_d,
+            nk: fp_to_repr(nk_fp),
             nullifier: nf,
             pedersen_blinding: rcv_to_repr(blinding),
             leaf_index,

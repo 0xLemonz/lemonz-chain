@@ -261,3 +261,103 @@ fn header_malformed_wire_and_pow_tamper_fuzz() {
         lec_pow::validate_header_timestamp(1_800_000_000, &parent_times, 1_800_000_000).is_err()
     );
 }
+
+#[test]
+fn test_equihash_reject_permuted_solution() {
+    let input = vector_input();
+    let sol = valid_solution();
+    verify_solution(&input, &sol).expect("canonical solver vector");
+    let base = decode_solution(&sol).unwrap();
+
+    // W-1 attack: a free permutation of the 32 indices used to be accepted with a fresh
+    // pow_hash (32! bypass). Every non-canonical permutation must now be rejected.
+    // 1) swap two leaf siblings (tree structure intact, order reversed → NonCanonicalOrder).
+    let mut swapped = base;
+    swapped.swap(0, 1);
+    let swapped_bytes = encode_solution(&swapped);
+    assert_eq!(
+        verify_solution(&input, &swapped_bytes),
+        Err(EquihashError::NonCanonicalOrder)
+    );
+    // 2) reverse the whole index list.
+    let mut reversed = base;
+    reversed.reverse();
+    assert_eq!(
+        verify_solution(&input, &encode_solution(&reversed)),
+        Err(EquihashError::NonCanonicalOrder)
+    );
+    // 3) swap two subtrees at level 2 (sibling subtree swap).
+    let mut subtree_swap = base;
+    for i in 0..8 {
+        subtree_swap.swap(i, i + 8);
+    }
+    assert_eq!(
+        verify_solution(&input, &encode_solution(&subtree_swap)),
+        Err(EquihashError::NonCanonicalOrder)
+    );
+    // 4) many random permutations: XOR stays zero, every one must be rejected, and the
+    // pow_hash of a permutation must never be accepted as a valid solution.
+    let mut rng = Rng::new(0x1234_5678_9ABC_DEF1);
+    for _ in 0..64 {
+        let mut p = base;
+        for i in (1..SOLUTION_INDICES).rev() {
+            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+            p.swap(i, j);
+        }
+        let bytes = encode_solution(&p);
+        // Same set of indices → global XOR is still zero, but only the canonical order is
+        // accepted.
+        let r = verify_solution(&input, &bytes);
+        if bytes == sol {
+            assert!(r.is_ok());
+        } else {
+            assert!(r.is_err(), "permuted XOR-valid solution was accepted");
+        }
+    }
+    // 5) a permutation is NOT a valid PoW solution even with a max target.
+    assert!(verify_pow(&input, &swapped_bytes, &[0xffu8; 32]).is_err());
+}
+
+#[test]
+fn test_equihash_reject_bad_wagner_collision() {
+    let input = vector_input();
+    let sol = valid_solution();
+    let base = decode_solution(&sol).unwrap();
+    // Permute the same XOR-zero set across pair boundaries: global XOR is still zero and
+    // all indices are distinct, but the depth-5 Wagner collision tree no longer holds.
+    for (i, j) in [(0usize, 2usize), (1, 6), (5, 19), (10, 31)] {
+        let mut p = base;
+        p.swap(i, j);
+        let bytes = encode_solution(&p);
+        assert_eq!(
+            verify_solution(&input, &bytes),
+            Err(EquihashError::InvalidSolution),
+            "non-tree permutation swap({i},{j}) must fail the Wagner collision check"
+        );
+        // And specifically NOT be misclassified as a valid order.
+        assert_ne!(
+            verify_solution(&input, &bytes),
+            Err(EquihashError::NonCanonicalOrder)
+        );
+    }
+}
+
+#[test]
+fn test_equihash_first_leaf_order_enforced() {
+    // Construct a canonical solution, then flip the order of the last-level halves only:
+    // the two 16-leaf subtrees have identical residual hashes (root XOR is zero), so the
+    // leaf-index tie-break is the ONLY thing fixing their order. Swapping the two halves
+    // must still be rejected (otherwise a 2× factor would remain).
+    let input = vector_input();
+    let sol = valid_solution();
+    let base = decode_solution(&sol).unwrap();
+    let mut halves = base;
+    for i in 0..16 {
+        halves.swap(i, i + 16);
+    }
+    let r = verify_solution(&input, &encode_solution(&halves));
+    assert!(
+        matches!(r, Err(EquihashError::NonCanonicalOrder) | Err(EquihashError::InvalidSolution)),
+        "top-level half swap must be rejected: {r:?}"
+    );
+}

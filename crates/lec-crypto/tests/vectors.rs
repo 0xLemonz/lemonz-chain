@@ -39,6 +39,11 @@ fn poseidon_domain_tags_and_permutation_vectors() {
         hex(&fp_to_repr(DomainTag::Imt.value())),
         "3ed4c69dac5591ccab7ea9462d251e0d73720e0416bd6d0736a58a5eaf1d3327"
     );
+    // CKT-1 fifth tag: LEC_POSEIDON_NF (v3 hard fork).
+    assert_eq!(
+        hex(&fp_to_repr(DomainTag::Nf.value())),
+        "985878e27c86d1166b94fc5d06e2bacac8f60f5c64ea7cccbf224fd27048ce00"
+    );
     let p = permute([Fp::from(1u64), Fp::from(2u64), Fp::from(3u64)]);
     assert_eq!(
         hex(&fp_to_repr(p[0])),
@@ -75,9 +80,10 @@ fn note_cm_nf_vectors() {
         "05067a3da9dbbdaf3edc83ca31b5136cffb5266b4bac7090fad7c6548435a30d"
     );
     let nf = hash_nf(nk, Fp::from(1005u64), cm);
+    // CKT-1 v3: nf = Poseidon(LEC_POSEIDON_NF, [PREFIX_NF, nk, rho, cm]).
     assert_eq!(
         hex(&fp_to_repr(nf)),
-        "4d5c46721b1fdbfb8eab12a207ea5c705ed5da8556e0f653efb361b1eeac4c29"
+        "7ed337ab035e8506cabe2b546b0cade92719b09e6c82f2abb25966b21d194e1f"
     );
 }
 
@@ -102,7 +108,8 @@ fn key_hierarchy_address_and_kemeleon_vectors() {
     );
     assert_eq!(
         hex(&fq_to_repr(keys.viewing.ivk)),
-        "5f89391f543b5e3bcfb32d562a7d27698121444dcc6c9d157f93966c4b68d13e"
+        // CKT-1 v3: ivk = direct Poseidon(Ivk, ak, nk) output scalar (no XOF step).
+        "dcedd24366c3fa545383d929316e4e1fb2941dee0fad8581ac6faecf2c3c0219"
     );
     assert_eq!(
         hex(&keys.viewing.x25519_pk),
@@ -116,7 +123,7 @@ fn key_hierarchy_address_and_kemeleon_vectors() {
     let zu = keys.unified_address(Network::Mainnet, 0).unwrap();
     let zu_str = zu.encode(Network::Mainnet).unwrap();
     assert_eq!(zu_str.len(), 2710);
-    assert!(zu_str.starts_with("zu1q9xqz2cq7zzdfvclhfeys7l0h6cf4"));
+    assert!(zu_str.starts_with("zu1q9xqz2cqd3jazrld6v07g4hn88gtnjeq3hx"));
     assert_eq!(
         keys.transparent_address(Network::Mainnet)
             .encode(Network::Mainnet)
@@ -151,12 +158,12 @@ fn key_hierarchy_address_and_kemeleon_vectors() {
     let cm = compute_cm(&note).unwrap();
     assert_eq!(
         hex(&fp_to_repr(cm)),
-        "7b47ec7a6fce694ebdbc8dd9d73c34dde417f1bde7c93cf6eef674dd1ebf5306"
+        "af598e0b61bb27fc2ac303bb7f3a452ada467179009384fb3ddb33c90858a239"
     );
     let nf = compute_nf(keys.spending.nk, &note, cm).unwrap();
     assert_eq!(
         hex(&fp_to_repr(nf)),
-        "9ada028a6703d055890316cf97461309f878ba71c097a4ef8e20c3c0a1690819"
+        "aa2dbb9a4352032bef7ff5ca9942eb563b2f1b8c58f22d8e8393cd74c74f6609"
     );
     let _ = hx32("05067a3da9dbbdaf3edc83ca31b5136cffb5266b4bac7090fad7c6548435a30d");
 }

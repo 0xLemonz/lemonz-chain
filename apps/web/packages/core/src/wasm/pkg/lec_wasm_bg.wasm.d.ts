@@ -8,7 +8,7 @@ export const build_uri_json: (a: number, b: number, c: number, d: bigint, e: num
 export const derive_keys_json: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const echo_compact_page_json: (a: number, b: number) => [number, number];
 export const format_observed_json: (a: number, b: bigint, c: number, d: number) => [number, number];
-export const generate_recovery_phrase: () => [number, number];
+export const generate_recovery_phrase: () => [number, number, number, number];
 export const graft_entries_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const lec_wasm_version: () => [number, number];
 export const lecvault_addPrfWrap: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -37,8 +37,10 @@ export const lecwallet_new: (a: number, b: number, c: number, d: number, e: numb
 export const lecwallet_scan_compact_page: (a: number, b: number, c: number, d: bigint) => [number, number];
 export const lecwallet_tu_address: (a: number) => [number, number, number, number];
 export const lecwallet_zu_address: (a: number, b: number) => [number, number, number, number];
-export const ohttp_open_response_json: (a: number, b: number) => [number, number];
+export const ohttp_abort_request: (a: number) => number;
+export const ohttp_open_response_json: (a: number, b: number, c: number) => [number, number];
 export const ohttp_seal_request_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
+export const ohttp_seal_request_pinned_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number];
 export const parse_uri_json: (a: number, b: number, c: number) => [number, number];
 export const scrub_diagnostics_json: (a: number, b: number, c: number, d: number) => [number, number];
 export const subtree_root_hex: (a: number, b: number, c: number) => [number, number];

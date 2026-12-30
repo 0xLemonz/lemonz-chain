@@ -39,7 +39,7 @@ fn poseidon_params_match_p128pow5t3_and_grain_lfsr() {
 
 #[test]
 fn poseidon_four_domain_tags_are_distinct_and_deterministic() {
-    assert_eq!(DomainTag::ALL.len(), 4);
+    assert_eq!(DomainTag::ALL.len(), 5);
     let names: Vec<&str> = DomainTag::ALL.iter().map(|t| t.name()).collect();
     assert_eq!(
         names,
@@ -47,15 +47,23 @@ fn poseidon_four_domain_tags_are_distinct_and_deterministic() {
             "LEC_POSEIDON_CM",
             "LEC_POSEIDON_IVK",
             "LEC_POSEIDON_NCT",
-            "LEC_POSEIDON_IMT"
+            "LEC_POSEIDON_IMT",
+            "LEC_POSEIDON_NF"
         ]
     );
     let tag_vals: Vec<Fp> = DomainTag::ALL.iter().map(|t| t.value()).collect();
-    for i in 0..4 {
-        for j in (i + 1)..4 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
             assert_ne!(tag_vals[i], tag_vals[j]);
         }
     }
+    // CKT-1: nf under Nf is domain-separated from the same inputs under Cm.
+    let nf_inputs = [Fp::from(PREFIX_NF), Fp::from(1u64), Fp::from(2u64), Fp::from(3u64)];
+    assert_ne!(hash(DomainTag::Nf, &nf_inputs), hash(DomainTag::Cm, &nf_inputs));
+    assert_eq!(hash_nf(Fp::from(1u64), Fp::from(2u64), Fp::from(3u64)), {
+        let _ = nf_inputs;
+        hash(DomainTag::Nf, &[Fp::from(PREFIX_NF), Fp::from(1u64), Fp::from(2u64), Fp::from(3u64)])
+    });
     // Capacity domain separation: the same input under different tags gives different output.
     let inputs = [Fp::from(7u64), Fp::from(9u64)];
     let h_cm = hash(DomainTag::Cm, &inputs);
@@ -513,4 +521,74 @@ fn encryption_is_randomized() {
     let m = keys.decryption_material();
     assert_eq!(decrypt_note(&m, &e1, &cmx, &ctx).unwrap(), note);
     assert_eq!(decrypt_note(&m, &e2, &cmx, &ctx).unwrap(), note);
+}
+
+#[test]
+fn test_decrypt_reject_non_contributory_epk() {
+    // C-3 / E-1: an all-zero (low-order) ephemeral X25519 key produces an all-zero ECDH
+    // secret; decrypt_note must reject it before any KDF/decapsulation (InvalidEphemeralKey).
+    let keys = derive_account_keys(&[0x52u8; 32]).unwrap();
+    let addr = keys.unified_address(Network::Mainnet, 0).unwrap();
+    let ctx = NoteContext {
+        network_id: Network::Mainnet.network_id(),
+        consensus_branch: 1,
+    };
+    let rho = fp_from_u64_test(778);
+    let note = NotePlaintext::new(55_000_000, rho, addr.orchard.d, addr.orchard.pk_d).unwrap();
+    let cmx = fp_to_repr(compute_cm(&note).unwrap());
+    let enc = encrypt_note(&addr.pq, &note, &cmx, &ctx, &keys.viewing.ovk).unwrap();
+    let material = keys.decryption_material();
+    assert!(decrypt_note(&material, &enc, &cmx, &ctx).is_ok());
+
+    let mut bad = enc.clone();
+    bad.epk_x25519 = [0u8; 32];
+    assert_eq!(
+        decrypt_note(&material, &bad, &cmx, &ctx),
+        Err(CryptoError::InvalidEphemeralKey)
+    );
+    // Also a known low-order point (order-2/u=1 encoding = 1) is non-contributory.
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    bad.epk_x25519 = one;
+    assert!(matches!(
+        decrypt_note(&material, &bad, &cmx, &ctx),
+        Err(CryptoError::InvalidEphemeralKey) | Err(CryptoError::DecryptionFailed)
+    ));
+}
+
+/// `#536`: `AccountKeys::zeroize_secrets()` (called by `Drop`) must wipe the real secret
+/// fields in place — not temporary `fq_to_repr` copies. Covers ask/nk/qsk of the spending
+/// key, ivk/nk/ovk/x25519_sk/mlkem_seed of the viewing key, and the transparent scalar.
+#[test]
+fn test_account_keys_drop_clears_secret_fields() {
+    use pasta_curves::{Fp, Fq};
+
+    let mut keys = derive_account_keys(&[0x7Eu8; 32]).unwrap();
+    // Sanity: the fields are populated before wiping.
+    assert_ne!(keys.transparent_sk, Fq::zero());
+    assert_ne!(keys.spending.ask, Fq::zero());
+    assert_ne!(keys.spending.nk, Fp::zero());
+    assert_ne!(keys.spending.qsk, [0u8; 32]);
+    assert_ne!(keys.viewing.ivk, Fq::zero());
+    assert_ne!(keys.viewing.nk, Fp::zero());
+    assert_ne!(keys.viewing.ovk, [0u8; 32]);
+    assert_ne!(keys.viewing.x25519_sk, [0u8; 32]);
+    assert_ne!(keys.viewing.mlkem_seed, [0u8; 64]);
+
+    keys.zeroize_secrets();
+
+    assert_eq!(keys.transparent_sk, Fq::zero(), "transparent_sk wiped");
+    assert_eq!(keys.spending.ask, Fq::zero(), "spending.ask wiped");
+    assert_eq!(keys.spending.nk, Fp::zero(), "spending.nk wiped");
+    assert_eq!(keys.spending.qsk, [0u8; 32], "spending.qsk wiped");
+    assert_eq!(keys.viewing.ivk, Fq::zero(), "viewing.ivk wiped");
+    assert_eq!(keys.viewing.nk, Fp::zero(), "viewing.nk wiped");
+    assert_eq!(keys.viewing.ovk, [0u8; 32], "viewing.ovk wiped");
+    assert_eq!(keys.viewing.x25519_sk, [0u8; 32], "x25519_sk wiped");
+    assert_eq!(keys.viewing.mlkem_seed, [0u8; 64], "mlkem_seed wiped");
+    // Idempotent.
+    keys.zeroize_secrets();
+    assert_eq!(keys.spending.ask, Fq::zero());
+    // Dropping the wiped keys runs the same Drop path without panicking.
+    drop(keys);
 }

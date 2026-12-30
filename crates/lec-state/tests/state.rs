@@ -1060,3 +1060,186 @@ fn imt_many_insertions_non_membership_and_determinism() {
     let proof_after = imt.non_membership(Fp::from(2_000_000_001u64));
     assert!(proof_after.is_none());
 }
+
+// ---------------------------------------------------------------------------------------------
+// S-1 / CM-2 regression: forged non-membership proofs and snapshot chain validation
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn test_imt_reject_mismatched_leaf_index() {
+    let mut imt = IndexedMerkleTree::new();
+    // Insertion order: idx2 = 10, idx3 = 20, idx4 = 30 (sentinels idx0 = 0, idx1 = p-1).
+    for v in [10u64, 20, 30] {
+        imt.insert(Fp::from(v)).unwrap();
+    }
+    let root = imt.root();
+    // Honest non-membership for an unspent value proves true.
+    let honest_nf = Fp::from(25u64);
+    let honest = imt.non_membership(honest_nf).unwrap();
+    assert!(IndexedMerkleTree::verify_non_membership(
+        &root,
+        &fp_to_repr(honest_nf),
+        &honest
+    ));
+
+    // Forge non-membership for the SPENT nullifier 20 (leaf index 3).
+    let spent_nf = Fp::from(20u64);
+    assert!(imt.contains(&spent_nf));
+    let low_idx = 2u32; // leaf "10" whose next_index == 3
+    let low_leaf = imt.leaf(low_idx).unwrap();
+    assert_eq!(low_leaf.next_index, 3);
+    let forged = NonMembershipProof {
+        low_leaf,
+        low_index: low_idx,
+        low_path: imt.witness(low_idx).unwrap(),
+        next_index: 3,
+        // Claim the successor at index 3 is the high sentinel, and supply the high
+        // sentinel's *valid* Merkle path (whose leaf_index is 1, not 3).
+        next_leaf: imt.leaf(1).unwrap(),
+        next_path: imt.witness(1).unwrap(),
+    };
+    // The low path/leaf are genuinely in the tree and 10 < 20 < p-1 holds; only the
+    // leaf_index binding rejects this proof.
+    assert_eq!(forged.next_path.leaf_index, 1);
+    assert_ne!(forged.next_path.leaf_index, forged.next_index);
+    assert!(
+        !IndexedMerkleTree::verify_non_membership(&root, &fp_to_repr(spent_nf), &forged),
+        "forged non-membership with mismatched next_path.leaf_index must be rejected"
+    );
+
+    // Same forgery on the low side: valid low leaf at index 2 but low_path claims idx 3.
+    assert_eq!(honest.low_index, 3);
+    let mut forged_low = honest.clone();
+    forged_low.low_path.leaf_index = 4;
+    assert!(
+        !IndexedMerkleTree::verify_non_membership(&root, &fp_to_repr(honest_nf), &forged_low),
+        "mismatched low_path.leaf_index must be rejected"
+    );
+    let mut forged_low2 = honest.clone();
+    forged_low2.low_index = 4;
+    assert!(!IndexedMerkleTree::verify_non_membership(
+        &root,
+        &fp_to_repr(honest_nf),
+        &forged_low2
+    ));
+
+    // Sentinels themselves are never valid nullifier targets.
+    assert!(!IndexedMerkleTree::verify_non_membership(
+        &root,
+        &fp_to_repr(Fp::zero()),
+        &honest
+    ));
+    assert!(!IndexedMerkleTree::verify_non_membership(
+        &root,
+        &fp_to_repr(high_sentinel_value()),
+        &honest
+    ));
+
+    // Forged proof claiming the low sentinel path at index 1 / next path at index 0.
+    let mut forged_swap = honest.clone();
+    forged_swap.low_leaf = imt.leaf(1).unwrap();
+    forged_swap.low_index = 1;
+    forged_swap.low_path = imt.witness(1).unwrap();
+    assert!(!IndexedMerkleTree::verify_non_membership(
+        &root,
+        &fp_to_repr(honest_nf),
+        &forged_swap
+    ));
+}
+
+#[test]
+fn test_imt_snapshot_reject_oob_next_index_and_chain() {
+    let mut imt = IndexedMerkleTree::new();
+    for v in [10u64, 20, 30] {
+        imt.insert(Fp::from(v)).unwrap();
+    }
+    let snap = imt.snapshot_bytes();
+    assert!(IndexedMerkleTree::from_snapshot_bytes(&snap).is_ok());
+    // Leaf record layout: 12-byte header, then 36 bytes per leaf (32 value + 4 next_index LE).
+    let leaf_off = |i: usize| 12 + i * 36 + 32;
+    // (a) out-of-bounds next_index (5 >= leaf count 5 → also not a valid successor).
+    let mut bad = snap.clone();
+    let len = imt.len();
+    bad[leaf_off(2)..leaf_off(2) + 4].copy_from_slice(&(len as u32 + 7).to_le_bytes());
+    assert!(matches!(
+        IndexedMerkleTree::from_snapshot_bytes(&bad),
+        Err(StateError::InvalidHeader(_))
+    ));
+    // (b) in-range but wrong successor chain (leaf 10 at idx2 points at 4 instead of 3).
+    let mut bad = snap.clone();
+    bad[leaf_off(2)..leaf_off(2) + 4].copy_from_slice(&4u32.to_le_bytes());
+    assert!(matches!(
+        IndexedMerkleTree::from_snapshot_bytes(&bad),
+        Err(StateError::InvalidHeader(_))
+    ));
+    // (c) sentinel next_index corruption.
+    let mut bad = snap.clone();
+    bad[leaf_off(1)..leaf_off(1) + 4].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        IndexedMerkleTree::from_snapshot_bytes(&bad),
+        Err(StateError::InvalidHeader(_))
+    ));
+}
+
+/// Wave 2 fuzz: random byte mutations / truncations of an IMT snapshot must never panic
+/// and must fail closed whenever the linked-list invariants are broken.
+#[test]
+fn imt_snapshot_random_mutations_never_panic_and_fail_closed() {
+    use lec_crypto::field::fp_from_repr;
+    let mut imt = IndexedMerkleTree::new();
+    for i in 1..=24u64 {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&(i * 0x9E37_79B9).to_le_bytes());
+        imt.insert(fp_from_repr(&b).unwrap()).unwrap();
+    }
+    let snap = imt.snapshot_bytes();
+    assert_eq!(
+        IndexedMerkleTree::from_snapshot_bytes(&snap).unwrap().root(),
+        imt.root()
+    );
+    let mut x: u64 = 0x1357_9BDF_2468_ACE0;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut ok_count = 0usize;
+    for _ in 0..2_000 {
+        let mut m = snap.clone();
+        let flips = 1 + (next() % 3) as usize;
+        for _ in 0..flips {
+            let pos = (next() as usize) % m.len();
+            m[pos] ^= (1 + next() % 255) as u8;
+        }
+        if let Ok(t) = lec_state::imt::IndexedMerkleTree::from_snapshot_bytes(&m) {
+            ok_count += 1;
+            // A snapshot that still decodes must have a consistent root and not panic
+            // on non-membership queries.
+            assert_eq!(t.root().len(), 32);
+            let _ = t.non_membership(fp_from_repr(&[0x01u8; 32]).unwrap());
+        }
+    }
+    // Test is meaningful: mutations mostly break it (allow a generous margin).
+    assert!(ok_count < 500, "too many mutated snapshots accepted: {ok_count}");
+    // Every truncation must return Err (never panic).
+    for cut in 0..snap.len() {
+        assert!(
+            lec_state::imt::IndexedMerkleTree::from_snapshot_bytes(&snap[..cut]).is_err(),
+            "cut={cut}"
+        );
+    }
+    // Trailing bytes rejected.
+    let mut trailing = snap.clone();
+    trailing.push(0);
+    assert!(lec_state::imt::IndexedMerkleTree::from_snapshot_bytes(&trailing).is_err());
+    // Random buffers never panic.
+    for _ in 0..500 {
+        let len = (next() % 512) as usize;
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next() & 0xff) as u8;
+        }
+        let _ = lec_state::imt::IndexedMerkleTree::from_snapshot_bytes(&buf);
+    }
+}

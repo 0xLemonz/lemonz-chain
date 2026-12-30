@@ -205,7 +205,8 @@ pub fn decrypt_out_ciphertext(
 
 /// Encrypt `note` to a `PqHybridReceiver` (X25519 + Kemeleon ML-KEM-1024), binding `cmx`.
 ///
-/// `ovk` is the recipient's outgoing viewing key used for `out_ciphertext` sender recovery.
+/// `ovk` is the **sender's** outgoing viewing key used for `out_ciphertext` sender recovery
+/// (the sender can later recover `(value, rseed)` from the note they sent).
 pub fn encrypt_note(
     recipient: &PqHybridReceiver,
     note: &NotePlaintext,
@@ -281,6 +282,11 @@ pub fn decrypt_note(
 ) -> Result<NotePlaintext, CryptoError> {
     let secret = StaticSecret::from(material.x25519_sk);
     let shared = secret.diffie_hellman(&X25519PublicKey::from(enc.epk_x25519));
+    // C-3/E-1: reject low-order (non-contributory) ephemeral keys before any KDF/decaps
+    // work — mirrors the check done on the encryption side.
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidEphemeralKey);
+    }
     let ss_ecdh = shared.to_bytes();
     let expected_tag = compute_view_tag(&ss_ecdh, &enc.epk_x25519, cmx);
     if expected_tag != enc.view_tag {

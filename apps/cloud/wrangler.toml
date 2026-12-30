@@ -34,8 +34,9 @@ GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64
 # Storage backend: "do" (PureCF, default) | "neon" | "supabase"
 LEC_STORAGE = "do"
 CIRCUIT_VERSION = "3"
-# Set to "1" to fail closed (503 E-1111) when WebCrypto ML-KEM-768 is unavailable.
-PQ_CAPABILITY_REQUIRED = "0"
+# Fail closed (503 E-1111 on /health) when WebCrypto ML-KEM-768 is unavailable.
+# Phase 6 (Suçuk #580/#584): production must fail closed, so this is "1".
+PQ_CAPABILITY_REQUIRED = "1"
 # Optional https-only failover origin advertised via X-LEC-Failover in limit/shed.
 # FAILOVER_URL = "https://node2.example.org"
 # The single Durable Object name that hosts ChainDO (including quota_lease).

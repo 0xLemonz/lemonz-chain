@@ -369,6 +369,59 @@ describe('trust & fail-closed transport', () => {
     // Wrong-size response also aborts the pending exchange.
     expect(abortedIds.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('caller AbortError does not block the OHTTP route; malformed relay URL is rejected (Agent #585)', async () => {
+    // Relay with query/hash/path is rejected at trust resolution (never string-concatenated).
+    const base = { mode: 'ohttp' as const, ohttpGateway: 'https://gw.lemonz.example', ohttpConfigListHex: 'abcd' };
+    expect(resolveTrustState({ ...base, ohttpRelay: 'https://relay.lemonz.example/?x=1' })).toBe('blocked');
+    expect(resolveTrustState({ ...base, ohttpRelay: 'https://relay.lemonz.example#frag' })).toBe('blocked');
+    expect(resolveTrustState({ ...base, ohttpRelay: 'https://relay.lemonz.example/path' })).toBe('blocked');
+    expect(resolveTrustState({ ...base, ohttpRelay: 'https://relay.lemonz.example' })).toBe('ohttp');
+
+    const frame = '00'.repeat(OHTTP_BUCKET);
+    const aborted: number[] = [];
+    const sealer = {
+      async seal() {
+        return { ok: true, request_id: 11, request_hex: frame };
+      },
+      async open() {
+        return { ok: true, status: 200, headers: [] as Array<[string, string]>, body_hex: '7b7d' };
+      },
+      async abort(id: number) {
+        aborted.push(id);
+      },
+    };
+    let mode: 'abort' | 'ok' = 'abort';
+    const fetchSpy: core.FetchFn = async (_input, init) => {
+      if (mode === 'abort') {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      expect(init?.redirect).toBe('error');
+      return new Response(new Uint8Array(OHTTP_BUCKET), { status: 200 });
+    };
+    const t = new TransportController(
+      {
+        mode: 'ohttp',
+        ohttpGateway: 'https://gw.lemonz.example',
+        ohttpRelay: 'https://relay.lemonz.example',
+        ohttpConfigListHex: 'abcd',
+      },
+      fetchSpy,
+      sealer,
+    );
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await expect(t.fetch('/v1/tip', { signal: ctrl.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    // Cancellation must NOT flip the transport to blocked; the pending exchange is freed.
+    expect(t.trustState).toBe('ohttp');
+    expect(aborted).toContain(11);
+    // A later normal request still works.
+    mode = 'ok';
+    await expect(t.fetch('/v1/tip')).resolves.toBeInstanceOf(Response);
+    expect(t.trustState).toBe('ohttp');
+  });
 });
 
 describe('encrypted storage (OPFS / IndexedDB / memory)', () => {

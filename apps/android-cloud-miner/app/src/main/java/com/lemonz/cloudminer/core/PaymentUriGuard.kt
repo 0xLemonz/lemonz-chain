@@ -110,6 +110,15 @@ object PaymentUriGuard {
         val whole = t.substringBefore('.').toLongOrNull() ?: return null
         val fracStr = t.substringAfter('.', "").padEnd(8, '0').take(8)
         val frac = if (fracStr.isEmpty()) 0L else fracStr.toLongOrNull() ?: return null
-        return whole * LEM_PER_LEC + frac
+        // Overflow guard (Phase 6): `whole * 1e8` silently wraps past Long.MAX_VALUE for
+        // amounts above 92,233,720,368 LEC — a hostile URI could turn a huge "amount" into
+        // a small or negative lem value. Use exact arithmetic and reject anything that
+        // overflows or is non-positive (parity with the web `parseAmountLem`: `lem > 0`).
+        return try {
+            val lem = Math.addExact(Math.multiplyExact(whole, LEM_PER_LEC), frac)
+            if (lem <= 0L) null else lem
+        } catch (_: ArithmeticException) {
+            null
+        }
     }
 }

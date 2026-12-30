@@ -242,8 +242,14 @@ export class LeaseManager {
   ensureDay(nowSec?: number): QuotaLedgerView {
     const t = nowSec ?? this.now();
     const day = utcDay(t);
-    const existing = this.readRow(day);
-    if (existing) return existing;
+    // Monotonic `day_utc` (Jack #583 P1): a request whose clock lags behind the current
+    // ledger day (e.g. 1-2 s of skew across 00:00 UTC) must NEVER re-open yesterday's
+    // zeroed row nor prune the newer day's counters. The newest day always wins.
+    const latest = queryOne<QuotaRow>(
+      this.sql,
+      `SELECT ${LEDGER_COLUMNS} FROM quota_lease ORDER BY day_utc DESC LIMIT 1`,
+    );
+    if (latest && latest.day_utc >= day) return toLedgerView(latest);
     this.sql.exec(
       `INSERT INTO quota_lease (day_utc, req_reserved, read_reserved, write_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at)
        VALUES (?1, 0, 0, 0, 0, 0, 0, 'ok', ?2)
@@ -251,7 +257,10 @@ export class LeaseManager {
       day,
       t,
     );
-    this.sql.exec(`DELETE FROM quota_lease WHERE day_utc <> ?1`, day);
+    // Prune strictly OLDER days only — never `<> ?1` (Jack #583 P1: `<>` deleted the
+    // current day's row when a lagging timestamp arrived after UTC midnight, resetting
+    // the whole P0-01 daily quota ceiling).
+    this.sql.exec(`DELETE FROM quota_lease WHERE day_utc < ?1`, day);
     return this.readRow(day)!;
   }
 
@@ -269,8 +278,10 @@ export class LeaseManager {
    */
   grant(resource: QuotaResource, quantum: number, nowSec?: number): GrantResult {
     const t = nowSec ?? this.now();
-    const day = utcDay(t);
-    this.ensureDay(t);
+    // The ledger day is the monotonic newest day (never `utcDay(t)` directly): a lagging
+    // timestamp is accounted against the current day instead of a resurrected old row.
+    const ledgerDay = this.ensureDay(t).day_utc;
+    const day = ledgerDay;
     if (!(resource in RESOURCE_COLUMN)) {
       throw new RangeError(`unknown quota resource ${String(resource)}`);
     }
@@ -341,8 +352,7 @@ export class LeaseManager {
    */
   recordAlarmWrite(units: number, nowSec?: number): { ok: boolean; ledger: QuotaLedgerView } {
     const t = nowSec ?? this.now();
-    const day = utcDay(t);
-    this.ensureDay(t);
+    const day = this.ensureDay(t).day_utc;
     if (!Number.isSafeInteger(units) || units <= 0) throw new RangeError('recordAlarmWrite requires positive integer units');
     const maxExpr = `MAX(req_reserved * 1.0 / ${REQUESTS_LIMIT},
                     read_reserved * 1.0 / ${ROWS_READ_LIMIT},

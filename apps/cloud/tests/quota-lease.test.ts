@@ -437,3 +437,53 @@ describe('P0-01 edge circuit breaker (outside the DO)', () => {
     expect(calls).toBe(1); // local breaker holds
   });
 });
+
+describe('P0-01 midnight clock skew never resets the current-day ledger (Phase 6, Jack #583 P1)', () => {
+  it('a lagging timestamp after 00:00 UTC cannot resurrect yesterday or prune today', () => {
+    const day1 = Date.UTC(2026, 11, 30, 23, 59, 59) / 1000;
+    const day2 = Date.UTC(2026, 11, 31, 0, 0, 1) / 1000;
+    const sql = new NodeSqlStorage();
+    sql.execScript(QUOTA_LEASE_DDL);
+    const mgr = new LeaseManager(sql, () => day2);
+
+    // Current day (2026-12-31) accumulates reservations.
+    expect(mgr.grant('rows_written', 1_000, day2).granted).toBe(true);
+    expect(mgr.grant('rows_written', 1_000, day2).granted).toBe(true);
+    expect(mgr.ledger(day2).write_reserved).toBe(2_000);
+
+    // A request with a 2-second-lagging clock (23:59:59 of yesterday) arrives after midnight.
+    const skewed = mgr.grant('rows_written', 1_000, day1);
+    expect(skewed.granted).toBe(true);
+    // It is accounted against the CURRENT (monotonic newest) day, never an old row.
+    expect(skewed.ledger.day_utc).toBe('2026-12-31');
+
+    // The current day's counters were NOT wiped (old `DELETE ... <> ?1` bug would reset them).
+    const ledger = mgr.ledger(day2);
+    expect(ledger.day_utc).toBe('2026-12-31');
+    expect(ledger.write_reserved).toBe(3_000);
+    const rows = sql.db.prepare('SELECT day_utc FROM quota_lease').all() as Array<{ day_utc: string }>;
+    expect(rows.map((r) => r.day_utc)).toEqual(['2026-12-31']);
+
+    // ensureDay/ledger with an older timestamp still reports the newer day (monotonic).
+    expect(mgr.ledger(day1).day_utc).toBe('2026-12-31');
+    // Alarm writes are also accounted on the monotonic day.
+    const rec = mgr.recordAlarmWrite(8, day1);
+    expect(rec.ok).toBe(true);
+    expect(rec.ledger.day_utc).toBe('2026-12-31');
+    expect(rec.ledger.alarm_write_used).toBe(8);
+    expect(mgr.ledger(day2).alarm_write_used).toBe(8);
+  });
+
+  it('a genuine day rollover still replaces the old day row cleanly', () => {
+    const day1 = Date.UTC(2026, 11, 30, 12, 0, 0) / 1000;
+    const day2 = Date.UTC(2026, 11, 31, 12, 0, 0) / 1000;
+    const sql = new NodeSqlStorage();
+    sql.execScript(QUOTA_LEASE_DDL);
+    const mgr = new LeaseManager(sql, () => day1);
+    expect(mgr.grant('rows_written', 1_000, day1).granted).toBe(true);
+    expect(mgr.grant('rows_written', 1_000, day2).granted).toBe(true);
+    const rows = sql.db.prepare('SELECT day_utc FROM quota_lease').all() as Array<{ day_utc: string }>;
+    expect(rows.map((r) => r.day_utc)).toEqual(['2026-12-31']);
+    expect(mgr.ledger(day2).write_reserved).toBe(1_000);
+  });
+});

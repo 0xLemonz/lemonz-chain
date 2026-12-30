@@ -68,6 +68,24 @@ export function normalizeHash32(value: unknown): string | null {
   return s.toLowerCase();
 }
 
+/**
+ * Strict non-negative integer parse for `byte_len` read-backs (Jack `#583` P2).
+ * `Number("") === 0`, `Number("   ") === 0` and `Number(false) === 0`, so a naive
+ * `Number()` let empty/malformed DB values silently validate an expected length of 0.
+ * Only real safe integers (number) or canonical decimal digit strings are accepted;
+ * everything else returns NaN and fails closed as `ArchiveConflictError`.
+ */
+export function parseStrictByteLen(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : Number.NaN;
+  }
+  if (typeof value === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : Number.NaN;
+  }
+  return Number.NaN;
+}
+
 /** Build the expected receipt for a payload blob (deterministic SHA-256 + length). */
 export function buildArchiveExpectation(
   key: string,
@@ -131,7 +149,7 @@ export function verifyArchiveReadBack(
     });
   }
   const storedSha = normalizeHash32(readBack.sha256);
-  const storedLen = readBack.byte_len === null || readBack.byte_len === undefined ? NaN : Number(readBack.byte_len);
+  const storedLen = parseStrictByteLen(readBack.byte_len);
   if (storedSha === null) {
     throw new ArchiveConflictError(`ARCHIVE_CONFLICT: stored sha256 for ${expected.key} is malformed`, {
       key: expected.key,
@@ -159,6 +177,8 @@ export interface EpochRpcResult {
   status: string;
   stored_sha256: unknown;
   stored_byte_len: unknown;
+  /** Optional: set by callers that can tell a fresh insert from an idempotent replay. */
+  inserted?: boolean;
 }
 
 /**
@@ -186,5 +206,5 @@ export function verifyEpochRpcResult(expected: ReceiptExpectation, result: Epoch
     sha256: result.stored_sha256 instanceof Uint8Array || typeof result.stored_sha256 === 'string' ? result.stored_sha256 : null,
     byte_len: typeof result.stored_byte_len === 'number' || typeof result.stored_byte_len === 'string' ? result.stored_byte_len : null,
   };
-  return verifyArchiveReadBack(expected, rb, false);
+  return verifyArchiveReadBack(expected, rb, result.inserted === true);
 }

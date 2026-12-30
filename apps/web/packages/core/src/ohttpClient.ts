@@ -113,6 +113,8 @@ export class OhttpClient {
   private readonly pendingTtlMs: number;
   private readonly now: () => number;
   private readonly pending = new Map<number, PendingExchange>();
+  /** Slots reserved by `seal()` calls that are awaiting port resolution (single-thread TOCTOU gate). */
+  private inflightSeals = 0;
   private resolvedPort: OhttpWasmPort | null;
 
   constructor(
@@ -120,8 +122,9 @@ export class OhttpClient {
     options: OhttpClientOptions = {},
   ) {
     const keyId = options.keyId ?? null;
-    if (keyId !== null && (!Number.isSafeInteger(keyId) || keyId < 0 || keyId > 0xffff)) {
-      throw new RangeError(`invalid pinned key_id: ${String(keyId)} (expected uint16)`);
+    // RFC 9458 §3.1: the Key Identifier is a single byte (uint8 0..255).
+    if (keyId !== null && (!Number.isSafeInteger(keyId) || keyId < 0 || keyId > 0xff)) {
+      throw new RangeError(`invalid pinned key_id: ${String(keyId)} (expected uint8 0..255)`);
     }
     this.pinnedKeyId = keyId;
     const cap = options.maxPending ?? OHTTP_MAX_PENDING;
@@ -203,14 +206,41 @@ export class OhttpClient {
     }
 
     await this.sweepExpired();
-    if (this.pending.size >= this.maxPending) {
+    // Reserve the slot synchronously (no await between the check and the increment):
+    // without this, concurrent cold-start seal() calls all passed the gate while awaiting
+    // resolvePort() and overflowed the 16-slot WASM BTreeMap (Agent #581 TOCTOU).
+    if (this.pending.size + this.inflightSeals >= this.maxPending) {
       return {
         ok: false,
         code: 'E-0501',
-        message: `too many pending OHTTP exchanges (${this.pending.size}/${this.maxPending})`,
+        message: `too many pending OHTTP exchanges (${this.pending.size + this.inflightSeals}/${this.maxPending})`,
       };
     }
+    this.inflightSeals += 1;
+    try {
+      return await this.sealReserved(
+        configListHex,
+        bucket,
+        m,
+        authority,
+        path,
+        contentType,
+        payloadHex,
+      );
+    } finally {
+      this.inflightSeals -= 1;
+    }
+  }
 
+  private async sealReserved(
+    configListHex: string,
+    bucket: number,
+    m: string,
+    authority: string,
+    path: string,
+    contentType: string,
+    payloadHex: string,
+  ): Promise<OhttpSealOutcome> {
     let wasm: OhttpWasmPort;
     try {
       wasm = await this.resolvePort();
@@ -267,11 +297,10 @@ export class OhttpClient {
       return { ok: false, code: 'E-0201', message: 'sealed request is not a single-frame bucket' };
     }
     if (this.pending.has(requestId)) {
-      try {
-        wasm.ohttp_abort_request(requestId);
-      } catch {
-        /* best effort */
-      }
+      // Invariant breach: WASM returned an id that is already live. Free the colliding
+      // slot consistently on BOTH sides (abort() deletes the JS entry and frees the WASM
+      // BTreeMap slot) and fail closed — never strand a JS entry on a burned slot (Agent #581).
+      await this.abort(requestId);
       return { ok: false, code: 'E-0202', message: `request_id ${requestId} is already pending` };
     }
     this.pending.set(requestId, { requestId, sealedAt: this.now(), bucket, path });
@@ -336,8 +365,11 @@ export class OhttpClient {
   /** Abort/discard a pending exchange so its WASM slot is freed (idempotent). */
   async abort(requestId: number): Promise<void> {
     this.pending.delete(requestId);
+    // Never lazily instantiate the WASM module just to abort nothing (Agent #581 P3):
+    // if no port has been resolved yet, no WASM exchange can exist.
+    const wasm = this.resolvedPort;
+    if (!wasm) return;
     try {
-      const wasm = this.resolvedPort ?? (await this.resolvePort());
       wasm.ohttp_abort_request(requestId);
     } catch {
       /* best effort: nothing else to free */

@@ -227,8 +227,13 @@ export function resolveTrustState(config: TransportConfig): TrustState {
     if (!config.ohttpRelay || !isHttpsUrl(config.ohttpRelay)) return 'blocked';
     // The relay MUST be a different origin than the gateway — otherwise the gateway
     // would see the client IP and OHTTP's IP-unlinkability would silently break.
+    // The relay URL must be a bare https origin (no query/hash/path: the request URL is
+    // always built as `<relay-origin>/ohttp`, Agent #585).
     try {
-      if (new URL(config.ohttpRelay).origin === new URL(config.ohttpGateway).origin) return 'blocked';
+      const relay = new URL(config.ohttpRelay);
+      const gw = new URL(config.ohttpGateway);
+      if (relay.origin === gw.origin) return 'blocked';
+      if ((relay.pathname && relay.pathname !== '/') || relay.search || relay.hash) return 'blocked';
     } catch {
       return 'blocked';
     }
@@ -544,7 +549,7 @@ export class TransportController {
       await this.ohttp.abort?.(requestId);
       throw new LecError('E-0201', 'sealed request is not a single-frame bucket');
     }
-    const relayUrl = `${this.config.ohttpRelay!.replace(/\/$/, '')}/ohttp`;
+    const relayUrl = new URL('/ohttp', relay.origin).toString();
     let openedOk = false;
     let openedHeaders: Array<[string, string]> | undefined;
     let openedStatus = 0;
@@ -562,6 +567,13 @@ export class TransportController {
           signal: init.signal,
         });
       } catch (e) {
+        // A caller-initiated abort (component unmount / ON_STOP / cancel) is NOT a
+        // transport failure: never flip the whole route to blocked just because a
+        // request was cancelled (Agent #585 P1). Only a real network failure blocks.
+        const errName = (e as { name?: string } | null)?.name;
+        if (errName === 'AbortError' || init.signal?.aborted === true) {
+          throw e;
+        }
         this.markBlocked();
         throw new LecError('E-0501', `relay unreachable: ${(e as Error).message}`);
       }

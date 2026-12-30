@@ -67,8 +67,11 @@ describe('ChainDO safe alarm handler — ring fence, pause, archive sync (P0-01/
     const sha = toHex(sha256(data));
     const { fn, calls } = neonMock((call) => {
       if (call === 0) return json({ rows: [{ epoch: '0' }], rowCount: 1 }); // INSERT note_bundles
-      if (call === 1) return json({ rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(data.length) }] }); // read-back
-      return json({ rows: [], rowCount: 1 }); // UPDATE sync_state
+      if (call === 1)
+        return json({
+          rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(data.length), height_from: '0', height_to: '59' }],
+        }); // read-back
+      return json({ rows: [{ last_epoch: '0', last_height: '59' }], rowCount: 1 }); // guarded UPDATE sync_state
     });
     const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
     const { doObj, storage } = await makeTestDo({ STORAGE_ADAPTER: adapter }, NOW);
@@ -118,8 +121,11 @@ describe('ChainDO safe alarm handler — ring fence, pause, archive sync (P0-01/
     const { fn } = neonMock((call) => {
       if (attempt === 0) return json({ message: 'cold start timeout' }, 503); // first tick fails
       if (call === 1) return json({ rows: [{ epoch: '0' }], rowCount: 1 });
-      if (call === 2) return json({ rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(data.length) }] });
-      return json({ rows: [], rowCount: 1 });
+      if (call === 2)
+        return json({
+          rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(data.length), height_from: '0', height_to: '59' }],
+        });
+      return json({ rows: [{ last_epoch: '0', last_height: '59' }], rowCount: 1 });
     });
     const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
     const { doObj, storage } = await makeTestDo({ STORAGE_ADAPTER: adapter }, NOW);

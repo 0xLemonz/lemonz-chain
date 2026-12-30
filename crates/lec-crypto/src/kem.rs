@@ -579,7 +579,10 @@ mod preimage_tests {
                 }
                 let brute = brute_preimage(y, d);
                 assert_eq!(from_ivs, brute, "preimage mismatch y={y} d={d}");
-                assert!(!brute.is_empty(), "non-rejecting compress must cover y={y} d={d}");
+                assert!(
+                    !brute.is_empty(),
+                    "non-rejecting compress must cover y={y} d={d}"
+                );
             }
         }
         // Exact dv=5 wrap structure documented in the audit (C-1):
@@ -631,7 +634,10 @@ mod preimage_tests {
                 chi += (o - exp) * (o - exp) / exp;
             }
         }
-        assert!(chi < 220.0, "chi-square {chi:.2} indicates non-uniform preimage sampling");
+        assert!(
+            chi < 220.0,
+            "chi-square {chi:.2} indicates non-uniform preimage sampling"
+        );
     }
 
     #[test]

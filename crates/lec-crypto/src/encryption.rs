@@ -301,7 +301,7 @@ pub fn decrypt_note(
 
     let aad = note_aad(ctx, cmx, &enc.epk_x25519);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
-    let plaintext = cipher
+    let mut plaintext = cipher
         .decrypt(
             XNonce::from_slice(&nonce),
             Payload {
@@ -310,7 +310,15 @@ pub fn decrypt_note(
             },
         )
         .map_err(|_| CryptoError::DecryptionFailed)?;
-    let note = NotePlaintext::from_bytes(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?;
+    let note = match NotePlaintext::from_bytes(&plaintext) {
+        Ok(n) => n,
+        Err(_) => {
+            plaintext.zeroize();
+            return Err(CryptoError::DecryptionFailed);
+        }
+    };
+    // Zeroize the temporary decrypted buffer (the returned NotePlaintext is the result).
+    plaintext.zeroize();
 
     // Bind the decrypted note to cmx via the commitment.
     let cm = compute_cm(&note).map_err(|_| CryptoError::DecryptionFailed)?;

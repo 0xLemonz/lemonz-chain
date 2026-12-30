@@ -219,13 +219,23 @@ describe('NeonAdapter — Neon HTTP SQL transport contract', () => {
     });
   });
 
-  it('putEpochBundle writes note_bundles + read-back + sync_state update', async () => {
+  it('putEpochBundle writes note_bundles + read-back + guarded sync_state update', async () => {
     const payload = utf8Encode('epoch-bundle-payload');
     const sha = toHex(sha256(payload));
     const { fn, calls } = makeMock((_req, i) => {
       if (i === 0) return jsonResponse({ rows: [{ epoch: '3' }], rowCount: 1 });
-      if (i === 1) return jsonResponse({ rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(payload.length) }] });
-      return jsonResponse({ rows: [], rowCount: 1 });
+      if (i === 1)
+        return jsonResponse({
+          rows: [
+            {
+              bundle_sha256: `\\x${sha}`,
+              byte_len: String(payload.length),
+              height_from: '180',
+              height_to: '239',
+            },
+          ],
+        });
+      return jsonResponse({ rows: [{ last_epoch: '3', last_height: '239' }], rowCount: 1 });
     });
     const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
     const receipt = await adapter.putEpochBundle({
@@ -239,8 +249,118 @@ describe('NeonAdapter — Neon HTTP SQL transport contract', () => {
     expect(receipt).toMatchObject({ key: 'epoch:3', inserted: true, verified: true, byte_len: payload.length });
     expect(calls).toHaveLength(3);
     expect((calls[0]!.body as { query: string }).query).toContain('INSERT INTO public.note_bundles');
-    expect((calls[2]!.body as { query: string }).query).toContain('UPDATE public.sync_state');
-    expect((calls[2]!.body as { query: string }).query).toContain('GREATEST(last_height');
+    expect((calls[1]!.body as { query: string }).query).toContain('height_from, height_to');
+    const updateQuery = (calls[2]!.body as { query: string }).query;
+    expect(updateQuery).toContain('UPDATE public.sync_state');
+    expect(updateQuery).toContain('GREATEST(last_height');
+    // Phase 6 (Jack #587): strict `>` for last_block_hash, write-once PVK pin, RETURNING guard.
+    expect(updateQuery).toContain('$2::bigint > last_height');
+    expect(updateQuery).not.toContain('>= last_height');
+    expect(updateQuery).toContain('CASE WHEN pvk_sha256 = $5 THEN $4::bytea');
+    expect(updateQuery).toContain('RETURNING last_epoch, last_height');
+    const updateParams = (calls[2]!.body as { params: unknown[] }).params;
+    expect(updateParams[2]).toBe(`\\x${'ab'.repeat(32)}`);
+    expect(updateParams[3]).toBe(`\\x${'cd'.repeat(32)}`);
+    expect(updateParams[4]).toBe(`\\x${'00'.repeat(32)}`);
+  });
+
+  it('putEpochBundle: PVK pin mismatch fails closed (no silent pvk_sha256 rewrite, Jack #587 P1)', async () => {
+    const payload = utf8Encode('epoch-bundle-pvk');
+    const sha = toHex(sha256(payload));
+    const { fn } = makeMock((_req, i) => {
+      if (i === 0) return jsonResponse({ rows: [], rowCount: 1 });
+      if (i === 1)
+        return jsonResponse({
+          rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(payload.length), height_from: '60', height_to: '119' }],
+        });
+      if (i === 2) return jsonResponse({ rows: [], rowCount: 0 }); // guarded UPDATE matched 0 rows
+      return jsonResponse({ rows: [{ pvk_sha256: 'ee'.repeat(32), last_height: '119', last_block_hash: 'ab'.repeat(32) }] });
+    });
+    const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
+    await expect(
+      adapter.putEpochBundle({
+        epoch: 1,
+        height_from: 60,
+        height_to: 119,
+        payload,
+        block_hash: 'ab'.repeat(32),
+        pvk_sha256: 'cd'.repeat(32),
+      }),
+    ).rejects.toMatchObject({ lecCode: 'E-1113', message: expect.stringMatching(/PVK_PIN_MISMATCH/) });
+  });
+
+  it('putEpochBundle: same-height replay with a different last_block_hash is ARCHIVE_CONFLICT (strict >)', async () => {
+    const payload = utf8Encode('epoch-bundle-replay');
+    const sha = toHex(sha256(payload));
+    const { fn } = makeMock((_req, i) => {
+      if (i === 0) return jsonResponse({ rows: [], rowCount: 1 });
+      if (i === 1)
+        return jsonResponse({
+          rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(payload.length), height_from: '60', height_to: '119' }],
+        });
+      if (i === 2) return jsonResponse({ rows: [], rowCount: 0 });
+      return jsonResponse({ rows: [{ pvk_sha256: 'cd'.repeat(32), last_height: '119', last_block_hash: '99'.repeat(32) }] });
+    });
+    const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
+    await expect(
+      adapter.putEpochBundle({
+        epoch: 1,
+        height_from: 60,
+        height_to: 119,
+        payload,
+        block_hash: 'ab'.repeat(32),
+        pvk_sha256: 'cd'.repeat(32),
+      }),
+    ).rejects.toMatchObject({ lecCode: 'E-1113', message: expect.stringMatching(/ARCHIVE_CONFLICT.*last_block_hash/) });
+  });
+
+  it('putEpochBundle: missing sync_state singleton raises SYNC_STATE_MISSING (never a silent OK)', async () => {
+    const payload = utf8Encode('epoch-bundle-no-sync-state');
+    const sha = toHex(sha256(payload));
+    const { fn } = makeMock((_req, i) => {
+      if (i === 0) return jsonResponse({ rows: [], rowCount: 1 });
+      if (i === 1)
+        return jsonResponse({
+          rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(payload.length), height_from: '0', height_to: '59' }],
+        });
+      if (i === 2) return jsonResponse({ rows: [], rowCount: 0 });
+      return jsonResponse({ rows: [] });
+    });
+    const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
+    await expect(
+      adapter.putEpochBundle({
+        epoch: 0,
+        height_from: 0,
+        height_to: 59,
+        payload,
+        block_hash: 'ab'.repeat(32),
+        pvk_sha256: 'cd'.repeat(32),
+      }),
+    ).rejects.toMatchObject({ lecCode: 'E-1113', message: expect.stringMatching(/SYNC_STATE_MISSING/) });
+  });
+
+  it('putEpochBundle: stored height range differing from the payload range is ARCHIVE_CONFLICT (Jack #587 P2)', async () => {
+    const payload = utf8Encode('epoch-bundle-range');
+    const sha = toHex(sha256(payload));
+    const { fn, calls } = makeMock((_req, i) => {
+      if (i === 0) return jsonResponse({ rows: [], rowCount: 0 });
+      return jsonResponse({
+        rows: [{ bundle_sha256: `\\x${sha}`, byte_len: String(payload.length), height_from: '60', height_to: '118' }],
+      });
+    });
+    const adapter = new NeonAdapter({ connectionString: CONN, fetchImpl: fn });
+    await expect(
+      adapter.putEpochBundle({
+        epoch: 1,
+        height_from: 60,
+        height_to: 119,
+        payload,
+        block_hash: 'ab'.repeat(32),
+        pvk_sha256: 'cd'.repeat(32),
+      }),
+    ).rejects.toMatchObject({ lecCode: 'E-1113', message: expect.stringMatching(/range/) });
+    // Rejected before any sync_state write.
+    expect(calls).toHaveLength(2);
   });
 
   it('propagates 42501 privilege errors and never leaks the connection string/password', async () => {

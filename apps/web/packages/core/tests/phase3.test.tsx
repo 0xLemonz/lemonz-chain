@@ -633,3 +633,62 @@ describe('stripBidiControls / stripDangerousBidi / ZIP-321 message', () => {
     if (p2.ok) expect(p2.uri.message).toBe('ab');
   });
 });
+
+describe('OhttpClient — Phase 6 concurrency/pin invariants (Agent #581)', () => {
+  it('reserves pending slots before awaiting the port so concurrent cold-start seals cannot overflow maxPending', async () => {
+    const fake = makeFakePort();
+    let releasePort!: (p: OhttpWasmPort) => void;
+    const portGate = new Promise<OhttpWasmPort>((r) => {
+      releasePort = r;
+    });
+    const client = new OhttpClient(() => portGate, { maxPending: 2 });
+    const calls = Array.from({ length: 5 }, () => client.seal('ab', 16_384, 'GET', 'a', '/v1/tip', '', ''));
+    // All 5 seal() calls reached the port await; release the port now.
+    releasePort(fake.port);
+    const results = await Promise.all(calls);
+    expect(results.filter((r) => r.ok)).toHaveLength(2);
+    expect(results.filter((r) => !r.ok && r.code === 'E-0501')).toHaveLength(3);
+    expect(client.pendingCount).toBe(2);
+    expect(fake.pending.size).toBe(2);
+  });
+
+  it('duplicate request_id frees the colliding slot on both sides and fails closed', async () => {
+    let aborts = 0;
+    const fixedPort: OhttpWasmPort = {
+      ohttp_seal_request_json: () => JSON.stringify({ ok: true, request_id: 42, request_hex: 'ab'.repeat(16_384) }),
+      ohttp_open_response_json: () => JSON.stringify({ ok: false, code: 'E-0201', message: 'no' }),
+      ohttp_abort_request: () => {
+        aborts++;
+        return true;
+      },
+    };
+    const client = new OhttpClient(fixedPort);
+    const first = await client.seal('ab', 16_384, 'GET', 'a', '/v1/tip', '', '');
+    expect(first.ok).toBe(true);
+    expect(client.pendingIds()).toEqual([42]);
+    const dup = await client.seal('ab', 16_384, 'GET', 'a', '/v1/tip', '', '');
+    expect(dup).toMatchObject({ ok: false, code: 'E-0202' });
+    // JS map and WASM slot agree: neither still holds id 42.
+    expect(client.pendingCount).toBe(0);
+    expect(aborts).toBe(1);
+  });
+
+  it('keyId pin is a uint8 (RFC 9458 §3.1): 0 and 255 accepted, 256 rejected', () => {
+    const fake = makeFakePort({ pinned: true });
+    expect(() => new OhttpClient(fake.port, { keyId: 0 })).not.toThrow();
+    expect(() => new OhttpClient(fake.port, { keyId: 255 })).not.toThrow();
+    expect(() => new OhttpClient(fake.port, { keyId: 256 })).toThrow(RangeError);
+    expect(() => new OhttpClient(fake.port, { keyId: -1 })).toThrow(RangeError);
+  });
+
+  it('abort() without a resolved port never lazily instantiates the WASM loader', async () => {
+    let loaderCalls = 0;
+    const client = new OhttpClient(async () => {
+      loaderCalls++;
+      return makeFakePort().port;
+    });
+    await client.abort(99);
+    expect(loaderCalls).toBe(0);
+    expect(client.pendingCount).toBe(0);
+  });
+});

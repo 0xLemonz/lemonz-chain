@@ -11,7 +11,7 @@ import { buildBundle, buildTruncatedActionBundle, toHexStr } from './helpers/bun
 import { sha256, toHex, utf8Encode, canonicalJson } from '../src/crypto';
 import { computeTxid, parseBundle } from '../src/bundle';
 import { peerCardSigningBytes } from '../src/peer-card';
-import { LecError } from '../src/types';
+import { LecError, MAX_BLOCK_BYTES, MAX_TX_BODY_BYTES } from '../src/types';
 
 const NOW = 1_800_000_000; // fixed clock
 const ORIGIN = 'https://lec.example.org';
@@ -530,3 +530,64 @@ describe('Circuit breaker at the Worker edge + fail-closed startup checks (#550/
 
 // deterministic JSON helper reference (used by canonical signature tests elsewhere)
 void canonicalJson;
+
+describe('Phase 6 — streaming body cap without Content-Length (no unbounded isolate buffering)', () => {
+  it('rejects an oversized chunked /v1/submit body with 413 E-1106 and cancels the stream', async () => {
+    const { env } = await makeWorker();
+    let pulled = 0;
+    const chunk = new Uint8Array(8192).fill(0x41);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += chunk.length;
+        if (pulled > 10 * 1024 * 1024) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    const req = new Request(`${ORIGIN}/v1/submit`, {
+      method: 'POST',
+      body: stream,
+      duplex: 'half',
+    } as unknown as RequestInit);
+    expect(req.headers.get('content-length')).toBeNull();
+    const res = await handleRequest(req, env);
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: { lec_code: string; message: string } };
+    expect(body.error.lec_code).toBe('E-1106');
+    expect(body.error.message).toContain('PAYLOAD_TOO_LARGE');
+    // The reader stopped at the cap instead of buffering the whole 10 MB stream.
+    expect(pulled).toBeLessThanOrEqual(MAX_TX_BODY_BYTES + 8192 * 3);
+    expect(pulled).toBeLessThan(1_000_000);
+  });
+
+  it('rejects an oversized chunked /v1/block body with 413 E-1106', async () => {
+    const { env } = await makeWorker();
+    let pulled = 0;
+    const chunk = new Uint8Array(16_384).fill(0x42);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += chunk.length;
+        if (pulled > 4 * 1024 * 1024) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    const req = new Request(`${ORIGIN}/v1/block`, {
+      method: 'POST',
+      body: stream,
+      duplex: 'half',
+    } as unknown as RequestInit);
+    const res = await handleRequest(req, env);
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: { lec_code: string; message: string } };
+    expect(body.error.lec_code).toBe('E-1106');
+    expect(body.error.message).toContain('PAYLOAD_TOO_LARGE');
+    expect(pulled).toBeLessThanOrEqual(MAX_BLOCK_BYTES + 16_384 * 3);
+    expect(pulled).toBeLessThan(1_000_000);
+  });
+
+  it('still accepts a normal small body through the streaming path', async () => {
+    const { env } = await makeWorker();
+    const bundle = buildBundle(2, { seed: 99, circuitVersion: 3 });
+    const res = await handleRequest(post('/v1/submit', bundle), env);
+    expect(res.status).toBe(202);
+  });
+});

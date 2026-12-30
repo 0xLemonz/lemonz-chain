@@ -32,7 +32,7 @@ use ml_kem::array::ArrayN;
 use pasta_curves::Fp;
 use rand_core06::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// X-Wing encapsulation (public) key size: `ML-KEM-768 ek (1,184) || X25519 pk (32)`.
 pub const XWING_PK_BYTES: usize = 1_216;
@@ -87,8 +87,10 @@ impl std::fmt::Debug for CloudEncryptedNote {
 }
 
 /// Derive an X-Wing keypair from a 32-byte seed → `(sk, pk)`.
-pub fn xwing_keypair_from_seed(seed: &[u8; XWING_SK_BYTES]) -> ([u8; XWING_SK_BYTES], [u8; XWING_PK_BYTES]) {
-    use x_wing::{Decapsulator as _, KeyExport as _, DecapsulationKey};
+pub fn xwing_keypair_from_seed(
+    seed: &[u8; XWING_SK_BYTES],
+) -> ([u8; XWING_SK_BYTES], [u8; XWING_PK_BYTES]) {
+    use x_wing::{DecapsulationKey, Decapsulator as _, KeyExport as _};
     let dk = DecapsulationKey::from(*seed);
     let ek = dk.encapsulation_key();
     let pk_arr = ek.to_bytes();
@@ -116,8 +118,8 @@ pub fn xwing_encaps(
         .map_err(|_| CryptoError::InvalidRecipient("invalid X-Wing encapsulation key"))?;
     let mut randomness = [0u8; 64];
     OsRng.fill_bytes(&mut randomness);
-    let rand_arr = ArrayN::<u8, 64>::try_from(&randomness[..])
-        .map_err(|_| CryptoError::KemFailure)?;
+    let rand_arr =
+        ArrayN::<u8, 64>::try_from(&randomness[..]).map_err(|_| CryptoError::KemFailure)?;
     let (ct_arr, ss_arr) = ek.encapsulate_deterministic(&rand_arr);
     {
         use zeroize::Zeroize;
@@ -153,8 +155,10 @@ pub fn derive_cloud_note_keys(ss: &[u8; 32]) -> Zeroizing<([u8; 32], [u8; 24], u
     let mut key = Zeroizing::new([0u8; 32]);
     let mut nonce = Zeroizing::new([0u8; 24]);
     let mut vt = [0u8; 1];
-    hk.expand(b"lec-note-v1-key", &mut key[..]).expect("32 bytes");
-    hk.expand(b"lec-note-v1-nonce", &mut nonce[..]).expect("24 bytes");
+    hk.expand(b"lec-note-v1-key", &mut key[..])
+        .expect("32 bytes");
+    hk.expand(b"lec-note-v1-nonce", &mut nonce[..])
+        .expect("24 bytes");
     hk.expand(b"lec-note-v1-view-tag", &mut vt).expect("1 byte");
     Zeroizing::new((*key, *nonce, vt[0]))
 }
@@ -251,7 +255,7 @@ pub fn decrypt_note_xwing(
     }
     let aad_hash = cloud_note_aad_hash(aad, enc.view_tag, &xwing_ct);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-    let plaintext = cipher
+    let mut plaintext = cipher
         .decrypt(
             XNonce::from_slice(&nonce[..]),
             Payload {
@@ -261,12 +265,21 @@ pub fn decrypt_note_xwing(
         )
         .map_err(|_| CryptoError::DecryptionFailed)?;
     if plaintext.len() != NOTE_PLAINTEXT_BYTES {
+        plaintext.zeroize();
         return Err(CryptoError::DecryptionFailed);
     }
-    let note = NotePlaintext::from_bytes(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?;
+    let note = match NotePlaintext::from_bytes(&plaintext) {
+        Ok(n) => n,
+        Err(_) => {
+            plaintext.zeroize();
+            return Err(CryptoError::DecryptionFailed);
+        }
+    };
+    // Zeroize the temporary decrypted buffer (the returned NotePlaintext is the result).
+    plaintext.zeroize();
     let cm = compute_cm(&note).map_err(|_| CryptoError::DecryptionFailed)?;
-    let cmx_expected: Fp = crate::field::fp_from_repr(&aad.cmx)
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+    let cmx_expected: Fp =
+        crate::field::fp_from_repr(&aad.cmx).map_err(|_| CryptoError::DecryptionFailed)?;
     if cm != cmx_expected {
         return Err(CryptoError::DecryptionFailed);
     }

@@ -19,8 +19,8 @@ pub mod kem;
 pub mod keys;
 pub mod note;
 pub mod pedersen;
-pub mod xwing;
 pub mod poseidon;
 pub mod redpallas;
+pub mod xwing;
 
 pub use error::{CryptoError, Observed};

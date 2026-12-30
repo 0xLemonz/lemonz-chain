@@ -563,6 +563,14 @@ export class NeonAdapter implements StorageAdapter {
 
   async putEpochBundle(bundle: EpochNoteBundle): Promise<ArchiveReceipt> {
     const exp = buildArchiveExpectation(`epoch:${bundle.epoch}`, bundle.payload);
+    const blockHashHex = normalizeHash32(bundle.block_hash);
+    const pvkHex = normalizeHash32(bundle.pvk_sha256);
+    if (!blockHashHex || !pvkHex) {
+      throw new ArchiveConflictError(
+        `ARCHIVE_CONFLICT: epoch ${bundle.epoch} has a malformed block_hash/pvk_sha256`,
+        { key: exp.key },
+      );
+    }
     const insert = await this.sqlQuery(
       `INSERT INTO public.note_bundles (epoch, height_from, height_to, bundle_sha256, byte_len, payload)
        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (epoch) DO NOTHING RETURNING epoch`,
@@ -575,8 +583,10 @@ export class NeonAdapter implements StorageAdapter {
         bundle.payload,
       ],
     );
+    // Read-back must include the height range: an existing epoch row with the same payload
+    // but a different range is an ARCHIVE_CONFLICT (mirrors the Supabase RPC, Jack #587 P2).
     const readBack = await this.sqlQuery(
-      `SELECT bundle_sha256, byte_len FROM public.note_bundles WHERE epoch = $1`,
+      `SELECT bundle_sha256, byte_len, height_from, height_to FROM public.note_bundles WHERE epoch = $1`,
       [bundle.epoch],
     );
     const row = readBack[0];
@@ -590,21 +600,64 @@ export class NeonAdapter implements StorageAdapter {
       { sha256: decodePgHash(row.bundle_sha256), byte_len: safeNumber(row.byte_len, 'byte_len') },
       insert.length > 0,
     );
-    await this.sqlQuery(
+    if (
+      safeNumber(row.height_from, 'height_from') !== bundle.height_from ||
+      safeNumber(row.height_to, 'height_to') !== bundle.height_to
+    ) {
+      throw new ArchiveConflictError(
+        `ARCHIVE_CONFLICT: epoch ${bundle.epoch} stored range ${String(row.height_from)}-${String(row.height_to)} != ${bundle.height_from}-${bundle.height_to}`,
+        { key: exp.key },
+      );
+    }
+    // Guarded monotonic sync_state advancement (Jack #587):
+    //  - pvk_sha256 is write-once (zero seed may be filled once; never silently rewritten);
+    //  - last_block_hash only moves on STRICT height advance (`>`), and a same-height
+    //    replay with a different hash matches zero rows ⇒ ARCHIVE_CONFLICT;
+    //  - a missing singleton row matches zero rows and is detected below (never a silent OK).
+    const zeroPin = `\\x${'00'.repeat(32)}`;
+    const updated = await this.sqlQuery(
       `UPDATE public.sync_state SET
          last_epoch = GREATEST(last_epoch, $1),
          last_height = GREATEST(last_height, $2),
-         last_block_hash = CASE WHEN $2::bigint >= last_height THEN $3 ELSE last_block_hash END,
-         pvk_sha256 = $4,
+         last_block_hash = CASE WHEN $2::bigint > last_height THEN $3::bytea ELSE last_block_hash END,
+         pvk_sha256 = CASE WHEN pvk_sha256 = $5 THEN $4::bytea ELSE pvk_sha256 END,
          updated_at = now()
-       WHERE id = 1`,
+       WHERE id = 1
+         AND (pvk_sha256 = $5 OR pvk_sha256 = $4::bytea)
+         AND NOT ($2::bigint = last_height AND $3::bytea <> last_block_hash)
+       RETURNING last_epoch, last_height`,
       [
         bundle.epoch,
         bundle.height_to,
-        fromHex(normalizeHash32(bundle.block_hash) ?? ''),
-        fromHex(normalizeHash32(bundle.pvk_sha256) ?? ''),
+        `\\x${blockHashHex}`,
+        `\\x${pvkHex}`,
+        zeroPin,
       ],
     );
+    if (updated.length === 0) {
+      const state = await this.sqlQuery(
+        `SELECT encode(pvk_sha256, 'hex') AS pvk_sha256, last_height, encode(last_block_hash, 'hex') AS last_block_hash
+           FROM public.sync_state WHERE id = 1`,
+      );
+      const s = state[0];
+      if (!s) {
+        throw new ArchiveConflictError(
+          'SYNC_STATE_MISSING: public.sync_state row id=1 is missing',
+          { key: exp.key },
+        );
+      }
+      const storedPin = String(s.pvk_sha256 ?? '').toLowerCase();
+      if (storedPin !== '0'.repeat(64) && storedPin !== pvkHex) {
+        throw new ArchiveConflictError(
+          `PVK_PIN_MISMATCH: sync_state pvk_sha256 ${storedPin.slice(0, 16)}… != ${pvkHex.slice(0, 16)}…`,
+          { key: exp.key },
+        );
+      }
+      throw new ArchiveConflictError(
+        `ARCHIVE_CONFLICT: sync_state replay at height ${bundle.height_to} with a different last_block_hash`,
+        { key: exp.key },
+      );
+    }
     return receipt;
   }
 

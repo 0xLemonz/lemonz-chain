@@ -563,6 +563,56 @@ interface PowWindowBody {
   consecutive_empty_blocks: number;
 }
 
+/**
+ * Read the request body with a hard byte cap. A chunked request without a
+ * `Content-Length` header is streamed and cancelled as soon as the cap is exceeded,
+ * so an attacker cannot force the isolate to buffer an unbounded payload.
+ */
+async function readBodyCapped(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const body = (request as unknown as { body?: ReadableStream<Uint8Array> | null }).body;
+  if (!body || typeof body.getReader !== 'function') {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body ${buf.length} B exceeds ${maxBytes} B`);
+    }
+    return buf;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* best effort cancel */
+          }
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body exceeds ${maxBytes} B`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released/cancelled */
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
 // ───────────────────────────── Main handler ─────────────────────────────
 
 export async function handleRequest(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
@@ -752,10 +802,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${MAX_TX_BODY_BYTES} B`);
         }
       }
-      const buf = new Uint8Array(await request.arrayBuffer());
-      if (buf.length > MAX_TX_BODY_BYTES) {
-        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body ${buf.length} B exceeds ${MAX_TX_BODY_BYTES} B`);
-      }
+      const buf = await readBodyCapped(request, MAX_TX_BODY_BYTES);
       // P0-04: parseBundle rejects weight > 8 / invalid shapes BEFORE any proof verification.
       const bundle = parseBundle(buf);
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
@@ -844,10 +891,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${MAX_BLOCK_BYTES} B`);
         }
       }
-      const raw = new Uint8Array(await request.arrayBuffer());
-      if (raw.length > MAX_BLOCK_BYTES) {
-        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: body ${raw.length} B exceeds ${MAX_BLOCK_BYTES} B`);
-      }
+      const raw = await readBodyCapped(request, MAX_BLOCK_BYTES);
       const block = parseBlockWire(raw);
       // P0-04 shape gate BEFORE any proof verification or DO write: [2,8]/[8,8] ⇒ 413 E-1112.
       const parsedBundles = block.bundles.map((b) => parseBundle(b));

@@ -10,8 +10,7 @@
 use crate::domains::{xof, D_DIVERSIFIER, D_DIVERSIFY, D_RCM};
 use crate::error::CryptoError;
 use crate::field::{
-    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, point_from_bytes,
-    point_to_bytes,
+    fp_from_repr, fp_from_uniform_bytes, fp_to_repr, point_from_bytes, point_to_bytes,
 };
 use crate::poseidon::{hash_cm, hash_ivk, hash_nf};
 use core::fmt;

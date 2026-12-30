@@ -1,8 +1,18 @@
-# lemonz-chain (LEC)
+# lemonz-chain (LEC) — Cloud-LEC · ZK Eclipse
 
-Phase A reference implementation of the **Lemonz Chain (LEC)** cryptographic core and Halo2 IPA
-circuits, built against `research/LEMONZ-CHAIN-ENGINEERING-BLUEPRINT.md` (v1.0) with the
+Reference implementation of **Lemonz Chain (LEC)**: the Rust consensus/crypto core and Halo2 IPA
+circuits (Phases A–F), the **Cloud-LEC** edge Worker + `ChainDO` Durable Object + archive + BYOC
+miner stack, the **ZK Eclipse** web UI (Explorer / Portal / Wallet PWA, under `apps/web/`), and the
+Android **Cloud Miner** app under `apps/android-cloud-miner/`.
+
+Built against `research/LEMONZ-CHAIN-ENGINEERING-BLUEPRINT.md` (v1.0) with the
 **Round 3 Audit LOCKED UPDATES** (Bob #291 / Agent #293).
+
+> **Honest status (`v1.0.0-rc1`, 2026-12-30):** **Conditional-Go for TESTNET / DEV-RC**, **No-Go
+> for mainnet** — the Groth16 `PINNED_VK_*` keys in `apps/cloud` are **DEV fixtures** (no Trusted
+> Setup ceremony yet) and the Android release APK's domain/SPKI pins are fail-closed placeholders.
+> See [`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md) and
+> [`research/CLOUD-LEC-PHASE6-FULL-AUDIT-REPORT.md`](research/CLOUD-LEC-PHASE6-FULL-AUDIT-REPORT.md).
 
 ## Crates
 
@@ -108,3 +118,54 @@ cargo build --target x86_64-pc-windows-gnu --offline --bin lemonzd --bin lemonz-
 ```
 Produces `lemonzd.exe`, `lemonz-miner.exe`, `lec-indexer.exe` and `lec-pool.exe` (PE32+ x86-64 console)
 in `target/x86_64-pc-windows-gnu/debug/`.
+
+---
+
+## Cloud-LEC — Edge Worker, Durable Object, Web UI (ZK Eclipse) & Android Cloud Miner
+
+| Component | Path | Responsibility |
+|---|---|---|
+| Cloud edge + `ChainDO` + archive | `apps/cloud/` | Cloudflare Worker router (`/health`, `/v1/tip`, `/v1/status`, `/v1/compact`, `/v1/subtrees`, `/v1/submit`, `/v1/block`, `/v1/peers`, `/v1/sync/branch`, `/v1/epoch/:n/bundle`), SQLite `ChainDO` (chain state, mempool, `QuotaLease` P0-01, archive outbox P0-03, peer cards, Light-PoW/LWMA), Groth16 WASM gate, `NeonAdapter` / `SupabaseAdapter` archive with mandatory read-back + `archive-receipt.ts`, `peer-card.ts` SSRF guards, BYOC miner CLI (`tools/byoc-miner.ts`). |
+| Web (ZK Eclipse) | `apps/web/` | Three Vite/React apps — **Explorer** (`apps/explorer`), **Portal** (`apps/portal`), **Wallet PWA** (`apps/wallet-pwa`) — over shared `packages/core` (transport with fail-closed OHTTP / Tor / live / local modes, `ohttpClient.ts` RFC 9458, encrypted vault, `lec-wasm` prover) and `packages/ui`. Discord-style dark obsidian/citrine shell, locked **ZK Eclipse** mark, zero-CDN fonts, strict CSP (`style-src 'self'`, no `'unsafe-inline'`). |
+| Android Cloud Miner | `apps/android-cloud-miner/` | Kotlin + Jetpack Compose control-plane app (no local PoW): Android Keystore ECDSA P-256 identity, dual SPKI pinning + signed pin manifest, OHTTP via `lec-mobile-ffi` (relay ≠ gateway), `EdgeHeaders` (`X-LEC-*` backoff/failover), `NodeUrlPolicy` (BYOC), `BidiSanitizer`, `PaymentUriGuard` (ZIP-321), 15-state lease/payout machine, JVM JUnit harness (`tools/run_unit_tests_jvm.sh`) and `tools/verify_static.mjs` / `tools/verify_release_gate.mjs`. |
+
+**BYOC deployment guide (no credit card, no R2):** [`apps/cloud/BYOC-DEPLOY.md`](apps/cloud/BYOC-DEPLOY.md)
+**Architecture / design:** [`research/CLOUD-LEC-UI-DESIGN-SPEC.md`](research/CLOUD-LEC-UI-DESIGN-SPEC.md),
+[`research/CLOUD-LEC-PHASE4-WAVE1-REPORT.md`](research/CLOUD-LEC-PHASE4-WAVE1-REPORT.md),
+[`research/CLOUD-LEC-PHASE5-REPORT.md`](research/CLOUD-LEC-PHASE5-REPORT.md),
+[`research/CLOUD-LEC-PHASE6-FULL-AUDIT-REPORT.md`](research/CLOUD-LEC-PHASE6-FULL-AUDIT-REPORT.md).
+
+### Verified test counts (`v1.0.0-rc1`, 2026-12-30)
+
+| Stack | Command | Result |
+|---|---|---|
+| Rust workspace (17 crates + 4 bins) | `cargo test --workspace --offline -- --test-threads=1` | **255 passed, 0 failed** (run in crate groups; `lec-crypto` clippy + `cargo fmt --check` clean) |
+| Cloud | `cd apps/cloud && npx tsc --noEmit && npm test` | **192 passed** (14 Vitest files), `tsc` clean |
+| Web | `cd apps/web && npx tsc --noEmit && npm test && npm run build` | **150 passed** (12 files), `tsc` clean, 3 production builds |
+| Android | `tools/run_unit_tests_jvm.sh` + `node tools/verify_static.mjs` | **70 JUnit tests** (13 classes) + **353/353** static checks |
+
+These supersede the Phase F numbers (177 Rust / 71 Vitest). CI workflow:
+`.github/workflows/release.yml` (`rust-linux`, `rust-windows`, `web-tests`, `android-apk` with
+static verification, JUnit, `assembleDebug` + `aapt2` APK gate; tag builds additionally run
+`tools/verify_release_gate.mjs`).
+
+### Dev/testnet keys vs mainnet Trusted Setup ceremony (honest note)
+
+- `apps/cloud/keys/vk2.bin` / `vk8.bin`, the four `PINNED_VK_*` vars in `apps/cloud/wrangler.toml`
+  and the Groth16 fixtures in `crates/lec-groth16-gate/tests/fixtures/` are **deterministic DEV
+  fixture keys** (`examples/gen_cloud_fixtures.rs`). They let the verifier pipeline run end-to-end
+  on testnet but **offer no soundness against anyone who knows the fixture toxic waste**. Mainnet
+  requires generating real keys in a public multi-party Trusted Setup ceremony, then replacing
+  the files and re-running `node scripts/embed-pinned-keys.mjs` (the WASM gate fails closed
+  `503 E-1114 VERIFIER_UNAVAILABLE` when keys/pins are absent).
+- `PQ_CAPABILITY_REQUIRED = "1"` in `wrangler.toml` makes the Worker fail closed
+  (`503 E-1111 PQ_CAPABILITY_MISSING`) on runtimes without WebCrypto ML-KEM-768.
+- The Android release APK still ships fail-closed placeholders (`gw1.pool.lemonz.example`,
+  `BOOTSTRAP_SPKI_PINS = ""`, `AAAA…`/`BBBB…` pins); `tools/verify_release_gate.mjs` fails
+  tag builds until real values are provisioned.
+
+### License
+
+Dual-licensed under **MIT OR Apache-2.0** (matches `[workspace.package] license` in `Cargo.toml`) —
+see [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE). Security policy and
+known non-goals: [`SECURITY.md`](SECURITY.md).

@@ -6,6 +6,7 @@ import {
   ArchiveConflictError,
   buildArchiveExpectation,
   normalizeHash32,
+  parseStrictByteLen,
   verifyArchiveReadBack,
   verifyCheckpointLink,
   verifyEpochRpcResult,
@@ -178,6 +179,39 @@ describe('P0-03 ArchiveReceipt builder + read-back verifier', () => {
       ),
     ).toThrow(ArchiveConflictError);
   });
+  it('byte_len read-back rejects empty/whitespace/boolean values (Number("") === 0 trap, Jack #583 P2)', () => {
+    // Strict parser itself:
+    expect(parseStrictByteLen(0)).toBe(0);
+    expect(parseStrictByteLen(19)).toBe(19);
+    expect(parseStrictByteLen('19')).toBe(19);
+    expect(parseStrictByteLen('0')).toBe(0);
+    expect(Number.isNaN(parseStrictByteLen(''))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen('   '))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen(false))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen('019'))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen('1.0'))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen(null))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen(undefined))).toBe(true);
+    expect(Number.isNaN(parseStrictByteLen(Number.MAX_SAFE_INTEGER + 1))).toBe(true);
+    // An empty payload (expected byte_len = 0) must NOT accept byte_len "" / "   " / false.
+    const zeroSha = toHex(sha256(new Uint8Array(0)));
+    const zeroExp = { key: 'empty:0', sha256: zeroSha, byte_len: 0 };
+    expect(verifyArchiveReadBack(zeroExp, { sha256: zeroSha, byte_len: 0 }, true).verified).toBe(true);
+    expect(verifyArchiveReadBack(zeroExp, { sha256: zeroSha, byte_len: '0' }, true).verified).toBe(true);
+    for (const bad of ['', '   ', false as unknown as string, '00', ' 0'] ) {
+      expect(() =>
+        verifyArchiveReadBack(zeroExp, { sha256: zeroSha, byte_len: bad as never }, true),
+      ).toThrow(ArchiveConflictError);
+    }
+  });
+
+  it('verifyEpochRpcResult passes through an optional inserted flag and defaults to false', () => {
+    const exp = { key: 'epoch:7', sha256: goodSha, byte_len: payload.length };
+    const base = { status: 'OK', stored_sha256: `\\x${goodSha}`, stored_byte_len: payload.length };
+    expect(verifyEpochRpcResult(exp, base).inserted).toBe(false);
+    expect(verifyEpochRpcResult(exp, { ...base, inserted: true }).inserted).toBe(true);
+  });
+
 });
 
 describe('P0-03 ChainDO archive gate — conflict blocks local prune (#550/#553)', () => {

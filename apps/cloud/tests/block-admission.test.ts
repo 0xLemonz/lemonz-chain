@@ -468,3 +468,44 @@ describe('B-20 two-phase finality: bootstrap 5/7 → ValidatorSetTransition → 
     expect(doObj.getTip().qc_phase).toBe('bft_43_64');
   });
 });
+
+describe('Phase 6 — syncBranch giant-branch / bundle-budget DoS caps', () => {
+  it('rejects a branch over MAX_SYNC_BRANCH_BLOCKS with E-1106 before parsing any header', async () => {
+    const { doObj } = await makeTestDo({}, NOW);
+    const { MAX_SYNC_BRANCH_BLOCKS } = await import('../src/chain-do');
+    const huge = new Array(MAX_SYNC_BRANCH_BLOCKS + 1).fill(null).map(() => ({ header_hex: '', bundles: [] }));
+    await expectLecError(() => doObj.syncBranch(huge, NOW), 'E-1106', /branch too large/);
+    expect(doObj.getTip().height).toBe(0);
+    expect(doObj.getTip().hash).toBe(doObj.readMeta().genesis_hash);
+  });
+
+  it('rejects a branch block with more bundles than MAX_BUNDLES_PER_BLOCK before PoW/bundle parse', async () => {
+    const { doObj } = await makeTestDo({}, NOW);
+    const bad = [
+      {
+        header_hex: '',
+        bundles: [
+          { bytes_hex: '00' },
+          { bytes_hex: '00' },
+          { bytes_hex: '00' },
+        ],
+      },
+    ];
+    await expectLecError(() => doObj.syncBranch(bad, NOW), 'E-1112', /bundles > 2/);
+    expect(doObj.getTip().height).toBe(0);
+  });
+
+  it('rejects a branch whose total bundle bytes exceed the 16 MiB per-call budget', async () => {
+    const { doObj } = await makeTestDo({}, NOW);
+    // One block carrying 2 bundles whose hex exceeds the 16 MiB byte budget (32 MiB hex).
+    const half = 'a'.repeat(16 * 1024 * 1024 + 2);
+    const bad = [
+      {
+        header_hex: '',
+        bundles: [{ bytes_hex: half }, { bytes_hex: half }],
+      },
+    ];
+    await expectLecError(() => doObj.syncBranch(bad, NOW), 'E-1106', /total branch bundle bytes/);
+    expect(doObj.getTip().height).toBe(0);
+  });
+});

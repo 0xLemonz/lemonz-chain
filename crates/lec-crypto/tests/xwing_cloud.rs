@@ -26,14 +26,8 @@ fn note_with_cmx(seed: u8, value: u64) -> (NotePlaintext, CloudNoteAad) {
     let ivk = Fq::from(seed as u64 + 7);
     let d = [seed; 11];
     let pk_d = compute_pk_d(ivk, &d);
-    let note = NotePlaintext::new_with_rseed(
-        value,
-        [seed; 32],
-        [seed + 0x10; 32],
-        d,
-        pk_d,
-    )
-    .unwrap();
+    let note =
+        NotePlaintext::new_with_rseed(value, [seed; 32], [seed + 0x10; 32], d, pk_d).unwrap();
     let cmx = fp_to_repr(compute_cm(&note).unwrap());
     let mut a = aad(seed);
     a.cmx = cmx;
@@ -69,7 +63,10 @@ fn test_two_outputs_independent_xwing_ct() {
     let enc_c = encrypt_note_xwing(&pk_c, &note_c, &aad_c, &ctx, &ovk).unwrap();
 
     // Distinct X-Wing ciphertexts (enc_ct[..1120]), distinct epk, distinct ss.
-    assert_ne!(&enc_r.enc_ct[..XWING_CT_BYTES], &enc_c.enc_ct[..XWING_CT_BYTES]);
+    assert_ne!(
+        &enc_r.enc_ct[..XWING_CT_BYTES],
+        &enc_c.enc_ct[..XWING_CT_BYTES]
+    );
     assert_ne!(enc_r.epk, enc_c.epk);
     let ct_r = <[u8; XWING_CT_BYTES]>::try_from(&enc_r.enc_ct[..XWING_CT_BYTES]).unwrap();
     let ct_c = <[u8; XWING_CT_BYTES]>::try_from(&enc_c.enc_ct[..XWING_CT_BYTES]).unwrap();
@@ -120,7 +117,16 @@ fn test_xwing_tampered_ct_fails_aead() {
 
     // Flip one bit in the ML-KEM part of the X-Wing ct, the X25519 component, and the AEAD
     // part: implicit rejection / AEAD failure must be fail-closed (no garbage plaintext).
-    for pos in [0usize, 500, 1087, 1088, 1119, 1120, 1200, CLOUD_ENC_CT_BYTES - 1] {
+    for pos in [
+        0usize,
+        500,
+        1087,
+        1088,
+        1119,
+        1120,
+        1200,
+        CLOUD_ENC_CT_BYTES - 1,
+    ] {
         let mut bad = enc.clone();
         bad.enc_ct[pos] ^= 0x01;
         if (1088..1120).contains(&pos) {
@@ -242,8 +248,88 @@ fn test_two_outputs_distinct_xwing_ct_and_nonce() {
     // Even encrypting the SAME note twice to the SAME key yields different ct/nonce.
     let enc_same_a = encrypt_note_xwing(&pk1, &note1, &aad1, &ctx, &ovk).unwrap();
     let enc_same_b = encrypt_note_xwing(&pk1, &note1, &aad1, &ctx, &ovk).unwrap();
-    assert_ne!(&enc_same_a.enc_ct[..XWING_CT_BYTES], &enc_same_b.enc_ct[..XWING_CT_BYTES]);
+    assert_ne!(
+        &enc_same_a.enc_ct[..XWING_CT_BYTES],
+        &enc_same_b.enc_ct[..XWING_CT_BYTES]
+    );
     // 184 B AEAD = 168 B note plaintext + 16 B tag; enc_ct = 1,120 + 184 = 1,304 B.
     assert_eq!(enc1.enc_ct.len(), 1_304);
     assert_eq!(enc1.enc_ct.len(), XWING_CT_BYTES + 184);
+}
+
+/// Bob `#582` / `#586`: uniform-error gate — every tampering class after the length check
+/// (ML-KEM ct part, X25519 ct part, AEAD tag/ct, view_tag, epk field, AAD field, wrong
+/// key) must return the single identical error `DecryptionFailed` so no implicit-rejection
+/// oracle exists for an attacker.
+#[test]
+fn test_xwing_decrypt_uniform_error_no_oracle() {
+    let (sk, pk) = xwing_keypair_from_seed(&[0x71; 32]);
+    let (_sk_other, _pk_other) = xwing_keypair_from_seed(&[0x72; 32]);
+    let ctx = NoteContext {
+        network_id: 0x44,
+        consensus_branch: 1,
+    };
+    let ovk = [0x66; 32];
+    let (note, aad0) = note_with_cmx(21, 7_500_000);
+    let enc = encrypt_note_xwing(&pk, &note, &aad0, &ctx, &ovk).unwrap();
+    assert!(decrypt_note_xwing(&sk, &enc, &aad0, &ctx).is_ok());
+
+    // 1) tampered ML-KEM ciphertext component (implicit rejection path)
+    let mut bad_ct_m = enc.clone();
+    bad_ct_m.enc_ct[0] ^= 0x80;
+    // 2) tampered X25519 ciphertext component (epk synced so only the KEM/AEAD path fails)
+    let mut bad_ct_x = enc.clone();
+    bad_ct_x.enc_ct[1088] ^= 0x01;
+    bad_ct_x.epk = bad_ct_x.enc_ct[1088..1120].try_into().unwrap();
+    // 3) tampered AEAD ciphertext / tag (last byte = Poly1305 tag)
+    let mut bad_tag = enc.clone();
+    bad_tag.enc_ct[CLOUD_ENC_CT_BYTES - 1] ^= 0x01;
+    // 4) tampered view_tag
+    let mut bad_vt = enc.clone();
+    bad_vt.view_tag ^= 0x01;
+    // 5) epk field not bound to the X-Wing ciphertext's X25519 component
+    let mut bad_epk = enc.clone();
+    bad_epk.epk[0] ^= 0x01;
+    // 6) wrong AAD (any bound field)
+    let mut aad1 = aad0.clone();
+    aad1.anchor[3] ^= 0x01;
+    // 7) wrong recipient key
+    let (sk_wrong, _) = xwing_keypair_from_seed(&[0x73; 32]);
+
+    let cases: Vec<Result<NotePlaintext, CryptoError>> = vec![
+        decrypt_note_xwing(&sk, &bad_ct_m, &aad0, &ctx),
+        decrypt_note_xwing(&sk, &bad_ct_x, &aad0, &ctx),
+        decrypt_note_xwing(&sk, &bad_tag, &aad0, &ctx),
+        decrypt_note_xwing(&sk, &bad_vt, &aad0, &ctx),
+        decrypt_note_xwing(&sk, &bad_epk, &aad0, &ctx),
+        decrypt_note_xwing(&sk, &enc, &aad1, &ctx),
+        decrypt_note_xwing(&sk_wrong, &enc, &aad0, &ctx),
+    ];
+    for (i, r) in cases.iter().enumerate() {
+        assert_eq!(
+            r.as_ref().err(),
+            Some(&CryptoError::DecryptionFailed),
+            "tamper case {i} must collapse to the single uniform DecryptionFailed error"
+        );
+    }
+    // No distinct error strings/codes leak across cases.
+    let msgs: Vec<String> = cases
+        .iter()
+        .map(|r| format!("{:?}", r.as_ref().err().unwrap()))
+        .collect();
+    assert!(msgs.windows(2).all(|w| w[0] == w[1]));
+}
+
+/// Bob `#582` / `#584` / `#586` zeroize compile-time gate: the `zeroize` feature must stay
+/// enabled on `ml-kem` (direct dep) and `x-wing` so `DecapsulationKey` wipes `d`, `z` and
+/// the expanded key on drop. This test fails to COMPILE if any feature is silently removed.
+#[test]
+fn test_zeroize_on_drop_gate_ml_kem_and_xwing() {
+    use ml_kem::{DecapsulationKey, MlKem1024};
+    use x_wing::DecapsulationKey as XWingDecapsulationKey;
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    fn assert_zeroize<T: zeroize::Zeroize>() {}
+    assert_zeroize_on_drop::<DecapsulationKey<MlKem1024>>();
+    assert_zeroize_on_drop::<XWingDecapsulationKey>();
+    assert_zeroize::<x25519_dalek::StaticSecret>();
 }

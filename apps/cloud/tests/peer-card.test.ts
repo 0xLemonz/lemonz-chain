@@ -121,6 +121,33 @@ describe('PeerCard SSRF guard matrix (#550/#551)', () => {
     expect(isForbiddenAddress('2606:4700::1111')).toBe(false);
     expect(isForbiddenIPv4('10.0.0.1')).toBe(true);
     expect(isForbiddenIPv6('::ffff:10.0.0.1')).toBe(true);
+    // Phase 6 SSRF matrix: IPv4-mapped (dotted + hex + translated) and transition ranges.
+    expect(isForbiddenAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isForbiddenAddress('::ffff:7f00:1')).toBe(true);
+    expect(isForbiddenAddress('::ffff:169.254.169.254')).toBe(true);
+    expect(isForbiddenAddress('::ffff:0:127.0.0.1')).toBe(true); // IPv4-translated SIIT
+    expect(isForbiddenAddress('::ffff:0:7f00:1')).toBe(true);
+    expect(isForbiddenAddress('2002:7f00:1::')).toBe(true); // 6to4 embedding 127.0.0.1
+    expect(isForbiddenAddress('2002:a9fe:a9fe::')).toBe(true); // 6to4 embedding metadata IP
+    expect(isForbiddenAddress('2001:0:4136:e378:8000:63bf:3fff:fdd2')).toBe(true); // Teredo
+    expect(isForbiddenAddress('2001:db8::1')).toBe(true); // documentation
+    expect(isForbiddenAddress('fec0::1')).toBe(true); // deprecated site-local
+    expect(isForbiddenAddress('100::1')).toBe(true); // discard-only
+    expect(isForbiddenAddress('192.88.99.1')).toBe(true); // deprecated 6to4 relay anycast
+    expect(isForbiddenAddress('::127.0.0.1')).toBe(true); // IPv4-compatible
+    expect(isForbiddenAddress('2001:4860:4860::8888')).toBe(false); // public Google DNS v6
+    expect(isForbiddenAddress('2606:4700:4700::1111')).toBe(false); // public Cloudflare v6
+    expect(isForbiddenAddress('192.88.98.1')).toBe(false);
+    expect(() => validatePeerUrl('https://[::ffff:127.0.0.1]/')).toThrow(PeerCardError);
+    await expect(
+      resolveAndValidatePeerUrl('https://mapped.example.org', async () => ['::ffff:127.0.0.1']),
+    ).rejects.toMatchObject({ reason: 'SSRF_FORBIDDEN_ADDRESS' });
+    await expect(
+      resolveAndValidatePeerUrl('https://siit.example.org', async () => ['::ffff:0:10.0.0.1']),
+    ).rejects.toMatchObject({ reason: 'SSRF_FORBIDDEN_ADDRESS' });
+    await expect(
+      resolveAndValidatePeerUrl('https://six2four.example.org', async () => ['2002:0a00:0001::']),
+    ).rejects.toMatchObject({ reason: 'SSRF_FORBIDDEN_ADDRESS' });
   });
 
   it('DNS rebinding: every A/AAAA answer is checked; no answers fails closed', async () => {

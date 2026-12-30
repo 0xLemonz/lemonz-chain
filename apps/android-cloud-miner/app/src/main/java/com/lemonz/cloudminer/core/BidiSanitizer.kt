@@ -68,3 +68,6 @@ object TextSanitizer {
 fun stripDangerousBidi(input: String): String = TextSanitizer.stripDangerousBidi(input)
 fun sanitizeLabel(input: String, maxLength: Int = 64): String = TextSanitizer.sanitizeLabel(input, maxLength)
 fun sanitizeMemoText(input: String, maxLength: Int = 1024): String = TextSanitizer.sanitizeMemoText(input, maxLength)
+
+/** Alias used by Compose ViewModels (CI run 52851880710 failed here on an unresolved import). */
+fun sanitizeAddressInput(input: String): String = TextSanitizer.sanitizeAddressInput(input)

@@ -157,6 +157,7 @@ function forbiddenIPv4Octets(o: number[]): boolean {
   if (a === 192 && b === 168) return true; // 192.168/16
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
   if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay anycast (RFC 7526)
   if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
@@ -178,7 +179,17 @@ export function isForbiddenIPv6(ip: string): boolean {
   const first = g[0]!;
   if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA, incl. fd00:ec2::254)
   if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
   if ((first & 0xff00) === 0xff00) return true; // multicast
+  // 6to4 (2002::/16) and Teredo (2001:0::/32) embed an IPv4 address and are never a
+  // legitimate peer answer — reject the whole transition ranges fail-closed.
+  if (first === 0x2002) return true; // 6to4
+  if (first === 0x2001 && g[1] === 0) return true; // Teredo 2001::/32
+  if (first === 0x2001 && g[1] === 0x0db8) return true; // documentation 2001:db8::/32
+  if (first === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard 100::/64
+  // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765 SIIT) — never routable, reject outright.
+  const isV4Translated = g.slice(0, 4).every((x) => x === 0) && g[4] === 0xffff && g[5] === 0;
+  if (isV4Translated) return true;
   // IPv4-mapped ::ffff:a.b.c.d and NAT64 64:ff9b::/96
   const isV4Mapped = g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff;
   const isNat64 = first === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0);

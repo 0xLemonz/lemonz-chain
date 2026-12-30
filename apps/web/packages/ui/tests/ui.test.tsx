@@ -297,6 +297,16 @@ describe('shared UI components (SSR)', () => {
       expect(h).toContain('Permissions-Policy: camera=(), microphone=(), geolocation=()');
       expect(h).toContain("default-src 'self'");
       expect(h).toContain('Cross-Origin-Embedder-Policy: require-corp');
+      // Phase 6 (Suçuk #580/#588): production style-src is 'self' only — the inline <style>
+      // block was moved to src/index.css and index.html carries no inline styles.
+      expect(h).toContain("style-src 'self';");
+      expect(h).not.toContain("'unsafe-inline'");
+      const html = readFileSync(new URL(`../../../apps/${app}/index.html`, import.meta.url), 'utf8');
+      expect(html).not.toMatch(/<style[\s>]/i);
+      expect(html).not.toMatch(/\sstyle\s*=\s*["']/i);
+      expect(html).not.toMatch(/<script(?![^>]*\bsrc\s*=)[^>]*>/i);
+      const css = readFileSync(new URL(`../../../apps/${app}/src/index.css`, import.meta.url), 'utf8');
+      expect(css).toContain('html, body { background: #17191D;');
     }
   });
 });

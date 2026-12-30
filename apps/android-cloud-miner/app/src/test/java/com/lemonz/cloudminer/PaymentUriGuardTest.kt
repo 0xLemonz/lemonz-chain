@@ -52,4 +52,27 @@ class PaymentUriGuardTest {
         assertTrue(badAmt is PaymentUriResult.Rejected && badAmt.code == "E-0404")
         assertTrue(PaymentUriGuard.parse(null) is PaymentUriResult.Rejected)
     }
+
+    @Test
+    fun rejectsAmountOverflowInsteadOfWrappingToSmallOrNegativeLem() {
+        // Phase 6: `whole * 1e8` wrapped past Long.MAX_VALUE. A huge "amount" must be
+        // rejected, never wrapped into a small/negative lem value.
+        assertEquals(null, PaymentUriGuard.parseLem("92233720369"))
+        assertEquals(null, PaymentUriGuard.parseLem("184467440738"))
+        assertEquals(null, PaymentUriGuard.parseLem("999999999999999"))
+        assertEquals(null, PaymentUriGuard.parseLem("0"))
+        assertEquals(null, PaymentUriGuard.parseLem("0.00000000"))
+        // Exact boundary: Long.MAX_VALUE lem = 92,233,720,368.54775807 LEC.
+        assertEquals(Long.MAX_VALUE, PaymentUriGuard.parseLem("92233720368.54775807"))
+        assertEquals(null, PaymentUriGuard.parseLem("92233720368.54775808"))
+        assertEquals(150_000_000L, PaymentUriGuard.parseLem("1.5"))
+        assertEquals(1L, PaymentUriGuard.parseLem("0.00000001"))
+        val overflowUri = PaymentUriGuard.parse("lemonz:zud1qexample?amount=184467440738")
+        assertTrue(overflowUri is PaymentUriResult.Rejected && overflowUri.code == "E-0404")
+        val zeroUri = PaymentUriGuard.parse("lemonz:zud1qexample?amount=0")
+        assertTrue(zeroUri is PaymentUriResult.Rejected && zeroUri.code == "E-0404")
+        val boundaryUri = PaymentUriGuard.parse("lemonz:zud1qexample?amount=92233720368.54775807")
+        assertTrue(boundaryUri is PaymentUriResult.Accepted)
+        assertEquals(Long.MAX_VALUE, (boundaryUri as PaymentUriResult.Accepted).amountLem)
+    }
 }

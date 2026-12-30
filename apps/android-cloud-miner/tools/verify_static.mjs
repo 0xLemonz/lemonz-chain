@@ -677,6 +677,32 @@ ok(validatorTest.includes(byLabel.devnet_zu.address.replace(/(.{60})/g, '$1').sl
 ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorTest embeds tu rejection vector");
 
 // ------------------------------------------------------------------------------------------
+// 7. Compose/UI-only Kotlin sources must not import symbols missing from `core`.
+//    The JVM harness only compiles core + tests, so a missing top-level alias in core
+//    (e.g. `com.lemonz.cloudminer.core.sanitizeAddressInput`, which broke CI run
+//    52851880710 at :app:compileDebugKotlin) would otherwise only surface in Gradle CI.
+// ------------------------------------------------------------------------------------------
+{
+  const mainRoot = "app/src/main/java/com/lemonz/cloudminer";
+  const coreDir = `${mainRoot}/core`;
+  const coreSymbols = new Set();
+  for (const f of walk(coreDir).filter((p) => p.endsWith(".kt"))) {
+    const src = read(f);
+    const re =
+      /^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public |internal |private )?(?:data |sealed |enum |abstract |open |value |annotation |const )*(?:class|interface|object|fun|val|var|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+    for (const m of src.matchAll(re)) coreSymbols.add(m[1]);
+  }
+  const unresolved = [];
+  for (const f of walk(mainRoot).filter((p) => p.endsWith(".kt"))) {
+    const src = read(f);
+    for (const m of src.matchAll(/^import\s+com\.lemonz\.cloudminer\.core\.([A-Za-z_][A-Za-z0-9_]*)\s*$/gm)) {
+      if (!coreSymbols.has(m[1])) unresolved.push(`${f}: ${m[1]}`);
+    }
+  }
+  ok(unresolved.length === 0, "every com.lemonz.cloudminer.core.* import resolves to a core top-level symbol", unresolved.join(", "));
+}
+
+// ------------------------------------------------------------------------------------------
 console.log(`\n${checks - failures}/${checks} checks passed; ${ktFiles.length} Kotlin files, ${kotlinLines} lines, ${testCount} @Test unit tests`);
 if (failures > 0) {
   console.error(`${failures} check(s) FAILED`);

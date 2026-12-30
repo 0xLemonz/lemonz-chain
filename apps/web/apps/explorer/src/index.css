@@ -1,1 +1,6 @@
 @import '../../../packages/ui/src/tokens.css';
+
+/* Phase 6 CSP: base document styling moved out of the inline <style> block in index.html
+   so prod HTML needs zero inline styles (style-src 'self' without 'unsafe-inline'). */
+html, body { background: #17191D; color: #F5F7F1; margin: 0; }
+:root { color-scheme: dark; }

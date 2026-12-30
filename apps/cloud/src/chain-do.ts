@@ -74,7 +74,18 @@ import {
   type StorageKind,
 } from './storage-adapter';
 
-// ───────────────────────────── Cloudflare DO structural types ─────────────────────────────
+// ───────────────────────────── ChainDO structural types ─────────────────────────────
+
+/**
+ * Hard bounds on one node-to-node `syncBranch` request (Phase 6 audit).
+ *
+ * The branch arrives as a single JSON document and is dry-run in memory inside one
+ * DO request. The old cap of 1,000,000 blocks permitted a multi-hundred-MB body and a
+ * CPU/memory DoS on the Durable Object. 10,000 blocks is ~7 days of 60 s blocks; the
+ * 16 MiB total-bundle budget bounds the request body regardless of block count.
+ */
+export const MAX_SYNC_BRANCH_BLOCKS = 10_000;
+export const MAX_SYNC_BRANCH_BUNDLE_BYTES = 16 * 1024 * 1024;
 
 export interface DurableObjectStorageLike {
   sql: SqlStorageLike;
@@ -1580,14 +1591,40 @@ export class ChainDO {
       reason,
     });
     if (!Array.isArray(branch) || branch.length === 0) return mkNoop(meta.tip_height, 'local', 'empty branch');
-    if (branch.length > 1_000_000) throw new LecError('E-1106', 'SYNC_BRANCH: branch too large');
+    if (branch.length > MAX_SYNC_BRANCH_BLOCKS) {
+      throw new LecError(
+        'E-1106',
+        `SYNC_BRANCH: branch too large (${branch.length} blocks > ${MAX_SYNC_BRANCH_BLOCKS})`,
+      );
+    }
 
     const domain = { genesisHash: meta.genesis_hash, chainId: meta.chain_id };
     const branchHeaders: LightPowHeader[] = [];
     const branchBytes: Uint8Array[] = [];
     const branchHashes: string[] = [];
+    let totalBundleHexChars = 0;
     for (let i = 0; i < branch.length; i++) {
       const item = branch[i]!;
+      // Bundle-count + cumulative bundle-byte budget BEFORE any PoW/bundle work.
+      const rawBundles = item.bundles ?? [];
+      if (!Array.isArray(rawBundles) || rawBundles.length > MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError(
+          'E-1112',
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawBundles) ? rawBundles.length : 'invalid'} bundles > ${MAX_BUNDLES_PER_BLOCK}`,
+        );
+      }
+      for (const b of rawBundles) {
+        if (typeof b?.bytes_hex !== 'string') {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} bundle without bytes_hex`);
+        }
+        totalBundleHexChars += b.bytes_hex.length;
+        if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+          throw new LecError(
+            'E-1106',
+            `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`,
+          );
+        }
+      }
       const raw = fromHex(item.header_hex ?? '');
       if (raw.length !== CLOUD_HEADER_BYTES) {
         throw new LecError('E-1103', `CANONICAL_HEADER: branch block ${i + 1} header must be ${CLOUD_HEADER_BYTES} B, got ${raw.length}`);

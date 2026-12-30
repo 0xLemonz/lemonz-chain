@@ -1,0 +1,18 @@
+[package]
+name = "lec-pow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain proof-of-work: pure-Rust Equihash(144,5) (LemonzPoW_144_5), LWMA-1 difficulty, MTP(11) and future timestamp validation"
+
+[dependencies]
+lec-primitives.workspace = true
+blake2b_simd.workspace = true
+blake3.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

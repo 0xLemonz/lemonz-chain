@@ -1,0 +1,250 @@
+package com.lemonz.cloudminer.core
+
+/** Typed API outcome. */
+sealed class ApiResult<out T> {
+    data class Ok<T>(val value: T) : ApiResult<T>()
+    data class Err(val code: String, val message: String, val httpStatus: Int) : ApiResult<Nothing>()
+    data class Blocked(val code: String, val message: String) : ApiResult<Nothing>()
+}
+
+/**
+ * Signed Lemonz Cloud Miner pool API client.
+ *
+ * Every state-changing call is a stateless `{auth, payload}` envelope:
+ * * `payload` is canonical JSON (keys sorted) — its exact bytes are what the signature covers;
+ * * digest = `LecHash.requestDigest("POST", path, canonicalPayloadBytes, nonce, timestamp)`;
+ * * signature = Android Keystore ECDSA P-256 over `SHA-256(digest)`, 64-byte `r || s` hex;
+ * * nonce is a strictly increasing per-device counter; timestamp is UNIX seconds (±300 s window).
+ *
+ * Shielded-only policy: [register] and [changePayoutAddress] run [ShieldedAddressValidator]
+ * locally before any byte leaves the device (a `tu…` address is rejected with `E-0401`).
+ */
+class PoolApiClient(
+    private val client: DualPinningClient,
+    private val signer: DeviceSigner,
+    private val network: ShieldedAddressValidator.LecNetwork,
+    private val clock: () -> Long = { System.currentTimeMillis() / 1000L },
+    nonceSeed: Long = System.currentTimeMillis() * 1000L,
+) {
+    private var nonce: Long = nonceSeed
+    private var deviceName: String = "android-cloud-miner"
+
+    fun deviceId(): String = signer.deviceId()
+
+    fun nextNonce(): Long {
+        nonce += 1
+        return nonce
+    }
+
+    /** Fetch and verify the signed pin manifest; installs it if usable. */
+    fun refreshPins(): PinCheck {
+        return try {
+            val resp = client.request("GET", "/v1/pool/pins", null, null)
+            if (resp.status != 200) {
+                return PinCheck.Blocked("E-0811", "pins endpoint returned HTTP ${resp.status}")
+            }
+            client.installManifest(String(resp.body, Charsets.UTF_8))
+        } catch (e: TransportBlockedException) {
+            PinCheck.Blocked(e.code, e.message ?: "transport blocked")
+        }
+    }
+
+    /** Register this device's Keystore public key with its shielded `zu…` payout address. */
+    fun register(deviceName: String, payoutAddress: String): ApiResult<JsonVal> {
+        this.deviceName = deviceName
+        when (val v = ShieldedAddressValidator.validate(payoutAddress, network)) {
+            is ShieldedAddressValidator.Result.Invalid ->
+                return ApiResult.Err(v.code, v.message, 400)
+            is ShieldedAddressValidator.Result.Valid -> Unit
+        }
+        val ts = clock()
+        val n = nextNonce()
+        val digest = LecHash.registrationDigest(
+            networkId = network.networkId,
+            schemeByte = signer.schemeByte,
+            publicKey = signer.publicKey(),
+            payoutAddress = payoutAddress,
+            deviceName = deviceName,
+            nonce = n,
+            timestamp = ts,
+        )
+        val sigHex = Blake3.hex(signer.signDigest(digest))
+        val body = JsonVal.obj(
+            "device_name" to JsonVal.str(deviceName),
+            "scheme" to JsonVal.str(signer.schemeName),
+            "public_key" to JsonVal.str(Blake3.hex(signer.publicKey())),
+            "payout_address" to JsonVal.str(payoutAddress),
+            "nonce" to JsonVal.num(n),
+            "timestamp" to JsonVal.num(ts),
+            "signature" to JsonVal.str(sigHex),
+        ).encode()
+        return execute { client.request("POST", "/v1/pool/register", body.toByteArray(Charsets.UTF_8)) }
+    }
+
+    /** Signed device view of the pool status (includes FINALIZED_QC / POW_UNFINALIZED split). */
+    fun status(): ApiResult<PoolStatus> {
+        return when (val r = signedPost("/v1/pool/status", JsonVal.obj())) {
+            is ApiResult.Ok -> try {
+                ApiResult.Ok(PoolStatus.parse(r.value))
+            } catch (e: Exception) {
+                ApiResult.Err("E-0201", "malformed status: ${e.message}", 200)
+            }
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    fun requestLease(
+        workerPoolId: String,
+        requestedHps: Long,
+        durationEpochs: Long,
+        payoutAddress: String,
+        ackPoolFeeBps: Int,
+    ): ApiResult<Lease> {
+        when (val v = ShieldedAddressValidator.validate(payoutAddress, network)) {
+            is ShieldedAddressValidator.Result.Invalid -> return ApiResult.Err(v.code, v.message, 400)
+            is ShieldedAddressValidator.Result.Valid -> Unit
+        }
+        val payload = JsonVal.obj(
+            "op" to JsonVal.str("request"),
+            "worker_pool_id" to JsonVal.str(workerPoolId),
+            "requested_hps" to JsonVal.num(requestedHps),
+            "duration_epochs" to JsonVal.num(durationEpochs),
+            "payout_address" to JsonVal.str(payoutAddress),
+            "ack_pool_fee_bps" to JsonVal.num(ackPoolFeeBps.toLong()),
+        )
+        return when (val r = signedPost("/v1/pool/lease", payload)) {
+            is ApiResult.Ok -> try {
+                ApiResult.Ok(Lease.parse(r.value))
+            } catch (e: Exception) {
+                ApiResult.Err("E-0201", "malformed lease: ${e.message}", 200)
+            }
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    fun heartbeat(leaseId: String): ApiResult<Lease> {
+        val payload = JsonVal.obj("op" to JsonVal.str("heartbeat"), "lease_id" to JsonVal.str(leaseId))
+        return when (val r = signedPost("/v1/pool/lease", payload)) {
+            is ApiResult.Ok -> try {
+                ApiResult.Ok(Lease.parse(r.value))
+            } catch (e: Exception) {
+                ApiResult.Err("E-0201", "malformed lease: ${e.message}", 200)
+            }
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    fun stopLease(leaseId: String): ApiResult<String> {
+        val payload = JsonVal.obj("op" to JsonVal.str("stop"), "lease_id" to JsonVal.str(leaseId))
+        return when (val r = signedPost("/v1/pool/lease", payload)) {
+            is ApiResult.Ok -> ApiResult.Ok(r.value.strOrNull("status") ?: "STOPPED")
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    /** Queue a shielded payout to the registered `zu…` address (optional explicit amount in lem). */
+    fun requestPayout(amountLem: Long? = null): ApiResult<PayoutTicket> {
+        val fields = linkedMapOf<String, JsonVal>("op" to JsonVal.str("request"))
+        if (amountLem != null) fields["amount_lem"] = JsonVal.num(amountLem)
+        return when (val r = signedPost("/v1/pool/payout", JsonVal.Obj(fields))) {
+            is ApiResult.Ok -> {
+                val ticket = r.value.fieldOrNull("payout_ticket") ?: r.value
+                try {
+                    ApiResult.Ok(PayoutTicket.parse(ticket))
+                } catch (e: Exception) {
+                    ApiResult.Err("E-0201", "malformed payout ticket: ${e.message}", 200)
+                }
+            }
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    /** Flush queued payouts into one batched shielded transaction (≤ 8 actions). */
+    fun flushPayouts(): ApiResult<FlushResult?> {
+        val payload = JsonVal.obj("op" to JsonVal.str("flush"))
+        return when (val r = signedPost("/v1/pool/payout", payload)) {
+            is ApiResult.Ok -> {
+                if (r.value is JsonVal.Null) {
+                    ApiResult.Ok(null)
+                } else {
+                    try {
+                        ApiResult.Ok(FlushResult.parse(r.value))
+                    } catch (e: Exception) {
+                        ApiResult.Err("E-0201", "malformed flush result: ${e.message}", 200)
+                    }
+                }
+            }
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    /** Schedule a payout address change; effective only after the 24 h cooldown (`effective_at`). */
+    fun changePayoutAddress(newAddress: String): ApiResult<Long> {
+        when (val v = ShieldedAddressValidator.validate(newAddress, network)) {
+            is ShieldedAddressValidator.Result.Invalid -> return ApiResult.Err(v.code, v.message, 400)
+            is ShieldedAddressValidator.Result.Valid -> Unit
+        }
+        val payload = JsonVal.obj(
+            "op" to JsonVal.str("change_payout_address"),
+            "new_payout_address" to JsonVal.str(newAddress),
+        )
+        return when (val r = signedPost("/v1/pool/lease", payload)) {
+            is ApiResult.Ok -> ApiResult.Ok(r.value.longOrNull("effective_at") ?: 0L)
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    fun cancelPayoutAddressChange(): ApiResult<Unit> {
+        val payload = JsonVal.obj("op" to JsonVal.str("cancel_payout_address_change"))
+        return when (val r = signedPost("/v1/pool/lease", payload)) {
+            is ApiResult.Ok -> ApiResult.Ok(Unit)
+            is ApiResult.Err -> r
+            is ApiResult.Blocked -> r
+        }
+    }
+
+    /** Build, sign and POST a `{auth, payload}` envelope; returns the `result` object. */
+    fun signedPost(path: String, payload: JsonVal): ApiResult<JsonVal> {
+        val canonical = LecHash.canonicalPayload(payload)
+        val ts = clock()
+        val n = nextNonce()
+        val digest = LecHash.requestDigest("POST", path, canonical, n, ts)
+        val sigHex = Blake3.hex(signer.signDigest(digest))
+        val envelope = LecHash.envelope(signer.deviceId(), n, ts, sigHex, payload)
+        return execute {
+            client.request("POST", path, envelope.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun execute(call: () -> HttpResponse): ApiResult<JsonVal> {
+        return try {
+            val resp = call()
+            val text = String(resp.body, Charsets.UTF_8)
+            val v = try {
+                JsonVal.parse(text)
+            } catch (e: Exception) {
+                return ApiResult.Err("E-0201", "non-JSON response (HTTP ${resp.status})", resp.status)
+            }
+            val ok = (v.fieldOrNull("ok") as? JsonVal.Bool)?.value == true
+            if (ok) {
+                ApiResult.Ok(v.fieldOrNull("result") ?: v)
+            } else {
+                val err = v.fieldOrNull("error")
+                val code = (err?.fieldOrNull("lec_code") as? JsonVal.Str)?.value ?: "E-0903"
+                val msg = (err?.fieldOrNull("message") as? JsonVal.Str)?.value ?: "request failed"
+                ApiResult.Err(code, msg, resp.status)
+            }
+        } catch (e: TransportBlockedException) {
+            ApiResult.Blocked(e.code, e.message ?: "transport blocked")
+        } catch (e: Exception) {
+            ApiResult.Blocked("E-0202", e.message ?: "network error")
+        }
+    }
+}

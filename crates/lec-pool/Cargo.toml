@@ -1,0 +1,29 @@
+[package]
+name = "lec-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Cloud Mining Pool coordinator: Equihash(144,5) share verification, device-bound Ed25519/ECDSA auth, leases, shielded-only (zu) batched payouts and stateless OHTTP/SPKI API"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+lec-state.workspace = true
+lec-pow.workspace = true
+lec-json.workspace = true
+lec-net.workspace = true
+lec-node.workspace = true
+blake3.workspace = true
+hex.workspace = true
+getrandom = "0.2"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
+pasta_curves.workspace = true
+group.workspace = true
+ff.workspace = true
+
+[dev-dependencies]
+lec-finality.workspace = true
+lec-circuits.workspace = true

@@ -1,0 +1,21 @@
+{
+  "name": "Lemonz Wallet (LEC)",
+  "short_name": "Lemonz",
+  "description": "Shielded-first self-custody wallet for Lemonz Chain (LEC). Local WASM keys, fail-closed transport.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#171516",
+  "theme_color": "#171516",
+  "lang": "en",
+  "categories": ["finance", "utilities"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

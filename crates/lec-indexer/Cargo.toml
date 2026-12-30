@@ -1,0 +1,26 @@
+[package]
+name = "lec-indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Pure-Rust Indexer: CompactBlocks, indexed SubtreeRoots, Fetch==State parity, OHTTP gateway"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-storage.workspace = true
+lec-state.workspace = true
+lec-node.workspace = true
+lec-net.workspace = true
+lec-json.workspace = true
+lec-pow.workspace = true
+blake3.workspace = true
+hex.workspace = true
+getrandom = "0.2"
+
+[dev-dependencies]
+lec-finality.workspace = true
+lec-crypto.workspace = true
+lec-pool.workspace = true
+lec-wallet-core.workspace = true
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }

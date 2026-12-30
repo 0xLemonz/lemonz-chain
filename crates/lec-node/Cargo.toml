@@ -1,0 +1,24 @@
+[package]
+name = "lec-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain full node engine: lec-state + lec-pow + lec-finality + lec-storage + lec-circuits integration, block templates, mining validation and loopback JSON-RPC"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-state.workspace = true
+lec-pow.workspace = true
+lec-finality.workspace = true
+lec-storage.workspace = true
+lec-net.workspace = true
+lec-json.workspace = true
+lec-circuits.workspace = true
+blake3.workspace = true
+hex.workspace = true
+halo2_proofs.workspace = true
+getrandom = "0.2"
+
+[dev-dependencies]
+lec-crypto.workspace = true

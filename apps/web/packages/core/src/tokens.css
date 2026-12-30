@@ -1,0 +1,70 @@
+/* Lemonz Chain shared tokens + base styles (dark-first, no white flash). */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg-canvas: #171516;
+  --bg-surface1: #211e1f;
+  --bg-surface2: #2b2728;
+  --bg-inset: #0f0e0e;
+  --border-subtle: #454243;
+  --border-strong: #7a7475;
+  --fg-primary: #f5f4f4;
+  --fg-secondary: #cfcbcc;
+  --fg-tertiary: #a9a4a5;
+  --fg-disabled: #8c8788;
+  --accent: #f69c0a;
+  --success: #32d583;
+  --warning: #fdb022;
+  --danger: #f97066;
+  --info: #53b1fd;
+  --violet: #b692f6;
+  --trust-local: #32d583;
+  --trust-ohttp: #53b1fd;
+  --trust-tor: #b692f6;
+  --trust-blocked: #f97066;
+}
+
+html,
+body {
+  background: #171516;
+  color: #f5f4f4;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: Inter, Vazirmatn, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: rgba(246, 156, 10, 0.35);
+}
+
+:focus-visible {
+  outline: 2px solid #f69c0a;
+  outline-offset: 2px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #454243 #171516;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

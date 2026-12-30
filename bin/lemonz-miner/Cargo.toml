@@ -1,0 +1,17 @@
+[package]
+name = "lemonz-miner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain cross-platform desktop CPU miner (Equihash 144,5) for Linux and Windows"
+
+[dependencies]
+lec-pow.workspace = true
+lec-json.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+lec-node.workspace = true
+lec-primitives.workspace = true
+lec-json.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "lec-pool-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Cloud Mining Pool coordinator CLI (serve, version, pins)"
+
+[[bin]]
+name = "lec-pool"
+path = "src/main.rs"
+
+[dependencies]
+lec-pool.workspace = true
+lec-primitives.workspace = true
+lec-net.workspace = true
+lec-json.workspace = true
+hex.workspace = true
+getrandom = "0.2"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }

@@ -1,0 +1,21 @@
+[package]
+name = "lec-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Phase C P2P, Dandelion++, addrman, single-frame buckets and OHTTP/Tor fail-closed transport"
+
+[dependencies]
+lec-primitives.workspace = true
+blake3.workspace = true
+hex.workspace = true
+libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "identify", "request-response", "macros", "ed25519"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+futures = "0.3"
+ohttp = { version = "0.9.0", default-features = false, features = ["client", "server", "rust-hpke"] }
+bhttp = "0.9.0"
+getrandom = "0.2"
+
+[dev-dependencies]
+lec-crypto.workspace = true

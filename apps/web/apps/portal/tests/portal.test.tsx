@@ -1,0 +1,278 @@
+import { describe, expect, it } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { TipResponse } from '@lec/core';
+import {
+  computeDexQuote,
+  dexReducer,
+  initialDexState,
+  previewIntent,
+  type DexAction,
+  type DexQuote,
+} from '../src/dex';
+import {
+  DOWNLOADS,
+  DexPanel,
+  DownloadsSection,
+  HeroSection,
+  ParametersSection,
+  PortalStatusCard,
+  type DexForm,
+} from '../src/screens';
+
+const noop = () => {};
+
+const baseInput = {
+  pair: 'LEC/BTC' as const,
+  side: 'sell_lec' as const,
+  amountInLem: 100_000_000n,
+  midPriceScaled: 2_500_000n,
+  solverFeeBps: 25,
+  slippageBps: 50,
+  tipHeight: 1234,
+  expiryBlocks: 40,
+};
+
+describe('Shielded Swap quote math', () => {
+  it('computes gross, solver fee, expected and min_out for sell_lec', () => {
+    const r = computeDexQuote(baseInput);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.quote.grossOut).toBe(2_500_000n);
+    expect(r.quote.solverFee).toBe(6_250n);
+    expect(r.quote.expectedOut).toBe(2_493_750n);
+    expect(r.quote.minOut).toBe(2_481_281n);
+    expect(r.quote.expiryHeight).toBe(1274);
+    expect(r.quote.refundHeight).toBe(2714);
+  });
+  it('supports buy_lec (asset in → LEC out)', () => {
+    const r = computeDexQuote({
+      ...baseInput,
+      side: 'buy_lec',
+      amountInLem: undefined,
+      amountInAsset: 2_500_000n,
+    });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.quote.grossOut).toBe(100_000_000n);
+    expect(r.quote.solverFee).toBe(250_000n);
+    expect(r.quote.expectedOut).toBe(99_750_000n);
+    expect(r.quote.amountInLem).toBe(0n);
+  });
+  it('rejects missing tip, bad expiry, bad slippage, zero amount', () => {
+    expect(computeDexQuote({ ...baseInput, tipHeight: 0 })).toMatchObject({ ok: false, code: 'E-0404' });
+    expect(computeDexQuote({ ...baseInput, expiryBlocks: 5 })).toMatchObject({ ok: false, code: 'E-0106' });
+    expect(computeDexQuote({ ...baseInput, expiryBlocks: 500 })).toMatchObject({ ok: false, code: 'E-0106' });
+    expect(computeDexQuote({ ...baseInput, amountInLem: 0n })).toMatchObject({ ok: false, code: 'E-0106' });
+    expect(computeDexQuote({ ...baseInput, solverFeeBps: 2000 })).toMatchObject({ ok: false, code: 'E-0106' });
+    expect(computeDexQuote({ ...baseInput, slippageBps: 6000 })).toMatchObject({ ok: false, code: 'E-0106' });
+    expect(computeDexQuote({ ...baseInput, midPriceScaled: 0n })).toMatchObject({ ok: false });
+  });
+});
+
+describe('EncryptedMempool / Shielded Intents state machine', () => {
+  const quote = (computeDexQuote(baseInput) as { ok: true; quote: DexQuote }).quote;
+  const intent = previewIntent(quote, '0123456789abcdef0123456789abcdef');
+  it('walks quote → intent → commit → reveal → settled', () => {
+    let s = initialDexState;
+    s = dexReducer(s, { type: 'quote', quote });
+    expect(s.phase).toBe('quoted');
+    s = dexReducer(s, { type: 'create_intent', intent });
+    expect(s.phase).toBe('intent_created');
+    expect(s.intent?.intentId).toBe(intent.intentId);
+    s = dexReducer(s, { type: 'commit', batchId: 20 });
+    expect(s.phase).toBe('committed');
+    expect(s.batchId).toBe(20);
+    s = dexReducer(s, { type: 'reveal' });
+    expect(s.phase).toBe('revealed');
+    s = dexReducer(s, { type: 'settle' });
+    expect(s.phase).toBe('settled');
+  });
+  it('supports refund before settlement and guards invalid transitions', () => {
+    let s = initialDexState;
+    s = dexReducer(s, { type: 'quote', quote });
+    s = dexReducer(s, { type: 'create_intent', intent });
+    s = dexReducer(s, { type: 'refund' });
+    expect(s.phase).toBe('refunded');
+    // Invalid transitions set E-0106 and do not change phase.
+    const bad: DexAction = { type: 'reveal' };
+    const r = dexReducer(initialDexState, bad);
+    expect(r.errorCode).toBe('E-0106');
+    expect(r.phase).toBe('idle');
+    const fail = dexReducer(s, { type: 'fail', code: 'E-0404' });
+    expect(fail.phase).toBe('failed');
+    expect(fail.errorCode).toBe('E-0404');
+    expect(dexReducer(fail, { type: 'reset' })).toEqual(initialDexState);
+  });
+  it('previewIntent is deterministic and carries expiry/refund', () => {
+    const a = previewIntent(quote, '0123456789abcdef0123456789abcdef');
+    const b = previewIntent(quote, '0123456789abcdef0123456789abcdef');
+    expect(a).toEqual(b);
+    expect(a.intentId).toHaveLength(16);
+    expect(a.minOut).toBe('2481281');
+    expect(a.expiryHeight).toBe(1274);
+    expect(a.refundHeight).toBe(2714);
+  });
+});
+
+describe('Portal sections', () => {
+  it('hero shows consensus highlights and calls to action', () => {
+    const html = renderToStaticMarkup(<HeroSection lang="en" onOpenDex={noop} />);
+    expect(html).toContain('data-testid="hero"');
+    expect(html).toContain('Lemonz Chain (LEC)');
+    expect(html).toContain('60s');
+    expect(html).toContain('64/43');
+    expect(html).toContain('16 KB');
+    expect(html).toContain('160,000 lem');
+    expect(html).toContain('data-testid="open-wallet"');
+    expect(html).toContain('data-testid="open-dex"');
+  });
+  it('downloads lists Linux/Windows lemonzd+lemonz-miner and Android Cloud Miner with verification checklist', () => {
+    expect(DOWNLOADS.map((d) => d.platform)).toEqual(['linux', 'windows', 'android']);
+    const html = renderToStaticMarkup(<DownloadsSection lang="en" />);
+    expect(html).toContain('data-testid="download-linux"');
+    expect(html).toContain('data-testid="download-windows"');
+    expect(html).toContain('data-testid="download-android"');
+    expect(html).toContain('lemonzd');
+    expect(html).toContain('lemonz-miner');
+    expect(html).toContain('LemonzCloudMiner.apk');
+    expect(html).toContain('SHA-256');
+    expect(html).toContain('Ed25519');
+    expect(html).toContain('Sigstore/SLSA');
+    expect(html).toContain('no hashing/PoW solver');
+  });
+  it('parameters table lists consensus constants', () => {
+    const html = renderToStaticMarkup(<ParametersSection lang="en" />);
+    expect(html).toContain('data-testid="parameters-section"');
+    expect(html).toContain('60 s');
+    expect(html).toContain('64 / 43 votes');
+    expect(html).toContain('2,500 LEC');
+    expect(html).toContain('16,384 B (k=13)');
+    expect(html).toContain('32,768 B (k=15)');
+    expect(html).toContain('160,000 lem');
+    expect(html).toContain('1,440 blocks / 24 h');
+    expect(html).toContain('5 LEC');
+    expect(html).toContain('0.25 LEC / block');
+  });
+});
+
+describe('DexPanel', () => {
+  const quote = (computeDexQuote(baseInput) as { ok: true; quote: DexQuote }).quote;
+  const intent = previewIntent(quote, '0123456789abcdef0123456789abcdef');
+  const form: DexForm = {
+    pair: 'LEC/BTC',
+    side: 'sell_lec',
+    amount: '100000000',
+    expiryBlocks: '40',
+    slippageBps: '50',
+    midPriceScaled: '2500000',
+  };
+  function renderPanel(overrides: Partial<Parameters<typeof DexPanel>[0]> = {}) {
+    return renderToStaticMarkup(
+      <DexPanel
+        lang="en"
+        form={form}
+        onForm={noop}
+        onQuote={noop}
+        onIntent={noop}
+        onCommit={noop}
+        onReveal={noop}
+        onSettle={noop}
+        onRefund={noop}
+        onReset={noop}
+        state={initialDexState}
+        errorCode={null}
+        errorMessage={null}
+        quotePreview={null}
+        {...overrides}
+      />,
+    );
+  }
+  it('renders the four-step flow, leakage notice and disabled actions in idle', () => {
+    const html = renderPanel();
+    expect(html).toContain('data-testid="dex-panel"');
+    expect(html).toContain('data-testid="dex-step-commit"');
+    expect(html).toContain('data-testid="dex-step-order_commit"');
+    expect(html).toContain('data-testid="dex-step-batch_reveal"');
+    expect(html).toContain('data-testid="dex-step-settlement"');
+    expect(html).toContain('EncryptedMempool');
+    expect(html).toContain('No privacy-in-flight claim');
+    expect(html).toContain('Lemonz never holds your keys');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="dex-create-intent"/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="dex-commit"/);
+  });
+  it('shows quote preview and intent with active phase', () => {
+    let s = dexReducer(initialDexState, { type: 'quote', quote });
+    s = dexReducer(s, { type: 'create_intent', intent });
+    s = dexReducer(s, { type: 'commit', batchId: 20 });
+    const html = renderPanel({
+      state: s,
+      quotePreview: {
+        expectedOut: quote.expectedOut.toString(),
+        minOut: quote.minOut.toString(),
+        solverFee: quote.solverFee.toString(),
+        expiryHeight: quote.expiryHeight,
+        refundHeight: quote.refundHeight,
+      },
+    });
+    expect(html).toContain('data-testid="dex-quote"');
+    expect(html).toContain('2493750');
+    expect(html).toContain('2481281');
+    expect(html).toContain('data-testid="dex-intent"');
+    expect(html).toContain(intent.intentId);
+    expect(html).toContain('data-testid="dex-phase"');
+    expect(html).toContain('committed');
+    expect(html).toContain('data-step-state="done"');
+    expect(html).toContain('data-step-state="active"');
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="dex-reveal"/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="dex-settle"/);
+  });
+  it('shows quote errors and settled banner', () => {
+    const err = renderPanel({ errorCode: 'E-0404' });
+    expect(err).toContain('data-code="E-0404"');
+    let s = dexReducer(initialDexState, { type: 'quote', quote });
+    s = dexReducer(s, { type: 'create_intent', intent });
+    s = dexReducer(s, { type: 'commit', batchId: 20 });
+    s = dexReducer(s, { type: 'reveal' });
+    s = dexReducer(s, { type: 'settle' });
+    const settled = renderPanel({ state: s });
+    expect(settled).toContain('Settlement recorded');
+    expect(settled).toContain('became public at batch reveal');
+  });
+});
+
+describe('PortalStatusCard', () => {
+  const tip: TipResponse = {
+    height: 1234,
+    hash: 'ab'.repeat(32),
+    prev_hash: 'cd'.repeat(32),
+    timestamp: 1_767_000_000,
+    epoch: 20,
+    finality_state: 'FINALIZED_QC',
+    finalized_epoch: 19,
+    finalized_height: 1199,
+    note_tree_size: 10,
+    nullifier_tree_size: 4,
+    note_root: 'aa'.repeat(32),
+    nullifier_root: 'bb'.repeat(32),
+    value_pools_root: 'cc'.repeat(32),
+    turnstile_root: 'dd'.repeat(32),
+    validator_set_root: 'ee'.repeat(32),
+    fee_step: 2,
+    marginal_fee_lem: 160_000,
+  };
+  it('shows fail-closed error when blocked and live tip values when connected', () => {
+    const blocked = renderToStaticMarkup(
+      <PortalStatusCard lang="en" trustState="blocked" tip={null} status="error" errorCode="E-0501" onRetry={noop} />,
+    );
+    expect(blocked).toContain('data-testid="status-card"');
+    expect(blocked).toContain('data-code="E-0501"');
+    expect(blocked).toContain('No protected route');
+    const ok = renderToStaticMarkup(
+      <PortalStatusCard lang="en" trustState="local" tip={tip} status="ok" errorCode={null} onRetry={noop} />,
+    );
+    expect(ok).toContain('1234');
+    expect(ok).toContain('1199');
+    expect(ok).toContain('160000 lem');
+    expect(ok).toContain('Local node');
+  });
+});

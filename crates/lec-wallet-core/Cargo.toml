@@ -1,0 +1,39 @@
+[package]
+name = "lec-wallet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain (LEC) wallet core: ZIP-32 hardened keys, 1-byte view-tag scan, Subtree Grafting (VERIFY_EVERY=16), Spend-before-Sync, Observed<T> 4-state balance, WebAuthn PRF multi-wrap DEK vault, ZIP-321 URI, 2-Action (k=13) builder, scrubbed SupportDataGenerator"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+lec-state.workspace = true
+lec-circuits.workspace = true
+lec-json.workspace = true
+pasta_curves.workspace = true
+ff.workspace = true
+group.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+hkdf = { version = "0.13.0" }
+hmac = { version = "0.13.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.2"
+hex = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+halo2_proofs = { version = "0.4.2" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+halo2_proofs = { version = "0.4.2", default-features = false, features = ["batch", "glv"] }
+getrandom = { version = "0.2.17", features = ["js"] }
+getrandom04 = { package = "getrandom", version = "0.4.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+hex.workspace = true

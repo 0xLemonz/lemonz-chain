@@ -1,0 +1,13 @@
+[package]
+name = "lec-primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain (LEC) locked consensus/tokenomics constants, codecs, fee, memo, URI and txid/wtxid primitives"
+
+[dependencies]
+blake3.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

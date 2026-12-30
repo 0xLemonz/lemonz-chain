@@ -1,0 +1,30 @@
+[package]
+name = "lec-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain mobile FFI: C-ABI + JNI OHTTP (RFC 9458 HPKE + RFC 9292 bhttp) seal/open and Ed25519 manifest signature verification for apps/android-cloud-miner (no PoW/hash symbols)"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+jni = ["dep:jni"]
+
+[dependencies]
+lec-primitives.workspace = true
+lec-json.workspace = true
+blake3.workspace = true
+ohttp = { version = "0.9.0", default-features = false, features = ["client", "server", "rust-hpke"] }
+bhttp = "0.9.0"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
+hex = "0.4"
+jni = { version = "0.22.5", default-features = false, optional = true }
+
+[dev-dependencies]
+lec-net = { path = "../lec-net" }
+lec-crypto.workspace = true
+getrandom = "0.2"

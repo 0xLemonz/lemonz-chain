@@ -1,0 +1,12 @@
+[package]
+name = "lec-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain pure-Rust crash-safe WAL + atomic snapshot storage: blocks, headers, state/Turnstile/validators/AnchorRing/NCT/IMT snapshots, SubtreeRoots index, finalized height, and atomic non-finalized reorg rollback"
+
+[dependencies]
+lec-primitives.workspace = true
+blake3.workspace = true
+hex.workspace = true

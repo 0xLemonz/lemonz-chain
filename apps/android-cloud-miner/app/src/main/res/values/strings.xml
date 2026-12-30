@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lemonz Cloud Miner</string>
+    <string name="tagline">Cloud mining control plane — no local proof-of-work</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_leases">Leases</string>
+    <string name="nav_payouts">Payouts</string>
+    <string name="nav_security">Security</string>
+    <string name="unknown_value">—</string>
+    <string name="effective_hps_label">Effective hashrate (5 min)</string>
+    <string name="allocated_workers_label">Allocated workers</string>
+    <string name="accepted_shares_label">Accepted shares</string>
+    <string name="rejected_shares_label">Rejected shares</string>
+    <string name="est_lec_label">Estimated LEC (labeled estimate, not a promise)</string>
+    <string name="balance_finalized">Finalized (BFT · FINALIZED_QC)</string>
+    <string name="balance_unfinalized">Unfinalized (PoW · POW_UNFINALIZED)</string>
+    <string name="payout_trigger">Request shielded payout (zu…)</string>
+    <string name="payout_address_label">Shielded payout address (zu… only)</string>
+    <string name="blocked_transport_title">Transport blocked (fail-closed)</string>
+    <string name="blocked_transport_body">No valid TLS pin or OHTTP config is available. No network requests will be made until the app config is refreshed.</string>
+    <string name="blocked_auth_title">Authentication required</string>
+    <string name="pool_fee_label">Pool fee</string>
+    <string name="lease_status_label">Lease status</string>
+    <string name="control_plane_note">This app never runs proof-of-work on the phone. Shares are produced by real pool workers; hashrate is measured from accepted shares only.</string>
+</resources>

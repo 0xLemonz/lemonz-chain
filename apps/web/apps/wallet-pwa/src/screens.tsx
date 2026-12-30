@@ -1,0 +1,901 @@
+import {
+  AddressDiff,
+  Banner,
+  Button,
+  CopyButton,
+  ErrorCard,
+  Field,
+  GraftingStatus,
+  MonoAddress,
+  ObservedValue,
+  PrivacyImplicationsSheet,
+  SectionCard,
+  SyncProgressBar,
+  TrustBadge,
+  ViewingKeyWarningDialog,
+  cx,
+  inputClass,
+  type Lang,
+  type OnboardingState,
+  type ObservedLike,
+  type PrivacyImplication,
+  type ProgressLike,
+  type SendEvaluation,
+  type TrustState,
+  type ViewingKeyExportAck,
+  type VaultInfo,
+  type WalletProgressLike,
+  type PoisoningFinding,
+} from '@lec/core';
+
+export interface BalanceView {
+  spendable: ObservedLike;
+  pending: ObservedLike;
+  incomplete: ObservedLike;
+  restricted: ObservedLike;
+  scanComplete: boolean;
+  noteCount: number;
+}
+
+export interface GraftingInfo {
+  size: number;
+  completeSubtrees: number;
+  grafted: number;
+  verified: number;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Onboarding (1-tap + deferred backup)
+// ---------------------------------------------------------------------------------------------
+
+export function OnboardingScreen({
+  lang,
+  state,
+  onStart,
+  onDeferBackup,
+  onGoToBackup,
+  onPhraseSaved,
+  onReset,
+}: {
+  lang: Lang;
+  state: OnboardingState;
+  onStart: () => void;
+  onDeferBackup: () => void;
+  onGoToBackup: () => void;
+  onPhraseSaved: () => void;
+  onReset: () => void;
+}) {
+  if (state.step === 'welcome' || state.step === 'creating') {
+    return (
+      <SectionCard
+        title={lang === 'fa' ? 'به Lemonz Wallet خوش آمدی' : 'Welcome to Lemonz Wallet'}
+        subtitle={
+          lang === 'fa'
+            ? 'پیش‌فرض محرمانه (zu…) · کلیدها فقط در WASM دستگاه شما'
+            : 'Shielded-first (zu…) · keys stay in this device’s WASM memory'
+        }
+        testId="onboarding-welcome"
+      >
+        <ul className="mb-4 space-y-1.5 text-xs leading-5 text-fg2">
+          <li>• {lang === 'fa' ? 'ساخت کیف‌پول با یک لمس؛ پشتیبان‌گیری بعداً.' : 'One-tap wallet creation; backup can wait.'}</li>
+          <li>• {lang === 'fa' ? 'هیچ تحلیلی و کوکی وجود ندارد.' : 'No analytics, no cookies, no clearnet fallback.'}</li>
+          <li>• {lang === 'fa' ? 'کلید مشاهده هرگز قابل لغو نیست — قبل از اشتراک هشدار می‌بینی.' : 'Viewing access can never be revoked — you are warned before sharing.'}</li>
+        </ul>
+        {state.errorCode ? <ErrorCard code={state.errorCode} lang={lang} className="mb-3" /> : null}
+        <Button onClick={onStart} disabled={state.step === 'creating'} data-testid="create-wallet" className="w-full sm:w-auto">
+          {state.step === 'creating'
+            ? lang === 'fa'
+              ? 'در حال ساخت…'
+              : 'Creating…'
+            : lang === 'fa'
+              ? 'ساخت کیف‌پول (یک لمس)'
+              : 'Create wallet (1 tap)'}
+        </Button>
+      </SectionCard>
+    );
+  }
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'کیف‌پول ساخته شد' : 'Wallet created'}
+      subtitle={state.accountPath}
+      testId="onboarding-ready"
+    >
+      {state.backupDeferred ? (
+        <Banner tone="warn" className="mb-3">
+          {lang === 'fa'
+            ? 'پشتیبان‌گیری به تعویق افتاد: هنوز عبارت بازیابی را ذخیره نکرده‌ای. بدون آن، بازیابی کیف‌پول ممکن نیست.'
+            : 'Backup deferred: you have not saved a recovery phrase yet. Without it this wallet cannot be restored.'}
+        </Banner>
+      ) : state.phraseSaved ? (
+        <Banner tone="success" className="mb-3">
+          {lang === 'fa' ? 'عبارت بازیابی ذخیره شد.' : 'Recovery phrase saved.'}
+        </Banner>
+      ) : null}
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <Button onClick={onGoToBackup} data-testid="go-backup">
+          {lang === 'fa' ? 'پشتیبان‌گیری (عبارت بازیابی)' : 'Set up recovery backup'}
+        </Button>
+        {state.backupDeferred ? null : (
+          <Button variant="secondary" onClick={onDeferBackup} data-testid="defer-backup">
+            {lang === 'fa' ? 'بعداً' : 'Later'}
+          </Button>
+        )}
+        {state.phraseSaved ? (
+          <Button variant="secondary" onClick={onPhraseSaved}>
+            {lang === 'fa' ? 'تأیید ذخیره' : 'Mark saved'}
+          </Button>
+        ) : null}
+        <Button variant="ghost" onClick={onReset}>
+          {lang === 'fa' ? 'شروع دوباره' : 'Start over'}
+        </Button>
+      </div>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Home — 4-state Observed balance + sync progress + grafting status
+// ---------------------------------------------------------------------------------------------
+
+export function BalanceCard({
+  label,
+  hint,
+  observed,
+  lang,
+  tone = 'default',
+  testId,
+}: {
+  label: string;
+  hint: string;
+  observed: ObservedLike;
+  lang: Lang;
+  tone?: 'default' | 'accent';
+  testId: string;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      className={cx(
+        'rounded-card border p-3',
+        tone === 'accent' ? 'border-accent/50 bg-accent/5' : 'border-borderSubtle bg-surface2/60',
+      )}
+    >
+      <div className="text-[11px] font-semibold uppercase tracking-wide text-fg3">{label}</div>
+      <div className="mt-1">
+        <ObservedValue observed={observed} lang={lang} />
+      </div>
+      <p className="mt-1 text-[11px] leading-4 text-fg3">{hint}</p>
+    </div>
+  );
+}
+
+export function HomeScreen({
+  lang,
+  balance,
+  progress,
+  grafting,
+  trustState,
+  syncing,
+  syncErrorCode,
+  lastHeight,
+  anchorNote,
+  onSync,
+  onRetryTransport,
+}: {
+  lang: Lang;
+  balance: BalanceView;
+  progress: WalletProgressLike | null;
+  grafting: GraftingInfo;
+  trustState: TrustState;
+  syncing: boolean;
+  syncErrorCode: string | null;
+  lastHeight: number | null;
+  anchorNote: string | null;
+  onSync: () => void;
+  onRetryTransport: () => void;
+}) {
+  const blocked = trustState === 'blocked';
+  return (
+    <div className="space-y-4" data-testid="home-screen">
+      {balance.scanComplete ? null : (
+        <Banner tone="warn">
+          {lang === 'fa'
+            ? 'هنوز اسکن کامل نشده — مقادیر نامعلوم به‌صورت «—» با کد خطا نمایش داده می‌شوند، نه صفر.'
+            : 'Scan not complete yet — unknown values are shown as “—” with an error code, never as zero.'}
+        </Banner>
+      )}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <BalanceCard
+          testId="balance-spendable"
+          tone="accent"
+          lang={lang}
+          label={lang === 'fa' ? 'قابل خرج' : 'Spendable'}
+          hint={
+            lang === 'fa'
+              ? 'FINALIZED_QC + فاصلهٔ نهایی‌سازی + لنگر معتبر (Spend-before-Sync)'
+              : 'FINALIZED_QC + finality lag + valid anchor (Spend-before-Sync)'
+          }
+          observed={balance.spendable}
+        />
+        <BalanceCard
+          testId="balance-pending"
+          lang={lang}
+          label={lang === 'fa' ? 'در انتظار' : 'Pending'}
+          hint={lang === 'fa' ? 'POW_UNFINALIZED یا در انتظار QC' : 'POW_UNFINALIZED or awaiting QC'}
+          observed={balance.pending}
+        />
+        <BalanceCard
+          testId="balance-incomplete"
+          lang={lang}
+          label={lang === 'fa' ? 'ناقص' : 'Incomplete'}
+          hint={lang === 'fa' ? 'فقط پیشوند رمزنگاری موجود بود (E-0403)' : 'Ciphertext prefix only (E-0403)'}
+          observed={balance.incomplete}
+        />
+        <BalanceCard
+          testId="balance-restricted"
+          lang={lang}
+          label={lang === 'fa' ? 'محدود' : 'Restricted'}
+          hint={lang === 'fa' ? 'یادداشت‌های غیرقابل‌خرج فعلاً' : 'Notes not currently spendable'}
+          observed={balance.restricted}
+        />
+      </div>
+
+      <SectionCard
+        title={lang === 'fa' ? 'همگام‌سازی محرمانه' : 'Private sync'}
+        subtitle={
+          lang === 'fa'
+            ? 'فقط /v1/compact و /v1/subtrees — هرگز /v1/tx/{txid}'
+            : 'Only /v1/compact and /v1/subtrees — never /v1/tx/{txid}'
+        }
+        testId="sync-card"
+        actions={<TrustBadge state={trustState} lang={lang} onRetry={onRetryTransport} />}
+      >
+        {progress ? (
+          <SyncProgressBar progress={progress as ProgressLike} lang={lang} />
+        ) : (
+          <p className="text-xs text-fg3">
+            {lang === 'fa' ? 'هنوز همگام‌سازی شروع نشده.' : 'Sync has not started yet.'}
+          </p>
+        )}
+        <div className="mt-3">
+          <GraftingStatus
+            size={grafting.size}
+            completeSubtrees={grafting.completeSubtrees}
+            grafted={grafting.grafted}
+            verified={grafting.verified}
+            lang={lang}
+          />
+        </div>
+        {syncErrorCode ? (
+          <div className="mt-3">
+            <ErrorCard code={syncErrorCode} lang={lang} onRetry={blocked ? undefined : onSync} />
+          </div>
+        ) : null}
+        {blocked ? (
+          <Banner tone="danger" className="mt-3">
+            {lang === 'fa'
+              ? 'مسیر محافظت‌شده‌ای تنظیم نشده (نود محلی / OHTTP / Tor). ارسال و همگام‌سازی متوقف است — کیف‌پول هرگز به clearnet برنمی‌گردد.'
+              : 'No protected route is configured (local node / OHTTP / Tor). Sending and syncing are stopped — the wallet never falls back to clearnet.'}
+          </Banner>
+        ) : null}
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <Button onClick={onSync} disabled={blocked || syncing} data-testid="sync-button">
+            {syncing ? (lang === 'fa' ? 'در حال همگام‌سازی…' : 'Syncing…') : lang === 'fa' ? 'همگام‌سازی' : 'Sync now'}
+          </Button>
+          {lastHeight !== null ? (
+            <span className="text-xs text-fg3">
+              {lang === 'fa' ? 'آخرین بلاک اسکن‌شده: ' : 'Last scanned block: '}
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg2">
+                {lastHeight}
+              </bdi>
+            </span>
+          ) : null}
+        </div>
+        {anchorNote ? <p className="mt-2 text-[11px] text-fg3">{anchorNote}</p> : null}
+      </SectionCard>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receive — addresses + ZIP-321 builder
+// ---------------------------------------------------------------------------------------------
+
+export function ReceiveScreen({
+  lang,
+  addresses,
+  activeIndex,
+  onActiveIndex,
+  onNewAddress,
+  amountText,
+  onAmountText,
+  memoText,
+  onMemoText,
+  messageText,
+  onMessageText,
+  builtUri,
+  onBuildUri,
+  uriError,
+}: {
+  lang: Lang;
+  addresses: string[];
+  activeIndex: number;
+  onActiveIndex: (i: number) => void;
+  onNewAddress: () => void;
+  amountText: string;
+  onAmountText: (v: string) => void;
+  memoText: string;
+  onMemoText: (v: string) => void;
+  messageText: string;
+  onMessageText: (v: string) => void;
+  builtUri: string | null;
+  onBuildUri: () => void;
+  uriError: string | null;
+}) {
+  const current = addresses[activeIndex] ?? '';
+  return (
+    <div className="space-y-4" data-testid="receive-screen">
+      <SectionCard
+        title={lang === 'fa' ? 'دریافت (آدرس محرمانه zu…)' : 'Receive (shielded zu… address)'}
+        subtitle={
+          lang === 'fa'
+            ? `آدرس ${activeIndex + 1} از ${addresses.length} — هر آدرس جدید به دریافتی‌های قبلی قابل اتصال نیست`
+            : `Address ${activeIndex + 1} of ${addresses.length} — each fresh address is unlinkable to your previous receives`
+        }
+        actions={
+          <Button variant="secondary" onClick={onNewAddress} data-testid="new-address">
+            {lang === 'fa' ? 'آدرس تازه' : 'New address'}
+          </Button>
+        }
+      >
+        <div className="rounded-card border border-borderSubtle bg-canvas p-3">
+          <MonoAddress value={current} full testId="receive-address" />
+          <div className="mt-2 flex items-center gap-2">
+            <CopyButton value={current} lang={lang} />
+            <div className="flex flex-wrap gap-1">
+              {addresses.map((_, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => onActiveIndex(i)}
+                  aria-label={`Address ${i + 1}`}
+                  aria-pressed={i === activeIndex}
+                  className={cx(
+                    'min-h-[44px] min-w-[44px] rounded-field border px-2 font-mono text-xs tabular-nums',
+                    i === activeIndex
+                      ? 'border-accent bg-accent/10 text-accent'
+                      : 'border-borderSubtle text-fg3 hover:text-fg',
+                  )}
+                >
+                  {i + 1}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <Banner tone="info" className="mt-3">
+          {lang === 'fa'
+            ? 'کلید مشاهده همهٔ این آدرس‌ها را می‌بیند؛ آدرس تازه فقط لینک‌پذیری عمومی را کم می‌کند.'
+            : 'Your viewing key sees all of these addresses; a fresh address only reduces public linkability.'}
+        </Banner>
+      </SectionCard>
+
+      <SectionCard
+        title={lang === 'fa' ? 'ساخت درخواست پرداخت (ZIP-321)' : 'Payment request builder (ZIP-321)'}
+        subtitle={lang === 'fa' ? 'lemonz:zu1…?amount=…&memo=…&message=…' : 'lemonz:zu1…?amount=…&memo=…&message=…'}
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label={lang === 'fa' ? 'مبلغ (LEC)' : 'Amount (LEC)'} hint={lang === 'fa' ? 'حداکثر ۸ رقم اعشار' : 'Up to 8 decimals'}>
+            <input
+              className={inputClass}
+              dir="ltr"
+              inputMode="decimal"
+              placeholder="1.25"
+              value={amountText}
+              onChange={(e) => onAmountText(e.target.value)}
+              data-testid="uri-amount"
+            />
+          </Field>
+          <Field label={lang === 'fa' ? 'پیام (اختیاری)' : 'Message (optional)'}>
+            <input
+              className={inputClass}
+              placeholder={lang === 'fa' ? 'برای ناهار' : 'for lunch'}
+              value={messageText}
+              onChange={(e) => onMessageText(e.target.value)}
+              data-testid="uri-message"
+            />
+          </Field>
+        </div>
+        <div className="mt-3">
+          <Field label={lang === 'fa' ? 'memo (اختیاری، فقط آدرس محرمانه)' : 'Memo (optional, shielded only)'}>
+            <input
+              className={inputClass}
+              placeholder="invoice #7"
+              value={memoText}
+              onChange={(e) => onMemoText(e.target.value)}
+              data-testid="uri-memo"
+            />
+          </Field>
+        </div>
+        <Button className="mt-3" variant="secondary" onClick={onBuildUri} data-testid="build-uri">
+          {lang === 'fa' ? 'ساخت URI' : 'Build URI'}
+        </Button>
+        {uriError ? <ErrorCard code={uriError} lang={lang} className="mt-3" /> : null}
+        {builtUri ? (
+          <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3">
+            <bdi dir="ltr" className="block break-all font-mono text-[12px] leading-5 text-fg2" data-testid="built-uri">
+              {builtUri}
+            </bdi>
+            <div className="mt-2">
+              <CopyButton value={builtUri} lang={lang} />
+            </div>
+          </div>
+        ) : null}
+      </SectionCard>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Send — validation, poisoning red diff, privacy sheet
+// ---------------------------------------------------------------------------------------------
+
+export function SendScreen({
+  lang,
+  address,
+  onAddress,
+  amountText,
+  onAmountText,
+  memoText,
+  onMemoText,
+  evaluation,
+  history,
+  onReview,
+  privacyOpen,
+  accepted,
+  onToggleConsent,
+  onClosePrivacy,
+  onProceed,
+  sendErrorCode,
+  sendResult,
+  transportState,
+  onClearResult,
+}: {
+  lang: Lang;
+  address: string;
+  onAddress: (v: string) => void;
+  amountText: string;
+  onAmountText: (v: string) => void;
+  memoText: string;
+  onMemoText: (v: string) => void;
+  evaluation: SendEvaluation;
+  history: string[];
+  onReview: () => void;
+  privacyOpen: boolean;
+  accepted: string[];
+  onToggleConsent: (id: string, checked: boolean) => void;
+  onClosePrivacy: () => void;
+  onProceed: () => void;
+  sendErrorCode: string | null;
+  sendResult: { txid: string; feeLem: string; changeLem: string; proofBytes: number } | null;
+  transportState: TrustState;
+  onClearResult: () => void;
+}) {
+  const dest = evaluation.destination;
+  return (
+    <div className="space-y-4" data-testid="send-screen">
+      <SectionCard
+        title={lang === 'fa' ? 'ارسال' : 'Send'}
+        subtitle={lang === 'fa' ? 'آدرس مقصد، مبلغ و memo — همه محلی اعتبارسنجی می‌شوند' : 'Destination, amount and memo — validated locally'}
+        actions={<TrustBadge state={transportState} lang={lang} />}
+      >
+        <Field
+          label={lang === 'fa' ? 'آدرس مقصد (zu… محرمانه یا tu… شفاف)' : 'Destination address (shielded zu… or transparent tu…)'}
+          hint={lang === 'fa' ? 'آدرس را کامل و کوچک‌حرفی کپی کن' : 'Paste the full lowercase address'}
+          error={!dest.ok && address.trim().length > 0 ? dest.message : undefined}
+        >
+          <input
+            className={cx(inputClass, 'font-mono text-[12px]')}
+            dir="ltr"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="zu1… or tu1…"
+            value={address}
+            onChange={(e) => onAddress(e.target.value)}
+            data-testid="send-address"
+          />
+        </Field>
+        {dest.ok ? (
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-fg3">
+            <span
+              data-testid="dest-kind"
+              className={cx(
+                'rounded-chip px-1.5 py-0.5 font-semibold',
+                dest.kind === 'shielded-zu' ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning',
+              )}
+            >
+              {dest.kind === 'shielded-zu'
+                ? lang === 'fa'
+                  ? 'محرمانه (zu…)'
+                  : 'Shielded (zu…)'
+                : lang === 'fa'
+                  ? 'شفاف (tu…) — عمومی'
+                  : 'Transparent (tu…) — public'}
+            </span>
+            <span>{dest.canonical.length} chars</span>
+          </div>
+        ) : null}
+
+        {evaluation.poisoning ? (
+          <div className="mt-3">
+            <AddressDiff finding={evaluation.poisoning as PoisoningFinding} lang={lang} />
+          </div>
+        ) : null}
+
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field
+            label={lang === 'fa' ? 'مبلغ (LEC)' : 'Amount (LEC)'}
+            hint={lang === 'fa' ? 'ارقام ساده، حداکثر ۸ اعشار' : 'Plain digits, max 8 decimals'}
+            error={evaluation.amountError ? (lang === 'fa' ? 'مبلغ نامعتبر است.' : 'Invalid amount.') : undefined}
+          >
+            <input
+              className={inputClass}
+              dir="ltr"
+              inputMode="decimal"
+              placeholder="1.25"
+              value={amountText}
+              onChange={(e) => onAmountText(e.target.value)}
+              data-testid="send-amount"
+            />
+          </Field>
+          <Field
+            label={lang === 'fa' ? 'memo (اختیاری)' : 'Memo (optional)'}
+            hint={
+              dest.ok && !evaluation.memoAllowed
+                ? lang === 'fa'
+                  ? 'روی آدرس شفاف tu… memo مجاز نیست.'
+                  : 'Memo is not allowed on a transparent tu… address.'
+                : lang === 'fa'
+                  ? 'فقط گیرنده و OVK فرستنده می‌توانند رمزگشایی کنند'
+                  : 'Only the recipient and your OVK can decrypt it'
+            }
+          >
+            <input
+              className={inputClass}
+              value={memoText}
+              onChange={(e) => onMemoText(e.target.value)}
+              disabled={dest.ok && !evaluation.memoAllowed}
+              data-testid="send-memo"
+            />
+          </Field>
+        </div>
+
+        {history.length > 0 ? (
+          <div className="mt-3 text-[11px] text-fg3">
+            {lang === 'fa'
+              ? `تاریخچهٔ مقصدهای قبلی (${history.length}): مقصد جدید با آن‌ها مقایسه شد.`
+              : `Previous destinations (${history.length}): the new destination was compared against them.`}
+          </div>
+        ) : null}
+
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <Button onClick={onReview} disabled={!evaluation.canReview} data-testid="review-send">
+            {lang === 'fa' ? 'بررسی پیامدهای حریم خصوصی' : 'Review privacy implications'}
+          </Button>
+          {sendResult ? (
+            <Button variant="secondary" onClick={onClearResult}>
+              {lang === 'fa' ? 'پاک‌کردن نتیجه' : 'Clear result'}
+            </Button>
+          ) : null}
+        </div>
+        {sendErrorCode ? (
+          <div className="mt-3">
+            <ErrorCard code={sendErrorCode} lang={lang} />
+          </div>
+        ) : null}
+        {sendResult ? (
+          <div className="mt-3 rounded-card border border-success/40 bg-success/5 p-3 text-xs text-fg2" data-testid="send-result">
+            <div className="font-semibold text-success">
+              {lang === 'fa' ? 'تراکنش محلی ساخته و تأیید شد (k = 13) — هنوز پخش نشده' : 'Transaction built and verified locally (k = 13) — not broadcast yet'}
+            </div>
+            <dl className="mt-2 grid grid-cols-1 gap-1 sm:grid-cols-2">
+              <div>
+                <dt className="text-fg3">txid</dt>
+                <dd>
+                  <MonoAddress value={sendResult.txid} full />
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{lang === 'fa' ? 'کارمزد (lem)' : 'Fee (lem)'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums">
+                    {sendResult.feeLem}
+                  </bdi>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{lang === 'fa' ? 'باقی‌مانده (lem)' : 'Change (lem)'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums">
+                    {sendResult.changeLem}
+                  </bdi>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{lang === 'fa' ? 'حجم اثبات (بایت)' : 'Proof size (bytes)'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums">
+                    {sendResult.proofBytes}
+                  </bdi>
+                </dd>
+              </div>
+            </dl>
+          </div>
+        ) : null}
+      </SectionCard>
+
+      <PrivacyImplicationsSheet
+        open={privacyOpen}
+        implications={evaluation.implications as PrivacyImplication[]}
+        accepted={accepted}
+        onToggle={onToggleConsent}
+        onClose={onClosePrivacy}
+        onProceed={onProceed}
+        lang={lang}
+        transportLabel={
+          transportState === 'blocked'
+            ? lang === 'fa'
+              ? 'مسیر امن در دسترس نیست (Fail-Closed)'
+              : 'No protected route (Fail-Closed)'
+            : undefined
+        }
+      />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vault — WebAuthn PRF / password / recovery, backup, viewing-key warning
+// ---------------------------------------------------------------------------------------------
+
+export function VaultScreen({
+  lang,
+  info,
+  password,
+  onPassword,
+  onUnlockPassword,
+  recovery,
+  onRecovery,
+  onUnlockRecovery,
+  prfSupported,
+  onUnlockPrf,
+  newPassword,
+  onNewPassword,
+  onSetPassword,
+  newRecoveryPhrase,
+  onGenerateRecovery,
+  backupRevealed,
+  onRevealBackup,
+  onMarkBackupSaved,
+  onEnablePrf,
+  onLock,
+  vaultErrorCode,
+  viewKeyAck,
+  onViewKeyAck,
+  viewKeyDialogOpen,
+  onOpenViewKeyDialog,
+  onCloseViewKeyDialog,
+  onConfirmViewKey,
+  viewKeyRevealed,
+}: {
+  lang: Lang;
+  info: VaultInfo;
+  password: string;
+  onPassword: (v: string) => void;
+  onUnlockPassword: () => void;
+  recovery: string;
+  onRecovery: (v: string) => void;
+  onUnlockRecovery: () => void;
+  prfSupported: boolean;
+  onUnlockPrf: () => void;
+  newPassword: string;
+  onNewPassword: (v: string) => void;
+  onSetPassword: () => void;
+  newRecoveryPhrase: string;
+  onGenerateRecovery: () => void;
+  backupRevealed: boolean;
+  onRevealBackup: () => void;
+  onMarkBackupSaved: () => void;
+  onEnablePrf: () => void;
+  onLock: () => void;
+  vaultErrorCode: string | null;
+  viewKeyAck: ViewingKeyExportAck;
+  onViewKeyAck: (ack: ViewingKeyExportAck) => void;
+  viewKeyDialogOpen: boolean;
+  onOpenViewKeyDialog: () => void;
+  onCloseViewKeyDialog: () => void;
+  onConfirmViewKey: () => void;
+  viewKeyRevealed: boolean;
+}) {
+  return (
+    <div className="space-y-4" data-testid="vault-screen">
+      <SectionCard
+        title={lang === 'fa' ? 'قفل والت' : 'Vault lock'}
+        subtitle={
+          info.unlocked
+            ? lang === 'fa'
+              ? 'باز است — DEK فقط در حافظهٔ WASM نگه داشته می‌شود'
+              : 'Unlocked — the DEK is held only in WASM memory'
+            : lang === 'fa'
+              ? 'قفل است'
+              : 'Locked'
+        }
+        actions={
+          info.unlocked ? (
+            <Button variant="secondary" onClick={onLock} data-testid="vault-lock">
+              {lang === 'fa' ? 'قفل' : 'Lock'}
+            </Button>
+          ) : null
+        }
+      >
+        <div className="flex flex-wrap gap-2 text-[11px]">
+          {['password', 'recovery', 'webauthn-prf'].map((w) => (
+            <span
+              key={w}
+              className={cx(
+                'rounded-chip border px-2 py-0.5 font-mono',
+                info.wraps.includes(w)
+                  ? 'border-success/50 bg-success/10 text-success'
+                  : 'border-borderSubtle text-fg3',
+              )}
+            >
+              {w}
+              {info.wraps.includes(w) ? ' ✓' : ''}
+            </span>
+          ))}
+        </div>
+        {!info.policyOk ? (
+          <Banner tone="warn" className="mt-3">
+            {lang === 'fa'
+              ? `سیاست والت کامل نیست (${info.policyCode ?? 'E-0702'}): حداقل ۲ wrap + Recovery + (Password یا PRF) لازم است.`
+              : `Vault policy incomplete (${info.policyCode ?? 'E-0702'}): needs ≥ 2 wraps + Recovery + (Password or PRF).`}
+          </Banner>
+        ) : (
+          <Banner tone="success" className="mt-3">
+            {lang === 'fa' ? 'سیاست چندعاملی برقرار است.' : 'Multi-factor policy satisfied.'}
+          </Banner>
+        )}
+        {vaultErrorCode ? <ErrorCard code={vaultErrorCode} lang={lang} className="mt-3" /> : null}
+      </SectionCard>
+
+      {!info.unlocked ? (
+        <SectionCard title={lang === 'fa' ? 'باز کردن قفل' : 'Unlock'}>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <Field label={lang === 'fa' ? 'رمز عبور' : 'Password'}>
+                <input
+                  type="password"
+                  className={inputClass}
+                  value={password}
+                  onChange={(e) => onPassword(e.target.value)}
+                  data-testid="unlock-password-input"
+                />
+              </Field>
+              <Button className="mt-2" variant="secondary" onClick={onUnlockPassword} data-testid="unlock-password">
+                {lang === 'fa' ? 'باز کردن با رمز' : 'Unlock with password'}
+              </Button>
+            </div>
+            <div>
+              <Field label={lang === 'fa' ? 'عبارت بازیابی (۲۴ کلمه)' : 'Recovery phrase (24 words)'}>
+                <textarea
+                  className={cx(inputClass, 'min-h-[88px] py-2 font-mono text-xs')}
+                  value={recovery}
+                  onChange={(e) => onRecovery(e.target.value)}
+                  data-testid="unlock-recovery-input"
+                />
+              </Field>
+              <Button className="mt-2" variant="secondary" onClick={onUnlockRecovery} data-testid="unlock-recovery">
+                {lang === 'fa' ? 'باز کردن با عبارت بازیابی' : 'Unlock with recovery phrase'}
+              </Button>
+            </div>
+          </div>
+          <div className="mt-3 border-t border-borderSubtle pt-3">
+            <Button onClick={onUnlockPrf} disabled={!prfSupported} data-testid="unlock-prf">
+              {prfSupported
+                ? lang === 'fa'
+                  ? 'باز کردن با WebAuthn PRF (اثر انگشت/چهره)'
+                  : 'Unlock with WebAuthn PRF (fingerprint / face)'
+                : lang === 'fa'
+                  ? 'WebAuthn PRF در این مرورگر پشتیبانی نمی‌شود (E-0703)'
+                  : 'WebAuthn PRF is not supported in this browser (E-0703)'}
+            </Button>
+          </div>
+        </SectionCard>
+      ) : (
+        <SectionCard title={lang === 'fa' ? 'افزودن عامل‌ها و پشتیبان‌گیری' : 'Add factors & backup'}>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <Field label={lang === 'fa' ? 'تنظیم رمز عبور (Argon2id wrap)' : 'Set password (Argon2id wrap)'}>
+                <input
+                  type="password"
+                  className={inputClass}
+                  value={newPassword}
+                  onChange={(e) => onNewPassword(e.target.value)}
+                  data-testid="new-password-input"
+                />
+              </Field>
+              <Button className="mt-2" variant="secondary" onClick={onSetPassword} disabled={newPassword.length < 8} data-testid="add-password">
+                {lang === 'fa' ? 'افزودن رمز' : 'Add password wrap'}
+              </Button>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-semibold text-fg2">
+                {lang === 'fa' ? 'عبارت بازیابی (Wrap بازیابی)' : 'Recovery phrase (recovery wrap)'}
+              </div>
+              {newRecoveryPhrase ? (
+                backupRevealed ? (
+                  <div className="rounded-card border border-warning/50 bg-warning/5 p-2">
+                    <bdi dir="ltr" className="block font-mono text-[12px] leading-5 text-fg" data-testid="recovery-phrase">
+                      {newRecoveryPhrase}
+                    </bdi>
+                    <Button className="mt-2" variant="secondary" onClick={onMarkBackupSaved} data-testid="backup-saved">
+                      {lang === 'fa' ? 'ذخیره کردم' : 'I saved it'}
+                    </Button>
+                  </div>
+                ) : (
+                  <Button variant="secondary" onClick={onRevealBackup} data-testid="reveal-backup">
+                    {lang === 'fa' ? 'نمایش عبارت بازیابی' : 'Reveal recovery phrase'}
+                  </Button>
+                )
+              ) : (
+                <Button variant="secondary" onClick={onGenerateRecovery} data-testid="generate-recovery">
+                  {lang === 'fa' ? 'ساخت عبارت بازیابی' : 'Generate recovery phrase'}
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="mt-3 border-t border-borderSubtle pt-3">
+            <Button variant="secondary" onClick={onEnablePrf} disabled={!prfSupported} data-testid="enable-prf">
+              {prfSupported
+                ? lang === 'fa'
+                  ? 'افزودن WebAuthn PRF (محدود به این credential)'
+                  : 'Add WebAuthn PRF wrap (bound to this credential)'
+                : lang === 'fa'
+                  ? 'PRF پشتیبانی نمی‌شود (E-0703)'
+                  : 'PRF not supported (E-0703)'}
+            </Button>
+          </div>
+        </SectionCard>
+      )}
+
+      <SectionCard
+        title={lang === 'fa' ? 'کلید مشاهده / افشا (ZIP-311)' : 'Viewing key / disclosure (ZIP-311)'}
+        subtitle={
+          lang === 'fa'
+            ? 'دسترسی مشاهده پس از افشا هرگز قابل لغو نیست'
+            : 'Viewing access cannot be revoked once disclosed'
+        }
+      >
+        <Button variant="danger" onClick={onOpenViewKeyDialog} data-testid="open-viewkey">
+          {lang === 'fa' ? 'خروجی کلید مشاهده…' : 'Export viewing key…'}
+        </Button>
+        {viewKeyRevealed ? (
+          <Banner tone="danger" className="mt-3">
+            {lang === 'fa'
+              ? 'خروجی کلید مشاهده فقط در محیط محلی انجام می‌شود و در URL/تاریخچه قرار نمی‌گیرد. دسترسی مشاهده قابل لغو نیست.'
+              : 'Viewing-key export happens locally only and is never placed in a URL or history. Viewing access cannot be revoked.'}
+          </Banner>
+        ) : null}
+      </SectionCard>
+
+      <ViewingKeyWarningDialog
+        open={viewKeyDialogOpen}
+        ack={viewKeyAck}
+        onChange={onViewKeyAck}
+        onClose={onCloseViewKeyDialog}
+        onConfirm={onConfirmViewKey}
+        lang={lang}
+      />
+    </div>
+  );
+}

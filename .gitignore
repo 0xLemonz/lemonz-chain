@@ -1,0 +1,12 @@
+/target
+/artifacts
+/.cargo
+full-test.log
+**/node_modules
+**/dist
+apps/android-cloud-miner/.gradle
+apps/android-cloud-miner/build
+apps/android-cloud-miner/app/build
+.idea
+*.log
+**/.test-*

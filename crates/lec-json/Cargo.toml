@@ -1,0 +1,9 @@
+[package]
+name = "lec-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minimal dependency-free strict JSON parser/serializer for Lemonz Chain local RPC and miner"
+
+[dependencies]

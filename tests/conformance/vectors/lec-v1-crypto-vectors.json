@@ -1,0 +1,64 @@
+{
+  "spec": "LEC-BP-1.0.0 + Round 3 locked updates",
+  "poseidon": {
+    "width": 3, "rate": 2, "alpha": 5, "full_rounds": 8, "partial_rounds": 56,
+    "grain_lfsr": true, "secure_mds": 0,
+    "tags_hex": {
+      "LEC_POSEIDON_CM": "72b0b3aa1189a3fc52eb7905b3e61b96788e7b1a3971a1615c10f6f5f5ee370d",
+      "LEC_POSEIDON_IVK": "66bb35713a1ae8cfee44c52129360f760ffd004498edfcebef9e82b473d5b535",
+      "LEC_POSEIDON_NCT": "bf9aa8eab65bd796e659aab9e089c2121c933c1697e9d0679e1670477c39503c",
+      "LEC_POSEIDON_IMT": "3ed4c69dac5591ccab7ea9462d251e0d73720e0416bd6d0736a58a5eaf1d3327"
+    },
+    "permute_1_2_3": [
+      "0c2e563719225ddc65742c6dd1c27ad33459292b6cef8c13228a72459378913f",
+      "3bad3cfd51e19dd9aa8b5fc9101cd193216ad5c67c462686067f1b2b0164e53e",
+      "c8b558d9c870ab1ac8fa855bd20c7f689112724e98e1f153c89bd4e2537e5010"
+    ],
+    "nct_compress_11_22": "0d78ea9198d705aad7af72834cbd6232fe0e31a9428b2f951c9cb3756fb9d01a"
+  },
+  "note": {
+    "sample_cm": "05067a3da9dbbdaf3edc83ca31b5136cffb5266b4bac7090fad7c6548435a30d",
+    "sample_nf": "4d5c46721b1fdbfb8eab12a207ea5c705ed5da8556e0f653efb361b1eeac4c29",
+    "fixed_note_cm": "7b47ec7a6fce694ebdbc8dd9d73c34dde417f1bde7c93cf6eef674dd1ebf5306",
+    "fixed_note_nf": "9ada028a6703d055890316cf97461309f878ba71c097a4ef8e20c3c0a1690819"
+  },
+  "keys_seed_11x32": {
+    "ak": "8e1b85dc52a3f84dd24f2c5ac700e42611f1daf1725882f6a7ce907a8bbc0c9c",
+    "nk": "88bf8fa8a3e4daec20ba808e43b8eac7de61c63ad583ccc0fe8fd70337674429",
+    "qsk": "06358e50e4e72f656fa4c0fe5e331bcad1fd12d6a39195c97c1473845542f741",
+    "qk": "51d4dca1dbe718a25fad88683a644aa49ebe0db160b4e256210a8f887d08eeac",
+    "ivk": "5f89391f543b5e3bcfb32d562a7d27698121444dcc6c9d157f93966c4b68d13e",
+    "x25519_pk": "262ed1cf900be455d272e210e89f7c8bf8bd87772c40d4d14cfdc11af9956779",
+    "mlkem_ek_kemeleon_blake3": "65ed73d3d3984ac204e2356d2b4a3c1196cf748d3fc98ec65d824642f24b9632",
+    "account_id": "fd7bb5fa61338e2b361e16d12f63d550a16ae6ad",
+    "zu_mainnet_0_len": 2710,
+    "zu_mainnet_0_prefix": "zu1q9xqz2cq7zzdfvclhfeys7l0h6cf4",
+    "tu_mainnet": "tu1q9x067a4lfsn8r3txc0pd5f0v024pgt2u6kskgjarz"
+  },
+  "kemeleon_mlkem1024_seed_42x64": {
+    "ek_kemeleon_blake3": "eb7f994f861e65428aaca4d24acc7159978b3c73ab7be2e21c2814e5873b84ee",
+    "ek_raw_blake3": "9a9f86fbccb759a0286b6ee6b07f965c96263e8b31ead1737c1044d240426451",
+    "ek_kemeleon_bytes": 1568,
+    "ct_kemeleon_bytes": 1920
+  },
+  "tokenomics": {
+    "pre_tail_cumulative_issuance_lem": 2034375000000000,
+    "tail_transition_lockbox_credit_lem": 0,
+    "tail_emission_lem": 25000000,
+    "fifth_halving_height": 10500000
+  },
+  "wire": {
+    "frame_bucket_2_bytes": 16384,
+    "frame_bucket_8_bytes": 32768,
+    "max_proof_2_action_bytes": 10178,
+    "max_proof_8_action_bytes": 9132,
+    "action_wire_bytes": 2393,
+    "enc_ciphertext_bytes": 2104
+  },
+  "halo2_proof_sizes_measured": {
+    "action_bundle_2_v1_k13": 2528,
+    "action_bundle_8_v1_k15": 2656,
+    "frame_used_2_action_with_memo": 8734,
+    "frame_used_8_action_with_memo": 26292
+  }
+}

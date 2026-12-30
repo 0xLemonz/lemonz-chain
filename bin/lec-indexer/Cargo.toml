@@ -1,0 +1,20 @@
+[package]
+name = "lec-indexer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Indexer CLI"
+
+[[bin]]
+name = "lec-indexer"
+path = "src/main.rs"
+
+[dependencies]
+lec-indexer.workspace = true
+lec-node.workspace = true
+lec-net.workspace = true
+lec-primitives.workspace = true
+lec-storage.workspace = true
+lec-json.workspace = true
+hex.workspace = true

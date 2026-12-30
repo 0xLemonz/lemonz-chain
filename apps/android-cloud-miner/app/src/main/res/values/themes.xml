@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark-first launch theme: no white flash before Compose draws. -->
+    <style name="Theme.LemonzCloudMiner" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/lec_canvas</item>
+        <item name="android:statusBarColor">@color/lec_canvas</item>
+        <item name="android:navigationBarColor">@color/lec_canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">@color/lec_accent</item>
+    </style>
+</resources>

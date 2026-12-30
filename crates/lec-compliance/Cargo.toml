@@ -1,0 +1,21 @@
+[package]
+name = "lec-compliance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain optional compliance: ZIP-311 signed payment disclosure + TransactionPerspective, ZK Proof of Reserve (MProve-Nova + Summa pattern), off-consensus ASP/PPOI plugin with ragequit, PTLC adaptor/DLEQ swaps and Shielded Intents"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+lec-state.workspace = true
+blake3.workspace = true
+getrandom = "0.2"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+pasta_curves.workspace = true
+group.workspace = true
+ff.workspace = true
+
+[dev-dependencies]
+lec-node.workspace = true

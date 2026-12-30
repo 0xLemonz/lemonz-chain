@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Bootstrap-only network security config (Blueprint §8.6.3).
+  * Cleartext traffic is forbidden everywhere.
+  * Only the pinned bootstrap gateway is allowed, with its SPKI pin set in XML.
+  * NO user-installed CAs (no <certificates src="user"/>), NO debug overrides that
+    trust user CAs.
+  Operational pin rotation (current + next, 24h cooldown) comes from the signed
+  /v1/pool/pins manifest verified in DualPinningClient.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">gw1.pool.lemonz.example</domain>
+        <pin-set expiration="2027-12-31">
+            <!-- Bootstrap SPKI SHA-256 pins (base64); rotated via signed /v1/pool/pins. -->
+            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
+            <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
+        </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

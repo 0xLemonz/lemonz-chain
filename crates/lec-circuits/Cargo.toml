@@ -1,0 +1,30 @@
+[package]
+name = "lec-circuits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Halo2 IPA circuits (Pallas/Vesta, no trusted setup): Action (2-action) and BatchAction (8-action) circuits"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+halo2_poseidon.workspace = true
+pasta_curves.workspace = true
+ff.workspace = true
+group.workspace = true
+blake3.workspace = true
+rand10.workspace = true
+rand_core10.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native builds keep Halo2's multicore rayon backend.
+halo2_proofs = { version = "0.4.2" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm32-unknown-unknown has no threads: disable multicore, keep IPA batch + GLV.
+halo2_proofs = { version = "0.4.2", default-features = false, features = ["batch", "glv"] }
+
+[dev-dependencies]
+lec-state.workspace = true
+hex.workspace = true

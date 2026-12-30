@@ -1,0 +1,599 @@
+#!/usr/bin/env node
+// Static verification for the Lemonz Cloud Miner Android project.
+// No JVM/Gradle is available on the build host, so this script checks:
+//   1. required project files exist;
+//   2. Kotlin sources are structurally valid (balanced delimiters, no TODO/stubs);
+//   3. zero local proof-of-work (no Equihash/RandomX/miner symbols, no hashing deps);
+//   4. AndroidManifest / network security config / gradle SDK levels;
+//   5. the BLAKE3 + digest implementation mirrored from Kotlin (Blake3.kt, LecHash.kt)
+//      reproduces the Rust-generated vectors in tools/vectors.json byte for byte;
+//   6. the bech32m `zu…` decoder mirror matches the Rust address vectors;
+//   7. the Kotlin unit tests embed the same vectors.
+//
+// Usage: node tools/verify_static.mjs   (run from apps/android-cloud-miner)
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let failures = 0;
+let checks = 0;
+
+function ok(cond, label, detail = "") {
+  checks++;
+  if (!cond) {
+    failures++;
+    console.error(`FAIL  ${label}${detail ? " — " + detail : ""}`);
+  } else {
+    console.log(`ok    ${label}`);
+  }
+}
+
+function read(rel) {
+  return fs.readFileSync(path.join(PROJECT_ROOT, rel), "utf8");
+}
+
+function walk(dir, out = []) {
+  for (const entry of fs.readdirSync(path.join(PROJECT_ROOT, dir), { withFileTypes: true })) {
+    const rel = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(rel, out);
+    else out.push(rel.split(path.sep).join("/"));
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------
+// 1. Required files
+// ------------------------------------------------------------------------------------------
+const required = [
+  "settings.gradle.kts",
+  "build.gradle.kts",
+  "gradle.properties",
+  "gradle/libs.versions.toml",
+  "gradle/wrapper/gradle-wrapper.properties",
+  "app/build.gradle.kts",
+  "app/proguard-rules.pro",
+  "app/src/main/AndroidManifest.xml",
+  "app/src/main/res/values/strings.xml",
+  "app/src/main/res/values/colors.xml",
+  "app/src/main/res/values/themes.xml",
+  "app/src/main/res/xml/network_security_config.xml",
+  "app/src/main/res/xml/backup_rules.xml",
+  "app/src/main/res/xml/data_extraction_rules.xml",
+  "app/src/main/java/com/lemonz/cloudminer/MainActivity.kt",
+  "app/src/main/java/com/lemonz/cloudminer/LemonzApp.kt",
+  "app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/KeystoreManager.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/DualPinningClient.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/ShieldedAddressValidator.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/PoolApiClient.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/Blake3.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/LecHash.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/Json.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/PinnedConfig.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/Transport.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/PoolModels.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/LeaseStateMachine.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/LogScrubber.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/EncryptedConfigStore.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/dashboard/MinerViewModel.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/dashboard/DashboardScreen.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/leases/LeasesScreen.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/payouts/PayoutsScreen.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/security/SecurityScreen.kt",
+  "app/src/main/java/com/lemonz/cloudminer/ui/theme/Color.kt",
+  "app/src/main/java/com/lemonz/cloudminer/ui/theme/Theme.kt",
+  "app/src/main/java/com/lemonz/cloudminer/ui/theme/Type.kt",
+  "app/src/main/java/com/lemonz/cloudminer/ui/components/Common.kt",
+  "app/src/test/java/com/lemonz/cloudminer/Blake3Test.kt",
+  "app/src/test/java/com/lemonz/cloudminer/LecHashTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/ShieldedAddressValidatorTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/DualPinningClientTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/LeaseStateMachineTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/KeystoreManagerTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/LogScrubberTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/PoolModelsTest.kt",
+  "tools/vectors.json",
+  "README.md",
+];
+for (const f of required) {
+  ok(fs.existsSync(path.join(PROJECT_ROOT, f)), `exists ${f}`);
+}
+
+// ------------------------------------------------------------------------------------------
+// 2. Kotlin structural scan
+// ------------------------------------------------------------------------------------------
+const ktFiles = [...walk("app/src/main/java"), ...walk("app/src/test/java")].filter((f) => f.endsWith(".kt"));
+
+function scanKotlin(src) {
+  // Strip comments, strings, chars, triple-quoted strings while tracking delimiter balance.
+  let i = 0;
+  const stack = [];
+  let line = 1;
+  let code = "";
+  const pairs = { "{": "}", "(": ")", "[": "]" };
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (c === "\n") { line++; code += c; i++; continue; }
+    if (c === "/" && n === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && n === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < src.length && depth > 0) {
+        if (src[i] === "/" && src[i + 1] === "*") { depth++; i += 2; continue; }
+        if (src[i] === "*" && src[i + 1] === "/") { depth--; i += 2; continue; }
+        if (src[i] === "\n") line++;
+        i++;
+      }
+      continue;
+    }
+    if (c === '"' && src.slice(i, i + 3) === '"""') {
+      i += 3;
+      while (i < src.length && src.slice(i, i + 3) !== '"""') {
+        if (src[i] === "\n") line++;
+        i++;
+      }
+      i += 3;
+      code += '""';
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      while (i < src.length && src[i] !== '"') {
+        if (src[i] === "\\") i += 2;
+        else { if (src[i] === "\n") line++; i++; }
+      }
+      i++;
+      code += '""';
+      continue;
+    }
+    if (c === "'") {
+      i++;
+      while (i < src.length && src[i] !== "'") {
+        if (src[i] === "\\") i += 2;
+        else i++;
+      }
+      i++;
+      code += "''";
+      continue;
+    }
+    if (pairs[c]) stack.push({ ch: c, line });
+    else if (c === "}" || c === ")" || c === "]") {
+      const top = stack.pop();
+      if (!top || pairs[top.ch] !== c) {
+        return { balanced: false, error: `unmatched '${c}' at line ${line}`, code };
+      }
+    }
+    code += c;
+    i++;
+  }
+  if (stack.length) {
+    const top = stack[stack.length - 1];
+    return { balanced: false, error: `unclosed '${top.ch}' from line ${top.line}`, code };
+  }
+  return { balanced: true, code };
+}
+
+let testCount = 0;
+let kotlinLines = 0;
+for (const f of ktFiles) {
+  const src = read(f);
+  kotlinLines += src.split("\n").length;
+  const res = scanKotlin(src);
+  ok(res.balanced, `balanced delimiters ${f}`, res.error);
+  const testMatches = (src.match(/@Test\b/g) || []).length;
+  testCount += testMatches;
+  // Forbidden local-PoW symbols (zero local proof-of-work — Blueprint §8.6.1).
+  ok(!/equihash|randomx|lec-miner|lec_miner|lec-equihash/i.test(src), `no PoW symbols in ${f}`);
+  // No stubs / TODO / not-implemented.
+  ok(!/\bTODO\b|\btodo\s*\(|NotImplementedError|not implemented/i.test(src), `no TODO/stubs in ${f}`);
+}
+ok(ktFiles.length >= 30, `kotlin file count (${ktFiles.length})`);
+ok(testCount >= 30, `unit test count (@Test = ${testCount})`);
+
+// ------------------------------------------------------------------------------------------
+// 3. Manifest / gradle / network config
+// ------------------------------------------------------------------------------------------
+const stripXmlComments = (x) => x.replace(/<!--[\s\S]*?-->/g, "");
+const stripSlashComments = (x) => x.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+const manifest = read("app/src/main/AndroidManifest.xml");
+const perms = [...manifest.matchAll(/<uses-permission android:name="([^"]+)"/g)].map((m) => m[1]).sort();
+ok(
+  JSON.stringify(perms) === JSON.stringify(["android.permission.ACCESS_NETWORK_STATE", "android.permission.INTERNET"]),
+  "manifest permissions are INTERNET + ACCESS_NETWORK_STATE only",
+  JSON.stringify(perms),
+);
+ok(!/firebase|fcm|com\.google\.android\.gms|ads|analytics/i.test(stripXmlComments(manifest)), "no ads/FCM/analytics in manifest");
+ok(manifest.includes('android:usesCleartextTraffic="false"'), "manifest usesCleartextTraffic=false");
+ok(manifest.includes('android:allowBackup="false"'), "manifest allowBackup=false");
+ok(manifest.includes('android:networkSecurityConfig="@xml/network_security_config"'), "manifest references network security config");
+ok(!manifest.includes("<service"), "no background service in manifest");
+
+const nsc = stripXmlComments(read("app/src/main/res/xml/network_security_config.xml"));
+ok(!/src=["']user["']/.test(nsc), "network security config trusts no user CAs");
+ok(!/debug-overrides/.test(nsc), "network security config has no debug overrides");
+ok(nsc.includes('cleartextTrafficPermitted="false"'), "network security config blocks cleartext");
+ok((nsc.match(/<pin digest="SHA-256">/g) || []).length >= 2, "network security config has 2 bootstrap pins");
+
+const appGradle = read("app/build.gradle.kts");
+const appGradleCode = stripSlashComments(appGradle);
+ok(/compileSdk\s*=\s*36/.test(appGradleCode), "compileSdk = 36");
+ok(/minSdk\s*=\s*29/.test(appGradleCode), "minSdk = 29");
+ok(/targetSdk\s*=\s*36/.test(appGradleCode), "targetSdk = 36");
+ok(/compose\s*=\s*true/.test(appGradleCode), "compose enabled");
+ok(/namespace\s*=\s*"com\.lemonz\.cloudminer"/.test(appGradleCode), "namespace com.lemonz.cloudminer");
+const depsLines = appGradleCode.split("\n").filter((l) => /(implementation|api|runtimeOnly)\s*\(/.test(l)).join("\n");
+ok(depsLines.length >= 10, `app dependency lines found (${depsLines.split("\n").length})`);
+ok(!/(lec-equihash|lec-miner|randomx|firebase|play-services-ads|amplitude|sentry)/i.test(depsLines), "no PoW/analytics dependencies in app deps");
+const libsToml = read("gradle/libs.versions.toml");
+ok(!/(lec-equihash|lec-miner|randomx|firebase|ads)/i.test(libsToml), "no PoW/analytics entries in version catalog");
+ok(/material3/.test(libsToml) && /compose-bom/.test(libsToml), "Compose BOM + Material 3 dependencies present");
+const rootGradle = stripSlashComments(read("build.gradle.kts"));
+ok(!/(lec-equihash|lec-miner|randomx)/i.test(rootGradle), "root gradle has no PoW module");
+
+// Missing Kotlin API sanity: referenced classes exist somewhere in the sources.
+const allKt = ktFiles.map(read).join("\n");
+for (const sym of [
+  "object Blake3",
+  "object LecHash",
+  "object ShieldedAddressValidator",
+  "class DualPinningClient",
+  "class AndroidKeystoreManager",
+  "class PoolApiClient",
+  "class MinerViewModel",
+  "class LeaseStateMachine",
+  "object PinPolicy",
+  "class PinRotationGate",
+  "object SpkiPins",
+  "class SpkiPinningTrustManager",
+  "object MobileFfi",
+  "object DerEcdsa",
+  "object LogScrubber",
+]) {
+  ok(allKt.includes(sym), `symbol present: ${sym}`);
+}
+// UI tokens must use the dark-first palette.
+for (const hex of ["0xFF171516", "0xFF211E1F", "0xFF2B2728", "0xFFF5F4F4", "0xFFF69C0A", "0xFF32D583", "0xFFFDB022", "0xFFF97066", "0xFF53B1FD", "0xFFB692F6", "0xFF7A7475"]) {
+  ok(allKt.includes(hex), `palette token ${hex}`);
+}
+ok(/FINALIZED_QC/.test(allKt) && /POW_UNFINALIZED/.test(allKt), "FINALIZED_QC vs POW_UNFINALIZED split shown in UI");
+ok(/zu…/.test(allKt) && /E-0401/.test(allKt), "shielded-only zu… payout trigger + E-0401 present");
+
+// ------------------------------------------------------------------------------------------
+// 4. BLAKE3 JS mirror (must match Blake3.kt byte for byte) vs Rust vectors
+// ------------------------------------------------------------------------------------------
+const IV = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+const PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const CHUNK_START = 1, CHUNK_END = 2, PARENT = 4, ROOT = 8, KEYED_HASH = 16;
+
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+function g(v, a, b, c, d, mx, my) {
+  v[a] = (v[a] + v[b] + mx) >>> 0;
+  v[d] = rotr(v[d] ^ v[a], 16);
+  v[c] = (v[c] + v[d]) >>> 0;
+  v[b] = rotr(v[b] ^ v[c], 12);
+  v[a] = (v[a] + v[b] + my) >>> 0;
+  v[d] = rotr(v[d] ^ v[a], 8);
+  v[c] = (v[c] + v[d]) >>> 0;
+  v[b] = rotr(v[b] ^ v[c], 7);
+}
+function compress(cv, blockWords, counter, blockLen, flags) {
+  const s = new Uint32Array(16);
+  s.set(cv, 0);
+  s[8] = IV[0]; s[9] = IV[1]; s[10] = IV[2]; s[11] = IV[3];
+  s[12] = counter >>> 0;
+  s[13] = Math.floor(counter / 0x100000000) >>> 0;
+  s[14] = blockLen;
+  s[15] = flags;
+  let m = Array.from(blockWords);
+  for (let round = 0; round < 7; round++) {
+    g(s, 0, 4, 8, 12, m[0], m[1]);
+    g(s, 1, 5, 9, 13, m[2], m[3]);
+    g(s, 2, 6, 10, 14, m[4], m[5]);
+    g(s, 3, 7, 11, 15, m[6], m[7]);
+    g(s, 0, 5, 10, 15, m[8], m[9]);
+    g(s, 1, 6, 11, 12, m[10], m[11]);
+    g(s, 2, 7, 8, 13, m[12], m[13]);
+    g(s, 3, 4, 9, 14, m[14], m[15]);
+    if (round < 6) m = PERM.map((p) => m[p]);
+  }
+  const out = new Uint32Array(16);
+  for (let i = 0; i < 8; i++) {
+    out[i] = (s[i] ^ s[i + 8]) >>> 0;
+    out[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
+  }
+  return out;
+}
+function le32(b, off) {
+  return ((b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0);
+}
+function chunkOutput(input, start, len, counter, baseCv, baseFlags) {
+  const numBlocks = Math.max(1, Math.ceil(len / 64));
+  let cv = Uint32Array.from(baseCv);
+  let output = null;
+  for (let b = 0; b < numBlocks; b++) {
+    const blockLen = b < numBlocks - 1 ? 64 : len - b * 64;
+    const block = new Uint8Array(64);
+    if (blockLen > 0) block.set(input.subarray(start + b * 64, start + b * 64 + blockLen), 0);
+    const words = new Uint32Array(16);
+    for (let w = 0; w < 16; w++) words[w] = le32(block, w * 4);
+    let flags = baseFlags;
+    if (b === 0) flags |= CHUNK_START;
+    const isLast = b === numBlocks - 1;
+    if (isLast) flags |= CHUNK_END;
+    output = { cv, words, counter, blockLen, flags };
+    if (!isLast) output.chaining = compress(cv, words, counter, blockLen, flags).slice(0, 8);
+    if (!isLast) cv = output.chaining;
+  }
+  return output;
+}
+function chainingValue(out) {
+  return compress(out.cv, out.words, out.counter, out.blockLen, out.flags).slice(0, 8);
+}
+function rootBytes(out) {
+  const words = compress(out.cv, out.words, out.counter, out.blockLen, out.flags | ROOT);
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) bytes[i] = (words[i >> 2] >>> (8 * (i & 3))) & 0xff;
+  return bytes;
+}
+function blake3(input, keyBytes = null) {
+  const baseFlags = keyBytes ? KEYED_HASH : 0;
+  let baseCv = IV;
+  if (keyBytes) {
+    baseCv = new Uint32Array(8);
+    for (let i = 0; i < 8; i++) baseCv[i] = le32(keyBytes, i * 4);
+  }
+  const chunkCount = Math.max(1, Math.ceil(input.length / 1024));
+  const stack = [];
+  let totalChunks = 0;
+  for (let i = 0; i < chunkCount - 1; i++) {
+    const start = i * 1024;
+    const len = Math.min(1024, input.length - start);
+    let cv = chainingValue(chunkOutput(input, start, len, i, baseCv, baseFlags));
+    totalChunks += 1;
+    let count = totalChunks;
+    while ((count & 1) === 0) {
+      const left = stack.pop();
+      cv = chainingValue(parentOutput(left, cv, baseCv, baseFlags));
+      count >>>= 1;
+    }
+    stack.push(cv);
+  }
+  const lastStart = (chunkCount - 1) * 1024;
+  const lastLen = Math.max(0, input.length - lastStart);
+  let output = chunkOutput(input, lastStart, lastLen, chunkCount - 1, baseCv, baseFlags);
+  while (stack.length) {
+    const left = stack.pop();
+    output = parentOutput(left, chainingValue(output), baseCv, baseFlags);
+  }
+  return rootBytes(output);
+}
+function parentOutput(leftCv, rightCv, baseCv, baseFlags) {
+  const words = new Uint32Array(16);
+  words.set(leftCv, 0);
+  words.set(rightCv, 8);
+  return { cv: Uint32Array.from(baseCv), words, counter: 0, blockLen: 64, flags: baseFlags | PARENT };
+}
+const toHex = (b) => Buffer.from(b).toString("hex");
+const fromHex = (h) => new Uint8Array(Buffer.from(h, "hex"));
+const utf8 = (s) => new Uint8Array(Buffer.from(s, "utf8"));
+function pattern(len) {
+  if (len === 3) return utf8("abc");
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) out[i] = (i * 31 + 7) & 0xff;
+  return out;
+}
+
+const vec = JSON.parse(read("tools/vectors.json"));
+for (const v of vec.blake3_plain) {
+  ok(toHex(blake3(pattern(v.len))) === v.hash, `blake3 plain len=${v.len}`);
+}
+const reqKey = fromHex(vec.request_domain_key);
+for (const v of vec.blake3_keyed_request) {
+  ok(toHex(blake3(pattern(v.len), reqKey)) === v.hash, `blake3 keyed len=${v.len}`);
+}
+
+function domainKey(name) {
+  return blake3(utf8("Lemonz LEC v1: " + name));
+}
+function domainHash(name, parts) {
+  const total = parts.reduce((a, c) => a + c.length, 0);
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of parts) { buf.set(c, off); off += c.length; }
+  // Keyed BLAKE3 with the 32-byte domain key (no key prefix in the message).
+  return blake3(buf, domainKey(name));
+}
+const le64 = (n) => {
+  const b = new Uint8Array(8);
+  let v = BigInt(n);
+  for (let i = 0; i < 8; i++) { b[i] = Number(v & 0xffn); v >>= 8n; }
+  return b;
+};
+const concat = (...parts) => {
+  const total = parts.reduce((a, c) => a + c.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+};
+ok(toHex(domainKey("LEC-pool-v1-request")) === vec.request_domain_key, "domainKey matches Rust");
+
+const reqDigest = domainHash("LEC-pool-v1-request", [utf8("POST"), utf8("/v1/pool/status"), blake3(utf8("{}")), le64(7), le64(1800000000)]);
+ok(toHex(reqDigest) === vec.request_digest_status, "requestDigest(POST /v1/pool/status) matches Rust");
+ok(crypto.createHash("sha256").update(Buffer.from(reqDigest)).digest("hex") === vec.sha256_of_request_digest, "SHA-256(requestDigest) matches Rust ECDSA z-step");
+
+const regDigest = domainHash("LEC-pool-v1-register", [
+  Uint8Array.of(vec.sample_network_id, 2),
+  fromHex(vec.sample_pubkey_65_hex),
+  utf8(vec.sample_zu_devnet),
+  utf8(vec.sample_device_name),
+  le64(1),
+  le64(1800000000),
+]);
+ok(toHex(regDigest) === vec.registration_digest_sample, "registrationDigest matches Rust");
+
+const devIdP = domainHash("LEC-pool-v1-device", [Uint8Array.of(2), fromHex(vec.sample_pubkey_65_hex)]);
+ok(toHex(devIdP.slice(0, 16)) === vec.device_id_p256_sample, "deviceId (P-256) matches Rust");
+const devIdE = domainHash("LEC-pool-v1-device", [Uint8Array.of(1), new Uint8Array(32).fill(7)]);
+ok(toHex(devIdE.slice(0, 16)) === vec.device_id_ed_sample, "deviceId (Ed25519) matches Rust");
+
+// Canonical JSON (sorted keys, compact) and lease request digest.
+function canonicalJson(v) {
+  if (v === null) return "null";
+  if (typeof v === "number") return String(v);
+  if (typeof v === "string") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+  return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
+}
+const payloadRaw = JSON.stringify({
+  op: "request",
+  worker_pool_id: "pool-eu-1",
+  requested_hps: 100000000000,
+  duration_epochs: 2,
+  payout_address: vec.sample_zu_devnet,
+  ack_pool_fee_bps: 200,
+});
+const canonical = canonicalJson(JSON.parse(payloadRaw));
+ok(canonical === vec.canonical_payload_sample, "canonical JSON (sorted keys) matches lec-json");
+const leaseDigest = domainHash("LEC-pool-v1-request", [utf8("POST"), utf8("/v1/pool/lease"), blake3(utf8(canonical)), le64(2), le64(1800000000)]);
+ok(toHex(leaseDigest) === vec.lease_request_digest_sample, "lease request digest over canonical payload matches Rust");
+
+// ------------------------------------------------------------------------------------------
+// 5. bech32m zu… decoder mirror (matches ShieldedAddressValidator.kt)
+// ------------------------------------------------------------------------------------------
+const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32M = 0x2bc830a3;
+function polymod(values) {
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const b = chk >>> 25;
+    chk = (((chk & 0x01ffffff) << 5) ^ v) >>> 0;
+    for (let i = 0; i < 5; i++) if ((b >>> i) & 1) chk = (chk ^ GEN[i]) >>> 0;
+  }
+  return chk;
+}
+function hrpExpand(hrp) {
+  const out = [];
+  for (const c of hrp) out.push(c.charCodeAt(0) >>> 5);
+  out.push(0);
+  for (const c of hrp) out.push(c.charCodeAt(0) & 31);
+  return out;
+}
+function convertBits(data, from, to) {
+  let acc = 0, bits = 0;
+  const out = [];
+  const maxv = (1 << to) - 1;
+  for (const v of data) {
+    if (v >>> from) return null;
+    acc = (acc << from) | v;
+    bits += from;
+    while (bits >= to) { bits -= to; out.push((acc >>> bits) & maxv); }
+  }
+  if (bits >= from || ((acc << (to - bits)) & maxv) !== 0) return null;
+  return Uint8Array.from(out);
+}
+function decodeZu(addr) {
+  if (!addr || addr.length > 4096) return { error: "E-0804" };
+  for (const ch of addr) {
+    if (ch.charCodeAt(0) < 33 || ch.charCodeAt(0) > 126) return { error: "E-0804" };
+    if (ch >= "A" && ch <= "Z") return { error: "E-0804" };
+  }
+  const sep = addr.lastIndexOf("1");
+  if (sep <= 0 || sep + 7 > addr.length) return { error: "E-0804" };
+  const hrp = addr.slice(0, sep);
+  const dataPart = addr.slice(sep + 1);
+  if (["tu", "tut", "tud", "tur"].includes(hrp)) return { error: "E-0401" };
+  if (!["zu", "zut", "zud", "zur"].includes(hrp)) return { error: "E-0804" };
+  const data = [];
+  for (const ch of dataPart) {
+    const v = CHARSET.indexOf(ch);
+    if (v < 0) return { error: "E-0804" };
+    data.push(v);
+  }
+  if (data.length < 6) return { error: "E-0804" };
+  if (polymod([...hrpExpand(hrp), ...data]) !== BECH32M) return { error: "E-0804" };
+  const payload = convertBits(data.slice(0, -6), 5, 8);
+  if (!payload) return { error: "E-0804" };
+  if (payload.length < 2 || payload[0] !== 1) return { error: "E-0804" };
+  return { hrp, networkId: payload[1], payload };
+}
+function parseTlv(payload) {
+  let pos = 2, lastType = 0;
+  const out = {};
+  while (pos < payload.length) {
+    if (pos + 3 > payload.length) return null;
+    const ty = payload[pos];
+    const len = payload[pos + 1] | (payload[pos + 2] << 8);
+    pos += 3;
+    if (pos + len > payload.length) return null;
+    const val = payload.subarray(pos, pos + len);
+    pos += len;
+    if (ty <= lastType) return null;
+    lastType = ty;
+    if (ty === 1) {
+      if (len !== 43) return null;
+      out.orchardD = toHex(val.subarray(0, 11));
+      out.orchardPkD = toHex(val.subarray(11, 43));
+    } else if (ty === 2) {
+      if (len !== 1602) return null;
+      out.kemSuiteId = val[1600] | (val[1601] << 8);
+    } else if (ty === 3) {
+      if (len !== 32) return null;
+      out.qk = toHex(val);
+    } else if (ty === 4) {
+      if (len !== 20) return null;
+      out.hasTransparent = true;
+    } else return null;
+  }
+  return out;
+}
+const byLabel = Object.fromEntries(vec.address_vectors.map((a) => [a.label, a]));
+for (const [label, netId, net] of [["devnet_zu", 68, "zud"], ["testnet_zu", 84, "zut"], ["mainnet_zu", 76, "zu"]]) {
+  const a = byLabel[label];
+  const d = decodeZu(a.address);
+  ok(!d.error && d.hrp === net && d.networkId === netId, `bech32m decode ${label}`);
+  const tlv = d.error ? null : parseTlv(d.payload);
+  ok(tlv && tlv.orchardD === a.orchard_d && tlv.orchardPkD === a.orchard_pk_d && tlv.qk === a.qk && tlv.kemSuiteId === a.kem_suite_id && !tlv.hasTransparent, `TLV receivers ${label}`);
+}
+ok(decodeZu(byLabel.devnet_tu.address).error === "E-0401", "tu… devnet rejected with E-0401");
+ok(decodeZu(byLabel.mainnet_tu.address).error === "E-0401", "tu… mainnet rejected with E-0401");
+{
+  const a = byLabel.devnet_zu.address;
+  const last = a.slice(-1);
+  const bad = a.slice(0, -1) + (last === "q" ? "p" : "q");
+  ok(decodeZu(bad).error === "E-0804", "tampered checksum rejected E-0804");
+  ok(decodeZu(a.toUpperCase()).error === "E-0804", "uppercase rejected E-0804");
+  ok(decodeZu(byLabel.mainnet_zu.address).hrp === "zu" && decodeZu(byLabel.mainnet_zu.address).networkId === 76, "mainnet zu decodes to network 76 (client checks network match)");
+}
+
+// ------------------------------------------------------------------------------------------
+// 6. Kotlin unit tests embed the same vectors
+// ------------------------------------------------------------------------------------------
+const blake3Test = read("app/src/test/java/com/lemonz/cloudminer/Blake3Test.kt");
+const lecHashTest = read("app/src/test/java/com/lemonz/cloudminer/LecHashTest.kt");
+const validatorTest = read("app/src/test/java/com/lemonz/cloudminer/ShieldedAddressValidatorTest.kt");
+for (const v of vec.blake3_plain) ok(blake3Test.includes(v.hash), `Blake3Test vector plain len=${v.len}`);
+for (const v of vec.blake3_keyed_request) ok(blake3Test.includes(v.hash), `Blake3Test vector keyed len=${v.len}`);
+ok(lecHashTest.includes(vec.request_digest_status), "LecHashTest embeds request digest vector");
+ok(lecHashTest.includes(vec.registration_digest_sample), "LecHashTest embeds registration digest vector");
+ok(lecHashTest.includes(vec.device_id_p256_sample) && lecHashTest.includes(vec.device_id_ed_sample), "LecHashTest embeds device id vectors");
+ok(lecHashTest.includes(vec.lease_request_digest_sample), "LecHashTest embeds lease digest vector");
+ok(validatorTest.includes(byLabel.devnet_zu.orchard_d) && validatorTest.includes(byLabel.devnet_zu.qk), "ShieldedAddressValidatorTest embeds receiver vectors");
+ok(validatorTest.includes(byLabel.devnet_zu.address.replace(/(.{60})/g, '$1').slice(0, 200)), "ShieldedAddressValidatorTest embeds devnet zu address");
+ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorTest embeds tu rejection vector");
+
+// ------------------------------------------------------------------------------------------
+console.log(`\n${checks - failures}/${checks} checks passed; ${ktFiles.length} Kotlin files, ${kotlinLines} lines, ${testCount} @Test unit tests`);
+if (failures > 0) {
+  console.error(`${failures} check(s) FAILED`);
+  process.exit(1);
+}
+console.log("Android static verification: PASS");

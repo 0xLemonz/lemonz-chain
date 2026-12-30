@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized lemon / cloud-shield mark in accent orange. -->
+    <path
+        android:fillColor="#F69C0A"
+        android:pathData="M54,30 C42,30 33,39 33,51 C33,64 42,75 54,78 C66,75 75,64 75,51 C75,39 66,30 54,30 Z" />
+    <path
+        android:fillColor="#171516"
+        android:pathData="M54,40 C49,44 46,49 46,55 C46,61 49,66 54,68 C59,66 62,61 62,55 C62,49 59,44 54,40 Z" />
+</vector>

@@ -1,0 +1,561 @@
+import {
+  Banner,
+  Button,
+  ErrorCard,
+  Field,
+  MonoAddress,
+  SectionCard,
+  TrustBadge,
+  cx,
+  formatLem,
+  inputClass,
+  type CompactPageResponse,
+  type DecodedCompactTx,
+  type FeeScheduleResponse,
+  type Lang,
+  type TipResponse,
+  type TrustState,
+  type ValuePools,
+} from '@lec/core';
+
+export type LoadStatus = 'idle' | 'loading' | 'ok' | 'error';
+
+function lemStr(s: string | undefined): string | null {
+  if (!s || !/^\d+$/.test(s)) return null;
+  try {
+    return formatLem(BigInt(s));
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Turnstile & Value Pools live audit card
+// ---------------------------------------------------------------------------------------------
+
+export function ValuePoolsCard({
+  pools,
+  status,
+  errorCode,
+  provenance,
+  lang = 'en',
+  onRetry,
+}: {
+  pools: ValuePools | null;
+  status: LoadStatus;
+  errorCode: string | null;
+  provenance: 'state' | 'fetch' | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const row = (labelEn: string, labelFa: string, value: string | null, testId: string) => (
+    <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid={testId}>
+      <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? labelFa : labelEn}</div>
+      <div className="mt-0.5">
+        {value !== null ? (
+          <span className="inline-flex items-baseline gap-1">
+            <bdi dir="ltr" className="font-mono text-sm font-semibold tabular-nums text-fg">
+              {value}
+            </bdi>
+            <span className="text-[10px] text-fg3">LEC</span>
+          </span>
+        ) : (
+          <span className="inline-flex items-baseline gap-1.5 text-fg3" data-testid={`${testId}-unknown`}>
+            <bdi dir="ltr" className="font-mono text-sm tabular-nums">
+              —
+            </bdi>
+            <span className="rounded-chip border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] text-warning">
+              E-0404
+            </span>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'کارت حسابرسی زنده: Turnstile و استخرهای ارزش' : 'Live audit card: Turnstile & Value Pools'}
+      subtitle={
+        lang === 'fa'
+          ? 'تراز ارزش‌ها با ریشهٔ Turnstile و تعهد کلید رمزنگاری هر دور'
+          : 'Value conservation with the Turnstile root and per-epoch encryption key commitment'
+      }
+      testId="value-pools-card"
+    >
+      {status === 'error' && errorCode ? (
+        <div className="mb-3">
+          <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
+        </div>
+      ) : null}
+      {provenance ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3">
+          <span
+            className={cx(
+              'rounded-chip border px-1.5 py-0.5 font-mono',
+              provenance === 'state' ? 'border-success/50 bg-success/10 text-success' : 'border-warning/50 bg-warning/10 text-warning',
+            )}
+            data-testid="provenance"
+          >
+            {provenance === 'state' ? 'provenance=State (Fetch == State parity)' : 'provenance=Fetch (unverified)'}
+          </span>
+          {pools?.snapshot ? (
+            <span>
+              snapshot #{pools.snapshot.height} ·{' '}
+              <bdi dir="ltr" className="font-mono">
+                {pools.snapshot.hash.slice(0, 12)}…
+              </bdi>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {row('Transparent supply', 'عرضهٔ شفاف', lemStr(pools?.transparent_supply), 'pool-transparent')}
+        {row('Shielded pool supply', 'عرضهٔ استخر محرمانه', lemStr(pools?.shielded_pool_supply), 'pool-shielded')}
+        {row('Lockbox supply', 'عرضهٔ Lockbox (پاداش ترک)', lemStr(pools?.lockbox_supply), 'pool-lockbox')}
+        {row('Total supply', 'کل عرضه', lemStr(pools?.total_supply), 'pool-total')}
+        {row('Cumulative issuance', 'صدور تجمعی', lemStr(pools?.cumulative_issuance), 'pool-issued')}
+        {row('Cumulative fees', 'کارمزد تجمعی', lemStr(pools?.cumulative_fees), 'pool-fees')}
+      </div>
+      <div className="mt-3 grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+          <div className="text-fg3">turnstile_root</div>
+          <MonoAddress value={pools?.turnstile_root ?? '—'} full testId="turnstile-root" />
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+          <div className="text-fg3">value_pools_root</div>
+          <MonoAddress value={pools?.value_pools_root ?? '—'} full testId="value-pools-root" />
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+          <div className="text-fg3">epoch_enc_key_commitment</div>
+          <MonoAddress value={pools?.epoch_enc_key_commitment ?? '—'} full />
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+          <div className="text-fg3">{lang === 'fa' ? 'ارتفاع / دور' : 'height / epoch'}</div>
+          <bdi dir="ltr" className="font-mono tabular-nums text-fg2">
+            {pools ? `${pools.height} / ${pools.epoch}` : '— / —'}
+          </bdi>
+        </div>
+      </div>
+      <Banner tone="info" className="mt-3">
+        {lang === 'fa'
+          ? 'اعداد از ایندکسر/نود محلی خوانده می‌شوند؛ اگر ایندکسری متصل نباشد مقدار «—» با کد E-0404 نمایش داده می‌شود، نه عدد ساختگی.'
+          : 'Numbers come from the indexer / local node; when no indexer is connected the card shows “—” with E-0404, never invented numbers.'}
+      </Banner>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// PoW + Trailing BFT block/QC feed
+// ---------------------------------------------------------------------------------------------
+
+export function FinalityBadge({ finality }: { finality: string }) {
+  const finalized = finality === 'FINALIZED_QC';
+  return (
+    <span
+      data-testid="finality-badge"
+      data-finality={finalized ? 'FINALIZED_QC' : 'POW_UNFINALIZED'}
+      className={cx(
+        'inline-flex items-center gap-1 rounded-chip border px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+        finalized ? 'border-success/50 bg-success/10 text-success' : 'border-warning/50 bg-warning/10 text-warning',
+      )}
+    >
+      {finalized ? 'FINALIZED_QC' : 'POW_UNFINALIZED'}
+    </span>
+  );
+}
+
+export function BlockFeed({
+  page,
+  tip,
+  status,
+  errorCode,
+  lang = 'en',
+  onSelect,
+  onRetry,
+}: {
+  page: CompactPageResponse | null;
+  tip: TipResponse | null;
+  status: LoadStatus;
+  errorCode: string | null;
+  lang?: Lang;
+  onSelect?: (height: number) => void;
+  onRetry?: () => void;
+}) {
+  const blocks = page ? [...page.blocks].reverse() : [];
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'خوراک بلاک‌ها و QC (PoW + Trailing BFT)' : 'PoW + Trailing BFT block / QC feed'}
+      subtitle={
+        tip
+          ? lang === 'fa'
+            ? `نوک: بلاک ${tip.height} · دور ${tip.epoch} · نهایی‌شده تا ${tip.finalized_height}`
+            : `Tip: block ${tip.height} · epoch ${tip.epoch} · finalized height ${tip.finalized_height}`
+          : lang === 'fa'
+            ? 'ایندکسری متصل نیست'
+            : 'No indexer connected'
+      }
+      testId="block-feed"
+    >
+      {status === 'error' && errorCode ? (
+        <div className="mb-3">
+          <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
+        </div>
+      ) : null}
+      {status === 'ok' && blocks.length === 0 ? (
+        <p className="text-xs text-fg3">{lang === 'fa' ? 'هیچ بلاکی در این صفحه نیست.' : 'No blocks in this page.'}</p>
+      ) : null}
+      {blocks.length > 0 ? (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-borderSubtle text-[10px] uppercase tracking-wide text-fg3">
+                <th className="py-1.5 pe-2">height</th>
+                <th className="py-1.5 pe-2">hash</th>
+                <th className="py-1.5 pe-2">epoch</th>
+                <th className="py-1.5 pe-2">txs</th>
+                <th className="py-1.5 pe-2">finality</th>
+                <th className="py-1.5">timestamp</th>
+              </tr>
+            </thead>
+            <tbody>
+              {blocks.map((b) => (
+                <tr key={b.height} className="border-b border-borderSubtle/60 hover:bg-surface2/60" data-testid="feed-row">
+                  <td className="py-2 pe-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelect?.(b.height)}
+                      className="min-h-[32px] font-mono tabular-nums text-accent underline-offset-2 hover:underline"
+                    >
+                      <bdi dir="ltr">{b.height}</bdi>
+                    </button>
+                  </td>
+                  <td className="py-2 pe-2">
+                    <MonoAddress value={`${b.hash.slice(0, 10)}…${b.hash.slice(-6)}`} />
+                  </td>
+                  <td className="py-2 pe-2 font-mono tabular-nums text-fg2">
+                    <bdi dir="ltr">{Math.floor(b.height / 60)}</bdi>
+                  </td>
+                  <td className="py-2 pe-2 font-mono tabular-nums text-fg2">
+                    <bdi dir="ltr">{b.txs.length}</bdi>
+                  </td>
+                  <td className="py-2 pe-2">
+                    <FinalityBadge finality={b.finality} />
+                  </td>
+                  <td className="py-2 font-mono tabular-nums text-fg3">
+                    <bdi dir="ltr">{b.timestamp}</bdi>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      {tip ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3">
+          <FinalityBadge finality={tip.finality_state} />
+          <span>
+            {lang === 'fa' ? 'نوک فعلی · ویرایشگرها: ۶۴ · حد نصاب: ۴۳' : 'Current tip · validators: 64 · quorum: 43'}
+          </span>
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local WASM decode panel (no txid/viewkey in URL, no /v1/tx/{txid})
+// ---------------------------------------------------------------------------------------------
+
+export type DecodeKind = 'compact-tx' | 'memo';
+
+export interface DecodeResult {
+  kind: DecodeKind;
+  ok: boolean;
+  errorCode?: string;
+  tx?: DecodedCompactTx;
+  memoText?: string;
+  memoBytes?: number;
+}
+
+export function LocalDecodePanel({
+  kind,
+  onKind,
+  input,
+  onInput,
+  onDecode,
+  result,
+  lang = 'en',
+}: {
+  kind: DecodeKind;
+  onKind: (kind: DecodeKind) => void;
+  input: string;
+  onInput: (v: string) => void;
+  onDecode: () => void;
+  result: DecodeResult | null;
+  lang?: Lang;
+}) {
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'رمزگشایی محلی تراکنش / memo' : 'Local tx / memo decode'}
+      subtitle={
+        lang === 'fa'
+          ? 'همه‌چیز در مرورگر شما (WASM) انجام می‌شود — هیچ txid یا کلیدی در URL و تاریخچه قرار نمی‌گیرد'
+          : 'Everything runs in your browser (WASM) — no txid or key ever goes into the URL or history'
+      }
+      testId="local-decode-panel"
+    >
+      <Banner tone="info" className="mb-3">
+        {lang === 'fa'
+          ? 'اکسپلورر عمداً /v1/tx/{txid} را صدا نمی‌زند؛ JSON فشردهٔ تراکنش یا hex مربوط به memo را از بلاک فشرده اینجا بچسبان.'
+          : 'The explorer deliberately never calls /v1/tx/{txid}; paste a compact-tx JSON or memo hex from a compact block here.'}
+      </Banner>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Field label={lang === 'fa' ? 'نوع داده' : 'Input kind'}>
+          <select className={inputClass} value={kind} onChange={(e) => onKind(e.target.value as DecodeKind)} data-testid="decode-kind">
+            <option value="compact-tx">{lang === 'fa' ? 'تراکنش فشرده (JSON)' : 'Compact tx (JSON)'}</option>
+            <option value="memo">{lang === 'fa' ? 'memo (hex)' : 'Memo (hex)'}</option>
+          </select>
+        </Field>
+        <div className="sm:col-span-2 sm:self-end">
+          <Button onClick={onDecode} data-testid="decode-button">
+            {lang === 'fa' ? 'رمزگشایی محلی' : 'Decode locally'}
+          </Button>
+        </div>
+      </div>
+      <div className="mt-3">
+        <Field label={lang === 'fa' ? 'ورودی (هرگز ارسال یا در URL ذخیره نمی‌شود)' : 'Input (never sent or stored in URL)'}>
+          <textarea
+            className={cx(inputClass, 'min-h-[120px] py-2 font-mono text-[12px]')}
+            dir="ltr"
+            spellCheck={false}
+            placeholder={kind === 'memo' ? '68656c6c6f' : '{"txid":"…","actions":[…] }'}
+            value={input}
+            onChange={(e) => onInput(e.target.value)}
+            data-testid="decode-input"
+          />
+        </Field>
+      </div>
+      {result ? (
+        <div className="mt-3" data-testid="decode-result">
+          {!result.ok ? (
+            <ErrorCard code={result.errorCode ?? 'E-0611'} lang={lang} />
+          ) : result.kind === 'memo' ? (
+            <div className="rounded-card border border-borderSubtle bg-canvas p-3">
+              <div className="text-[11px] text-fg3">
+                {lang === 'fa' ? `memo · ${result.memoBytes ?? 0} بایت` : `memo · ${result.memoBytes ?? 0} bytes`}
+              </div>
+              <bdi dir="ltr" className="mt-1 block break-words font-mono text-sm text-fg">
+                {result.memoText}
+              </bdi>
+            </div>
+          ) : result.tx ? (
+            <div className="rounded-card border border-borderSubtle bg-canvas p-3">
+              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+                <div>
+                  <div className="text-[10px] uppercase text-fg3">txid</div>
+                  <MonoAddress value={result.tx.txid} full />
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-fg3">fee_lem</div>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg2">
+                    {result.tx.feeLem}
+                  </bdi>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-fg3">action_slots</div>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg2">
+                    {result.tx.actionSlots}
+                  </bdi>
+                </div>
+              </div>
+              <div className="mt-3 space-y-2">
+                {result.tx.actions.map((a) => (
+                  <div key={a.index} className="rounded-field border border-borderSubtle bg-surface2/50 p-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-fg">action #{a.index}</span>
+                      <span className="text-fg3">cmx</span>
+                      <MonoAddress value={`${a.cmx.slice(0, 12)}…${a.cmx.slice(-8)}`} />
+                      {a.viewTag ? (
+                        <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-fg2">
+                          vt {a.viewTag}
+                        </span>
+                      ) : null}
+                      {a.prefixOnly ? (
+                        <span
+                          data-testid="prefix-only-badge"
+                          className="rounded-chip border border-warning/50 bg-warning/10 px-1.5 py-0.5 font-mono text-warning"
+                        >
+                          prefix-only · E-0403
+                        </span>
+                      ) : (
+                        <span className="rounded-chip border border-success/50 bg-success/10 px-1.5 py-0.5 font-mono text-success">
+                          ciphertext {a.ciphertextBytes} B
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-fg3">
+                      ephemeral key {a.ephemeralKeyPresent ? 'present' : 'absent'} · nullifier{' '}
+                      {a.nullifier ? 'present' : 'absent'} · view tag scan{' '}
+                      {a.ephemeralKeyPresent ? 'possible locally' : 'not possible (prefix only)'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Epoch & FeeSchedule
+// ---------------------------------------------------------------------------------------------
+
+export function EpochFeeScheduleCard({
+  tip,
+  fee,
+  status,
+  errorCode,
+  lang = 'en',
+  onRetry,
+}: {
+  tip: TipResponse | null;
+  fee: FeeScheduleResponse | null;
+  status: LoadStatus;
+  errorCode: string | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const epoch = tip ? tip.epoch : null;
+  const blocksInEpoch = tip ? tip.height % 60 : null;
+  const feeLem = fee ? fee.marginal_fee_lem : tip ? tip.marginal_fee_lem : null;
+  const step = fee ? fee.step : tip ? tip.fee_step : null;
+  const interval = fee ? fee.blocks_in_interval : null;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'دور (Epoch) و برنامهٔ کارمزد' : 'Epoch & FeeSchedule'}
+      subtitle={
+        lang === 'fa'
+          ? 'هر دور = ۶۰ بلاک (~۱ ساعت) · کارمزد کوانتیزهٔ دقیق، بدون کارمزد اولویت‌دار'
+          : 'Epoch = 60 blocks (~1 h) · exact quantized fee, no priority fee'
+      }
+      testId="epoch-fee-card"
+    >
+      {status === 'error' && errorCode ? (
+        <div className="mb-3">
+          <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
+        </div>
+      ) : null}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          { l: lang === 'fa' ? 'دور فعلی' : 'Current epoch', v: epoch !== null ? String(epoch) : null, id: 'epoch' },
+          {
+            l: lang === 'fa' ? 'بلاک در دور' : 'Block in epoch',
+            v: blocksInEpoch !== null ? `${blocksInEpoch} / 60` : null,
+            id: 'epoch-progress',
+          },
+          { l: lang === 'fa' ? 'گام FeeSchedule' : 'FeeSchedule step', v: step !== null ? String(step) : null, id: 'fee-step' },
+          {
+            l: lang === 'fa' ? 'کارمزد حاشیه‌ای (lem)' : 'Marginal fee (lem)',
+            v: feeLem !== null ? String(feeLem) : null,
+            id: 'marginal-fee',
+          },
+        ].map((x) => (
+          <div key={x.id} className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid={x.id}>
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{x.l}</div>
+            <div className="mt-0.5">
+              {x.v !== null ? (
+                <bdi dir="ltr" className="font-mono text-sm font-semibold tabular-nums text-fg">
+                  {x.v}
+                </bdi>
+              ) : (
+                <span className="inline-flex items-baseline gap-1.5 text-fg3">
+                  <bdi dir="ltr" className="font-mono text-sm tabular-nums">
+                    —
+                  </bdi>
+                  <span className="rounded-chip border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] text-warning">
+                    E-0404
+                  </span>
+                </span>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="mt-3 text-[11px] text-fg3">
+        {lang === 'fa'
+          ? `فاصلهٔ فعلی: ${interval ?? '—'} بلاک · کارمزد تجمعی هر دور به استخر پاداش می‌رود؛ ۱۰٪ صندوق تاب‌آوری/بلوغ قطع می‌شود.`
+          : `Current interval: ${interval ?? '—'} blocks · epoch fees accrue to the epoch reward pool; 10% is cut to the tail resilience pool.`}
+      </p>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ZIP-311 disclosure verification (local only, viewing-key permanence warning)
+// ---------------------------------------------------------------------------------------------
+
+export function DisclosureVerifyPanel({
+  input,
+  onInput,
+  onVerify,
+  fingerprint,
+  errorCode,
+  lang = 'en',
+}: {
+  input: string;
+  onInput: (v: string) => void;
+  onVerify: () => void;
+  fingerprint: string | null;
+  errorCode: string | null;
+  lang?: Lang;
+}) {
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'تأیید افشای ZIP-311 (محلی)' : 'ZIP-311 disclosure verification (local)'}
+      subtitle={lang === 'fa' ? 'کلید مشاهده در URL یا سرور قرار نمی‌گیرد' : 'Viewing key never goes into a URL or to a server'}
+      testId="disclosure-panel"
+    >
+      <Banner tone="danger" className="mb-3">
+        {lang === 'fa'
+          ? 'هشدار: دسترسی مشاهده پس از افشا هرگز قابل لغو نیست. FVK/IVK همهٔ یادداشت‌ها، مبلغ‌ها و memoهای گذشته و آیندهٔ حساب را نشان می‌دهد.'
+          : 'Warning: viewing access cannot be revoked once disclosed. An FVK/IVK decrypts every note, amount and memo of the account — past and future.'}
+      </Banner>
+      <Field label={lang === 'fa' ? 'کلید نمایشی FVK/IVK (hex) — فقط در حافظهٔ مرورگر' : 'FVK/IVK hex — kept in browser memory only'}>
+        <textarea
+          className={cx(inputClass, 'min-h-[96px] py-2 font-mono text-[12px]')}
+          dir="ltr"
+          spellCheck={false}
+          value={input}
+          onChange={(e) => onInput(e.target.value)}
+          data-testid="disclosure-input"
+        />
+      </Field>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={onVerify} data-testid="disclosure-verify">
+          {lang === 'fa' ? 'بررسی محلی' : 'Check locally'}
+        </Button>
+        <TrustBadge state="local" lang={lang} />
+      </div>
+      {errorCode ? (
+        <div className="mt-3">
+          <ErrorCard code={errorCode} lang={lang} />
+        </div>
+      ) : null}
+      {fingerprint ? (
+        <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs" data-testid="disclosure-fingerprint">
+          <div className="text-[10px] uppercase text-fg3">{lang === 'fa' ? 'اثر انگشت کلید (نمایشی)' : 'Key fingerprint (display only)'}</div>
+          <MonoAddress value={fingerprint} full />
+          <p className="mt-1 text-[11px] text-fg3">
+            {lang === 'fa'
+              ? 'قالب معتبر است. تأیید کامل اثبات (IVK/FVK check) با نود محلی شما انجام می‌شود؛ هیچ داده‌ای ارسال نشد.'
+              : 'Format is valid. Full IVK/FVK proof check runs against your own local node; nothing was sent.'}
+          </p>
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}

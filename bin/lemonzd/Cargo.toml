@@ -1,0 +1,15 @@
+[package]
+name = "lemonzd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain full node daemon (init, run, status, gen-genesis)"
+
+[dependencies]
+lec-node.workspace = true
+lec-pow.workspace = true
+lec-primitives.workspace = true
+lec-json.workspace = true
+hex.workspace = true
+libc.workspace = true

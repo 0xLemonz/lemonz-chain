@@ -1,0 +1,14 @@
+[package]
+name = "lec-finality"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain LEC-Crosslink Trailing BFT finality: 64-validator committee, RedPallas votes, 43/64 QC, sticky fork choice, bootstrap auto-sunset, double-vote/surround slashing"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+blake3.workspace = true
+pasta_curves.workspace = true
+hex.workspace = true

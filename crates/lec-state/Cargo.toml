@@ -1,0 +1,13 @@
+[package]
+name = "lec-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain state: Note Commitment Tree (depth 32 + subtree roots), Nullifier Indexed Merkle Tree (depth 32), Anchor Window (1,440 + AW-M-02), deterministic STF and Turnstile invariants"
+
+[dependencies]
+lec-primitives.workspace = true
+lec-crypto.workspace = true
+blake3.workspace = true
+pasta_curves.workspace = true

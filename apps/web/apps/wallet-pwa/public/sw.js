@@ -1,5 +1,9 @@
 /* Lemonz Wallet service worker: app-shell cache only. Never caches API responses,
-   never caches POST bodies, never sends analytics. */
+   never caches POST bodies, never sends analytics.
+   Versioning note (Phase 3 Wave 2): navigation is network-first and Vite emits content-hashed
+   /assets/* (immutable), so a new deploy is picked up without a cache-name bump. If CACHE is ever
+   bumped (v2 → v3), update the pinned assertion in packages/core/tests/proving-cache.test.ts in
+   the same change; _headers serves /sw.js with Cache-Control: no-cache so browsers re-check it. */
 const CACHE = 'lec-wallet-shell-v2';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 

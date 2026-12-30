@@ -221,7 +221,24 @@ describe('trust & fail-closed transport', () => {
     expect(isLoopbackUrl('http://localhost:17101')).toBe(true);
     expect(isLoopbackUrl('http://10.0.0.2:17101')).toBe(false);
     expect(resolveTrustState({ mode: 'ohttp' })).toBe('blocked');
-    expect(resolveTrustState({ mode: 'ohttp', ohttpGateway: 'https://gw.example', ohttpConfigListHex: 'aa' })).toBe('ohttp');
+    // Hardened (#564/#568): a gateway without a DISTINCT https relay is fail-closed.
+    expect(resolveTrustState({ mode: 'ohttp', ohttpGateway: 'https://gw.example', ohttpConfigListHex: 'aa' })).toBe('blocked');
+    expect(
+      resolveTrustState({
+        mode: 'ohttp',
+        ohttpGateway: 'https://gw.example',
+        ohttpRelay: 'https://gw.example',
+        ohttpConfigListHex: 'aa',
+      }),
+    ).toBe('blocked');
+    expect(
+      resolveTrustState({
+        mode: 'ohttp',
+        ohttpGateway: 'https://gw.example',
+        ohttpRelay: 'https://relay.example',
+        ohttpConfigListHex: 'aa',
+      }),
+    ).toBe('ohttp');
     expect(resolveTrustState({ mode: 'tor', torUrl: 'http://127.0.0.1:8118', torAvailable: false })).toBe('blocked');
     expect(resolveTrustState({ mode: 'tor', torUrl: 'http://127.0.0.1:8118', torAvailable: true })).toBe('tor');
 
@@ -325,6 +342,7 @@ describe('trust & fail-closed transport', () => {
       {
         mode: 'ohttp',
         ohttpGateway: 'https://gw.lemonz.example',
+        ohttpRelay: 'https://relay.lemonz.example',
         ohttpConfigListHex: 'abcd',
       },
       async () => new Response(new Uint8Array(1234), { status: 200 }),
@@ -333,7 +351,12 @@ describe('trust & fail-closed transport', () => {
     await expect(bad.fetch('/v1/tip')).rejects.toMatchObject({ code: 'E-0201' });
     // Relay failure marks transport blocked (no fallback).
     const down = new TransportController(
-      { mode: 'ohttp', ohttpGateway: 'https://gw.lemonz.example', ohttpConfigListHex: 'abcd' },
+      {
+        mode: 'ohttp',
+        ohttpGateway: 'https://gw.lemonz.example',
+        ohttpRelay: 'https://relay.lemonz.example',
+        ohttpConfigListHex: 'abcd',
+      },
       async () => {
         throw new Error('network down');
       },
@@ -734,6 +757,15 @@ describe('shared components (SSR render)', () => {
     }
     const blocked = renderToStaticMarkup(<TrustBadge state="blocked" onRetry={() => {}} />);
     expect(blocked).toContain('Retry');
+  });
+  it('TrustBadge compact shows the short label, keeps the full label as aria-label and hides Retry under sm', () => {
+    const compact = renderToStaticMarkup(<TrustBadge state="blocked" compact onRetry={() => {}} />);
+    expect(compact).toContain('aria-label="No protected route — sending stopped (Fail-Closed)"');
+    expect(compact).toMatch(/sr-only sm:not-sr-only">Fail-Closed</);
+    expect(compact).toContain('shrink-0 whitespace-nowrap');
+    expect(compact).toContain('hidden sm:inline-flex');
+    const live = renderToStaticMarkup(<TrustBadge state="live" compact />);
+    expect(live).toMatch(/sr-only sm:not-sr-only">Live Testnet</);
   });
   it('ObservedValue shows — with the code for unknown, never 0', () => {
     const unk = renderToStaticMarkup(<ObservedValue observed={{ unknown: 'E-0301' }} lang="en" />);

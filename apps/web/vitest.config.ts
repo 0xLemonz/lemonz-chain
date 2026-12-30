@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@lec/core': path.resolve(__dirname, 'packages/core/src/index.ts'),
+      '@lec/ui': path.resolve(__dirname, 'packages/ui/src/index.ts'),
     },
   },
   test: {

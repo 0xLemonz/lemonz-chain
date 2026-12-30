@@ -152,6 +152,9 @@ describe('BlockFeed (PoW + Trailing BFT finality)', () => {
     expect(html).toContain('FINALIZED_QC');
     expect(html).toContain('POW_UNFINALIZED');
     expect((html.match(/data-testid="feed-row"/g) ?? []).length).toBe(2);
+    // <480px: stacked card list instead of a scrollable table (locked breakpoint rule).
+    expect((html.match(/data-testid="feed-card"/g) ?? []).length).toBe(2);
+    expect(html).toContain('hidden overflow-x-auto sm:block');
     expect(html).toContain('Tip: block 1234');
     expect(html).toContain('epoch 20');
     expect(html).toContain('finalized height 1199');

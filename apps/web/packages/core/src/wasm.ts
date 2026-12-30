@@ -85,9 +85,19 @@ export async function loadWasm(): Promise<LecWasm> {
 /** Initialize WASM from explicit bytes (Node tests / bundlers with inlined wasm). */
 export async function initWasmFromBytes(bytes: BufferSource | WebAssembly.Module): Promise<LecWasm> {
   if (loaded) return loaded;
-  await initWasm({ module_or_path: bytes as BufferSource });
-  loaded = wasmExports;
-  return wasmExports;
+  // Single-flight guard (same as loadWasm): concurrent callers share one init.
+  if (!loading) {
+    loading = initWasm({ module_or_path: bytes as BufferSource })
+      .then(() => {
+        loaded = wasmExports;
+        return wasmExports;
+      })
+      .catch((err) => {
+        loading = null;
+        throw err;
+      });
+  }
+  return loading;
 }
 
 export function isWasmLoaded(): boolean {

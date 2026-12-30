@@ -7,15 +7,18 @@ const COOP_COEP_HEADERS = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=(), attribution-reporting=()',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
 };
 
 export default defineConfig({
   plugins: [react()],
   resolve: {
-    alias: { '@lec/core': path.resolve(__dirname, '../../packages/core/src/index.ts') },
+    alias: {
+      '@lec/core': path.resolve(__dirname, '../../packages/core/src/index.ts'),
+      '@lec/ui': path.resolve(__dirname, '../../packages/ui/src/index.ts'),
+    },
   },
   server: { host: '127.0.0.1', port: 5173, headers: COOP_COEP_HEADERS },
   preview: { host: '127.0.0.1', port: 4173, headers: COOP_COEP_HEADERS },

@@ -26,6 +26,7 @@ import {
   type VaultInfo,
   type WalletProgressLike,
   type PoisoningFinding,
+  type ByocNodeValidation,
 } from '@lec/core';
 
 export interface BalanceView {
@@ -897,5 +898,116 @@ export function VaultScreen({
         lang={lang}
       />
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// BYOC node URL switcher (Cloud-LEC node — https:// or loopback http for `wrangler dev`)
+// ---------------------------------------------------------------------------------------------
+
+export function ByocNodeSwitcher({
+  lang,
+  value,
+  onChange,
+  onApply,
+  validation,
+  appliedKind = null,
+}: {
+  lang: Lang;
+  value: string;
+  onChange: (v: string) => void;
+  onApply: () => void;
+  validation: ByocNodeValidation | null;
+  appliedKind?: 'https' | 'loopback' | null;
+}) {
+  const invalid = validation !== null && !validation.ok;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'نود BYOC (Cloud-LEC)' : 'BYOC node (Cloud-LEC)'}
+      subtitle={
+        lang === 'fa'
+          ? 'نود خودت را وصل کن: فقط https:// یا آدرس loopback برای wrangler dev'
+          : 'Point the wallet at your own node: https:// only, or a loopback URL for wrangler dev'
+      }
+      testId="byoc-switcher"
+      actions={
+        appliedKind ? (
+          <span
+            data-testid="byoc-applied"
+            data-kind={appliedKind}
+            className="rounded-chip border border-success/45 bg-success/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-success"
+          >
+            {appliedKind === 'loopback' ? 'route: local' : 'route: byoc'}
+          </span>
+        ) : null
+      }
+    >
+      <Field
+        label={lang === 'fa' ? 'آدرس نود BYOC' : 'BYOC node URL'}
+        hint={
+          lang === 'fa'
+            ? 'مثال: https://lec-node.example.workers.dev یا http://127.0.0.1:8787'
+            : 'e.g. https://lec-node.example.workers.dev or http://127.0.0.1:8787'
+        }
+        error={
+          invalid
+            ? validation.reason === 'insecure'
+              ? lang === 'fa'
+                ? 'فقط https:// مجاز است (یا loopback برای dev) — E-0501'
+                : 'Only https:// is allowed (or a loopback URL for dev) — E-0501'
+              : lang === 'fa'
+                ? 'آدرس نود نامعتبر است — E-0106'
+                : 'Invalid node URL — E-0106'
+            : undefined
+        }
+      >
+        <input
+          className={cx(inputClass, 'font-mono text-[12px]')}
+          dir="ltr"
+          spellCheck={false}
+          autoComplete="off"
+          placeholder="https://lec-node.example.workers.dev"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          data-testid="byoc-node-url"
+        />
+      </Field>
+      {validation && validation.ok ? (
+        <p data-testid="byoc-url-kind" data-kind={validation.kind} className="mt-1 text-[11px] text-success">
+          {validation.kind === 'loopback'
+            ? lang === 'fa'
+              ? 'نود loopback → مسیر «نود محلی» (فقط 127.0.0.1/localhost)'
+              : 'Loopback node → “Local node” route (127.0.0.1/localhost only)'
+            : lang === 'fa'
+              ? 'نود https → مسیر «BYOC» (اتصال مستقیم HTTPS به نود خودت)'
+              : 'HTTPS node → “BYOC” route (direct HTTPS to your own node)'}
+        </p>
+      ) : null}
+      {invalid ? (
+        <p role="alert" data-testid="byoc-url-error" data-reason={validation.reason} className="mt-1 text-[11px] text-danger">
+          {validation.reason === 'insecure'
+            ? lang === 'fa'
+              ? 'http:// به میزبان راه دور مجاز نیست — clearnet leak (E-0501)'
+              : 'Plain http:// to a remote host is not allowed — clearnet leak (E-0501)'
+            : validation.reason === 'empty'
+              ? lang === 'fa'
+                ? 'آدرس نود را وارد کن.'
+                : 'Enter a node URL.'
+              : lang === 'fa'
+                ? 'URL قابل تجزیه نیست.'
+                : 'URL cannot be parsed.'}
+        </p>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={onApply} disabled={!validation?.ok} data-testid="byoc-apply">
+          {lang === 'fa' ? 'استفاده از این نود BYOC' : 'Use this BYOC node'}
+        </Button>
+        <span className="text-[11px] leading-5 text-fg3">
+          {lang === 'fa'
+            ? 'نود Cloud-LEC فقط به درخواست هم‌مبدأ پاسخ می‌دهد؛ اتصال مستقیم HTTPS ناشناس نیست (برای حریم شبکه از OHTTP/Tor استفاده کن).'
+            : 'A Cloud-LEC node answers same-origin requests only; a direct HTTPS route is not anonymised (use OHTTP/Tor for network privacy).'}
+        </span>
+      </div>
+    </SectionCard>
   );
 }

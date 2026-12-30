@@ -1,8 +1,29 @@
 /**
- * Indexer REST types + `IndexerClient` (wallet syncs ONLY via `/v1/compact` and
- * `/v1/subtrees`; it NEVER calls `/v1/tx/{txid}`).
+ * Indexer / Cloud-LEC REST types + `IndexerClient`.
+ *
+ * Wallet syncs ONLY via `/v1/compact` and `/v1/subtrees`; it NEVER calls `/v1/tx/{txid}`.
+ *
+ * Phase 3 (Agent #565) upgrades:
+ *   - every response records `X-LEC-Load / X-LEC-Quota / X-LEC-Failover / Retry-After /
+ *     ETag / X-LEC-Genesis` into `lastLoad` + `lastTelemetry`;
+ *   - conditional GET with `If-None-Match` and real `304 Not Modified` handling
+ *     (in-memory ETag cache keyed by path — never persisted, never a cookie);
+ *   - `IndexerError` carries `retryAfterSec`, `loadState`, `failoverUrl` (a 503 is no
+ *     longer flattened into an anonymous `E-0404`);
+ *   - typed Cloud-LEC endpoints: `/health`, `/v1/status`, `/v1/pow`, `/v1/bundles/:height`,
+ *     `/v1/peers`;
+ *   - strict numeric validation (`Number.isSafeInteger(n) && n >= 0`) for
+ *     `start / count / pool / height`.
  */
-import type { TransportController } from './trust';
+import type { TransportController, EdgeTelemetry } from './trust';
+import {
+  parseLoadHeaders,
+  parseRetryAfter,
+  isHttpsOrigin,
+  type LoadHeaderInfo,
+  type LoadLevel,
+  type LoadQuota,
+} from './load-header';
 
 export const WALLET_SYNC_PATHS = ['/v1/compact', '/v1/subtrees'] as const;
 
@@ -11,6 +32,12 @@ export function assertWalletSyncPath(path: string): void {
   const clean = path.split('?')[0] ?? '';
   if (!(WALLET_SYNC_PATHS as readonly string[]).includes(clean)) {
     throw new Error(`wallet sync is only allowed via /v1/compact and /v1/subtrees (got ${clean})`);
+  }
+}
+
+function assertNonNegativeInt(name: string, value: number): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${name} must be a non-negative safe integer (got ${String(value)})`);
   }
 }
 
@@ -202,6 +229,252 @@ export interface SubtreesResponse {
   entries: SubtreeEntryJson[];
 }
 
+// ---------------------------------------------------------------------------------------------
+// Cloud-LEC (apps/cloud) endpoint shapes
+// ---------------------------------------------------------------------------------------------
+
+export interface CloudHealthResponse {
+  ok: boolean;
+  height?: number;
+  finalized_height?: number;
+  chain_id?: string;
+  network_id?: number;
+  genesis_hash?: string;
+  circuit_version?: number;
+  pvk_sha256?: string;
+  qc_phase?: string;
+  pq_capability?: { supported?: boolean; detail?: string };
+  ts?: number;
+}
+
+export interface CloudStatusResponse {
+  ok: boolean;
+  chain_id?: string;
+  network_id?: number;
+  genesis_hash?: string;
+  height?: number;
+  finalized_height?: number;
+  finalized_epoch?: number;
+  epoch?: number;
+  qc_phase?: string;
+  load?: LoadLevel | { level?: string; [k: string]: unknown } | string;
+  quota?: Partial<LoadQuota> & { load?: string; [k: string]: unknown };
+  sync?: { syncing?: boolean; halted?: boolean; halt_reason?: string | null };
+  peers?: number;
+  storage_backend?: string;
+  has_archive_adapter?: boolean;
+  /** Some deployments expose archive halt directly; also derived from `sync.halted`. */
+  archive_halted?: boolean;
+  archive_halt_reason?: string | null;
+  circuit_version?: number;
+  pvk_sha256?: string;
+  ts?: number;
+}
+
+export interface CloudPowWindowEntry {
+  height: number;
+  timestamp: number;
+  target: string;
+}
+
+export interface CloudPowResponse {
+  ok: boolean;
+  chain_id?: string;
+  network_id?: number;
+  genesis_hash?: string;
+  circuit_version?: number;
+  height?: number;
+  hash?: string;
+  timestamp?: number;
+  next_height?: number;
+  tip_target?: string;
+  expected_target?: string;
+  window?: CloudPowWindowEntry[];
+  ts?: number;
+}
+
+export interface CloudBundleResponse {
+  ok: boolean;
+  height: number;
+  epoch: number;
+  lo_height: number;
+  hi_height: number;
+  sha256: string;
+  byte_len: number;
+  data_hex: string;
+}
+
+export interface CloudPeerCard {
+  node_id: string;
+  url: string;
+  genesis_hash: string;
+  chain_id: string;
+  network_id?: number;
+  operator_id: string;
+  operator_tag?: string;
+  storage_backend: string;
+  capabilities: string[];
+  height: number;
+  finalized_height: number;
+  head_root: string;
+  checkpoint_hash: string;
+  ts: number;
+  valid_until: number;
+  sig: string;
+  /** Optional — present on some deployments; compared against the node pin when present. */
+  pvk_sha256?: string;
+  role?: string;
+}
+
+export interface CloudPeersResponse {
+  cards: CloudPeerCard[];
+  ok?: boolean;
+  ts?: number;
+}
+
+/** True when a `/v1/status` payload reports an archive conflict / halted prune. */
+export function isArchiveHalted(status: CloudStatusResponse | null | undefined): boolean {
+  if (!status) return false;
+  if (status.archive_halted === true) return true;
+  const sync = status.sync;
+  if (sync?.halted === true) {
+    const reason = String(sync.halt_reason ?? status.archive_halt_reason ?? '');
+    return /archive|conflict|prun/i.test(reason) || reason === '';
+  }
+  return false;
+}
+
+export function archiveHaltReason(status: CloudStatusResponse | null | undefined): string | null {
+  if (!status) return null;
+  return status.sync?.halt_reason ?? status.archive_halt_reason ?? null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bundle wire inspection (LECB1 canonical layout, apps/cloud/src/bundle.ts)
+// ---------------------------------------------------------------------------------------------
+
+export const BUNDLE_HEADER_BYTES = 10;
+export const BUNDLE_ANCHOR_BYTES = 32;
+export const BUNDLE_EXT_DATA_HASH_BYTES = 32;
+export const BUNDLE_PROOF_BYTES = 128;
+export const BUNDLE_TRAILER_BYTES = 4;
+export const BUNDLE_OVERHEAD_BYTES = 10 + 32 + 32 + 128 + 4; // 206
+export const ACTION_V1_WIRE_BYTES = 1529;
+
+export interface BundleInspection {
+  byteLength: number;
+  magic: string | null;
+  magicOk: boolean;
+  version: number | null;
+  circuitVersion: number | null;
+  kind: number | null;
+  /** `[2]`, `[8]` or `[2,2]`-style label from `bundle_weight` (kind). */
+  bundleWeight: string | null;
+  actionCount: number | null;
+  reserved: number | null;
+  anchor: string | null;
+  extDataHash: string | null;
+  proofPrefix: string | null;
+  proofBytes: number | null;
+  memoBytes: number | null;
+  bundleLenTrailer: number | null;
+  bundleLenOk: boolean;
+  truncated: boolean;
+}
+
+function bytesToHexLocal(bytes: Uint8Array): string {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+function decodeHexLocal(hex: string): Uint8Array | null {
+  const clean = hex.trim();
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+/**
+ * Parse the public `LECB1` bundle header for the explorer inspector. Never invents
+ * fields: missing/short data → null + `truncated: true`. The encrypted payload
+ * (ciphertext, memo) is reported as REDACTED (shielded by design) — never decrypted.
+ */
+export function inspectBundleHex(hex: string): BundleInspection {
+  const bytes = decodeHexLocal(hex);
+  const empty: BundleInspection = {
+    byteLength: 0,
+    magic: null,
+    magicOk: false,
+    version: null,
+    circuitVersion: null,
+    kind: null,
+    bundleWeight: null,
+    actionCount: null,
+    reserved: null,
+    anchor: null,
+    extDataHash: null,
+    proofPrefix: null,
+    proofBytes: null,
+    memoBytes: null,
+    bundleLenTrailer: null,
+    bundleLenOk: false,
+    truncated: true,
+  };
+  if (!bytes) return empty;
+  const len = bytes.length;
+  const out: BundleInspection = { ...empty, byteLength: len, truncated: false };
+  if (len < BUNDLE_HEADER_BYTES) {
+    out.truncated = true;
+    return out;
+  }
+  out.magic = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!, bytes[4]!);
+  out.magicOk = out.magic === 'LECB1';
+  out.version = bytes[5]!;
+  out.circuitVersion = bytes[6]! | (bytes[7]! << 8); // u16 LE
+  out.kind = bytes[8]!;
+  out.reserved = bytes[9]!;
+  out.bundleWeight = out.kind === 2 || out.kind === 8 ? `[${out.kind}]` : null;
+  out.actionCount = out.kind === 2 || out.kind === 8 ? out.kind : null;
+  const cursor0 = BUNDLE_HEADER_BYTES;
+  if (len >= cursor0 + BUNDLE_ANCHOR_BYTES + BUNDLE_EXT_DATA_HASH_BYTES) {
+    out.anchor = bytesToHexLocal(bytes.slice(cursor0, cursor0 + BUNDLE_ANCHOR_BYTES));
+    out.extDataHash = bytesToHexLocal(
+      bytes.slice(cursor0 + BUNDLE_ANCHOR_BYTES, cursor0 + BUNDLE_ANCHOR_BYTES + BUNDLE_EXT_DATA_HASH_BYTES),
+    );
+  } else {
+    out.truncated = true;
+  }
+  const proofStart = cursor0 + BUNDLE_ANCHOR_BYTES + BUNDLE_EXT_DATA_HASH_BYTES;
+  if (len >= proofStart + BUNDLE_PROOF_BYTES) {
+    out.proofPrefix = bytesToHexLocal(bytes.slice(proofStart, proofStart + 16));
+    out.proofBytes = BUNDLE_PROOF_BYTES;
+  } else {
+    out.truncated = true;
+  }
+  if (out.kind === 2 || out.kind === 8) {
+    const actionsBytes = out.kind * ACTION_V1_WIRE_BYTES;
+    // BUNDLE_OVERHEAD_BYTES (206) already includes the 4-byte trailer; the rest is memo.
+    const memoBytes = len - BUNDLE_OVERHEAD_BYTES - actionsBytes;
+    if (memoBytes >= 0) {
+      out.memoBytes = memoBytes;
+    } else {
+      out.truncated = true;
+    }
+  }
+  if (len >= BUNDLE_TRAILER_BYTES) {
+    const t = len - BUNDLE_TRAILER_BYTES;
+    out.bundleLenTrailer = (bytes[t]! | (bytes[t + 1]! << 8) | (bytes[t + 2]! << 16) | (bytes[t + 3]! << 24)) >>> 0;
+    out.bundleLenOk = out.bundleLenTrailer === len;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
 export interface IndexerErrorBody {
   error?: { lec_code?: string; message?: string };
   ok?: boolean;
@@ -209,24 +482,82 @@ export interface IndexerErrorBody {
   message?: string;
 }
 
+export interface IndexerErrorMeta {
+  /** Seconds from `Retry-After` (if the server sent one). */
+  retryAfterSec?: number;
+  /** `X-LEC-Load` level seen on the failing response. */
+  loadState?: LoadLevel;
+  /** https-validated `X-LEC-Failover` target (only on limit/shed). */
+  failoverUrl?: string | null;
+}
+
 /** Error thrown by `IndexerClient` carrying the indexer's `E-xxxx` code. */
 export class IndexerError extends Error {
+  readonly retryAfterSec?: number;
+  readonly loadState?: LoadLevel;
+  readonly failoverUrl?: string | null;
+
   constructor(
     readonly code: string,
     message: string,
     readonly status: number,
+    meta: IndexerErrorMeta = {},
   ) {
     super(message);
     this.name = 'IndexerError';
+    if (meta.retryAfterSec !== undefined) this.retryAfterSec = meta.retryAfterSec;
+    if (meta.loadState !== undefined) this.loadState = meta.loadState;
+    if (meta.failoverUrl !== undefined) this.failoverUrl = meta.failoverUrl;
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// IndexerClient
+// ---------------------------------------------------------------------------------------------
+
+export interface IndexerRequestOptions {
+  signal?: AbortSignal;
 }
 
 /** Strict typed indexer client over the protected transport. */
 export class IndexerClient {
+  private readonly etagCache = new Map<string, { etag: string; body: unknown }>();
+  /** Parsed `X-LEC-*` info for the most recent response (drives LoadBadge). */
+  lastLoad: LoadHeaderInfo | null = null;
+  /** Unified telemetry snapshot of the most recent response. */
+  lastTelemetry: EdgeTelemetry | null = null;
+
   constructor(private readonly transport: TransportController) {}
 
-  private async getJson<T>(path: string): Promise<T> {
-    const res = await this.transport.fetch(path, { headers: { Accept: 'application/json' } });
+  private async getJson<T>(path: string, opts: IndexerRequestOptions = {}): Promise<T> {
+    const cached = this.etagCache.get(path);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (cached?.etag) headers['If-None-Match'] = cached.etag;
+    const res = await this.transport.fetch(path, { headers, signal: opts.signal });
+
+    const loadInfo = parseLoadHeaders(res.headers);
+    this.lastLoad = loadInfo;
+    this.lastTelemetry = {
+      load: loadInfo.level,
+      rawLoad: loadInfo.raw,
+      quota: loadInfo.quota,
+      failoverUrl: loadInfo.failoverUrl,
+      failoverRejected: loadInfo.failoverRejected,
+      nodeId: loadInfo.nodeId,
+      genesis: loadInfo.genesis,
+      cache: loadInfo.cache,
+      retryAfterSec: parseRetryAfter(res.headers.get('retry-after')),
+      etag: res.headers.get('etag'),
+      status: res.status,
+      path,
+      at: Date.now(),
+    };
+
+    if (res.status === 304) {
+      if (cached) return cached.body as T;
+      throw new IndexerError('E-0404', 'indexer returned 304 without a cached entity', 304);
+    }
+
     let body: unknown = null;
     try {
       body = await res.json();
@@ -235,23 +566,44 @@ export class IndexerClient {
     }
     if (!res.ok) {
       const e = (body ?? {}) as IndexerErrorBody;
+      const loadState = loadInfo.level;
+      const fallbackCode =
+        res.status === 503
+          ? loadState === 'shed'
+            ? 'E-1107'
+            : 'E-1102'
+          : res.status === 429
+            ? 'E-1101'
+            : 'E-0404';
+      const meta: IndexerErrorMeta = { loadState };
+      if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
       throw new IndexerError(
-        e.error?.lec_code ?? e.lec_code ?? (res.status === 404 ? 'E-0404' : 'E-0404'),
+        e.error?.lec_code ?? e.lec_code ?? fallbackCode,
         e.error?.message ?? e.message ?? `indexer returned HTTP ${res.status}`,
         res.status,
+        meta,
       );
     }
     if (body === null || typeof body !== 'object') {
       // A 200 HTML fallback (e.g. an unconfigured SPA route) is not live indexer data.
       throw new IndexerError('E-0404', 'indexer returned a non-JSON response', res.status);
     }
+    const etag = res.headers.get('etag');
+    if (etag) {
+      // Only a bounded in-memory cache (per client instance, cleared on reload).
+      if (this.etagCache.size > 32) this.etagCache.clear();
+      this.etagCache.set(path, { etag, body });
+    }
     const obj = body as { snapshot?: SnapshotInfo };
     if (obj.snapshot) obj.snapshot = normalizeSnapshotInfo(obj.snapshot);
     return body as T;
   }
 
-  tip(): Promise<TipResponse> {
-    return this.getJson('/v1/tip');
+  // ---- Legacy live-testnet indexer endpoints --------------------------------------------
+
+  tip(opts?: IndexerRequestOptions): Promise<TipResponse> {
+    return this.getJson('/v1/tip', opts);
   }
   valuePools(): Promise<ValuePools> {
     return this.getJson('/v1/value-pools');
@@ -260,21 +612,53 @@ export class IndexerClient {
     return this.getJson('/v1/fee-schedule');
   }
   header(height: number): Promise<HeaderResponse> {
+    assertNonNegativeInt('height', height);
     return this.getJson(`/v1/headers/${encodeURIComponent(String(height))}`);
   }
   /** Wallet sync page (`count` ≤ indexer page max). */
-  async compact(start: number, count: number): Promise<CompactPageResponse> {
+  async compact(start: number, count: number, opts?: IndexerRequestOptions): Promise<CompactPageResponse> {
+    assertNonNegativeInt('start', start);
+    assertNonNegativeInt('count', count);
     const path = `/v1/compact?start=${start}&count=${count}`;
     assertWalletSyncPath(path);
-    const raw = await this.getJson<CompactPageResponse>(path);
+    const raw = await this.getJson<CompactPageResponse>(path, opts);
     return normalizeCompactPageResponse(raw);
   }
   /** Subtrees page for grafting. */
   subtrees(pool: number, start: number, count: number): Promise<SubtreesResponse> {
+    assertNonNegativeInt('pool', pool);
+    assertNonNegativeInt('start', start);
+    assertNonNegativeInt('count', count);
     const path = `/v1/subtrees?pool=${pool}&start=${start}&count=${count}`;
     assertWalletSyncPath(path);
     return this.getJson(path);
   }
+
+  // ---- Cloud-LEC (apps/cloud) endpoints -------------------------------------------------
+
+  /** `GET /health` — node identity / pins (genesis_hash, pvk_sha256, circuit_version). */
+  health(): Promise<CloudHealthResponse> {
+    return this.getJson('/health');
+  }
+  /** `GET /v1/status` — chain + quota + sync/archive status. */
+  status(): Promise<CloudStatusResponse> {
+    return this.getJson('/v1/status');
+  }
+  /** `GET /v1/pow` — LWMA window + expected next target for BYOC miners. */
+  pow(): Promise<CloudPowResponse> {
+    return this.getJson('/v1/pow');
+  }
+  /** `GET /v1/bundles/:height` — archive receipt + bundle bytes (hex). */
+  bundle(height: number): Promise<CloudBundleResponse> {
+    assertNonNegativeInt('height', height);
+    return this.getJson(`/v1/bundles/${encodeURIComponent(String(height))}`);
+  }
+  /** `GET /v1/peers` — signed PeerCards (validated, never auto-trusted). */
+  async peers(): Promise<CloudPeersResponse> {
+    const raw = await this.getJson<CloudPeersResponse>('/v1/peers');
+    return { ...raw, cards: Array.isArray(raw.cards) ? raw.cards : [] };
+  }
+
   /**
    * Explorer decode is local-only: deliberately refuses to fetch `/v1/tx/{txid}` or
    * any path containing secrets (Agent #314). Always throws.
@@ -286,4 +670,44 @@ export class IndexerClient {
       0,
     );
   }
+}
+
+/**
+ * Validate & normalize a peer card URL for display/selection. A card is locked
+ * (unselectable) when its `genesis_hash` (or optional `pvk_sha256`) does not match
+ * the node pins from `/v1/status` or `/health`.
+ */
+export interface PeerCardVerdict {
+  selectable: boolean;
+  mismatch: boolean;
+  reasons: string[];
+  urlOk: boolean;
+}
+
+export function evaluatePeerCard(
+  card: CloudPeerCard,
+  pins: { genesisHash?: string | null; pvkSha256?: string | null; nowSec?: number },
+): PeerCardVerdict {
+  const reasons: string[] = [];
+  let mismatch = false;
+  if (pins.genesisHash && card.genesis_hash && card.genesis_hash.toLowerCase() !== pins.genesisHash.toLowerCase()) {
+    mismatch = true;
+    reasons.push('genesis_hash mismatch');
+  }
+  if (pins.pvkSha256 && card.pvk_sha256 && card.pvk_sha256.toLowerCase() !== pins.pvkSha256.toLowerCase()) {
+    mismatch = true;
+    reasons.push('pvk_sha256 mismatch');
+  }
+  const urlOk = isHttpsOrigin(card.url) || (() => {
+    try {
+      const u = new URL(card.url);
+      return u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
+    } catch {
+      return false;
+    }
+  })();
+  if (!urlOk) reasons.push('node url is not https/loopback');
+  const expired = typeof pins.nowSec === 'number' && Number.isFinite(card.valid_until) && card.valid_until < pins.nowSec;
+  if (expired) reasons.push('peer card expired');
+  return { selectable: !mismatch && urlOk && !expired, mismatch, reasons, urlOk };
 }

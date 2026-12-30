@@ -3,10 +3,16 @@
   "compilerOptions": {
     "paths": {
       "@lec/core": ["./packages/core/src/index.ts"],
-      "@lec/core/*": ["./packages/core/src/*"]
+      "@lec/core/*": ["./packages/core/src/*"],
+      "@lec/ui": ["./packages/ui/src/index.ts"],
+      "@lec/ui/*": ["./packages/ui/src/*"]
     }
   },
   "include": [
+    "packages/ui/src/**/*.ts",
+    "packages/ui/src/**/*.tsx",
+    "packages/ui/tests/**/*.ts",
+    "packages/ui/tests/**/*.tsx",
     "packages/core/src/**/*.ts",
     "packages/core/src/**/*.tsx",
     "packages/core/tests/**/*.ts",

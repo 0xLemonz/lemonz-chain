@@ -2,26 +2,43 @@ import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import {
   AppShell,
   Button,
+  ErrorCard,
   Field,
   IndexerClient,
   LangToggle,
+  OhttpClient,
   TransportController,
   TrustBadge,
   cx,
   inputClass,
   loadWasm,
-  parseJson,
+  validateByocNodeUrl,
+  type ByocNodeValidation,
+  type CloudStatusResponse,
+  type EdgeTelemetry,
   type Lang,
-  type OhttpSealer,
   type TipResponse,
   type TransportConfig,
 } from '@lec/core';
 import {
-  DownloadsSection,
+  Icon,
+  LoadBadge,
+  SidebarNav,
+  StatusPill,
+  type AppSwitcherItem,
+  type LoadBadgeInfo,
+  type NavItem as UiNavItem,
+} from '@lec/ui';
+import {
+  ByocChecklistSection,
+  ByocNodePanel,
   DexPanel,
+  DownloadsSection,
   HeroSection,
+  MinerControlCard,
   ParametersSection,
   PortalStatusCard,
+  type ByocVerifyResult,
   type DexForm,
 } from './screens';
 import {
@@ -33,6 +50,9 @@ import {
 } from './dex';
 
 const DEFAULT_TRANSPORT: TransportConfig = { mode: 'ohttp' };
+
+export const PORTAL_WALLET_URL = 'https://wallet.lemonz.example';
+export const PORTAL_EXPLORER_URL = 'https://explorer.lemonz.example';
 
 type PortalRoute = 'home' | 'dex';
 
@@ -48,10 +68,16 @@ export default function App() {
   const [showRoute, setShowRoute] = useState(false);
   const [trustTick, setTrustTick] = useState(0);
   const [wasmReady, setWasmReady] = useState(false);
+  const [telemetry, setTelemetry] = useState<EdgeTelemetry | null>(null);
 
   const [tip, setTip] = useState<TipResponse | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle');
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<CloudStatusResponse | null>(null);
+
+  const [byocUrl, setByocUrl] = useState('');
+  const [byocValidating, setByocValidating] = useState(false);
+  const [byocResult, setByocResult] = useState<ByocVerifyResult | null>(null);
 
   const [form, setForm] = useState<DexForm>({
     pair: 'LEC/BTC',
@@ -80,40 +106,46 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const ohttpSealer: OhttpSealer | null = useMemo(() => {
+  const ohttpClient: OhttpClient | null = useMemo(() => {
     if (!wasmReady) return null;
-    return {
-      async seal(configListHex, bucket, method, authority, path, contentType, payloadHex) {
-        const w = await loadWasm();
-        return parseJson(w.ohttp_seal_request_json(configListHex, bucket, method, authority, path, contentType, payloadHex));
-      },
-      async open(requestId, encResponseHex) {
-        const w = await loadWasm();
-        return parseJson(w.ohttp_open_response_json(requestId, encResponseHex));
-      },
-      async abort(requestId) {
-        const w = await loadWasm();
-        w.ohttp_abort_request(requestId);
-      },
-    };
-  }, [wasmReady]);
+    return new OhttpClient(() => loadWasm(), { keyId: transportConfig.ohttpKeyId ?? null });
+  }, [wasmReady, transportConfig.ohttpKeyId]);
 
   const transport = useMemo(
-    () => new TransportController(transportConfig, (input, init) => fetch(input, init), ohttpSealer),
+    () =>
+      new TransportController(
+        transportConfig,
+        (input, init) => fetch(input, init),
+        ohttpClient,
+        (t) => setTelemetry((prev) => (t.load === 'unknown' && prev && t.status === null ? { ...t, load: prev.load } : t)),
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [transportConfig, ohttpSealer, trustTick],
+    [transportConfig, ohttpClient, trustTick],
   );
   const trustState = transport.trustState;
+
+  const diagnostics: LoadBadgeInfo | null = telemetry
+    ? {
+        level: telemetry.load,
+        raw: telemetry.rawLoad,
+        quota: telemetry.quota,
+        failoverUrl: telemetry.failoverUrl,
+        nodeId: telemetry.nodeId,
+        genesis: telemetry.genesis,
+      }
+    : null;
 
   const refreshStatus = useCallback(async () => {
     if (transport.trustState === 'blocked') {
       setStatus('error');
       setStatusError('E-0501');
+      setCloudStatus(null);
       return;
     }
     setStatus('loading');
+    const client = new IndexerClient(transport);
     try {
-      const t = await new IndexerClient(transport).tip();
+      const t = await client.tip();
       setTip(t);
       setStatus('ok');
       setStatusError(null);
@@ -122,6 +154,11 @@ export default function App() {
       setStatus('error');
       setStatusError(err?.code && /^E-\d{4}$/.test(err.code) ? err.code : 'E-0404');
       setTip(null);
+    }
+    try {
+      setCloudStatus(await client.status());
+    } catch {
+      setCloudStatus(null);
     }
   }, [transport]);
 
@@ -138,6 +175,58 @@ export default function App() {
     } catch {
       /* ignore */
     }
+  };
+
+  const scrollToSection = (id: string) => {
+    if (route !== 'home') {
+      navigate('home');
+      setTimeout(() => {
+        try {
+          document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch {
+          /* ignore */
+        }
+      }, 30);
+      return;
+    }
+    try {
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const byocValidation: ByocNodeValidation | null = byocUrl.trim() ? validateByocNodeUrl(byocUrl) : null;
+
+  const handleVerifyByoc = async () => {
+    const v = validateByocNodeUrl(byocUrl);
+    if (!v.ok) return;
+    setByocValidating(true);
+    setByocResult(null);
+    const tempConfig: TransportConfig =
+      v.kind === 'loopback' ? { mode: 'local', localUrl: v.normalized } : { mode: 'byoc', byocNodeUrl: v.normalized };
+    const temp = new TransportController(tempConfig, (input, init) => fetch(input, init), null);
+    try {
+      const st = await new IndexerClient(temp).status();
+      const refGenesis = cloudStatus?.genesis_hash ?? null;
+      const refPvk = cloudStatus?.pvk_sha256 ?? null;
+      let pinMatch: boolean | null = null;
+      if (refGenesis && st.genesis_hash) pinMatch = refGenesis.toLowerCase() === st.genesis_hash.toLowerCase();
+      if (pinMatch !== false && refPvk && st.pvk_sha256) {
+        pinMatch = refPvk.toLowerCase() === st.pvk_sha256.toLowerCase();
+      }
+      setByocResult({
+        ok: true,
+        height: st.height,
+        genesisHash: st.genesis_hash ?? null,
+        pvkSha256: st.pvk_sha256 ?? null,
+        pinMatch,
+      });
+    } catch (e) {
+      const err = e as Error & { code?: string };
+      setByocResult({ ok: false, code: err?.code && /^E-\d{4}$/.test(err.code) ? err.code : 'E-0404' });
+    }
+    setByocValidating(false);
   };
 
   const handleQuote = () => {
@@ -174,13 +263,6 @@ export default function App() {
     dispatchDex({ type: 'create_intent', intent: previewIntent(dexQuote, nonceHex) });
   };
 
-  const nav = [
-    { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '/', active: route === 'home' },
-    { key: 'dex', label: lang === 'fa' ? 'مبدل محرمانه (DEX)' : 'Shielded Swap', href: '/dex', active: route === 'dex' },
-    { key: 'downloads', label: lang === 'fa' ? 'دانلودها' : 'Downloads', href: '/#downloads', active: false },
-    { key: 'params', label: lang === 'fa' ? 'پارامترها' : 'Parameters', href: '/#parameters', active: false },
-  ];
-
   const quotePreview =
     dexQuote && dexState.phase !== 'idle'
       ? {
@@ -192,16 +274,159 @@ export default function App() {
         }
       : null;
 
+  const homeNav: UiNavItem[] = [
+    { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '/', active: route === 'home', icon: 'home', onSelect: () => navigate('home') },
+    {
+      key: 'downloads',
+      label: lang === 'fa' ? 'دانلودها' : 'Downloads',
+      href: '/#downloads',
+      active: false,
+      icon: 'download',
+      onSelect: () => scrollToSection('downloads'),
+    },
+    {
+      key: 'parameters',
+      label: lang === 'fa' ? 'پارامترها' : 'Parameters',
+      href: '/#parameters',
+      active: false,
+      icon: 'book',
+      onSelect: () => scrollToSection('parameters'),
+    },
+    {
+      key: 'byoc',
+      label: lang === 'fa' ? 'استقرار BYOC' : 'BYOC deploy',
+      href: '/#byoc',
+      active: false,
+      icon: 'cloud-lock',
+      onSelect: () => scrollToSection('byoc'),
+    },
+    {
+      key: 'dex',
+      label: lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap',
+      href: '/dex',
+      active: route === 'dex',
+      icon: 'dex',
+      onSelect: () => navigate('dex'),
+    },
+  ];
+
+  const bottomNav: UiNavItem[] = [
+    homeNav[0]!,
+    homeNav[1]!,
+    homeNav[2]!,
+    homeNav[4]!,
+    {
+      key: 'more',
+      label: lang === 'fa' ? 'بیشتر' : 'More',
+      href: '/#byoc',
+      active: false,
+      icon: 'menu',
+      onSelect: () => scrollToSection('byoc'),
+    },
+  ];
+
+  const appSwitcher: AppSwitcherItem[] = [
+    { key: 'wallet', label: lang === 'fa' ? 'کیف‌پول' : 'Wallet', href: PORTAL_WALLET_URL, icon: 'wallet' },
+    { key: 'explorer', label: lang === 'fa' ? 'اکسپلورر' : 'Explorer', href: PORTAL_EXPLORER_URL, icon: 'explorer' },
+    { key: 'portal', label: lang === 'fa' ? 'پورتال' : 'Portal', href: '/', icon: 'portal', active: true },
+    { key: 'dex', label: lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap', href: '/dex', icon: 'dex' },
+  ];
+
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
+        <span aria-hidden="true" className="inline-flex h-8 w-8 items-center justify-center rounded-field bg-accent/12 text-accent">
+          <Icon name="portal" size={18} />
+        </span>
+        <div className="min-w-0">
+          <div className="truncate text-[13px] font-bold text-fg">{lang === 'fa' ? 'پورتال Lemonz' : 'Lemonz Portal'}</div>
+          <div className="truncate text-[11px] text-fg3">Official · v0.1.0 testnet</div>
+        </div>
+      </div>
+      <div className="mx-3 mb-3 rounded-field border border-borderSubtle bg-surface1/70 p-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill tone={trustState === 'blocked' ? 'danger' : trustState === 'live' ? 'warn' : 'ok'} dot testId="network-pill">
+            {trustState === 'blocked'
+              ? lang === 'fa'
+                ? 'مسیر مسدود'
+                : 'Route blocked'
+              : trustState === 'local'
+                ? lang === 'fa'
+                  ? 'نود محلی'
+                  : 'Local node'
+                : trustState === 'ohttp'
+                  ? 'OHTTP'
+                  : trustState === 'tor'
+                    ? 'Tor'
+                    : trustState === 'byoc'
+                      ? 'BYOC'
+                      : 'Live'}
+          </StatusPill>
+          <LoadBadge info={diagnostics} lang={lang} compact testId="sidebar-load-badge" />
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3">
+        <SidebarNav items={homeNav} ariaLabel={lang === 'fa' ? 'بخش‌های پورتال' : 'Portal sections'} />
+      </div>
+      <div className="m-3 rounded-card border border-borderSubtle bg-surface1/70 p-3">
+        <TrustBadge state={trustState} lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
+        <div className="mt-2 text-[11px] text-fg3">v0.1.0 · non-custodial</div>
+      </div>
+    </div>
+  );
+
+  const toc = (
+    <div className="space-y-3">
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3">
+        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'فهرست صفحه' : 'On this page'}</div>
+        <nav aria-label={lang === 'fa' ? 'فهرست مطالب' : 'Table of contents'} className="flex flex-col gap-1 text-[12px]">
+          {[
+            { id: 'top', label: lang === 'fa' ? 'معرفی' : 'Overview' },
+            { id: 'status', label: lang === 'fa' ? 'وضعیت شبکه' : 'Network status' },
+            { id: 'downloads', label: lang === 'fa' ? 'دانلودها' : 'Downloads' },
+            { id: 'parameters', label: lang === 'fa' ? 'پارامترهای اجماع' : 'Consensus parameters' },
+            { id: 'byoc', label: lang === 'fa' ? 'استقرار BYOC' : 'BYOC deployment' },
+            { id: 'disclosures', label: lang === 'fa' ? 'شفافیت و حریم' : 'Disclosures & privacy' },
+          ].map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => scrollToSection(s.id === 'top' ? 'main' : s.id)}
+              className="min-h-[32px] rounded-field px-2 text-start text-fg2 hover:bg-surface2 hover:text-fg"
+            >
+              {s.label}
+            </button>
+          ))}
+        </nav>
+      </div>
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
+        <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'X-LEC-* (تشخیص)' : 'X-LEC-* diagnostics'}</div>
+        <div className="font-mono tabular-nums">
+          load: {diagnostics?.level ?? '—'}
+          {diagnostics?.quota ? ` · read ${diagnostics.quota.read}% · write ${diagnostics.quota.write}% · req ${diagnostics.quota.req}%` : ''}
+        </div>
+        {diagnostics?.nodeId ? <div>node: {diagnostics.nodeId}</div> : null}
+        {diagnostics?.failoverUrl ? <div className="break-all">failover: {diagnostics.failoverUrl}</div> : null}
+      </div>
+    </div>
+  );
+
   return (
     <AppShell
       appName="Lemonz Chain"
-      tagline="Official Portal · LEC"
+      tagline={route === 'dex' ? (lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap') : 'Official Portal · LEC'}
+      wide
       lang={lang}
-      nav={nav.map((n) => ({ ...n, key: n.key, label: n.label, href: n.href, active: n.active }))}
+      sidebar={sidebar}
+      bottomNav={bottomNav}
+      contextPanel={toc}
+      contextTitle={lang === 'fa' ? 'فهرست و تشخیص' : 'Contents & diagnostics'}
+      appSwitcher={appSwitcher}
+      topbarExtra={<LoadBadge info={diagnostics} lang={lang} compact testId="topbar-load-badge" />}
       headerRight={
         <>
           <TrustBadge state={trustState} compact lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
-          <Button variant="ghost" onClick={() => setShowRoute((s) => !s)}>
+          <Button variant="ghost" onClick={() => setShowRoute((s) => !s)} data-testid="toggle-portal-route">
             {lang === 'fa' ? 'مسیر' : 'Route'}
           </Button>
           <LangToggle lang={lang} onChange={setLang} />
@@ -228,35 +453,61 @@ export default function App() {
           </h2>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label={lang === 'fa' ? 'حالت' : 'Mode'}>
-              <select className={inputClass} value={draft.mode} onChange={(e) => setDraft({ ...draft, mode: e.target.value as TransportConfig['mode'] })}>
+              <select
+                className={inputClass}
+                value={draft.mode}
+                onChange={(e) => setDraft({ ...draft, mode: e.target.value as TransportConfig['mode'] })}
+                data-testid="portal-mode"
+              >
                 <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                 <option value="ohttp">OHTTP</option>
                 <option value="tor">Tor</option>
+                <option value="byoc">{lang === 'fa' ? 'نود BYOC (https)' : 'BYOC node (https)'}</option>
               </select>
             </Field>
             {draft.mode === 'local' ? (
               <Field label="Local node URL">
-                <input className={inputClass} dir="ltr" placeholder="http://127.0.0.1:17101" value={draft.localUrl ?? ''} onChange={(e) => setDraft({ ...draft, localUrl: e.target.value })} />
+                <input className={inputClass} dir="ltr" placeholder="http://127.0.0.1:17101" value={draft.localUrl ?? ''} onChange={(e) => setDraft({ ...draft, localUrl: e.target.value })} data-testid="portal-local-url" />
+              </Field>
+            ) : null}
+            {draft.mode === 'byoc' ? (
+              <Field label="BYOC node URL (https)">
+                <input className={inputClass} dir="ltr" placeholder="https://lec-node.example.workers.dev" value={draft.byocNodeUrl ?? ''} onChange={(e) => setDraft({ ...draft, byocNodeUrl: e.target.value })} data-testid="portal-byoc-url" />
               </Field>
             ) : null}
             {draft.mode === 'ohttp' ? (
               <>
                 <Field label="Gateway URL (https)">
-                  <input className={inputClass} dir="ltr" value={draft.ohttpGateway ?? ''} onChange={(e) => setDraft({ ...draft, ohttpGateway: e.target.value })} />
+                  <input className={inputClass} dir="ltr" value={draft.ohttpGateway ?? ''} onChange={(e) => setDraft({ ...draft, ohttpGateway: e.target.value })} data-testid="portal-ohttp-gateway" />
+                </Field>
+                <Field label="Relay URL (https, distinct origin)">
+                  <input className={inputClass} dir="ltr" value={draft.ohttpRelay ?? ''} onChange={(e) => setDraft({ ...draft, ohttpRelay: e.target.value })} data-testid="portal-ohttp-relay" />
                 </Field>
                 <Field label="OHTTP config list (hex)">
-                  <input className={inputClass} dir="ltr" value={draft.ohttpConfigListHex ?? ''} onChange={(e) => setDraft({ ...draft, ohttpConfigListHex: e.target.value })} />
+                  <input className={inputClass} dir="ltr" value={draft.ohttpConfigListHex ?? ''} onChange={(e) => setDraft({ ...draft, ohttpConfigListHex: e.target.value })} data-testid="portal-ohttp-config" />
                 </Field>
               </>
             ) : null}
             {draft.mode === 'tor' ? (
-              <Field label="Tor proxy URL">
-                <input className={inputClass} dir="ltr" placeholder="http://127.0.0.1:8118" value={draft.torUrl ?? ''} onChange={(e) => setDraft({ ...draft, torUrl: e.target.value })} />
+              <Field label="Tor proxy URL (loopback)">
+                <input className={inputClass} dir="ltr" placeholder="http://127.0.0.1:8118" value={draft.torUrl ?? ''} onChange={(e) => setDraft({ ...draft, torUrl: e.target.value })} data-testid="portal-tor-url" />
               </Field>
             ) : null}
           </div>
           <div className="mt-3 flex items-center gap-2">
-            <Button onClick={() => { setTransportConfig(draft); setTrustTick((t) => t + 1); }}>
+            <Button
+              onClick={() => {
+                if (draft.mode === 'byoc') {
+                  const v = validateByocNodeUrl(draft.byocNodeUrl ?? '');
+                  if (!v.ok) return;
+                  setTransportConfig(v.kind === 'loopback' ? { mode: 'local', localUrl: v.normalized } : { mode: 'byoc', byocNodeUrl: v.normalized });
+                } else {
+                  setTransportConfig(draft);
+                }
+                setTrustTick((t) => t + 1);
+              }}
+              data-testid="portal-apply"
+            >
               {lang === 'fa' ? 'اعمال' : 'Apply route'}
             </Button>
             <TrustBadge state={trustState} lang={lang} />
@@ -265,23 +516,43 @@ export default function App() {
       ) : null}
 
       {route === 'home' ? (
-        <div className="space-y-4">
+        <div className="space-y-4" id="top">
           <HeroSection lang={lang} onOpenDex={() => navigate('dex')} />
-          <PortalStatusCard
-            lang={lang}
-            trustState={trustState}
-            tip={tip}
-            status={status}
-            errorCode={statusError}
-            onRetry={() => void refreshStatus()}
-          />
+          <div id="status">
+            <PortalStatusCard
+              lang={lang}
+              trustState={trustState}
+              tip={tip}
+              status={status}
+              errorCode={statusError}
+              onRetry={() => void refreshStatus()}
+              diagnostics={diagnostics}
+              cloudStatus={cloudStatus}
+            />
+          </div>
           <div id="downloads">
             <DownloadsSection lang={lang} />
           </div>
           <div id="parameters">
             <ParametersSection lang={lang} />
           </div>
-          <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs leading-5 text-fg2" data-testid="disclosures-section">
+          <div id="byoc" className="space-y-4">
+            <ByocNodePanel
+              lang={lang}
+              url={byocUrl}
+              onUrl={(v) => {
+                setByocUrl(v);
+                setByocResult(null);
+              }}
+              onVerify={() => void handleVerifyByoc()}
+              validating={byocValidating}
+              validation={byocValidation}
+              result={byocResult}
+            />
+            <ByocChecklistSection lang={lang} />
+            <MinerControlCard lang={lang} nodeUrl={byocValidation?.ok ? byocValidation.normalized : undefined} />
+          </div>
+          <section id="disclosures" className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs leading-5 text-fg2" data-testid="disclosures-section">
             <h2 className="mb-2 text-sm font-semibold text-fg">
               {lang === 'fa' ? 'شفافیت، افشا و حریم خصوصی' : 'Transparency, disclosures & privacy'}
             </h2>
@@ -298,7 +569,7 @@ export default function App() {
               </li>
               <li>
                 {lang === 'fa'
-                  ? 'کلید مشاهده (VFV/IVK/ZIP-311) هرگز قابل لغو نیست؛ قبل از افشا هشدار صریح داده می‌شود.'
+                  ? 'کلید مشاهده (FVK/IVK/ZIP-311) هرگز قابل لغو نیست؛ قبل از افشا هشدار صریح داده می‌شود.'
                   : 'Viewing access (FVK/IVK/ZIP-311) can never be revoked; an explicit warning precedes any disclosure.'}
               </li>
               <li>
@@ -367,6 +638,7 @@ export default function App() {
             errorMessage={dexError?.message ?? null}
             quotePreview={quotePreview}
           />
+          {statusError && !tip ? <ErrorCard code={statusError} lang={lang} /> : null}
         </div>
       ) : null}
     </AppShell>

@@ -1,0 +1,867 @@
+/**
+ * Explorer — Cloud-LEC live sections (Jack #563 contract):
+ *   NodeStatusCard  (/v1/status + /health + X-LEC-* diagnostics, archive halt banner)
+ *   PowPanel        (/v1/pow — LWMA window, expected target, last solve dt, null-gap chart)
+ *   PeersPanel      (/v1/peers — signed PeerCards, genesis/pvk pin mismatch ⇒ locked)
+ *   BundleInspector (/v1/bundles/:height — LECB1 header + archive receipt, Redacted (Shielded))
+ *
+ * Every panel is fail-closed: unreachable ⇒ EmptyFailClosedState with the real E-code,
+ * unknown ⇒ “—”, never an invented number.
+ */
+import type { ReactNode } from 'react';
+import {
+  archiveHaltReason,
+  evaluatePeerCard,
+  inspectBundleHex,
+  type BundleInspection,
+  type CloudBundleResponse,
+  type CloudHealthResponse,
+  type CloudPeerCard,
+  type CloudPeersResponse,
+  type CloudPowResponse,
+  type CloudPowWindowEntry,
+  type CloudStatusResponse,
+  type Lang,
+} from '@lec/core';
+import {
+  Banner,
+  ErrorCard,
+  Field,
+  SectionCard,
+  cx,
+  inputClass,
+} from '@lec/core';
+import {
+  CopyHash,
+  EmptyFailClosedState,
+  Icon,
+  LoadBadge,
+  StatTile,
+  StatusCard,
+  StatusPill,
+  sanitizeLabel,
+  type LoadBadgeInfo,
+} from '@lec/ui';
+
+// ---------------------------------------------------------------------------------------------
+// CPU benchmark disclosure (Phase 2 measured p50 — bench/cpu-results.json, NOT live data)
+// ---------------------------------------------------------------------------------------------
+
+export const VERIFIER_BENCH_NOTE =
+  'Measured Groth16 verifier latency (bench/cpu-results.json, 2026-12-30, warm p50): [2] 4.37 ms p50 · [8] 7.43 ms p50 · [2,2] 8.90 ms p50';
+
+// ---------------------------------------------------------------------------------------------
+// NodeStatusCard — /v1/status (+ /health pins)
+// ---------------------------------------------------------------------------------------------
+
+function UnknownDash() {
+  return (
+    <span className="inline-flex items-baseline gap-1.5 text-fg3">
+      <bdi dir="ltr" className="font-mono text-sm tabular-nums">
+        —
+      </bdi>
+      <span className="rounded-chip border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] text-warning">
+        E-0404
+      </span>
+    </span>
+  );
+}
+
+function Mono({ children }: { children: ReactNode }) {
+  return (
+    <bdi dir="ltr" className="font-mono text-sm font-semibold tabular-nums text-fg">
+      {children}
+    </bdi>
+  );
+}
+
+export function isPinMismatch(status: CloudStatusResponse | null, health: CloudHealthResponse | null): boolean {
+  if (!status || !health) return false;
+  if (status.genesis_hash && health.genesis_hash && status.genesis_hash.toLowerCase() !== health.genesis_hash.toLowerCase()) {
+    return true;
+  }
+  if (status.pvk_sha256 && health.pvk_sha256 && status.pvk_sha256.toLowerCase() !== health.pvk_sha256.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+export function NodeStatusCard({
+  status,
+  health,
+  errorCode,
+  load,
+  lang = 'en',
+  onRetry,
+  onOpenGuide,
+}: {
+  status: CloudStatusResponse | null;
+  health: CloudHealthResponse | null;
+  errorCode: string | null;
+  load: LoadBadgeInfo | null;
+  lang?: Lang;
+  onRetry?: () => void;
+  onOpenGuide?: () => void;
+}) {
+  const halted = Boolean(status && (status.archive_halted === true || (status.sync?.halted === true && (() => {
+    const r = String(status.sync?.halt_reason ?? '');
+    return r === '' || /archive|conflict|prun/i.test(r);
+  })())));
+  const limit = load?.level === 'limit' || load?.level === 'shed';
+  const tone = errorCode && !status ? 'danger' : halted ? 'danger' : limit ? 'warn' : status ? 'ok' : 'neutral';
+  const mismatch = isPinMismatch(status, health);
+  const haltReason = archiveHaltReason(status);
+  const sync = status?.sync;
+  return (
+    <StatusCard
+      title={lang === 'fa' ? 'وضعیت نود Cloud-LEC (/v1/status)' : 'Cloud-LEC node status (/v1/status)'}
+      subtitle={
+        lang === 'fa'
+          ? 'سلامت شبکه، سهمیه (X-LEC-Quota) و وضعیت آرشیو — از مسیر محافظت‌شدهٔ فعلی'
+          : 'Chain health, X-LEC-Quota and archive state — over the current protected route'
+      }
+      tone={tone}
+      icon="server"
+      testId="node-status-card"
+      actions={
+        <>
+          <LoadBadge info={load} lang={lang} compact testId="node-load-badge" />
+          {status ? (
+            <StatusPill tone={tone === 'ok' ? 'ok' : tone === 'danger' ? 'danger' : tone === 'warn' ? 'warn' : 'neutral'} dot>
+              {sync?.syncing ? 'sync' : halted ? 'HALTED' : status.ok ? 'ok' : 'degraded'}
+            </StatusPill>
+          ) : null}
+        </>
+      }
+    >
+      {errorCode && !status ? (
+        <EmptyFailClosedState
+          code={errorCode}
+          lang={lang}
+          onRetry={onRetry}
+          testId="node-status-fail-closed"
+          description={
+            lang === 'fa'
+              ? 'این ایندکسر/نود /v1/status را ارائه نمی‌دهد یا در دسترس نیست. هیچ داده‌ای ساخته نشد.'
+              : 'This indexer/node does not serve /v1/status or is unreachable. Nothing was invented.'
+          }
+        />
+      ) : (
+        <>
+          {halted ? (
+            <div data-testid="archive-halted-banner" className="mb-3">
+              <Banner tone="danger">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-chip bg-danger px-1.5 py-0.5 font-mono text-[10px] font-bold text-canvas">
+                    ARCHIVE_CONFLICT
+                  </span>
+                  <span className="font-semibold text-fg">
+                    {lang === 'fa' ? 'ARCHIVE_CONFLICT — هرس (Pruning) متوقف شد' : 'ARCHIVE_CONFLICT — Pruning Halted'}
+                  </span>
+                </div>
+                <p className="mt-1">
+                  {lang === 'fa'
+                    ? 'آرشیو با یک تضاد digest متوقف شده است؛ هیچ‌چیز سبز نمایش داده نمی‌شود تا اپراتور حلش کند.'
+                    : 'The archive halted on a digest conflict; nothing is shown as healthy until the operator resolves it.'}
+                  {haltReason ? (
+                    <>
+                      {' '}
+                      <bdi dir="ltr" className="font-mono text-[11px] text-danger">
+                        {sanitizeLabel(haltReason, 160)}
+                      </bdi>
+                    </>
+                  ) : null}
+                </p>
+                {onOpenGuide ? (
+                  <button
+                    type="button"
+                    onClick={onOpenGuide}
+                    data-testid="archive-operator-guide"
+                    className="mt-1.5 inline-flex min-h-[32px] items-center gap-1 rounded-field border border-danger/50 px-2 text-[11px] font-semibold text-danger hover:bg-danger/10"
+                  >
+                    <Icon name="book" size={14} />
+                    {lang === 'fa' ? 'راهنمای اپراتور (BYOC-DEPLOY §8)' : 'Operator guide (BYOC-DEPLOY §8)'}
+                  </button>
+                ) : null}
+              </Banner>
+            </div>
+          ) : null}
+
+          {mismatch ? (
+            <div data-testid="pin-mismatch" className="mb-3">
+              <Banner tone="danger">
+                {lang === 'fa'
+                  ? 'تطابق پین: genesis_hash یا pvk_sha256 بین /v1/status و /health یکی نیست — نود را قابل‌اعتماد ندان.'
+                  : 'Pin mismatch: genesis_hash or pvk_sha256 differs between /v1/status and /health — do not trust this node.'}
+              </Banner>
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+            <StatTile testId="node-height" label="height" value={status?.height !== undefined ? <Mono>{status.height}</Mono> : <UnknownDash />} />
+            <StatTile
+              testId="node-finalized"
+              label="finalized_height"
+              value={status?.finalized_height !== undefined ? <Mono>{status.finalized_height}</Mono> : <UnknownDash />}
+            />
+            <StatTile testId="node-epoch" label="epoch" value={status?.epoch !== undefined ? <Mono>{status.epoch}</Mono> : <UnknownDash />} />
+            <StatTile
+              testId="node-qc-phase"
+              label="qc_phase"
+              value={status?.qc_phase ? <Mono>{sanitizeLabel(status.qc_phase, 24)}</Mono> : <UnknownDash />}
+            />
+            <StatTile testId="node-peers" label="peers" value={status?.peers !== undefined ? <Mono>{status.peers}</Mono> : <UnknownDash />} />
+            <StatTile
+              testId="node-storage"
+              label="storage_backend"
+              value={status?.storage_backend ? <Mono>{sanitizeLabel(status.storage_backend, 24)}</Mono> : <UnknownDash />}
+            />
+            <StatTile
+              testId="node-circuit"
+              label="circuit_version"
+              value={status?.circuit_version !== undefined ? <Mono>v{status.circuit_version}</Mono> : <UnknownDash />}
+            />
+            <StatTile
+              testId="node-sync"
+              label="sync"
+              value={
+                sync
+                  ? <Mono>{sync.halted ? 'halted' : sync.syncing ? 'syncing' : 'idle'}</Mono>
+                  : <UnknownDash />
+              }
+            />
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">genesis_hash</div>
+              {status?.genesis_hash ? (
+                <CopyHash value={status.genesis_hash} lang={lang} truncate={{ head: 12, tail: 8 }} testId="node-genesis" buttonTestId="node-genesis-copy" />
+              ) : (
+                <UnknownDash />
+              )}
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">pvk_sha256</div>
+              {status?.pvk_sha256 ? (
+                <CopyHash value={status.pvk_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="node-pvk" buttonTestId="node-pvk-copy" />
+              ) : (
+                <UnknownDash />
+              )}
+            </div>
+          </div>
+
+          {status?.quota ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3" data-testid="node-quota">
+              <span className="font-semibold text-fg2">{lang === 'fa' ? 'سهمیهٔ روز' : 'Daily quota'}</span>
+              {typeof status.quota.read === 'number' ? <span>read {status.quota.read}%</span> : null}
+              {typeof status.quota.write === 'number' ? <span>write {status.quota.write}%</span> : null}
+              {typeof status.quota.req === 'number' ? <span>req {status.quota.req}%</span> : null}
+              <span className="text-fg3">· ok &lt; 65% · warn ≥ 65% · limit ≥ 85%</span>
+            </div>
+          ) : null}
+
+          {health ? (
+            <p className="mt-2 text-[11px] text-fg3" data-testid="node-health-line">
+              /health ok · pq_capability:{' '}
+              <bdi dir="ltr" className="font-mono">
+                {health.pq_capability?.supported === true ? 'supported' : health.pq_capability?.supported === false ? 'missing' : '—'}
+              </bdi>{' '}
+              · ts <bdi dir="ltr" className="font-mono">{health.ts ?? '—'}</bdi>
+            </p>
+          ) : null}
+
+          <p className="mt-3 rounded-field border border-borderSubtle bg-canvas px-2 py-1.5 text-[11px] leading-5 text-fg3" data-testid="cpu-bench-note">
+            {VERIFIER_BENCH_NOTE}
+          </p>
+        </>
+      )}
+    </StatusCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// PowPanel — /v1/pow
+// ---------------------------------------------------------------------------------------------
+
+export interface PowSeriesPoint {
+  height: number;
+  /** seconds since previous block, or null when a gap exists (never 0-faked) */
+  dtSec: number | null;
+  timestamp: number;
+}
+
+/** Build the block-interval series from the LWMA window; gaps stay `null` (no interpolation). */
+export function buildPowSeries(window: CloudPowWindowEntry[] | undefined): PowSeriesPoint[] {
+  const w = (window ?? []).filter((e) => e && Number.isFinite(e.height) && Number.isFinite(e.timestamp));
+  const sorted = [...w].sort((a, b) => a.height - b.height);
+  const out: PowSeriesPoint[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prev = i > 0 ? sorted[i - 1]! : null;
+    if (!prev) {
+      out.push({ height: cur.height, dtSec: null, timestamp: cur.timestamp });
+      continue;
+    }
+    if (cur.height !== prev.height + 1) {
+      // Missing height → gap (null), then the next point is also null (no fake edge).
+      out.push({ height: cur.height, dtSec: null, timestamp: cur.timestamp });
+      continue;
+    }
+    out.push({ height: cur.height, dtSec: cur.timestamp - prev.timestamp, timestamp: cur.timestamp });
+  }
+  return out;
+}
+
+/** Clamp a solve interval to the protocol bounds 1..360 s (LEC-Light-PoW clamp). */
+export function clampSolveDt(dtSec: number | null | undefined): number | null {
+  if (dtSec === null || dtSec === undefined || !Number.isFinite(dtSec)) return null;
+  return Math.min(360, Math.max(1, Math.trunc(dtSec)));
+}
+
+export function lastSolveDt(window: CloudPowWindowEntry[] | undefined): number | null {
+  const series = buildPowSeries(window);
+  for (let i = series.length - 1; i >= 0; i--) {
+    const p = series[i]!;
+    if (p.dtSec !== null) return clampSolveDt(p.dtSec);
+  }
+  return null;
+}
+
+function PowSparkline({ window }: { window: CloudPowWindowEntry[] | undefined }) {
+  const series = buildPowSeries(window).slice(1);
+  const pts = series.filter((p) => p.dtSec !== null) as Array<PowSeriesPoint & { dtSec: number }>;
+  if (pts.length === 0) {
+    return (
+      <p className="text-[11px] text-fg3" data-testid="pow-chart-empty">
+        No consecutive window samples yet — chart shows nothing rather than a fake line.
+      </p>
+    );
+  }
+  const W = 560;
+  const H = 96;
+  const maxDt = Math.max(60, ...pts.map((p) => clampSolveDt(p.dtSec) ?? 60));
+  const stepX = pts.length > 1 ? W / (pts.length - 1) : 0;
+  // Break the polyline wherever the raw series has a gap (null).
+  const segments: string[] = [];
+  let current: string[] = [];
+  let prevHeight: number | null = null;
+  for (const p of series) {
+    if (p.dtSec === null) {
+      if (current.length) segments.push(current.join(' '));
+      current = [];
+      prevHeight = null;
+      continue;
+    }
+    const idx = pts.indexOf(p as PowSeriesPoint & { dtSec: number });
+    const x = idx * stepX;
+    const dt = clampSolveDt(p.dtSec) ?? 60;
+    const y = H - (dt / maxDt) * (H - 8) - 4;
+    if (prevHeight !== null && p.height !== prevHeight + 1 && current.length) {
+      segments.push(current.join(' '));
+      current = [];
+    }
+    current.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    prevHeight = p.height;
+  }
+  if (current.length) segments.push(current.join(' '));
+  return (
+    <svg
+      role="img"
+      aria-label={`Block solve interval over the last ${series.length} blocks (max ${maxDt}s)`}
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full"
+      data-testid="pow-chart"
+    >
+      <line x1="0" y1={H - (60 / maxDt) * (H - 8) - 4} x2={W} y2={H - (60 / maxDt) * (H - 8) - 4} stroke="currentColor" strokeOpacity="0.25" strokeDasharray="4 4" />
+      {segments.map((seg, i) => (
+        <polyline key={i} points={seg} fill="none" stroke="var(--accent)" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />
+      ))}
+    </svg>
+  );
+}
+
+export function PowPanel({
+  pow,
+  errorCode,
+  load,
+  lang = 'en',
+  onRetry,
+}: {
+  pow: CloudPowResponse | null;
+  errorCode: string | null;
+  load: LoadBadgeInfo | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const lastDt = lastSolveDt(pow?.window);
+  const windowLen = pow?.window?.length ?? 0;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'داشبورد PoW / LWMA (/v1/pow)' : 'PoW / LWMA dashboard (/v1/pow)'}
+      subtitle={
+        lang === 'fa'
+          ? 'پنجرهٔ LWMA-1، هدف مورد انتظار بلاک بعدی و فاصلهٔ حل واقعی (clamp: ۱..۳۶۰ ثانیه)'
+          : 'LWMA-1 window, expected next target and real solve interval (clamped 1..360 s)'
+      }
+      testId="pow-panel"
+      actions={<LoadBadge info={load} lang={lang} compact testId="pow-load-badge" />}
+    >
+      {errorCode && !pow ? (
+        <div className="space-y-2">
+          <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
+          <EmptyFailClosedState
+            code={errorCode}
+            lang={lang}
+            onRetry={onRetry}
+            testId="pow-fail-closed"
+            description={
+              lang === 'fa'
+                ? 'این نقطهٔ پایانی /v1/pow را ارائه نمی‌دهد یا در دسترس نیست — هیچ دادهٔ PoW ساختگی نمایش داده نمی‌شود.'
+                : 'This endpoint does not serve /v1/pow or is unreachable — no invented PoW data is shown.'
+            }
+          />
+        </div>
+      ) : !pow ? (
+        <p className="text-xs text-fg3">{lang === 'fa' ? 'در حال خواندن…' : 'Loading…'}</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <StatTile testId="pow-next-height" label="next_height" value={pow.next_height !== undefined ? <Mono>{pow.next_height}</Mono> : <UnknownDash />} />
+            <StatTile testId="pow-target-time" label="target block time" value={<Mono>60 s</Mono>} />
+            <StatTile
+              testId="pow-last-dt"
+              label="last_solve_dt"
+              value={lastDt !== null ? <Mono>{lastDt} s</Mono> : <UnknownDash />}
+              hint={lang === 'fa' ? 'clamp 1..360 s' : 'clamped 1..360 s'}
+            />
+            <StatTile testId="pow-window-len" label="lwma window" value={<Mono>{windowLen}</Mono>} />
+          </div>
+          <div className="mt-2 grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">expected_target</div>
+              {pow.expected_target ? (
+                <CopyHash value={pow.expected_target} lang={lang} truncate={{ head: 18, tail: 10 }} testId="pow-expected-target" buttonTestId="pow-expected-target-copy" />
+              ) : (
+                <UnknownDash />
+              )}
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">tip_target</div>
+              {pow.tip_target ? (
+                <CopyHash value={pow.tip_target} lang={lang} truncate={{ head: 18, tail: 10 }} testId="pow-tip-target" buttonTestId="pow-tip-target-copy" />
+              ) : (
+                <UnknownDash />
+              )}
+            </div>
+          </div>
+          <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2">
+            <div className="mb-1 text-[11px] text-fg3">
+              {lang === 'fa' ? 'فاصلهٔ حل هر بلاک (ثانیه) — شکاف‌ها null می‌مانند' : 'Solve interval per block (s) — gaps stay null'}
+            </div>
+            <PowSparkline window={pow.window} />
+          </div>
+        </>
+      )}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// PeersPanel — /v1/peers
+// ---------------------------------------------------------------------------------------------
+
+export function PeerCardRow({
+  card,
+  pins,
+  lang = 'en',
+}: {
+  card: CloudPeerCard;
+  pins: { genesisHash?: string | null; pvkSha256?: string | null; nowSec?: number };
+  lang?: Lang;
+}) {
+  const verdict = evaluatePeerCard(card, pins);
+  const nodeId = sanitizeLabel(card.node_id, 32);
+  const operatorId = sanitizeLabel(card.operator_id, 32);
+  return (
+    <div
+      data-testid="peer-card"
+      data-peer-mismatch={verdict.mismatch ? 'true' : 'false'}
+      className={cx(
+        'rounded-card border p-3 text-xs',
+        verdict.selectable ? 'border-borderSubtle bg-surface2/50' : 'border-danger/50 bg-danger/5',
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <bdi dir="auto" className="font-mono text-[12px] font-semibold text-fg">
+          {nodeId || '—'}
+        </bdi>
+        <StatusPill tone={verdict.mismatch ? 'danger' : verdict.selectable ? 'ok' : 'warn'} testId={verdict.mismatch ? 'peer-mismatch' : undefined}>
+          {verdict.mismatch
+            ? lang === 'fa'
+              ? 'Mismatch — قفل شد'
+              : 'Mismatch — locked'
+            : verdict.selectable
+              ? lang === 'fa'
+                ? 'قابل انتخاب'
+                : 'Selectable'
+              : lang === 'fa'
+                ? 'قابل انتخاب نیست'
+                : 'Locked'}
+        </StatusPill>
+        {card.role ? (
+          <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">{sanitizeLabel(card.role, 16)}</span>
+        ) : null}
+        <span className="ms-auto text-[11px] text-fg3">
+          {lang === 'fa' ? 'ارتفاع' : 'height'} <bdi dir="ltr" className="font-mono tabular-nums text-fg2">{card.height}</bdi> / finalized{' '}
+          <bdi dir="ltr" className="font-mono tabular-nums text-fg2">{card.finalized_height}</bdi>
+        </span>
+      </div>
+      <div className="mt-1.5 space-y-1 text-[11px] text-fg3">
+        <div>
+          url:{' '}
+          {verdict.urlOk ? (
+            <bdi dir="ltr" className="break-all font-mono text-fg2">
+              {sanitizeLabel(card.url, 200)}
+            </bdi>
+          ) : (
+            <span className="text-danger" data-testid="peer-url-invalid">
+              {sanitizeLabel(card.url, 120)} — not https/loopback
+            </span>
+          )}
+        </div>
+        <div>
+          operator: <bdi dir="auto" className="font-mono text-fg2">{operatorId || '—'}</bdi> · storage:{' '}
+          <bdi dir="ltr" className="font-mono text-fg2">{sanitizeLabel(card.storage_backend, 16)}</bdi>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {(card.capabilities ?? []).map((c) => (
+            <span key={c} className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-fg2">
+              {sanitizeLabel(c, 24)}
+            </span>
+          ))}
+        </div>
+        <div>
+          genesis:{' '}
+          <bdi dir="ltr" className="font-mono text-fg2">
+            {sanitizeLabel(card.genesis_hash, 16)}…{sanitizeLabel(card.genesis_hash, 64).slice(-8)}
+          </bdi>
+          {verdict.reasons.length > 0 ? <span className="ms-2 text-danger">({verdict.reasons.join('; ')})</span> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PeersPanel({
+  peers,
+  pins,
+  errorCode,
+  lang = 'en',
+  onRetry,
+}: {
+  peers: CloudPeersResponse | null;
+  pins: { genesisHash?: string | null; pvkSha256?: string | null; nowSec?: number };
+  errorCode: string | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const cards = peers?.cards ?? [];
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'نودهای همتا و انتخاب BYOC (/v1/peers)' : 'Peers & BYOC selection (/v1/peers)'}
+      subtitle={
+        lang === 'fa'
+          ? 'کارت‌های امضاشدهٔ PeerCard — هر کارت با genesis_hash/pvk ناهم‌خوان قفل و غیرقابل انتخاب است'
+          : 'Signed PeerCards — any card whose genesis_hash/pvk pin mismatches is locked & unselectable'
+      }
+      testId="peers-panel"
+    >
+      {errorCode && !peers ? (
+        <EmptyFailClosedState
+          code={errorCode}
+          lang={lang}
+          onRetry={onRetry}
+          testId="peers-fail-closed"
+          description={
+            lang === 'fa'
+              ? 'نقطهٔ پایانی /v1/peers در دسترس نیست یا ارائه نمی‌شود.'
+              : 'The /v1/peers endpoint is unreachable or not served here.'
+          }
+        />
+      ) : !peers ? (
+        <p className="text-xs text-fg3">{lang === 'fa' ? 'در حال خواندن…' : 'Loading…'}</p>
+      ) : cards.length === 0 ? (
+        <p className="text-xs text-fg3" data-testid="peers-empty">
+          {lang === 'fa' ? 'هیچ کارت همتایی منتشر نشده است.' : 'No peer cards advertised.'}
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {cards.map((card, i) => (
+            <PeerCardRow key={`${card.node_id}-${i}`} card={card} pins={pins} lang={lang} />
+          ))}
+        </div>
+      )}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// BundleInspector — /v1/bundles/:height
+// ---------------------------------------------------------------------------------------------
+
+export type BundleFetchResult =
+  | { ok: true; bundle: CloudBundleResponse; inspection: BundleInspection }
+  | { ok: false; code: string };
+
+export function inspectBundle(bundle: CloudBundleResponse): BundleInspectorResultOk {
+  return { ok: true, bundle, inspection: inspectBundleHex(bundle.data_hex) };
+}
+
+export type BundleInspectorResultOk = { ok: true; bundle: CloudBundleResponse; inspection: BundleInspection };
+
+export function BundleInspector({
+  heightInput,
+  onHeightInput,
+  onFetch,
+  result,
+  loading = false,
+  lang = 'en',
+}: {
+  heightInput: string;
+  onHeightInput: (v: string) => void;
+  onFetch: () => void;
+  result: BundleFetchResult | null;
+  loading?: boolean;
+  lang?: Lang;
+}) {
+  const insp = result && result.ok ? result.inspection : null;
+  const bundle = result && result.ok ? result.bundle : null;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'بازرسی باندل و رسید آرشیو (/v1/bundles/:height)' : 'Bundle & archive receipt inspector (/v1/bundles/:height)'}
+      subtitle={
+        lang === 'fa'
+          ? 'هدر LECB1، وزن باندل، circuit_version و رسید sha256 — محتوای محرمانه Redacted (Shielded) می‌ماند'
+          : 'LECB1 header, bundle weight, circuit_version and sha256 receipt — shielded payload stays Redacted (Shielded)'
+      }
+      testId="bundle-inspector"
+    >
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-[160px] flex-1">
+          <Field label={lang === 'fa' ? 'ارتفاع بلاک' : 'Block height'}>
+            <input
+              className={cx(inputClass, 'font-mono')}
+              dir="ltr"
+              inputMode="numeric"
+              placeholder="1234"
+              value={heightInput}
+              onChange={(e) => onHeightInput(e.target.value.replace(/[^0-9]/g, ''))}
+              data-testid="bundle-height-input"
+            />
+          </Field>
+        </div>
+        <button
+          type="button"
+          onClick={onFetch}
+          disabled={loading || heightInput.trim() === ''}
+          data-testid="bundle-fetch"
+          className="press-scale inline-flex min-h-[44px] items-center gap-1.5 rounded-field bg-accent px-4 text-sm font-semibold text-onAccent hover:bg-accentHover disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Icon name="search" size={16} />
+          {loading ? (lang === 'fa' ? 'در حال خواندن…' : 'Fetching…') : lang === 'fa' ? 'خواندن باندل' : 'Fetch bundle'}
+        </button>
+      </div>
+
+      {result && !result.ok ? (
+        <div className="mt-3" data-testid="bundle-error">
+          <ErrorCard code={result.code} lang={lang} />
+          <p className="mt-1 text-[11px] text-fg3">
+            {result.code === 'E-0404'
+              ? lang === 'fa'
+                ? 'باندلی برای این ارتفاع موجود نیست (یا endpoint در این ایندکسر ارائه نمی‌شود).'
+                : 'No bundle stored for this height (or the endpoint is not served by this indexer).'
+              : lang === 'fa'
+                ? 'خواندن باندل ناموفق بود — هیچ داده‌ای ساخته نشد.'
+                : 'Bundle fetch failed — nothing was invented.'}
+          </p>
+        </div>
+      ) : null}
+
+      {result && result.ok && bundle && insp ? (
+        <div className="mt-3 space-y-3" data-testid="bundle-result">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <StatTile testId="bundle-height" label="height" value={<Mono>{bundle.height}</Mono>} />
+            <StatTile testId="bundle-epoch" label="epoch" value={<Mono>{bundle.epoch}</Mono>} />
+            <StatTile testId="bundle-range" label="archive range" value={<Mono>{bundle.lo_height}..{bundle.hi_height}</Mono>} />
+            <StatTile testId="bundle-bytes" label="byte_len" value={<Mono>{bundle.byte_len}</Mono>} />
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-canvas p-2 text-[11px]">
+            <div className="text-fg3">{lang === 'fa' ? 'رسید آرشیو (sha256)' : 'archive receipt (sha256)'}</div>
+            <CopyHash value={bundle.sha256} lang={lang} testId="bundle-sha256" buttonTestId="bundle-sha256-copy" />
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+            <StatTile
+              testId="bundle-weight"
+              label="bundle_weight"
+              value={<Mono>{insp.bundleWeight ?? '—'}</Mono>}
+              hint={insp.kind !== null ? `kind ${insp.kind}` : undefined}
+            />
+            <StatTile testId="bundle-circuit" label="circuit_version" value={insp.circuitVersion !== null ? <Mono>{insp.circuitVersion}</Mono> : <UnknownDash />} />
+            <StatTile testId="bundle-actions" label="actions" value={insp.actionCount !== null ? <Mono>{insp.actionCount}</Mono> : <UnknownDash />} />
+            <StatTile
+              testId="bundle-verified"
+              label="verified"
+              value={<Mono>unknown</Mono>}
+              hint={lang === 'fa' ? 'در /v1/bundles امضای اثبات ارائه نمی‌شود — ادعای تأیید نمی‌کنیم' : 'not attested by /v1/bundles — no verification claim'}
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">
+                magic / version / trailer{' '}
+                <span className={insp.magicOk && insp.bundleLenOk ? 'text-success' : 'text-danger'}>
+                  {insp.magicOk ? 'LECB1 ✓' : 'bad magic'} · v{insp.version ?? '—'} ·{' '}
+                  {insp.bundleLenOk ? 'bundle_len ✓' : 'bundle_len ✗'}
+                </span>
+              </div>
+              <div className="mt-1 text-fg3">anchor</div>
+              {insp.anchor ? <CopyHash value={insp.anchor} lang={lang} truncate={{ head: 12, tail: 8 }} /> : <UnknownDash />}
+              <div className="mt-1 text-fg3">ext_data_hash</div>
+              {insp.extDataHash ? <CopyHash value={insp.extDataHash} lang={lang} truncate={{ head: 12, tail: 8 }} /> : <UnknownDash />}
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">
+                proof · <bdi dir="ltr" className="font-mono">{insp.proofBytes ?? '—'} B</bdi>
+              </div>
+              {insp.proofPrefix ? <CopyHash value={insp.proofPrefix} lang={lang} /> : <UnknownDash />}
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span
+                  data-testid="bundle-redacted"
+                  className="inline-flex items-center gap-1 rounded-chip border border-violet/45 bg-violet/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet"
+                >
+                  <Icon name="eye" size={12} />
+                  Redacted (Shielded)
+                </span>
+                <span className="text-fg3">
+                  {lang === 'fa'
+                    ? `memo رمزشده: ${insp.memoBytes ?? '—'} بایت — هرگز رمزگشایی نمی‌شود`
+                    : `encrypted memo: ${insp.memoBytes ?? '—'} bytes — never decrypted here`}
+                </span>
+              </div>
+            </div>
+          </div>
+          {insp.truncated ? (
+            <Banner tone="warn">
+              {lang === 'fa' ? 'بایت‌های باندل کوتاه‌تر از حد انتظار LECB1 هستند — فیلدهای ناموجود «—» ماندند.' : 'Bundle bytes are shorter than the LECB1 layout — missing fields stay “—”.'}
+            </Banner>
+          ) : null}
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// TipStrip — /v1/tip live header (Jack #563: height, hash 6+4, two finality badges, updated_at + ETag)
+// ---------------------------------------------------------------------------------------------
+
+export function relativeAge(updatedAtMs: number | null, nowMs: number): string | null {
+  if (updatedAtMs === null || !Number.isFinite(updatedAtMs)) return null;
+  const sec = Math.max(0, Math.round((nowMs - updatedAtMs) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  return `${Math.floor(sec / 3600)}h ago`;
+}
+
+export function TipStrip({
+  tip,
+  status,
+  errorCode,
+  lastUpdatedAt,
+  etag,
+  load,
+  lang = 'en',
+  onRetry,
+}: {
+  tip: { height: number; hash: string; epoch: number; finality_state: string; timestamp: number } | null;
+  status: 'idle' | 'loading' | 'ok' | 'error';
+  errorCode: string | null;
+  lastUpdatedAt: number | null;
+  etag: string | null;
+  load: LoadBadgeInfo | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const finalized = tip?.finality_state === 'FINALIZED_QC';
+  const now = Date.now();
+  const age = relativeAge(lastUpdatedAt, now);
+  return (
+    <section
+      data-testid="tip-strip"
+      className="rounded-card border border-borderSubtle bg-surface1 p-3 shadow-e2 sm:p-4"
+    >
+      {status === 'error' && !tip ? (
+        <EmptyFailClosedState
+          code={errorCode ?? 'E-0404'}
+          lang={lang}
+          onRetry={onRetry}
+          testId="tip-fail-closed"
+          description={
+            lang === 'fa'
+              ? 'نقطهٔ پایانی /v1/tip در دسترس نیست — هیچ ارتفاع یا هشی ساخته نمی‌شود.'
+              : 'The /v1/tip endpoint is unreachable — no height or hash is invented.'
+          }
+        />
+      ) : !tip ? (
+        <p className="text-xs text-fg3">{lang === 'fa' ? 'در حال خواندن نوک زنجیره…' : 'Reading chain tip…'}</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'ارتفاع نوک' : 'tip height'}</span>
+            <bdi dir="ltr" className="font-mono text-lg font-semibold tabular-nums text-fg">
+              {tip.height}
+            </bdi>
+          </div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-fg3">block_hash</span>
+            <CopyHash
+              value={tip.hash}
+              lang={lang}
+              truncate={{ head: 6, tail: 4 }}
+              testId="tip-hash"
+              buttonTestId="tip-hash-copy"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              data-testid="tip-accepted-pow"
+              className="rounded-chip border border-info/45 bg-info/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-info"
+            >
+              Accepted (PoW)
+            </span>
+            <span
+              data-testid="tip-finalized-bft"
+              data-finalized={finalized ? 'true' : 'false'}
+              className={cx(
+                'rounded-chip border px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                finalized ? 'border-success/50 bg-success/10 text-success' : 'border-warning/50 bg-warning/10 text-warning',
+              )}
+            >
+              {finalized ? 'Finalized (BFT)' : 'Finalized (BFT): pending'}
+            </span>
+          </div>
+          <div className="ms-auto flex items-center gap-2 text-[11px] text-fg3">
+            {age ? <span data-testid="tip-updated">updated {age}</span> : null}
+            {etag ? (
+              <span data-testid="tip-etag" className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px]">
+                ETag ✓
+              </span>
+            ) : null}
+            <LoadBadge info={load} lang={lang} compact testId="tip-load-badge" />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

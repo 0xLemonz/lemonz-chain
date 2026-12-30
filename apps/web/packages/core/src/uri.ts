@@ -5,6 +5,7 @@
 import { validateDestination } from './address';
 import type { DestinationOk } from './address';
 import type { NetworkId } from './tokens';
+import { stripDangerousBidi } from './sanitize';
 
 export const MAX_URI_BYTES = 4096;
 export const MAX_URI_MEMO_BYTES = 1024;
@@ -187,7 +188,9 @@ export function parseUri(raw: string, networkId: NetworkId): UriParseResult {
           if (msg === null || new TextEncoder().encode(msg).length > MAX_URI_MESSAGE_BYTES) {
             return fail('E-0106', 'URI message is invalid UTF-8 or too long.', 'Ask the sender for a corrected URI.');
           }
-          message = msg;
+          // Bidi/zero-width spoof controls are stripped before the message reaches the UI
+          // (Persian ZWNJ U+200C is preserved).
+          message = stripDangerousBidi(msg);
           break;
         }
         case 'req-memo-hash':
@@ -243,10 +246,11 @@ export function buildUri(parts: BuildUriParts): { ok: true; uri: string } | { ok
     params.push(`memo=${base64UrlEncodeUnpadded(parts.memo)}`);
   }
   if (parts.message && parts.message.length > 0) {
-    if (new TextEncoder().encode(parts.message).length > MAX_URI_MESSAGE_BYTES) {
+    const cleanMessage = stripDangerousBidi(parts.message);
+    if (new TextEncoder().encode(cleanMessage).length > MAX_URI_MESSAGE_BYTES) {
       return { ok: false, code: 'E-0106', message: 'Message is longer than 256 bytes.' };
     }
-    params.push(`message=${percentEncode(parts.message)}`);
+    params.push(`message=${percentEncode(cleanMessage)}`);
   }
   const uri = `lemonz:${dest.canonical}${params.length ? '?' + params.join('&') : ''}`;
   if (uri.length > MAX_URI_BYTES) return { ok: false, code: 'E-0107', message: 'URI is longer than 4 KiB.' };

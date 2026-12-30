@@ -7,6 +7,8 @@ import {
   Field,
   IndexerClient,
   LangToggle,
+  NETWORKS,
+  OhttpClient,
   TransportController,
   TrustBadge,
   allConsentGiven,
@@ -23,10 +25,13 @@ import {
   parseVaultInfo,
   requiresConsent,
   sanitizeExplorerLocation,
+  sanitizeMemoText,
+  validateByocNodeUrl,
+  type ByocNodeValidation,
+  type EdgeTelemetry,
   type Lang,
   type LecWasm,
   type NetworkId,
-  type OhttpSealer,
   type OnboardingAction,
   type OnboardingState,
   type TransportConfig,
@@ -37,6 +42,17 @@ import {
   VIEWING_KEY_TYPED_WORD,
 } from '@lec/core';
 import {
+  CopyHash,
+  Icon,
+  LoadBadge,
+  SidebarNav,
+  StatusPill,
+  type AppSwitcherItem,
+  type LoadBadgeInfo,
+  type NavItem as UiNavItem,
+} from '@lec/ui';
+import {
+  ByocNodeSwitcher,
   HomeScreen,
   OnboardingScreen,
   ReceiveScreen,
@@ -45,6 +61,10 @@ import {
   type BalanceView,
   type GraftingInfo,
 } from './screens';
+
+export const WALLET_WALLET_URL = '/';
+export const WALLET_EXPLORER_URL = 'https://explorer.lemonz.example';
+export const WALLET_PORTAL_URL = 'https://lemonz.example';
 
 type Tab = 'home' | 'receive' | 'send' | 'vault' | 'settings';
 type WasmLecWallet = InstanceType<LecWasm['LecWallet']>;
@@ -88,6 +108,9 @@ export default function App() {
   const [transportConfig, setTransportConfig] = useState<TransportConfig>(DEFAULT_TRANSPORT);
   const [draftTransport, setDraftTransport] = useState<TransportConfig>(DEFAULT_TRANSPORT);
   const [trustTick, setTrustTick] = useState(0);
+  const [telemetry, setTelemetry] = useState<EdgeTelemetry | null>(null);
+  const [byocInput, setByocInput] = useState('');
+  const [byocAppliedKind, setByocAppliedKind] = useState<'https' | 'loopback' | null>(null);
 
   const [uriAmount, setUriAmount] = useState('');
   const [uriMemo, setUriMemo] = useState('');
@@ -147,27 +170,43 @@ export default function App() {
     };
   }, []);
 
-  const ohttpSealer: OhttpSealer | null = useMemo(() => {
+  const ohttpClient: OhttpClient | null = useMemo(() => {
     if (!wasm) return null;
-    return {
-      async seal(configListHex, bucket, method, authority, path, contentType, payloadHex) {
-        return parseJson(wasm.ohttp_seal_request_json(configListHex, bucket, method, authority, path, contentType, payloadHex));
-      },
-      async open(requestId, encResponseHex) {
-        return parseJson(wasm.ohttp_open_response_json(requestId, encResponseHex));
-      },
-      async abort(requestId) {
-        wasm.ohttp_abort_request(requestId);
-      },
-    };
-  }, [wasm]);
+    return new OhttpClient(() => wasm, { keyId: transportConfig.ohttpKeyId ?? null });
+  }, [wasm, transportConfig.ohttpKeyId]);
 
   const transport = useMemo(() => {
-    return new TransportController(transportConfig, (input, init) => fetch(input, init), ohttpSealer);
+    return new TransportController(
+      transportConfig,
+      (input, init) => fetch(input, init),
+      ohttpClient,
+      (t) => setTelemetry((prev) => (t.load === 'unknown' && prev && t.status === null ? { ...t, load: prev.load } : t)),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transportConfig, ohttpSealer, trustTick]);
+  }, [transportConfig, ohttpClient, trustTick]);
 
   const trustState = transport.trustState;
+  const loadInfo: LoadBadgeInfo | null = telemetry
+    ? {
+        level: telemetry.load,
+        raw: telemetry.rawLoad,
+        quota: telemetry.quota,
+        failoverUrl: telemetry.failoverUrl,
+        nodeId: telemetry.nodeId,
+      }
+    : null;
+  const byocValidation: ByocNodeValidation | null = byocInput.trim() ? validateByocNodeUrl(byocInput) : null;
+
+  const handleApplyByoc = () => {
+    const v = validateByocNodeUrl(byocInput);
+    if (!v.ok) return;
+    const next: TransportConfig =
+      v.kind === 'loopback' ? { mode: 'local', localUrl: v.normalized } : { mode: 'byoc', byocNodeUrl: v.normalized };
+    setTransportConfig(next);
+    setDraftTransport(next);
+    setByocAppliedKind(v.kind);
+    setTrustTick((t) => t + 1);
+  };
 
   const evaluation = useMemo(
     () =>
@@ -541,25 +580,132 @@ export default function App() {
 
   // ---- Layout ---------------------------------------------------------------
 
-  const nav = [
-    { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '#home', active: tab === 'home' },
-    { key: 'receive', label: lang === 'fa' ? 'دریافت' : 'Receive', href: '#receive', active: tab === 'receive' },
-    { key: 'send', label: lang === 'fa' ? 'ارسال' : 'Send', href: '#send', active: tab === 'send' },
-    { key: 'vault', label: lang === 'fa' ? 'قفل و پشتیبان' : 'Vault', href: '#vault', active: tab === 'vault' },
-    { key: 'settings', label: lang === 'fa' ? 'شبکه و مسیر' : 'Network', href: '#settings', active: tab === 'settings' },
+  const navItems: UiNavItem[] = [
+    { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '#home', active: tab === 'home', icon: 'home', onSelect: () => setTab('home') },
+    { key: 'receive', label: lang === 'fa' ? 'دریافت' : 'Receive', href: '#receive', active: tab === 'receive', icon: 'receive', onSelect: () => setTab('receive') },
+    { key: 'send', label: lang === 'fa' ? 'ارسال' : 'Send', href: '#send', active: tab === 'send', icon: 'send', onSelect: () => setTab('send') },
+    { key: 'vault', label: lang === 'fa' ? 'قفل و پشتیبان' : 'Vault', href: '#vault', active: tab === 'vault', icon: 'vault', onSelect: () => setTab('vault') },
+    { key: 'settings', label: lang === 'fa' ? 'شبکه و مسیر' : 'Network', href: '#settings', active: tab === 'settings', icon: 'network', onSelect: () => setTab('settings') },
   ];
 
-  const handleNav = (key: string) => (e: MouseEvent) => {
-    e.preventDefault();
-    setTab(key as Tab);
-  };
+  const appSwitcher: AppSwitcherItem[] = [
+    { key: 'wallet', label: lang === 'fa' ? 'کیف‌پول' : 'Wallet', href: '/', icon: 'wallet', active: true },
+    { key: 'explorer', label: lang === 'fa' ? 'اکسپلورر' : 'Explorer', href: WALLET_EXPLORER_URL, icon: 'explorer' },
+    { key: 'portal', label: lang === 'fa' ? 'پورتال' : 'Portal', href: WALLET_PORTAL_URL, icon: 'portal' },
+    { key: 'dex', label: lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap', href: `${WALLET_PORTAL_URL}/dex`, icon: 'dex' },
+  ];
+
+  const activeAddress = addresses[activeIndex] ?? addresses[0] ?? '';
+  const networkName = NETWORKS[networkId].name;
+
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <div className="p-3">
+        <div className="rounded-card border border-borderSubtle bg-surface1/80 p-3" data-testid="account-card">
+          <div className="flex items-center gap-2.5">
+            <span aria-hidden="true" className="inline-flex h-9 w-9 items-center justify-center rounded-field bg-accent/12 text-accent">
+              <Icon name="wallet" size={19} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="min-w-0 truncate text-xs font-semibold text-fg">Lemonz Wallet</span>
+                <StatusPill tone={networkId === 0x4c ? 'accent' : 'info'} testId="network-pill" className="shrink-0 px-1.5 text-[10px]">
+                  {networkName}
+                </StatusPill>
+              </div>
+              {activeAddress ? (
+                <CopyHash
+                  value={activeAddress}
+                  lang={lang}
+                  truncate={{ head: 8, tail: 6 }}
+                  testId="account-address"
+                  buttonTestId="account-address-copy"
+                  className="mt-1"
+                />
+              ) : (
+                <div className="mt-1 text-[11px] text-fg3">{lang === 'fa' ? 'هنوز حسابی ساخته نشده' : 'No account yet'}</div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3">
+        <SidebarNav items={navItems} ariaLabel={lang === 'fa' ? 'بخش‌های کیف‌پول' : 'Wallet sections'} />
+      </div>
+      <div className="m-3 rounded-card border border-borderSubtle bg-surface1/80 p-3">
+        <TrustBadge state={trustState} lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
+        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-fg3">
+          <LoadBadge info={loadInfo} lang={lang} compact testId="sidebar-load-badge" />
+          <span>v0.1.0</span>
+        </div>
+      </div>
+    </div>
+  );
+
+  const contextPanel = (
+    <div className="space-y-4">
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3" data-testid="activity-ledger">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-fg">{lang === 'fa' ? 'دفتر فعالیت و حریم' : 'Activity & privacy ledger'}</span>
+          <LoadBadge info={loadInfo} lang={lang} compact testId="context-load-badge" />
+        </div>
+        <dl className="space-y-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">{lang === 'fa' ? 'بلاک اسکن‌شده' : 'Scanned height'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {lastHeight !== null ? lastHeight : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">{lang === 'fa' ? 'یادداشت‌ها' : 'Notes'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {balance.scanComplete ? balance.noteCount : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">{lang === 'fa' ? 'مقصدهای قبلی' : 'Known destinations'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {history.length}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">{lang === 'fa' ? 'وضعیت اسکن' : 'Scan state'}</dt>
+            <dd className="text-fg2">
+              {balance.scanComplete ? (lang === 'fa' ? 'کامل' : 'complete') : lang === 'fa' ? 'ناتمام — E-0403' : 'incomplete — E-0403'}
+            </dd>
+          </div>
+        </dl>
+        {anchorNote ? <p className="mt-2 text-[11px] leading-5 text-fg3">{anchorNote}</p> : null}
+      </div>
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
+        <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'چه چیزی از دستگاه خارج می‌شود؟' : 'What leaves this device?'}</div>
+        <ul className="list-disc space-y-1 ps-4">
+          <li>{lang === 'fa' ? 'فقط /v1/compact و /v1/subtrees از مسیر محافظت‌شده؛ هرگز /v1/tx/{txid}.' : 'Only /v1/compact and /v1/subtrees over the protected route; never /v1/tx/{txid}.'}</li>
+          <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
+          <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
+        </ul>
+      </div>
+    </div>
+  );
+
 
   return (
     <AppShell
       appName="Lemonz Wallet"
-      tagline="LEC · shielded-first · v0.1.0"
+      tagline={walletReady(onboarding) ? `${networkName} · shielded-first · v0.1.0` : 'LEC · shielded-first · v0.1.0'}
       lang={lang}
-      nav={nav.map((n) => ({ ...n, href: `#${n.key}` }))}
+      sidebar={sidebar}
+      bottomNav={walletReady(onboarding) ? navItems : undefined}
+      contextPanel={walletReady(onboarding) ? contextPanel : undefined}
+      contextTitle={lang === 'fa' ? 'زمینه' : 'Context'}
+      appSwitcher={appSwitcher}
+      topbarExtra={<LoadBadge info={loadInfo} lang={lang} compact testId="wallet-load-badge" />}
       headerRight={
         <>
           <TrustBadge state={trustState} compact lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
@@ -574,24 +720,6 @@ export default function App() {
         </p>
       }
     >
-      <div className="mb-4 flex flex-wrap gap-2 border-b border-borderSubtle pb-2" role="tablist" aria-label="Wallet sections">
-        {nav.map((n) => (
-          <button
-            key={n.key}
-            type="button"
-            role="tab"
-            aria-selected={tab === n.key}
-            onClick={handleNav(n.key)}
-            className={cx(
-              'inline-flex min-h-[44px] items-center rounded-field px-3 text-xs font-semibold',
-              tab === n.key ? 'bg-surface2 text-fg' : 'text-fg3 hover:bg-surface2 hover:text-fg',
-            )}
-          >
-            {n.label}
-          </button>
-        ))}
-      </div>
-
       {initError ? <ErrorCard code={initError} lang={lang} /> : null}
 
       {!walletReady(onboarding) ? (
@@ -654,9 +782,9 @@ export default function App() {
           amountText={uriAmount}
           onAmountText={setUriAmount}
           memoText={uriMemo}
-          onMemoText={setUriMemo}
+          onMemoText={(v) => setUriMemo(sanitizeMemoText(v))}
           messageText={uriMessage}
-          onMessageText={setUriMessage}
+          onMessageText={(v) => setUriMessage(sanitizeMemoText(v, 256))}
           builtUri={builtUri}
           onBuildUri={handleBuildUri}
           uriError={uriError}
@@ -671,7 +799,7 @@ export default function App() {
           amountText={sendAmount}
           onAmountText={setSendAmount}
           memoText={sendMemo}
-          onMemoText={setSendMemo}
+          onMemoText={(v) => setSendMemo(sanitizeMemoText(v))}
           evaluation={evaluation}
           history={history}
           onReview={handleReview}
@@ -746,14 +874,26 @@ export default function App() {
             </Field>
           </section>
 
+          <ByocNodeSwitcher
+            lang={lang}
+            value={byocInput}
+            onChange={(v) => {
+              setByocInput(v);
+              setByocAppliedKind(null);
+            }}
+            onApply={handleApplyByoc}
+            validation={byocValidation}
+            appliedKind={byocAppliedKind}
+          />
+
           <section className="rounded-card border border-borderSubtle bg-surface1 p-4 shadow-e2">
             <h2 className="mb-1 text-sm font-semibold text-fg">
               {lang === 'fa' ? 'مسیر محافظت‌شده (Fail-Closed)' : 'Protected route (Fail-Closed)'}
             </h2>
             <p className="mb-3 text-xs text-fg3">
               {lang === 'fa'
-                ? 'هیچ fallback به clearnet وجود ندارد. اگر مسیر در دسترس نباشد، ارسال و همگام‌سازی متوقف می‌ماند.'
-                : 'There is no clearnet fallback. If the route is unavailable, sending and syncing stay stopped.'}
+                ? 'هیچ fallback به clearnet وجود ندارد. OHTTP به gateway و relay با منشأ https مجزا نیاز دارد؛ Tor فقط loopback یا .onion.'
+                : 'There is no clearnet fallback. OHTTP requires an https gateway AND a distinct https relay; Tor is loopback (or https .onion) only.'}
             </p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label={lang === 'fa' ? 'حالت' : 'Mode'}>
@@ -768,6 +908,7 @@ export default function App() {
                   <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                   <option value="ohttp">{lang === 'fa' ? 'OHTTP (سرور ریموت محافظت‌شده)' : 'OHTTP (remote protected server)'}</option>
                   <option value="tor">Tor</option>
+                  <option value="byoc">{lang === 'fa' ? 'نود BYOC (https)' : 'BYOC node (https)'}</option>
                 </select>
               </Field>
               {draftTransport.mode === 'local' ? (
@@ -779,6 +920,18 @@ export default function App() {
                     value={draftTransport.localUrl ?? ''}
                     onChange={(e) => setDraftTransport({ ...draftTransport, localUrl: e.target.value })}
                     data-testid="local-url"
+                  />
+                </Field>
+              ) : null}
+              {draftTransport.mode === 'byoc' ? (
+                <Field label={lang === 'fa' ? 'آدرس نود BYOC (https)' : 'BYOC node URL (https)'}>
+                  <input
+                    className={inputClass}
+                    dir="ltr"
+                    placeholder="https://lec-node.example.workers.dev"
+                    value={draftTransport.byocNodeUrl ?? ''}
+                    onChange={(e) => setDraftTransport({ ...draftTransport, byocNodeUrl: e.target.value })}
+                    data-testid="byoc-url"
                   />
                 </Field>
               ) : null}
@@ -794,7 +947,9 @@ export default function App() {
                       data-testid="ohttp-gateway"
                     />
                   </Field>
-                  <Field label={lang === 'fa' ? 'نشانی Relay (اختیاری، https)' : 'Relay URL (optional, https)'}>
+                  <Field
+                    label={lang === 'fa' ? 'نشانی Relay (https، منشأ مجزا — الزامی)' : 'Relay URL (https, distinct origin — required)'}
+                  >
                     <input
                       className={inputClass}
                       dir="ltr"
@@ -816,25 +971,43 @@ export default function App() {
                       data-testid="ohttp-config"
                     />
                   </Field>
+                  <Field
+                    label={lang === 'fa' ? 'پین key_id (اختیاری)' : 'Pinned key_id (optional)'}
+                    hint={lang === 'fa' ? 'عدم تطابق ⇒ E-0510' : 'mismatch ⇒ E-0510'}
+                  >
+                    <input
+                      className={inputClass}
+                      dir="ltr"
+                      inputMode="numeric"
+                      value={draftTransport.ohttpKeyId !== undefined ? String(draftTransport.ohttpKeyId) : ''}
+                      onChange={(e) => {
+                        const v = e.target.value.replace(/[^0-9]/g, '');
+                        setDraftTransport({ ...draftTransport, ohttpKeyId: v === '' ? undefined : Number(v) });
+                      }}
+                      data-testid="ohttp-keyid"
+                    />
+                  </Field>
                 </>
               ) : null}
               {draftTransport.mode === 'tor' ? (
                 <>
-                  <Field label={lang === 'fa' ? 'نشانی پروکسی Tor' : 'Tor proxy/sidecar URL'}>
+                  <Field label={lang === 'fa' ? 'نشانی پروکسی Tor (loopback)' : 'Tor proxy/sidecar URL (loopback)'}>
                     <input
                       className={inputClass}
                       dir="ltr"
                       placeholder="http://127.0.0.1:8118"
                       value={draftTransport.torUrl ?? ''}
                       onChange={(e) => setDraftTransport({ ...draftTransport, torUrl: e.target.value })}
+                      data-testid="tor-url"
                     />
                   </Field>
                   <Field label={lang === 'fa' ? 'Tor در دسترس است؟' : 'Tor reachable?'}>
                     <input
                       type="checkbox"
-                      className="mt-3 h-5 w-5 accent-[#F69C0A]"
+                      className="mt-3 h-5 w-5 accent-accent"
                       checked={draftTransport.torAvailable ?? false}
                       onChange={(e) => setDraftTransport({ ...draftTransport, torAvailable: e.target.checked })}
+                      data-testid="tor-available"
                     />
                   </Field>
                 </>
@@ -843,7 +1016,13 @@ export default function App() {
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <Button
                 onClick={() => {
-                  setTransportConfig(draftTransport);
+                  if (draftTransport.mode === 'byoc') {
+                    const v = validateByocNodeUrl(draftTransport.byocNodeUrl ?? '');
+                    if (!v.ok) return;
+                    setTransportConfig(v.kind === 'loopback' ? { mode: 'local', localUrl: v.normalized } : { mode: 'byoc', byocNodeUrl: v.normalized });
+                  } else {
+                    setTransportConfig(draftTransport);
+                  }
                   setTrustTick((t) => t + 1);
                 }}
                 data-testid="apply-transport"
@@ -851,14 +1030,16 @@ export default function App() {
                 {lang === 'fa' ? 'اعمال' : 'Apply route'}
               </Button>
               <TrustBadge state={trustState} lang={lang} />
+              <LoadBadge info={loadInfo} lang={lang} testId="settings-load-badge" />
             </div>
           </section>
         </div>
       ) : null}
-
     </AppShell>
   );
 }
+
+
 
 function walletReady(state: OnboardingState): boolean {
   return state.step === 'ready';

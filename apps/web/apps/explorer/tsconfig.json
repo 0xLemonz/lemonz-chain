@@ -1,5 +1,21 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "paths": { "@lec/core": ["../../packages/core/src/index.ts"] } },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "functions/**/*.ts", "tests/**/*.ts", "tests/**/*.tsx", "vite.config.ts"]
+  "compilerOptions": {
+    "paths": {
+      "@lec/core": [
+        "../../packages/core/src/index.ts"
+      ],
+      "@lec/ui": [
+        "../../packages/ui/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "functions/**/*.ts",
+    "tests/**/*.ts",
+    "tests/**/*.tsx",
+    "vite.config.ts"
+  ]
 }

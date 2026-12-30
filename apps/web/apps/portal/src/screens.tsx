@@ -10,10 +10,20 @@ import {
   cx,
   formatLem,
   inputClass,
+  type CloudStatusResponse,
   type Lang,
   type TipResponse,
   type TrustState,
+  type ByocNodeValidation,
 } from '@lec/core';
+import {
+  CopyHash,
+  Icon,
+  LoadBadge,
+  StatusPill,
+  ZkEclipseLockup,
+  type LoadBadgeInfo,
+} from '@lec/ui';
 import {
   DEX_LEAKAGE_NOTICE,
   DEX_STEPS,
@@ -35,54 +45,102 @@ export function HeroSection({ lang, onOpenDex }: { lang: Lang; onOpenDex: () => 
     { v: `${(CONSENSUS.frameBucket2 / 1024).toLocaleString('en-US')} KB`, l: lang === 'fa' ? 'باکت تک‌فریم ۲-اکشن' : '2-action single frame' },
     { v: '160,000 lem', l: lang === 'fa' ? 'کارمزد حاشیه‌ای اولیه' : 'Initial marginal fee' },
   ];
+  const pillars = [
+    {
+      icon: 'shield' as const,
+      title: lang === 'fa' ? 'محرمانه‌اول (Shielded-first)' : 'Shielded-first',
+      body:
+        lang === 'fa'
+          ? 'تراکنش‌های zu… با تعهدها و اثبات‌های Orchard + PQ؛ آدرس tu… فقط وقتی خودتان بخواهید شفاف است.'
+          : 'zu… transactions use commitments and Orchard + PQ proofs; a tu… address is transparent only when you choose it.',
+    },
+    {
+      icon: 'lock' as const,
+      title: lang === 'fa' ? 'Fail-Closed' : 'Fail-Closed',
+      body:
+        lang === 'fa'
+          ? 'بدون مسیر محافظت‌شده هیچ ارسال/همگام‌سازی انجام نمی‌شود؛ هرگز بازگشت خاموش به clearnet وجود ندارد.'
+          : 'Without a protected route nothing sends or syncs; there is never a silent clearnet fallback.',
+    },
+    {
+      icon: 'cpu' as const,
+      title: lang === 'fa' ? 'WASM محلی' : 'Local WASM',
+      body:
+        lang === 'fa'
+          ? 'کلیدها، اثبات‌ها و رمزگشایی‌ها در مرورگر شما — صفر سرور نگهدارنده.'
+          : 'Keys, proofs and decryption run in your browser — zero custodial servers.',
+    },
+    {
+      icon: 'eye' as const,
+      title: lang === 'fa' ? 'بدون آنالیتیکس' : 'No analytics',
+      body:
+        lang === 'fa'
+          ? 'بدون کوکی، بدون CDN، بدون ردیابی؛ همهٔ دارایی‌ها self-host با CSP سخت.'
+          : 'No cookies, no CDN, no tracking; every asset is self-hosted under a strict CSP.',
+    },
+  ];
   return (
-    <section className="rounded-card border border-borderSubtle bg-surface1 p-5 shadow-e2 sm:p-7" data-testid="hero">
-      <div className="max-w-3xl">
-        <div className="mb-2 inline-flex items-center gap-2 rounded-chip border border-accent/40 bg-accent/10 px-2 py-0.5 text-[11px] font-semibold text-accent">
-          <span>{lang === 'fa' ? 'تست‌نت v0.1.0' : 'Testnet v0.1.0'}</span>
-          <span aria-hidden="true">·</span>
-          <span>PoW + Trailing BFT</span>
-          <span aria-hidden="true">·</span>
-          <span>Shielded-first</span>
-        </div>
-        <h1 className="text-2xl font-bold tracking-tight text-fg sm:text-4xl">
-          {lang === 'fa' ? 'زنجیرهٔ لیمونز (LEC)' : 'Lemonz Chain (LEC)'}
-        </h1>
-        <p className="mt-2 text-sm leading-6 text-fg2 sm:text-base">
-          {lang === 'fa'
-            ? 'زنجیرهٔ حریم خصوصیِ خودحاکم: تراکنش‌های محرمانهٔ Orchard + PQ، کارمزد دقیق و کوانتیزه، اجماع PoW با نهایی‌سازی Trailing BFT، والت PWA بدون نگهدارنده و مبدل محرمانه.'
-            : 'A self-sovereign privacy chain: Orchard + PQ shielded transactions, exact quantized fees, PoW with Trailing BFT finality, a non-custodial PWA wallet and a shielded swap.'}
-        </p>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <a
-            href={WALLET_URL}
-            className="inline-flex min-h-[44px] items-center rounded-field bg-accent px-4 text-sm font-semibold text-[#171516] hover:bg-[#ffb02e]"
-            data-testid="open-wallet"
-          >
-            {lang === 'fa' ? 'باز کردن کیف‌پول (PWA)' : 'Open Wallet (PWA)'}
-          </a>
-          <a
-            href={EXPLORER_URL}
-            className="inline-flex min-h-[44px] items-center rounded-field border border-borderSubtle bg-surface2 px-4 text-sm font-semibold text-fg hover:border-borderStrong"
-          >
-            {lang === 'fa' ? 'اکسپلورر زنجیره' : 'LEC Explorer'}
-          </a>
-          <Button variant="secondary" onClick={onOpenDex} data-testid="open-dex">
-            {lang === 'fa' ? 'مبدل محرمانه (Shielded Swap)' : 'Shielded Swap (DEX)'}
-          </Button>
-        </div>
-        <dl className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {stats.map((s) => (
-            <div key={s.l} className="rounded-field border border-borderSubtle bg-canvas p-3">
-              <dd>
-                <bdi dir="ltr" className="font-mono text-lg font-semibold tabular-nums text-fg">
-                  {s.v}
-                </bdi>
-              </dd>
-              <dt className="mt-0.5 text-[11px] text-fg3">{s.l}</dt>
+    <section className="glass lec-glow overflow-hidden rounded-card p-5 sm:p-7" data-testid="hero">
+      <div className="min-w-0">
+          <div className="mb-4">
+            <ZkEclipseLockup height={44} title="Lemonz Chain (LEC) — ZK Eclipse" />
+          </div>
+          <div className="mb-2 inline-flex flex-wrap items-center gap-2 rounded-pill border border-accent/40 bg-accent/10 px-2.5 py-0.5 text-[11px] font-semibold text-accent">
+            <span>{lang === 'fa' ? 'تست‌نت v0.1.0' : 'Testnet v0.1.0'}</span>
+            <span aria-hidden="true">·</span>
+            <span>PoW + Trailing BFT</span>
+            <span aria-hidden="true">·</span>
+            <span>Shielded-first</span>
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight text-fg sm:text-4xl">
+            {lang === 'fa' ? 'زنجیرهٔ لیمونز (LEC)' : 'Lemonz Chain (LEC)'}
+          </h1>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-fg2 sm:text-base">
+            {lang === 'fa'
+              ? 'زنجیرهٔ حریم خصوصیِ خودحاکم: تراکنش‌های محرمانهٔ Orchard + PQ، کارمزد دقیق و کوانتیزه، اجماع PoW با نهایی‌سازی Trailing BFT، والت PWA بدون نگهدارنده و مبدل محرمانه.'
+              : 'A self-sovereign privacy chain: Orchard + PQ shielded transactions, exact quantized fees, PoW with Trailing BFT finality, a non-custodial PWA wallet and a shielded swap.'}
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <a
+              href={WALLET_URL}
+              className="press-scale inline-flex min-h-[44px] items-center rounded-field bg-accent px-4 text-sm font-semibold text-onAccent hover:bg-accentHover"
+              data-testid="open-wallet"
+            >
+              {lang === 'fa' ? 'باز کردن کیف‌پول (PWA)' : 'Open Wallet (PWA)'}
+            </a>
+            <a
+              href={EXPLORER_URL}
+              className="inline-flex min-h-[44px] items-center rounded-field border border-borderSubtle bg-surface2 px-4 text-sm font-semibold text-fg hover:border-borderStrong"
+            >
+              {lang === 'fa' ? 'اکسپلورر زنجیره' : 'LEC Explorer'}
+            </a>
+            <Button variant="secondary" onClick={onOpenDex} data-testid="open-dex">
+              {lang === 'fa' ? 'مبدل محرمانه (Shielded Swap)' : 'Shielded Swap (DEX)'}
+            </Button>
+          </div>
+          <dl className="mt-6 grid grid-cols-2 gap-3 2xl:grid-cols-4">
+            {stats.map((s) => (
+              <div key={s.l} className="rounded-field border border-borderSubtle bg-canvas p-3">
+                <dd>
+                  <bdi dir="ltr" className="font-mono text-lg font-semibold tabular-nums text-fg">
+                    {s.v}
+                  </bdi>
+                </dd>
+                <dt className="mt-0.5 text-[11px] text-fg3">{s.l}</dt>
+              </div>
+            ))}
+          </dl>
+      </div>
+      <div className="mt-6 grid grid-cols-1 gap-2.5 border-t border-borderSubtle/60 pt-5 sm:grid-cols-2">
+        {pillars.map((p) => (
+          <div key={p.title} className="rounded-card border border-borderSubtle bg-surface1/80 p-3">
+            <div className="mb-1 flex items-center gap-2 text-accent">
+              <Icon name={p.icon} size={17} />
+              <span className="text-[12px] font-semibold text-fg">{p.title}</span>
             </div>
-          ))}
-        </dl>
+            <p className="text-[11px] leading-5 text-fg3">{p.body}</p>
+          </div>
+        ))}
       </div>
     </section>
   );
@@ -235,8 +293,8 @@ export function ParametersSection({ lang }: { lang: Lang }) {
       subtitle={lang === 'fa' ? 'مقادیر ثابت اجماع (Consensus v1)' : 'Consensus v1 constants'}
       testId="parameters-section"
     >
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[520px] border-collapse text-left text-xs">
+      <div className="hidden overflow-x-auto sm:block">
+        <table className="w-full min-w-[520px] border-collapse text-start text-xs">
           <tbody>
             {rows.map(([en, label, value]) => (
               <tr key={en} className="border-b border-borderSubtle/60">
@@ -253,6 +311,19 @@ export function ParametersSection({ lang }: { lang: Lang }) {
           </tbody>
         </table>
       </div>
+      {/* <480px: tables become stacked cards (locked breakpoint rule). */}
+      <dl className="divide-y divide-borderSubtle/60 sm:hidden">
+        {rows.map(([en, label, value]) => (
+          <div key={en} className="py-2 text-xs">
+            <dt className="font-medium text-fg2">{lang === 'fa' ? label : en}</dt>
+            <dd className="mt-0.5">
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {value}
+              </bdi>
+            </dd>
+          </div>
+        ))}
+      </dl>
     </SectionCard>
   );
 }
@@ -482,7 +553,7 @@ export function DexPanel({
                   <span
                     className={cx(
                       'inline-flex h-6 w-6 items-center justify-center rounded-full font-mono text-xs font-bold',
-                      done ? 'bg-success text-[#171516]' : active ? 'bg-accent text-[#171516]' : 'bg-surface1 text-fg3',
+                      done ? 'bg-success text-onAccent' : active ? 'bg-accent text-onAccent' : 'bg-surface1 text-fg3',
                     )}
                   >
                     {done ? '✓' : i + 1}
@@ -612,6 +683,8 @@ export function PortalStatusCard({
   status,
   errorCode,
   onRetry,
+  diagnostics = null,
+  cloudStatus = null,
 }: {
   lang: Lang;
   trustState: TrustState;
@@ -619,13 +692,29 @@ export function PortalStatusCard({
   status: 'idle' | 'loading' | 'ok' | 'error';
   errorCode: string | null;
   onRetry: () => void;
+  /** Latest parsed X-LEC-* edge headers (X-LEC-Load / Quota / Failover / Node / Genesis). */
+  diagnostics?: LoadBadgeInfo | null;
+  /** Optional /v1/status payload from a Cloud-LEC node. */
+  cloudStatus?: CloudStatusResponse | null;
 }) {
+  const archiveHalted =
+    cloudStatus?.archive_halted === true ||
+    (cloudStatus?.sync?.halted === true &&
+      (() => {
+        const r = String(cloudStatus.sync?.halt_reason ?? '');
+        return r === '' || /archive|conflict|prun/i.test(r);
+      })());
   return (
     <SectionCard
       title={lang === 'fa' ? 'وضعیت شبکه' : 'Network status'}
       subtitle={lang === 'fa' ? 'از مسیر محافظت‌شده؛ بدون دادهٔ ساختگی' : 'Over the protected route; never invented data'}
       testId="status-card"
-      actions={<TrustBadge state={trustState} lang={lang} onRetry={onRetry} />}
+      actions={
+        <>
+          <LoadBadge info={diagnostics} lang={lang} compact testId="portal-load-badge" />
+          <TrustBadge state={trustState} lang={lang} onRetry={onRetry} />
+        </>
+      }
     >
       {status === 'error' && errorCode ? (
         <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
@@ -659,6 +748,339 @@ export function PortalStatusCard({
               : 'Configure a protected route (local node / OHTTP) in the wallet or explorer to see live status.'}
         </p>
       )}
+
+      {archiveHalted ? (
+        <div data-testid="portal-archive-halted" className="mt-3">
+          <Banner tone="danger">
+            <span className="font-semibold">ARCHIVE_CONFLICT — Pruning Halted</span> —{' '}
+            {lang === 'fa'
+              ? 'نود آرشیو را متوقف کرده؛ هرگز سبز نمایش داده نمی‌شود.'
+              : 'the node halted its archive; it is never shown as healthy.'}
+          </Banner>
+        </div>
+      ) : null}
+
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3" data-testid="xlec-diagnostics">
+        <StatusPill tone={diagnostics?.level === 'limit' || diagnostics?.level === 'shed' ? 'danger' : diagnostics?.level === 'warn' ? 'warn' : diagnostics?.level === 'ok' ? 'ok' : 'neutral'}>
+          X-LEC-Load: {diagnostics?.level === undefined || diagnostics?.level === 'unknown' ? '—' : diagnostics.level}
+        </StatusPill>
+        {diagnostics?.quota ? (
+          <span className="font-mono tabular-nums">
+            read {diagnostics.quota.read}% · write {diagnostics.quota.write}% · req {diagnostics.quota.req}%
+          </span>
+        ) : null}
+        {diagnostics?.nodeId ? <span>node {diagnostics.nodeId}</span> : null}
+        {diagnostics?.failoverUrl ? (
+          <a href={diagnostics.failoverUrl} className="text-warning underline" rel="noreferrer noopener">
+            failover: {diagnostics.failoverUrl}
+          </a>
+        ) : null}
+      </div>
+      {cloudStatus ? (
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-fg3" data-testid="portal-cloud-status">
+          <span>
+            storage:{' '}
+            <bdi dir="ltr" className="font-mono text-fg2">{cloudStatus.storage_backend ?? '—'}</bdi>
+          </span>
+          <span>
+            peers: <bdi dir="ltr" className="font-mono text-fg2">{cloudStatus.peers ?? '—'}</bdi>
+          </span>
+          <span>
+            circuit: <bdi dir="ltr" className="font-mono text-fg2">{cloudStatus.circuit_version ?? '—'}</bdi>
+          </span>
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// BYOC (Bring-Your-Own-Cloud) — cardless free-tier deployment checklist (BYOC-DEPLOY.md concepts)
+// ---------------------------------------------------------------------------------------------
+
+export interface ByocChecklistStep {
+  id: string;
+  titleEn: string;
+  titleFa: string;
+  bodyEn: string;
+  bodyFa: string;
+  code?: string;
+}
+
+export const BYOC_CHECKLIST: ByocChecklistStep[] = [
+  {
+    id: 'prereq',
+    titleEn: '1 · Prerequisites (cardless, free tier)',
+    titleFa: '۱ · پیش‌نیازها (بدون کارت بانکی، رده رایگان)',
+    bodyEn: 'Node 22+, a Cloudflare account (Workers Free, no card) and one storage option below. Never put DATABASE_URL or service_role in the browser.',
+    bodyFa: 'Node 22+، حساب Cloudflare (Workers Free، بدون کارت) و یکی از گزینه‌های ذخیره‌سازی زیر. هرگز DATABASE_URL یا service_role را در مرورگر قرار نده.',
+  },
+  {
+    id: 'storage',
+    titleEn: '2 · Storage backend — pick one',
+    titleFa: '۲ · پشتانهٔ ذخیره‌سازی — یکی را انتخاب کن',
+    bodyEn: 'Option A PureCF (simplest, zero extra accounts) · Option B Neon Free (recommended archive) · Option C Supabase Free (optional adapter). After a Supabase migration run lec_storage_contract_check().',
+    bodyFa: 'گزینهٔ A پاک‌CF (ساده‌ترین، بدون حساب اضافه) · گزینهٔ B Neon Free (آرشیو پیشنهادی) · گزینهٔ C Supabase Free (آداپتر اختیاری). بعد از migration در Supabase تابع lec_storage_contract_check() را اجرا کن.',
+    code: 'SELECT lec_storage_contract_check();',
+  },
+  {
+    id: 'configure',
+    titleEn: '3 · Configure pins',
+    titleFa: '۳ · پیکربندی پین‌ها',
+    bodyEn: 'Set GENESIS_HASH, EXPECTED_PVK_SHA256, CIRCUIT_VERSION and an optional https FAILOVER_URL in wrangler.toml — a /health response that mismatches the pinned pvk_sha256 fails closed with E-1109.',
+    bodyFa: 'در wrangler.toml مقدارهای GENESIS_HASH، EXPECTED_PVK_SHA256، CIRCUIT_VERSION و FAILOVER_URL (https، اختیاری) را تنظیم کن — /health با pvk_sha256 ناهم‌خوان با پین Fail-Closed با E-1109 رد می‌شود.',
+    code: 'wrangler.toml → [vars] GENESIS_HASH, EXPECTED_PVK_SHA256, FAILOVER_URL',
+  },
+  {
+    id: 'deploy',
+    titleEn: '4 · Deploy to Workers Free',
+    titleFa: '۴ · استقرار روی Workers Free',
+    bodyEn: 'One command publishes the Cloud-LEC worker (Phase 2 dry-run: 590.27 KiB / 170.49 KiB gzip, 5.6% of the 3 MiB free ceiling).',
+    bodyFa: 'با یک دستور ورکر Cloud-LEC منتشر می‌شود (dry-run فاز ۲: ۵۹۰٫۲۷ KiB / ۱۷۰٫۴۹ KiB gzip، ۵٫۶٪ سقف ۳ MiB رایگان).',
+    code: 'cd apps/cloud && npx wrangler deploy',
+  },
+  {
+    id: 'smoke',
+    titleEn: '5 · Smoke-test & pin check',
+    titleFa: '۵ · تست دود و بررسی پین',
+    bodyEn: 'GET /health and /v1/tip: compare genesis_hash and pvk_sha256 against your pins; check X-LEC-Load, X-LEC-Quota, X-LEC-Node, X-LEC-Genesis headers.',
+    bodyFa: 'درخواست GET /health و /v1/tip: genesis_hash و pvk_sha256 را با پین‌ها مقایسه کن و هدرهای X-LEC-Load، X-LEC-Quota، X-LEC-Node و X-LEC-Genesis را ببین.',
+    code: 'curl -s https://<your-node>/health && curl -s https://<your-node>/v1/tip',
+  },
+  {
+    id: 'miner',
+    titleEn: '6 · BYOC Miner CLI (default Off)',
+    titleFa: '۶ · ماینر BYOC CLI (پیش‌فرض خاموش)',
+    bodyEn: 'Run byoc-miner.mjs against your https node with --mode low; it honors X-LEC-Load (ok/warn 2× ±20% jitter/limit ⇒ failover) and pins genesis_hash + pvk_sha256 before mining.',
+    bodyFa: 'byoc-miner.mjs را با --mode low روی نود https خودت اجرا کن؛ X-LEC-Load را رعایت می‌کند (ok/warn با ۲× ±۲۰٪ jitter/limit ⇒ failover) و پیش از ماین، genesis_hash و pvk_sha256 را پین می‌کند.',
+    code: 'node apps/cloud/tools/byoc-miner.mjs --node https://<your-node> --address zu1… --mode low --max-blocks 1',
+  },
+  {
+    id: 'guardrails',
+    titleEn: '7 · Free-tier guardrails',
+    titleFa: '۷ · حفاظ‌های ردهٔ رایگان',
+    bodyEn: 'Daily budgets: 100,000 requests · 5,000,000 rows read · 100,000 rows written. X-LEC-Load: ok < 65% · warn ≥ 65% · limit ≥ 85% · shed. Add a second node + FAILOVER_URL so limit/shed fails over instead of stopping.',
+    bodyFa: 'بودجهٔ روزانه: ۱۰۰٬۰۰۰ درخواست · ۵٬۰۰۰٬۰۰۰ سطر خوانده · ۱۰۰٬۰۰۰ سطر نوشته. X-LEC-Load: ok < ۶۵٪ · warn ≥ ۶۵٪ · limit ≥ ۸۵٪ · shed. نود دوم + FAILOVER_URL اضافه کن تا limit/shed به آن failover کند.',
+  },
+  {
+    id: 'security',
+    titleEn: '8 · Security checklist before exposing the node',
+    titleFa: '۸ · چک‌لیست امنیتی پیش از عمومی‌کردن نود',
+    bodyEn: 'Same-origin only (never Access-Control-Allow-Origin) · no secrets in URLs (E-1103) · Referrer-Policy no-referrer · X-Robots-Tag noindex · run wrangler destroy for tear-down. See apps/cloud/BYOC-DEPLOY.md.',
+    bodyFa: 'فقط هم‌مبدأ (هرگز Access-Control-Allow-Origin) · بدون راز در URL (E-1103) · Referrer-Policy: no-referrer · X-Robots-Tag: noindex · برای جمع‌آوری از wrangler destroy استفاده کن. مرجع: apps/cloud/BYOC-DEPLOY.md.',
+  },
+];
+
+export function ByocChecklistSection({ lang }: { lang: Lang }) {
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'چک‌لیست استقرار BYOC (ردهٔ رایگان، بدون کارت)' : 'BYOC deployment checklist (cardless free tier)'}
+      subtitle={
+        lang === 'fa'
+          ? 'نود Cloud-LEC خودت را روی Workers Free بالا بیاور — مطابق BYOC-DEPLOY.md'
+          : 'Bring up your own Cloud-LEC node on Workers Free — following BYOC-DEPLOY.md'
+      }
+      testId="byoc-checklist"
+    >
+      <ol className="space-y-2">
+        {BYOC_CHECKLIST.map((s) => (
+          <li key={s.id} data-testid={`byoc-step-${s.id}`} className="rounded-card border border-borderSubtle bg-canvas p-3">
+            <div className="text-xs font-semibold text-fg">{lang === 'fa' ? s.titleFa : s.titleEn}</div>
+            <p className="mt-1 text-[11px] leading-5 text-fg3">{lang === 'fa' ? s.bodyFa : s.bodyEn}</p>
+            {s.code ? (
+              <div className="mt-1.5 rounded-field border border-borderSubtle bg-surface1 px-2 py-1">
+                <bdi dir="ltr" className="block break-all font-mono text-[11px] text-fg2">
+                  {s.code}
+                </bdi>
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ol>
+      <p className="mt-3 text-[11px] text-fg3">
+        {lang === 'fa'
+          ? 'مرجع کامل: apps/cloud/BYOC-DEPLOY.md (بخش‌های ۰ تا ۱۰) — هیچ کلید یا DATABASE_URL در مرورگر دریافت نمی‌شود.'
+          : 'Full reference: apps/cloud/BYOC-DEPLOY.md (sections 0–10) — no key or DATABASE_URL is ever collected in the browser.'}
+      </p>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// BYOC target-node control (https:// only + loopback dev; verifies /v1/status pins)
+// ---------------------------------------------------------------------------------------------
+
+export interface ByocVerifyResult {
+  ok: boolean;
+  code?: string;
+  height?: number;
+  genesisHash?: string | null;
+  pvkSha256?: string | null;
+  /** null when no expected pins were supplied. */
+  pinMatch?: boolean | null;
+}
+
+export function ByocNodePanel({
+  lang,
+  url,
+  onUrl,
+  onVerify,
+  validating = false,
+  validation,
+  result,
+}: {
+  lang: Lang;
+  url: string;
+  onUrl: (v: string) => void;
+  onVerify: () => void;
+  validating?: boolean;
+  validation: ByocNodeValidation | null;
+  result: ByocVerifyResult | null;
+}) {
+  const invalid = validation !== null && !validation.ok;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'انتخاب نود مقصد BYOC' : 'BYOC target node'}
+      subtitle={
+        lang === 'fa'
+          ? 'فقط https:// (یا loopback در dev) — سپس /v1/status برای تطابق genesis_hash و pvk_sha256 بررسی می‌شود'
+          : 'https:// only (loopback allowed in dev) — then /v1/status is checked for genesis_hash and pvk_sha256 match'
+      }
+      testId="byoc-node-panel"
+    >
+      <Field
+        label={lang === 'fa' ? 'آدرس نود BYOC' : 'BYOC node URL'}
+        hint={lang === 'fa' ? 'مثال: https://lec-node.example.workers.dev' : 'e.g. https://lec-node.example.workers.dev'}
+        error={
+          invalid
+            ? validation.reason === 'insecure'
+              ? lang === 'fa'
+                ? 'فقط https:// مجاز است (یا loopback برای dev) — E-0501'
+                : 'Only https:// is allowed (or a loopback URL for dev) — E-0501'
+              : lang === 'fa'
+                ? 'URL نامعتبر است — E-0106'
+                : 'Invalid URL — E-0106'
+            : undefined
+        }
+      >
+        <input
+          className={cx(inputClass, 'font-mono text-[12px]')}
+          dir="ltr"
+          spellCheck={false}
+          autoComplete="off"
+          placeholder="https://lec-node.example.workers.dev"
+          value={url}
+          onChange={(e) => onUrl(e.target.value)}
+          data-testid="byoc-node-url"
+        />
+      </Field>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={onVerify} disabled={!validation?.ok || validating} data-testid="byoc-node-verify">
+          {validating
+            ? lang === 'fa'
+              ? 'در حال بررسی…'
+              : 'Verifying…'
+            : lang === 'fa'
+              ? 'بررسی نود (تطابق پین)'
+              : 'Verify node (pin match)'}
+        </Button>
+        {validation && validation.ok ? (
+          <span className="text-[11px] text-success" data-testid="byoc-node-kind" data-kind={validation.kind}>
+            {validation.kind === 'loopback' ? 'loopback → local' : 'https → BYOC'}
+          </span>
+        ) : null}
+      </div>
+      {result ? (
+        <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs" data-testid="byoc-verify-result" data-ok={result.ok ? 'true' : 'false'}>
+          {!result.ok ? (
+            <ErrorCard code={result.code ?? 'E-0404'} lang={lang} />
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusPill tone={result.pinMatch === false ? 'danger' : result.pinMatch === true ? 'ok' : 'warn'} testId="byoc-pin-verdict">
+                  {result.pinMatch === false
+                    ? lang === 'fa'
+                      ? 'Pin mismatch — قابل اعتماد نیست'
+                      : 'Pin mismatch — do not trust'
+                    : result.pinMatch === true
+                      ? lang === 'fa'
+                        ? 'پین‌ها منطبق'
+                        : 'Pins match'
+                      : lang === 'fa'
+                        ? 'پین مرجع داده نشد'
+                        : 'No reference pin supplied'}
+                </StatusPill>
+                <span className="text-[11px] text-fg3">
+                  height <bdi dir="ltr" className="font-mono text-fg2">{result.height ?? '—'}</bdi>
+                </span>
+              </div>
+              <div className="mt-2 text-[11px] text-fg3">
+                genesis_hash
+                {result.genesisHash ? (
+                  <CopyHash value={result.genesisHash} lang={lang} truncate={{ head: 12, tail: 8 }} />
+                ) : (
+                  <span className="ms-1">—</span>
+                )}
+              </div>
+              <div className="mt-1 text-[11px] text-fg3">
+                pvk_sha256
+                {result.pvkSha256 ? (
+                  <CopyHash value={result.pvkSha256} lang={lang} truncate={{ head: 12, tail: 8 }} />
+                ) : (
+                  <span className="ms-1">—</span>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Miner control card — default Off, zero secrets in browser, copyable CLI only
+// ---------------------------------------------------------------------------------------------
+
+export function MinerControlCard({
+  lang,
+  nodeUrl,
+  addressHint,
+}: {
+  lang: Lang;
+  nodeUrl?: string;
+  addressHint?: string;
+}) {
+  const node = nodeUrl && nodeUrl.startsWith('https://') ? nodeUrl : 'https://<your-node>';
+  const addr = addressHint && addressHint.startsWith('z') ? addressHint : 'zu1…';
+  const cmd = `node apps/cloud/tools/byoc-miner.mjs --node ${node} --address ${addr} --mode low --max-blocks 1`;
+  return (
+    <SectionCard
+      title={lang === 'fa' ? 'کنترل ماینر BYOC' : 'BYOC miner control'}
+      subtitle={
+        lang === 'fa'
+          ? 'پیش‌فرض خاموش؛ هیچ DATABASE_URL یا service_role در مرورگر دریافت نمی‌شود'
+          : 'Default Off; no DATABASE_URL or service_role is ever collected in the browser'
+      }
+      testId="miner-control-card"
+      actions={
+        <span
+          data-testid="miner-mode-off"
+          className="inline-flex items-center gap-1.5 rounded-pill border border-borderSubtle bg-surface2 px-2 py-0.5 font-mono text-[11px] font-semibold text-fg3"
+        >
+          <span aria-hidden="true" className="inline-block h-1.5 w-1.5 rounded-full bg-fgDisabled" />
+          mode: off
+        </span>
+      }
+    >
+      <p className="text-[11px] leading-5 text-fg3">
+        {lang === 'fa'
+          ? 'ماینر یک CLI جدا (Node) است — مرورگر هرگز ماین نمی‌کند. دستور آمادهٔ کپی (با نود https و پین genesis_hash + pvk_sha256):'
+          : 'Mining is a separate Node CLI — the browser never mines. Copy-ready command (with an https node and pinned genesis_hash + pvk_sha256):'}
+      </p>
+      <div className="mt-2 flex items-center gap-2">
+        <CopyHash value={cmd} lang={lang} testId="miner-cli" buttonTestId="miner-cli-copy" />
+      </div>
     </SectionCard>
   );
 }

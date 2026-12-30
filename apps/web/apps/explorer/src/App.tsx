@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   AppShell,
   Banner,
@@ -7,6 +7,7 @@ import {
   Field,
   IndexerClient,
   LangToggle,
+  OhttpClient,
   TransportController,
   TrustBadge,
   cx,
@@ -14,20 +15,39 @@ import {
   decodeMemoHexLocal,
   explorerPath,
   inputClass,
+  isArchiveHalted,
   loadWasm,
   parseJson,
+  pollingDecision,
   sanitizeExplorerLocation,
   setLocalDecode,
+  validateByocNodeUrl,
   viewingKeyFingerprintHex,
+  type CloudBundleResponse,
+  type CloudHealthResponse,
+  type CloudPeersResponse,
+  type CloudPowResponse,
+  type CloudStatusResponse,
   type CompactPageResponse,
+  type EdgeTelemetry,
   type ExplorerRoute,
   type FeeScheduleResponse,
   type Lang,
-  type OhttpSealer,
   type TipResponse,
   type TransportConfig,
   type ValuePools,
 } from '@lec/core';
+import {
+  CopyHash,
+  EmptyFailClosedState,
+  Icon,
+  LoadBadge,
+  SidebarNav,
+  StatusPill,
+  type AppSwitcherItem,
+  type LoadBadgeInfo,
+  type NavItem as UiNavItem,
+} from '@lec/ui';
 import {
   BlockFeed,
   DisclosureVerifyPanel,
@@ -38,9 +58,30 @@ import {
   type DecodeResult,
   type LoadStatus,
 } from './screens';
+import {
+  BundleInspector,
+  NodeStatusCard,
+  PeersPanel,
+  PowPanel,
+  TipStrip,
+  inspectBundle,
+  type BundleFetchResult,
+} from './cloud';
 import { EXPLORER_NAV, parseExplorerRoute } from './routing';
 
 export const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
+
+export const WALLET_URL = 'https://wallet.lemonz.example';
+export const PORTAL_URL = 'https://lemonz.example';
+
+const POLL_BASE_MS = 15_000;
+
+const NAV_ICONS: Record<string, UiNavItem['icon']> = {
+  home: 'layers',
+  tx: 'cpu',
+  epoch: 'clock',
+  verify: 'shield',
+};
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
@@ -55,7 +96,12 @@ export default function App() {
   const [transportConfig, setTransportConfig] = useState<TransportConfig>(DEFAULT_TRANSPORT);
   const [draft, setDraft] = useState<TransportConfig>(DEFAULT_TRANSPORT);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [trustTick, setTrustTick] = useState(0);
+  const [telemetry, setTelemetry] = useState<EdgeTelemetry | null>(null);
+  const telemetryRef = useRef<EdgeTelemetry | null>(null);
+  const [pollStopped, setPollStopped] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
 
   const [pools, setPools] = useState<ValuePools | null>(null);
   const [poolsStatus, setPoolsStatus] = useState<LoadStatus>('idle');
@@ -69,6 +115,17 @@ export default function App() {
   const [genesisHash, setGenesisHash] = useState<string | null>(null);
   const [feedStatus, setFeedStatus] = useState<LoadStatus>('idle');
   const [feedError, setFeedError] = useState<string | null>(null);
+
+  const [nodeStatus, setNodeStatus] = useState<CloudStatusResponse | null>(null);
+  const [nodeError, setNodeError] = useState<string | null>(null);
+  const [nodeHealth, setNodeHealth] = useState<CloudHealthResponse | null>(null);
+  const [pow, setPow] = useState<CloudPowResponse | null>(null);
+  const [powError, setPowError] = useState<string | null>(null);
+  const [peers, setPeers] = useState<CloudPeersResponse | null>(null);
+  const [peersError, setPeersError] = useState<string | null>(null);
+  const [bundleHeight, setBundleHeight] = useState('');
+  const [bundleResult, setBundleResult] = useState<BundleFetchResult | null>(null);
+  const [bundleLoading, setBundleLoading] = useState(false);
 
   const [decodeKind, setDecodeKind] = useState<DecodeKind>('compact-tx');
   const [decodeInput, setDecodeInput] = useState('');
@@ -90,30 +147,36 @@ export default function App() {
       .catch(() => undefined);
   }, []);
 
-  const ohttpSealer: OhttpSealer | null = useMemo(() => {
+  const ohttpClient: OhttpClient | null = useMemo(() => {
     if (!wasmReady) return null;
-    return {
-      async seal(configListHex, bucket, method, authority, path, contentType, payloadHex) {
-        const w = await loadWasm();
-        return parseJson(w.ohttp_seal_request_json(configListHex, bucket, method, authority, path, contentType, payloadHex));
-      },
-      async open(requestId, encResponseHex) {
-        const w = await loadWasm();
-        return parseJson(w.ohttp_open_response_json(requestId, encResponseHex));
-      },
-      async abort(requestId) {
-        const w = await loadWasm();
-        w.ohttp_abort_request(requestId);
-      },
-    };
-  }, [wasmReady]);
+    return new OhttpClient(() => loadWasm(), { keyId: transportConfig.ohttpKeyId ?? null });
+  }, [wasmReady, transportConfig.ohttpKeyId]);
 
   const transport = useMemo(
-    () => new TransportController(transportConfig, (input, init) => fetch(input, init), ohttpSealer),
+    () =>
+      new TransportController(
+        transportConfig,
+        (input, init) => fetch(input, init),
+        ohttpClient,
+        (t) => {
+          telemetryRef.current = t;
+          setTelemetry((prev) => (t.load === 'unknown' && prev && t.status === null ? { ...t, load: prev.load } : t));
+        },
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [transportConfig, ohttpSealer, trustTick],
+    [transportConfig, ohttpClient, trustTick],
   );
   const trustState = transport.trustState;
+
+  const loadInfo: LoadBadgeInfo | null = telemetry
+    ? {
+        level: telemetry.load,
+        raw: telemetry.rawLoad,
+        quota: telemetry.quota,
+        failoverUrl: telemetry.failoverUrl,
+        nodeId: telemetry.nodeId,
+      }
+    : null;
 
   const navigate = useCallback((next: ExplorerRoute) => {
     setRoute(next);
@@ -124,25 +187,38 @@ export default function App() {
     }
   }, []);
 
+  const clearAllFailClosed = useCallback((code: string) => {
+    setPools(null);
+    setTip(null);
+    setPage(null);
+    setFee(null);
+    setFeeError(null);
+    setGenesisHash(null);
+    setProvenance(null);
+    setPoolsStatus('error');
+    setPoolsError(code);
+    setFeedStatus('error');
+    setFeedError(code);
+    setNodeStatus(null);
+    setNodeError(code);
+    setNodeHealth(null);
+    setPow(null);
+    setPowError(code);
+    setPeers(null);
+    setPeersError(code);
+  }, []);
+
   const fetchAll = useCallback(async () => {
     if (!wasmReady) return;
     if (transport.trustState === 'blocked') {
-      setPools(null);
-      setTip(null);
-      setPage(null);
-      setFee(null);
-      setFeeError(null);
-      setGenesisHash(null);
-      setProvenance(null);
-      setPoolsStatus('error');
-      setPoolsError('E-0501');
-      setFeedStatus('error');
-      setFeedError('E-0501');
+      clearAllFailClosed('E-0501');
       return;
     }
     const client = new IndexerClient(transport);
     setPoolsStatus('loading');
     setFeedStatus('loading');
+
+    // ---- live indexer: /v1/tip + /v1/compact + genesis --------------------------------
     try {
       const tp = await client.tip();
       setTip(tp);
@@ -171,6 +247,8 @@ export default function App() {
       setFeedStatus('error');
       setFeedError(code);
     }
+
+    // ---- /v1/value-pools ---------------------------------------------------------------
     try {
       const vp = await client.valuePools();
       setPools(vp);
@@ -184,6 +262,8 @@ export default function App() {
       setPools(null);
       setProvenance(null);
     }
+
+    // ---- /v1/fee-schedule -------------------------------------------------------------
     try {
       setFee(await client.feeSchedule());
       setFeeError(null);
@@ -191,26 +271,79 @@ export default function App() {
       setFee(null);
       setFeeError(codeOf(e, 'E-0404'));
     }
-  }, [transport, wasmReady]);
 
-  useEffect(() => {
-    if (trustState !== 'blocked' && wasmReady) {
-      void fetchAll();
-    } else if (trustState === 'blocked' && wasmReady) {
-      setPools(null);
-      setTip(null);
-      setPage(null);
-      setFee(null);
-      setFeeError(null);
-      setGenesisHash(null);
-      setProvenance(null);
-      setPoolsStatus('error');
-      setPoolsError('E-0501');
-      setFeedStatus('error');
-      setFeedError('E-0501');
+    // ---- Cloud-LEC: /v1/status --------------------------------------------------------
+    try {
+      setNodeStatus(await client.status());
+      setNodeError(null);
+    } catch (e) {
+      setNodeStatus(null);
+      setNodeError(codeOf(e, 'E-0404'));
     }
+
+    // ---- Cloud-LEC: /health (not proxied in live mode — /v1/* only) ------------------
+    if (transport.trustState !== 'live') {
+      try {
+        setNodeHealth(await client.health());
+      } catch {
+        setNodeHealth(null);
+      }
+    } else {
+      setNodeHealth(null);
+    }
+
+    // ---- Cloud-LEC: /v1/pow -----------------------------------------------------------
+    try {
+      setPow(await client.pow());
+      setPowError(null);
+    } catch (e) {
+      setPow(null);
+      setPowError(codeOf(e, 'E-0404'));
+    }
+
+    // ---- Cloud-LEC: /v1/peers ---------------------------------------------------------
+    try {
+      setPeers(await client.peers());
+      setPeersError(null);
+    } catch (e) {
+      setPeers(null);
+      setPeersError(codeOf(e, 'E-0404'));
+    }
+
+    setLastUpdatedAt(Date.now());
+  }, [transport, wasmReady, clearAllFailClosed]);
+
+  // Poll with X-LEC-Load awareness: ok/unknown → base; warn → 2× ±20% jitter; limit/shed → stop.
+  useEffect(() => {
+    if (!wasmReady) return;
+    if (trustState === 'blocked') {
+      clearAllFailClosed('E-0501');
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      setPollStopped(false);
+      await fetchAll();
+      if (cancelled) return;
+      const last = telemetryRef.current;
+      const dec = pollingDecision(
+        last ? { level: last.load, failoverUrl: last.failoverUrl } : null,
+        POLL_BASE_MS,
+      );
+      if (dec.stop) {
+        setPollStopped(true);
+        return;
+      }
+      timer = setTimeout(() => void tick(), dec.delayMs);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trustState, wasmReady, fetchAll]);
+  }, [trustState, wasmReady, fetchAll, trustTick]);
 
   const handleDecode = () => {
     setDecodeResult(null);
@@ -244,19 +377,221 @@ export default function App() {
     setDisclosureFingerprint(fp);
   };
 
-  const nav = EXPLORER_NAV.map((n) => ({
-    key: n.key,
-    label: lang === 'fa' ? n.labelFa : n.labelEn,
-    href: n.href,
-    active: route.name === n.key || (n.key === 'home' && route.name === 'block'),
-  }));
+  const handleFetchBundle = async () => {
+    const h = Number(bundleHeight);
+    if (!Number.isSafeInteger(h) || h < 0) {
+      setBundleResult({ ok: false, code: 'E-0106' });
+      return;
+    }
+    setBundleLoading(true);
+    setBundleResult(null);
+    try {
+      const client = new IndexerClient(transport);
+      const bundle: CloudBundleResponse = await client.bundle(h);
+      setBundleResult(inspectBundle(bundle));
+    } catch (e) {
+      setBundleResult({ ok: false, code: codeOf(e, 'E-0404') });
+    }
+    setBundleLoading(false);
+  };
+
+  const handleApplyRoute = () => {
+    setSettingsError(null);
+    if (draft.mode === 'byoc') {
+      const v = validateByocNodeUrl(draft.byocNodeUrl ?? '');
+      if (!v.ok) {
+        setSettingsError(v.reason === 'insecure' ? 'E-0501' : 'E-0106');
+        return;
+      }
+      setTransportConfig({ mode: 'byoc', byocNodeUrl: v.normalized });
+    } else if (draft.mode === 'tor') {
+      setTransportConfig(draft);
+    } else {
+      setTransportConfig(draft);
+    }
+    setTrustTick((t) => t + 1);
+  };
+
+  const navItems: UiNavItem[] = EXPLORER_NAV.map((n) => {
+    const active = route.name === n.key || (n.key === 'home' && route.name === 'block');
+    return {
+      key: n.key,
+      label: lang === 'fa' ? n.labelFa : n.labelEn,
+      href: n.href,
+      active,
+      icon: NAV_ICONS[n.key] ?? 'layers',
+      onSelect: () => navigate(parseExplorerRoute(n.href)),
+    };
+  });
+
+  const appSwitcher: AppSwitcherItem[] = [
+    { key: 'wallet', label: lang === 'fa' ? 'کیف‌پول' : 'Wallet', href: WALLET_URL, icon: 'wallet' },
+    { key: 'explorer', label: lang === 'fa' ? 'اکسپلورر' : 'Explorer', href: '/', icon: 'explorer', active: true },
+    { key: 'portal', label: lang === 'fa' ? 'پورتال' : 'Portal', href: PORTAL_URL, icon: 'portal' },
+    { key: 'dex', label: lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap', href: `${PORTAL_URL}/dex`, icon: 'dex' },
+  ];
+
+  const routeLabel = (() => {
+    switch (route.name) {
+      case 'home':
+        return lang === 'fa' ? 'بلاک‌ها و استخرها' : 'Blocks & pools';
+      case 'block':
+        return lang === 'fa' ? `بلاک #${route.height ?? ''}` : `Block #${route.height ?? ''}`;
+      case 'tx':
+        return lang === 'fa' ? 'رمزگشایی محلی' : 'Local decode';
+      case 'epoch':
+        return lang === 'fa' ? 'دور و کارمزد' : 'Epoch & fees';
+      case 'verify':
+        return lang === 'fa' ? 'تأیید افشا' : 'Verify disclosure';
+      default:
+        return '';
+    }
+  })();
+
+  const archiveHalted = isArchiveHalted(nodeStatus);
+  const gated = trustState === 'blocked';
+  const limitLoad = telemetry?.load === 'limit' || telemetry?.load === 'shed' || pollStopped;
+
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
+        <span aria-hidden="true" className="inline-flex h-8 w-8 items-center justify-center rounded-field bg-accent/12 text-accent">
+          <Icon name="layers" size={18} />
+        </span>
+        <div className="min-w-0">
+          <div className="truncate text-[13px] font-bold text-fg">{lang === 'fa' ? 'اکسپلورر LEC' : 'LEC Explorer'}</div>
+          <div className="truncate text-[11px] text-fg3">PoW + Trailing BFT</div>
+        </div>
+      </div>
+      <div className="mx-3 mb-3 rounded-field border border-borderSubtle bg-surface1/70 p-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill tone={trustState === 'live' ? 'warn' : trustState === 'blocked' ? 'danger' : 'ok'} dot testId="network-pill">
+            {trustState === 'live'
+              ? lang === 'fa'
+                ? 'تست‌نت زنده'
+                : 'Live Testnet'
+              : trustState === 'blocked'
+                ? lang === 'fa'
+                  ? 'مسیر مسدود'
+                  : 'Route blocked'
+                : trustState === 'local'
+                  ? lang === 'fa'
+                    ? 'نود محلی'
+                    : 'Local node'
+                  : trustState === 'ohttp'
+                    ? 'OHTTP'
+                    : trustState === 'tor'
+                      ? 'Tor'
+                      : 'BYOC'}
+          </StatusPill>
+          <LoadBadge info={loadInfo} lang={lang} compact testId="explorer-load-badge" />
+        </div>
+        {telemetry?.nodeId ? (
+          <div className="mt-2 text-[11px] text-fg3">
+            node{' '}
+            <bdi dir="ltr" className="font-mono text-fg2">
+              {telemetry.nodeId}
+            </bdi>
+          </div>
+        ) : null}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3">
+        <SidebarNav items={navItems} ariaLabel={lang === 'fa' ? 'بخش‌ها' : 'Sections'} />
+        <div className="mt-4 border-t border-borderSubtle/70 pt-3 text-[11px] leading-5 text-fg3">
+          {lang === 'fa'
+            ? 'رمزگشایی و تأیید افشا کاملاً در مرورگر شما اجرا می‌شود؛ هیچ txid یا کلید مشاهده در URL قرار نمی‌گیرد و اکسپلورر هرگز /v1/tx/{txid} را صدا نمی‌زند.'
+            : 'Decode and disclosure checks run fully in your browser; no txid or viewing key ever goes in the URL, and the explorer never calls /v1/tx/{txid}.'}
+        </div>
+      </div>
+      <div className="m-3 rounded-card border border-borderSubtle bg-surface1/70 p-3">
+        <TrustBadge state={trustState} lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
+        <div className="mt-2 flex items-center justify-between text-[11px] text-fg3">
+          <span>v0.1.0 · LEC</span>
+          <a href="#main" className="text-fg3 underline-offset-2 hover:text-fg hover:underline">
+            {lang === 'fa' ? 'بالا' : 'Top'}
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+
+  const contextPanel = (
+    <div className="space-y-4">
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-fg">{lang === 'fa' ? 'وضعیت شبکه' : 'Network status'}</span>
+          <LoadBadge info={loadInfo} lang={lang} compact testId="context-load-badge" />
+        </div>
+        <dl className="space-y-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">tip</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {tip ? tip.height : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">finalized</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {tip ? tip.finalized_height : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">epoch</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {tip ? tip.epoch : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg3">archive</dt>
+            <dd>
+              {nodeStatus ? (
+                <span className={archiveHalted ? 'font-semibold text-danger' : 'text-success'}>
+                  {archiveHalted ? 'ARCHIVE_CONFLICT' : 'ok'}
+                </span>
+              ) : (
+                <span className="text-fg3">— {nodeError ?? 'E-0404'}</span>
+              )}
+            </dd>
+          </div>
+        </dl>
+        {lastUpdatedAt ? (
+          <div className="mt-2 text-[10px] text-fg3">
+            {lang === 'fa' ? 'آخرین به‌روزرسانی' : 'Updated'}{' '}
+            <bdi dir="ltr" className="font-mono">
+              {new Date(lastUpdatedAt).toLocaleTimeString('en-GB')}
+            </bdi>
+            {telemetry?.etag ? ' · ETag ✓' : ''}
+          </div>
+        ) : null}
+      </div>
+      <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
+        <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'پروتکل نمایش' : 'Display protocol'}</div>
+        <ul className="list-disc space-y-1 ps-4">
+          <li>{lang === 'fa' ? 'مقادیر نامعلوم «—» با کد خطا می‌مانند، هرگز صفر.' : 'Unknown values stay “—” with an E-code, never zero.'}</li>
+          <li>{lang === 'fa' ? 'بار ≥ ۶۵٪: فاصلهٔ تازه‌سازی ×۲ ±۲۰٪؛ بار ≥ ۸۵٪: توقف polling و Failover.' : 'Load ≥ 65%: refresh ×2 ±20%; load ≥ 85%: polling stops and failover applies.'}</li>
+          <li>{lang === 'fa' ? 'محتویات محرمانه همیشه Redacted (Shielded) نمایش داده می‌شوند.' : 'Shielded contents always render as Redacted (Shielded).'}</li>
+        </ul>
+      </div>
+    </div>
+  );
 
   return (
     <AppShell
       appName="LEC Explorer"
-      tagline="Lemonz Chain · PoW + Trailing BFT · local decode"
+      tagline={routeLabel}
       lang={lang}
-      nav={nav}
+      sidebar={sidebar}
+      bottomNav={navItems}
+      contextPanel={contextPanel}
+      contextTitle={lang === 'fa' ? 'زمینه' : 'Context'}
+      appSwitcher={appSwitcher}
+      topbarExtra={<LoadBadge info={loadInfo} lang={lang} compact testId="topbar-load-badge" />}
       headerRight={
         <>
           <TrustBadge state={trustState} compact lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
@@ -273,14 +608,6 @@ export default function App() {
         </p>
       }
     >
-      <div className="mb-4 hidden gap-1" aria-hidden="true">
-        {nav.map((n) => (
-          <a key={n.key} href={n.href} onClick={(e) => { e.preventDefault(); navigate(parseExplorerRoute(n.href)); }}>
-            {n.label}
-          </a>
-        ))}
-      </div>
-
       {showSettings ? (
         <section className="mb-4 rounded-card border border-borderSubtle bg-surface1 p-4 shadow-e2" data-testid="explorer-settings">
           <h2 className="mb-2 text-sm font-semibold text-fg">
@@ -298,6 +625,7 @@ export default function App() {
                 <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                 <option value="ohttp">OHTTP</option>
                 <option value="tor">Tor</option>
+                <option value="byoc">{lang === 'fa' ? 'نود BYOC (https)' : 'BYOC node (https)'}</option>
               </select>
             </Field>
             {draft.mode === 'live' ? (
@@ -306,13 +634,29 @@ export default function App() {
               </Field>
             ) : null}
             {draft.mode === 'local' ? (
-              <Field label={lang === 'fa' ? 'آدرس نود محلی' : 'Local node URL'}>
+              <Field label={lang === 'fa' ? 'آدرس نود محلی' : 'Local node URL'} hint="http://127.0.0.1:17101 · loopback only">
                 <input
                   className={inputClass}
                   dir="ltr"
                   placeholder="http://127.0.0.1:17101"
                   value={draft.localUrl ?? ''}
                   onChange={(e) => setDraft({ ...draft, localUrl: e.target.value })}
+                  data-testid="explorer-local-url"
+                />
+              </Field>
+            ) : null}
+            {draft.mode === 'byoc' ? (
+              <Field
+                label={lang === 'fa' ? 'آدرس نود BYOC (https)' : 'BYOC node URL (https)'}
+                hint={lang === 'fa' ? 'فقط https:// (یا loopback در dev) — نود باید هم‌مبدأ درخواست بدهد' : 'https:// only (loopback allowed in dev) — the node accepts same-origin requests only'}
+              >
+                <input
+                  className={inputClass}
+                  dir="ltr"
+                  placeholder="https://lec-node.example.workers.dev"
+                  value={draft.byocNodeUrl ?? ''}
+                  onChange={(e) => setDraft({ ...draft, byocNodeUrl: e.target.value })}
+                  data-testid="explorer-byoc-url"
                 />
               </Field>
             ) : null}
@@ -325,15 +669,20 @@ export default function App() {
                     placeholder="https://gw.lemonz.example"
                     value={draft.ohttpGateway ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpGateway: e.target.value })}
+                    data-testid="explorer-ohttp-gateway"
                   />
                 </Field>
-                <Field label="Relay URL (https)">
+                <Field
+                  label="Relay URL (https, distinct origin)"
+                  hint={lang === 'fa' ? 'بدون relay مجزا، OHTTP fail-closed است' : 'Without a distinct relay OHTTP stays fail-closed'}
+                >
                   <input
                     className={inputClass}
                     dir="ltr"
                     placeholder="https://relay.lemonz.example"
                     value={draft.ohttpRelay ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpRelay: e.target.value })}
+                    data-testid="explorer-ohttp-relay"
                   />
                 </Field>
                 <Field label="OHTTP config list (hex)">
@@ -342,19 +691,35 @@ export default function App() {
                     dir="ltr"
                     value={draft.ohttpConfigListHex ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpConfigListHex: e.target.value })}
+                    data-testid="explorer-ohttp-config"
+                  />
+                </Field>
+                <Field label="Pinned key_id (optional, uint16)" hint={lang === 'fa' ? 'پین key_id — در عدم تطابق E-0510' : 'Pins the gateway key_id — mismatch fails closed E-0510'}>
+                  <input
+                    className={inputClass}
+                    dir="ltr"
+                    inputMode="numeric"
+                    placeholder="e.g. 1"
+                    value={draft.ohttpKeyId !== undefined ? String(draft.ohttpKeyId) : ''}
+                    onChange={(e) => {
+                      const v = e.target.value.replace(/[^0-9]/g, '');
+                      setDraft({ ...draft, ohttpKeyId: v === '' ? undefined : Number(v) });
+                    }}
+                    data-testid="explorer-ohttp-keyid"
                   />
                 </Field>
               </>
             ) : null}
             {draft.mode === 'tor' ? (
               <>
-                <Field label="Tor proxy URL">
+                <Field label="Tor proxy URL" hint={lang === 'fa' ? 'فقط loopback (http://127.0.0.1:8118) یا https://*.onion' : 'Loopback only (http://127.0.0.1:8118) or https://*.onion'}>
                   <input
                     className={inputClass}
                     dir="ltr"
                     placeholder="http://127.0.0.1:8118"
                     value={draft.torUrl ?? ''}
                     onChange={(e) => setDraft({ ...draft, torUrl: e.target.value })}
+                    data-testid="explorer-tor-url"
                   />
                 </Field>
                 <label className="flex min-h-[44px] items-center gap-2 text-xs text-fg2">
@@ -362,21 +727,16 @@ export default function App() {
                     type="checkbox"
                     checked={draft.torAvailable ?? false}
                     onChange={(e) => setDraft({ ...draft, torAvailable: e.target.checked })}
-                    className="h-5 w-5 accent-[#F69C0A]"
+                    className="h-5 w-5 accent-accent"
                   />
                   {lang === 'fa' ? 'Tor در دسترس است' : 'Tor reachable'}
                 </label>
               </>
             ) : null}
           </div>
+          {settingsError ? <ErrorCard code={settingsError} lang={lang} className="mt-3" /> : null}
           <div className="mt-3 flex items-center gap-2">
-            <Button
-              onClick={() => {
-                setTransportConfig(draft);
-                setTrustTick((t) => t + 1);
-              }}
-              data-testid="explorer-apply"
-            >
+            <Button onClick={handleApplyRoute} data-testid="explorer-apply">
               {lang === 'fa' ? 'اعمال' : 'Apply route'}
             </Button>
             <TrustBadge state={trustState} lang={lang} />
@@ -384,15 +744,50 @@ export default function App() {
         </section>
       ) : null}
 
-      {trustState === 'blocked' ? (
+      {gated ? (
         <Banner tone="danger" className="mb-4">
           {lang === 'fa'
-            ? 'هیچ مسیری تنظیم نشده (تست‌نت زنده / نود محلی / OHTTP / Tor). اکسپلورر Fail-Closed است: بدون اتصال، «—» و کد E-0501 را نشان می‌دهد و هیچ دادهٔ ساختگی نمی‌سازد.'
-            : 'No route is configured (Live Testnet / local node / OHTTP / Tor). Fail-Closed: without a connection the explorer shows “—” and E-0501, never invented data.'}
+            ? 'هیچ مسیری تنظیم نشده (تست‌نت زنده / نود محلی / OHTTP / Tor / BYOC). اکسپلورر Fail-Closed است: بدون اتصال، «—» و کد E-0501 را نشان می‌دهد و هیچ دادهٔ ساختگی نمی‌سازد.'
+            : 'No route is configured (Live Testnet / local node / OHTTP / Tor / BYOC). Fail-Closed: without a connection the explorer shows “—” and E-0501, never invented data.'}
         </Banner>
       ) : null}
 
-      {trustState === 'live' && wasmReady && (feedError !== null || poolsError !== null || feeError !== null) ? (
+      {limitLoad && !gated ? (
+        <div data-testid="load-limit-banner" className="mb-4">
+          <Banner tone="warn">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-chip bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">Read-Only / Failover</span>
+              <span className="font-semibold text-fg">
+                {lang === 'fa' ? 'بار نود ≥ ۸۵٪ — polling خودکار متوقف شد' : 'Node load ≥ 85% — automatic polling stopped'}
+              </span>
+            </div>
+            <p className="mt-1">
+              {lang === 'fa'
+                ? 'داده‌های نمایش‌داده‌شده آخرین پاسخ واقعی هستند. برای ادامه، به نود failover https یا نود BYOC دیگر سوییچ کن.'
+                : 'The data shown is the last real response. Switch to the https failover node or another BYOC node to continue.'}
+            </p>
+            {telemetry?.failoverUrl ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-fg3">X-LEC-Failover:</span>
+                <CopyHash value={telemetry.failoverUrl} lang={lang} testId="failover-url" buttonTestId="failover-url-copy" />
+              </div>
+            ) : null}
+            <Button
+              variant="secondary"
+              className="mt-2"
+              onClick={() => {
+                setPollStopped(false);
+                setTrustTick((t) => t + 1);
+              }}
+              data-testid="resume-polling"
+            >
+              {lang === 'fa' ? 'تلاش دوباره' : 'Retry now'}
+            </Button>
+          </Banner>
+        </div>
+      ) : null}
+
+      {trustState === 'live' && wasmReady && !gated && (feedError !== null || poolsError !== null || feeError !== null) && !limitLoad ? (
         <div data-testid="live-fail-closed">
           <Banner tone="danger" className="mb-4">
             {lang === 'fa'
@@ -402,8 +797,34 @@ export default function App() {
         </div>
       ) : null}
 
+      {archiveHalted ? (
+        <div className="mb-4 lg:hidden">
+          <Banner tone="danger">
+            <span className="font-semibold">ARCHIVE_CONFLICT — Pruning Halted</span> · {lang === 'fa' ? 'نود در حالت توقف آرشیو است؛ سبز نمایش داده نمی‌شود.' : 'node archive is halted; never shown as healthy.'}
+          </Banner>
+        </div>
+      ) : null}
+
       {route.name === 'home' || route.name === 'block' ? (
         <div className="space-y-4">
+          <TipStrip
+            tip={tip}
+            status={feedStatus}
+            errorCode={feedError}
+            lastUpdatedAt={lastUpdatedAt}
+            etag={telemetry?.etag ?? null}
+            load={loadInfo}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
+          <NodeStatusCard
+            status={nodeStatus}
+            health={nodeHealth}
+            errorCode={nodeError}
+            load={loadInfo}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
           <ValuePoolsCard
             pools={pools}
             status={poolsStatus}
@@ -495,6 +916,26 @@ export default function App() {
               )}
             </section>
           ) : null}
+          <PowPanel pow={pow} errorCode={powError} load={loadInfo} lang={lang} onRetry={() => void fetchAll()} />
+          <PeersPanel
+            peers={peers}
+            pins={{
+              genesisHash: nodeStatus?.genesis_hash ?? nodeHealth?.genesis_hash ?? null,
+              pvkSha256: nodeStatus?.pvk_sha256 ?? nodeHealth?.pvk_sha256 ?? null,
+              nowSec: Math.floor(Date.now() / 1000),
+            }}
+            errorCode={peersError}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
+          <BundleInspector
+            heightInput={bundleHeight}
+            onHeightInput={setBundleHeight}
+            onFetch={() => void handleFetchBundle()}
+            result={bundleResult}
+            loading={bundleLoading}
+            lang={lang}
+          />
         </div>
       ) : null}
 
@@ -511,14 +952,17 @@ export default function App() {
       ) : null}
 
       {route.name === 'epoch' ? (
-        <EpochFeeScheduleCard
-          tip={tip}
-          fee={fee}
-          status={feeError ? 'error' : poolsStatus}
-          errorCode={poolsError ?? feeError ?? feedError}
-          lang={lang}
-          onRetry={() => void fetchAll()}
-        />
+        <div className="space-y-4">
+          <EpochFeeScheduleCard
+            tip={tip}
+            fee={fee}
+            status={feeError ? 'error' : poolsStatus}
+            errorCode={poolsError ?? feeError ?? feedError}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
+          <PowPanel pow={pow} errorCode={powError} load={loadInfo} lang={lang} onRetry={() => void fetchAll()} />
+        </div>
       ) : null}
 
       {route.name === 'verify' ? (
@@ -530,6 +974,12 @@ export default function App() {
           errorCode={disclosureError}
           lang={lang}
         />
+      ) : null}
+
+      {gated ? (
+        <div className="mt-4">
+          <EmptyFailClosedState code="E-0501" lang={lang} onRetry={() => { setShowSettings(true); }} testId="explorer-fail-closed" />
+        </div>
       ) : null}
 
       <div className={cx('mt-6 text-center text-[11px] text-fg3')}>
@@ -548,4 +998,6 @@ function codeOf(e: unknown, fallback: string): string {
   return m ? m[0] : fallback;
 }
 
-void ErrorCard;
+// Unused-import guards kept for tree-shaking clarity.
+void parseJson;
+void (null as unknown as MouseEvent);

@@ -1,38 +1,14 @@
 /**
- * Semantic design tokens mirrored from `tailwind-preset.cjs` (single source of truth
- * for JS consumers and contrast tests). Dark-first, WCAG AA verified.
+ * Semantic design tokens (v2 "Lemon Grove on Obsidian") — the single source of truth
+ * for colour values now lives in `@lec/ui` (`packages/ui/src/tokens.ts`), mirrored from
+ * `packages/ui/tailwind-preset.cjs`; this module re-exports it for JS consumers and
+ * contrast tests and keeps the consensus / amount helpers.
  */
-export const tokens = {
-  bg: {
-    canvas: '#171516',
-    surface1: '#211E1F',
-    surface2: '#2B2728',
-    inset: '#0F0E0E',
-  },
-  border: {
-    subtle: '#454243',
-    strong: '#7A7475',
-  },
-  text: {
-    primary: '#F5F4F4',
-    secondary: '#CFCBCC',
-    tertiary: '#A9A4A5',
-    disabled: '#8C8788',
-  },
-  accent: '#F69C0A',
-  success: '#32D583',
-  warning: '#FDB022',
-  danger: '#F97066',
-  info: '#53B1FD',
-  violet: '#B692F6',
-  trust: {
-    live: '#F69C0A',
-    local: '#32D583',
-    ohttp: '#53B1FD',
-    tor: '#B692F6',
-    blocked: '#F97066',
-  },
-} as const;
+import { tokenColors } from '../../ui/src/tokens';
+
+export const tokens = tokenColors;
+
+export { LAYOUT as DESIGN_LAYOUT, BRAND } from '../../ui/src/tokens';
 
 /** Relative luminance (WCAG 2.x). */
 export function relativeLuminance(hex: string): number {

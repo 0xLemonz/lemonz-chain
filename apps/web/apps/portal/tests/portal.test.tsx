@@ -152,6 +152,9 @@ describe('Portal sections', () => {
     expect(html).toContain('1,440 blocks / 24 h');
     expect(html).toContain('5 LEC');
     expect(html).toContain('0.25 LEC / block');
+    // <480px: stacked card list instead of a scrollable table (locked breakpoint rule).
+    expect(html).toContain('hidden overflow-x-auto sm:block');
+    expect(html).toContain('divide-y divide-borderSubtle/60 sm:hidden');
   });
 });
 

@@ -209,8 +209,9 @@ export function BlockFeed({
         <p className="text-xs text-fg3">{lang === 'fa' ? 'هیچ بلاکی در این صفحه نیست.' : 'No blocks in this page.'}</p>
       ) : null}
       {blocks.length > 0 ? (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[560px] border-collapse text-left text-xs">
+        <>
+          <div className="hidden overflow-x-auto sm:block">
+            <table className="w-full min-w-[560px] border-collapse text-start text-xs">
             <thead>
               <tr className="border-b border-borderSubtle text-[10px] uppercase tracking-wide text-fg3">
                 <th className="py-1.5 pe-2">height</th>
@@ -253,6 +254,36 @@ export function BlockFeed({
             </tbody>
           </table>
         </div>
+          {/* <480px: the feed becomes stacked cards instead of a scrollable table (locked breakpoint rule). */}
+          <ul className="divide-y divide-borderSubtle/60 sm:hidden" data-testid="feed-cards">
+            {blocks.map((b) => (
+              <li key={b.height} className="py-2.5" data-testid="feed-card">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSelect?.(b.height)}
+                    className="min-h-[32px] font-mono tabular-nums text-accent underline-offset-2 hover:underline"
+                  >
+                    <bdi dir="ltr">#{b.height}</bdi>
+                  </button>
+                  <FinalityBadge finality={b.finality} />
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg3">
+                  <MonoAddress value={`${b.hash.slice(0, 10)}…${b.hash.slice(-6)}`} />
+                  <span>
+                    epoch <bdi dir="ltr" className="font-mono tabular-nums text-fg2">{Math.floor(b.height / 60)}</bdi>
+                  </span>
+                  <span>
+                    txs <bdi dir="ltr" className="font-mono tabular-nums text-fg2">{b.txs.length}</bdi>
+                  </span>
+                  <span className="ms-auto font-mono tabular-nums">
+                    <bdi dir="ltr">{b.timestamp}</bdi>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : null}
       {tip ? (
         <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3">

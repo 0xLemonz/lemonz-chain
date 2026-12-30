@@ -3,11 +3,12 @@
  * Uses semantic Tailwind tokens only; addresses/amounts are wrapped in
  * `<bdi dir="ltr">` with `tabular-nums`, unknown values render as `—` (never `0`).
  */
-import type { ReactNode, CSSProperties, ButtonHTMLAttributes } from 'react';
+import { useEffect, type ReactNode, type CSSProperties, type ButtonHTMLAttributes } from 'react';
 import { describeError, type Lang } from './errors';
 import { formatLem, tokens } from './tokens';
 import { TRUST_STATES, type TrustState } from './trust';
 import type { PoisoningFinding } from './address';
+import { stripDangerousBidi, sanitizeLabel } from './bidi';
 import {
   allConsentGiven,
   canExportViewingKey,
@@ -39,15 +40,18 @@ export function TrustBadge({
 }) {
   const d = TRUST_STATES[state];
   const label = lang === 'fa' ? d.labelFa : d.labelEn;
+  const shortLabel = lang === 'fa' ? d.shortFa : d.shortEn;
   return (
     <div
       data-testid="trust-badge"
       data-trust={state}
       role="status"
       aria-live="polite"
+      aria-label={label}
       title={lang === 'fa' ? d.detailFa : d.detailEn}
       className={cx(
-        'inline-flex items-center gap-2 rounded-chip border px-2.5 py-1 text-xs font-medium',
+        'inline-flex max-w-full items-center gap-2 rounded-chip border px-2.5 py-1 text-xs font-medium',
+        compact && 'shrink-0 whitespace-nowrap',
         state === 'blocked'
           ? 'border-trustBlocked/60 bg-trustBlocked/10 text-trustBlocked'
           : 'border-borderSubtle bg-surface2 text-fg',
@@ -58,12 +62,15 @@ export function TrustBadge({
         className="inline-block h-2 w-2 shrink-0 rounded-full"
         style={{ backgroundColor: d.colorVar }}
       />
-      <span className={compact ? 'sr-only sm:not-sr-only' : undefined}>{label}</span>
+      <span className={compact ? 'sr-only sm:not-sr-only' : 'min-w-0'}>{compact ? shortLabel : label}</span>
       {state === 'blocked' && onRetry ? (
         <button
           type="button"
           onClick={onRetry}
-          className="min-h-[28px] rounded-chip border border-trustBlocked/50 px-2 text-[11px] font-semibold text-trustBlocked hover:bg-trustBlocked/15"
+          className={cx(
+            'min-h-[28px] rounded-chip border border-trustBlocked/50 px-2 text-[11px] font-semibold text-trustBlocked hover:bg-trustBlocked/15',
+            compact && 'hidden sm:inline-flex',
+          )}
         >
           {lang === 'fa' ? 'تلاش دوباره' : 'Retry'}
         </button>
@@ -123,7 +130,7 @@ export function ObservedValue({
   if (typeof raw === 'bigint') display = formatLem(raw);
   else if (typeof raw === 'number') display = formatLem(Math.trunc(raw));
   else if (/^-?\d+$/.test(raw)) display = formatLem(BigInt(raw));
-  else display = raw;
+  else display = stripDangerousBidi(raw);
   return (
     <span className={cx('inline-flex items-baseline gap-1 text-fg', className)}>
       <bdi dir="ltr" className="font-mono text-xl font-semibold tabular-nums">
@@ -149,7 +156,7 @@ export function MonoAddress({
   className?: string;
   testId?: string;
 }) {
-  const shown = value;
+  const shown = stripDangerousBidi(value);
   return (
     <bdi
       dir="ltr"
@@ -159,7 +166,7 @@ export function MonoAddress({
         full ? 'break-all' : 'truncate',
         className,
       )}
-      title={value}
+      title={stripDangerousBidi(value)}
     >
       {shown}
     </bdi>
@@ -169,7 +176,7 @@ export function MonoAddress({
 export function CopyButton({ value, lang = 'en', label }: { value: string; lang?: Lang; label?: string }) {
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(stripDangerousBidi(value));
     } catch {
       /* clipboard may be unavailable (tests) */
     }
@@ -271,6 +278,36 @@ export function Modal({
 }) {
   if (!open) return null;
   return (
+    <ModalDialog title={title} onClose={onClose} lang={lang} testId={testId} footer={footer}>
+      {children}
+    </ModalDialog>
+  );
+}
+
+function ModalDialog({
+  title,
+  onClose,
+  lang,
+  testId,
+  footer,
+  children,
+}: {
+  title: string;
+  onClose?: () => void;
+  lang: Lang;
+  testId?: string;
+  footer?: ReactNode;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    if (typeof document === 'undefined' || !onClose) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-4"
       role="dialog"
@@ -315,9 +352,9 @@ export function Button({
   const base =
     'inline-flex min-h-[44px] items-center justify-center gap-2 rounded-field px-4 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas disabled:cursor-not-allowed disabled:opacity-50';
   const styles: Record<string, string> = {
-    primary: 'bg-accent text-[#171516] hover:bg-[#ffb02e]',
+    primary: 'bg-accent text-onAccent hover:bg-accentHover active:bg-accentPress',
     secondary: 'border border-borderSubtle bg-surface2 text-fg hover:border-borderStrong',
-    danger: 'bg-danger text-[#171516] hover:bg-[#ff8a80]',
+    danger: 'bg-danger text-onAccent hover:bg-danger/90',
     ghost: 'text-fg2 hover:bg-surface2 hover:text-fg',
   };
   return (
@@ -429,7 +466,7 @@ export function PrivacyImplicationsSheet({
                     type="checkbox"
                     checked={accepted.includes(imp.id)}
                     onChange={(e) => onToggle(imp.id, e.target.checked)}
-                    className="mt-0.5 h-5 w-5 accent-[#F69C0A]"
+                    className="mt-0.5 h-5 w-5 accent-accent"
                     data-testid={`consent-${imp.id}`}
                   />
                   <span>
@@ -495,7 +532,7 @@ export function ViewingKeyWarningDialog({
           type="checkbox"
           checked={ack.warningRead}
           onChange={(e) => onChange({ ...ack, warningRead: e.target.checked, confirmChecked: e.target.checked })}
-          className="mt-1 h-5 w-5 accent-[#F69C0A]"
+          className="mt-1 h-5 w-5 accent-accent"
           data-testid="viewkey-warning-read"
         />
         <span>{lang === 'fa' ? VIEWING_KEY_EXPORT_WARNING.confirmLabelFa : VIEWING_KEY_EXPORT_WARNING.confirmLabelEn}</span>
@@ -764,91 +801,9 @@ export function LangToggle({ lang, onChange }: { lang: Lang; onChange: (lang: La
   );
 }
 
-export interface NavItem {
-  key: string;
-  label: string;
-  href: string;
-  active?: boolean;
-}
-
-export function AppShell({
-  appName,
-  tagline,
-  nav,
-  headerRight,
-  lang = 'en',
-  children,
-  footer,
-  dir,
-}: {
-  appName: string;
-  tagline?: string;
-  nav?: NavItem[];
-  headerRight?: ReactNode;
-  lang?: Lang;
-  children: ReactNode;
-  footer?: ReactNode;
-  dir?: 'ltr' | 'rtl';
-}) {
-  const direction = dir ?? (lang === 'fa' ? 'rtl' : 'ltr');
-  return (
-    <div dir={direction} className="min-h-screen bg-canvas text-fg">
-      <a
-        href="#main"
-        className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded-field focus:bg-accent focus:px-3 focus:py-2 focus:text-[#171516]"
-      >
-        {lang === 'fa' ? 'پرش به محتوا' : 'Skip to content'}
-      </a>
-      <header className="sticky top-0 z-40 border-b border-borderSubtle bg-canvas/95 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5">
-          <a href="/" className="flex items-center gap-2">
-            <span
-              aria-hidden="true"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-chip bg-accent font-mono text-sm font-bold text-[#171516]"
-            >
-              L
-            </span>
-            <span className="text-sm font-bold tracking-tight text-fg">{appName}</span>
-            {tagline ? <span className="hidden text-[11px] text-fg3 md:inline">{tagline}</span> : null}
-          </a>
-          {nav && nav.length ? (
-            <nav aria-label="Main" className="order-3 flex w-full gap-1 overflow-x-auto sm:order-none sm:w-auto sm:flex-1">
-              {nav.map((item) => (
-                <a
-                  key={item.key}
-                  href={item.href}
-                  aria-current={item.active ? 'page' : undefined}
-                  className={cx(
-                    'inline-flex min-h-[44px] shrink-0 items-center rounded-field px-3 text-xs font-semibold',
-                    item.active ? 'bg-surface2 text-fg' : 'text-fg3 hover:bg-surface2 hover:text-fg',
-                  )}
-                >
-                  {item.label}
-                </a>
-              ))}
-            </nav>
-          ) : (
-            <div className="flex-1" />
-          )}
-          <div className="ms-auto flex items-center gap-2">{headerRight}</div>
-        </div>
-      </header>
-      <main id="main" className="mx-auto w-full max-w-6xl px-4 py-5">
-        {children}
-      </main>
-      <footer className="mt-10 border-t border-borderSubtle px-4 py-6 text-xs text-fg3">
-        <div className="mx-auto flex max-w-6xl flex-col gap-2">
-          {footer ?? (
-            <p>
-              Lemonz Chain (LEC) · v0.1.0 testnet · No analytics on sensitive routes ·{' '}
-              {lang === 'fa' ? 'بدون کوکی و بدون ردیابی' : 'No cookies, no tracking'}
-            </p>
-          )}
-        </div>
-      </footer>
-    </div>
-  );
-}
+// AppShell v2 (Rail 72 + Sidebar 256 + Topbar 48 + Context 300 / Mobile Topbar 56 +
+// BottomNav 64 + Drawer, skip link `focus:start-2`) now lives in `@lec/ui`.
+export { AppShell, SidebarNav, Drawer, type NavItem, type AppShellProps, type AppSwitcherItem } from '../../ui/src/shell';
 
 export function styleVar(name: string, value: string): CSSProperties {
   return { [name]: value } as CSSProperties;

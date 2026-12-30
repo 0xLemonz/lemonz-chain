@@ -40,7 +40,7 @@ import {
 } from './screens';
 import { EXPLORER_NAV, parseExplorerRoute } from './routing';
 
-const DEFAULT_TRANSPORT: TransportConfig = { mode: 'ohttp' };
+export const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
@@ -65,6 +65,8 @@ export default function App() {
   const [tip, setTip] = useState<TipResponse | null>(null);
   const [page, setPage] = useState<CompactPageResponse | null>(null);
   const [fee, setFee] = useState<FeeScheduleResponse | null>(null);
+  const [feeError, setFeeError] = useState<string | null>(null);
+  const [genesisHash, setGenesisHash] = useState<string | null>(null);
   const [feedStatus, setFeedStatus] = useState<LoadStatus>('idle');
   const [feedError, setFeedError] = useState<string | null>(null);
 
@@ -121,6 +123,13 @@ export default function App() {
   const fetchAll = useCallback(async () => {
     if (!wasmReady) return;
     if (transport.trustState === 'blocked') {
+      setPools(null);
+      setTip(null);
+      setPage(null);
+      setFee(null);
+      setFeeError(null);
+      setGenesisHash(null);
+      setProvenance(null);
       setPoolsStatus('error');
       setPoolsError('E-0501');
       setFeedStatus('error');
@@ -136,10 +145,25 @@ export default function App() {
       const start = Math.max(0, tp.height - 19);
       const cp = await client.compact(start, 20);
       setPage(cp);
+      const genesisFromPage = cp.blocks.find((b) => b.height === 0)?.hash;
+      if (tp.height === 0) {
+        setGenesisHash(tp.hash);
+      } else if (genesisFromPage) {
+        setGenesisHash(genesisFromPage);
+      } else {
+        try {
+          setGenesisHash((await client.header(0)).hash);
+        } catch {
+          setGenesisHash(null);
+        }
+      }
       setFeedStatus('ok');
       setFeedError(null);
     } catch (e) {
       const code = codeOf(e, 'E-0404');
+      setTip(null);
+      setPage(null);
+      setGenesisHash(null);
       setFeedStatus('error');
       setFeedError(code);
     }
@@ -149,7 +173,7 @@ export default function App() {
       setPoolsStatus('ok');
       setPoolsError(null);
       const n = (vp as unknown as { snapshot?: { provenance?: string } }).snapshot;
-      setProvenance(n?.provenance === 'State' ? 'state' : 'fetch');
+      setProvenance(n?.provenance?.toLowerCase() === 'state' ? 'state' : 'fetch');
     } catch (e) {
       setPoolsStatus('error');
       setPoolsError(codeOf(e, 'E-0404'));
@@ -158,8 +182,10 @@ export default function App() {
     }
     try {
       setFee(await client.feeSchedule());
-    } catch {
+      setFeeError(null);
+    } catch (e) {
       setFee(null);
+      setFeeError(codeOf(e, 'E-0404'));
     }
   }, [transport, wasmReady]);
 
@@ -167,6 +193,13 @@ export default function App() {
     if (trustState !== 'blocked' && wasmReady) {
       void fetchAll();
     } else if (trustState === 'blocked' && wasmReady) {
+      setPools(null);
+      setTip(null);
+      setPage(null);
+      setFee(null);
+      setFeeError(null);
+      setGenesisHash(null);
+      setProvenance(null);
       setPoolsStatus('error');
       setPoolsError('E-0501');
       setFeedStatus('error');
@@ -257,11 +290,17 @@ export default function App() {
                 onChange={(e) => setDraft({ ...draft, mode: e.target.value as TransportConfig['mode'] })}
                 data-testid="explorer-mode"
               >
+                <option value="live">{lang === 'fa' ? 'تست‌نت زنده (/v1 هم‌مبدأ)' : 'Live Testnet (/v1 same-origin)'}</option>
                 <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                 <option value="ohttp">OHTTP</option>
                 <option value="tor">Tor</option>
               </select>
             </Field>
+            {draft.mode === 'live' ? (
+              <Field label={lang === 'fa' ? 'پروکسی هم‌مبدأ' : 'Same-origin proxy'}>
+                <input className={inputClass} dir="ltr" value="/v1/* → live testnet indexer" readOnly data-testid="explorer-live-endpoint" />
+              </Field>
+            ) : null}
             {draft.mode === 'local' ? (
               <Field label={lang === 'fa' ? 'آدرس نود محلی' : 'Local node URL'}>
                 <input
@@ -344,9 +383,19 @@ export default function App() {
       {trustState === 'blocked' ? (
         <Banner tone="danger" className="mb-4">
           {lang === 'fa'
-            ? 'هیچ مسیر محافظت‌شده‌ای تنظیم نشده (نود محلی / OHTTP / Tor). اکسپلورر بدون اتصال، «—» و کد E-0501 را نشان می‌دهد و هیچ دادهٔ ساختگی نمی‌سازد.'
-            : 'No protected route is configured (local node / OHTTP / Tor). Without a connection the explorer shows “—” and E-0501, never invented data.'}
+            ? 'هیچ مسیری تنظیم نشده (تست‌نت زنده / نود محلی / OHTTP / Tor). اکسپلورر Fail-Closed است: بدون اتصال، «—» و کد E-0501 را نشان می‌دهد و هیچ دادهٔ ساختگی نمی‌سازد.'
+            : 'No route is configured (Live Testnet / local node / OHTTP / Tor). Fail-Closed: without a connection the explorer shows “—” and E-0501, never invented data.'}
         </Banner>
+      ) : null}
+
+      {trustState === 'live' && wasmReady && (feedError !== null || poolsError !== null || feeError !== null) ? (
+        <div data-testid="live-fail-closed">
+          <Banner tone="danger" className="mb-4">
+            {lang === 'fa'
+              ? 'نقطهٔ پایانی تست‌نت زنده خطا داد — Fail-Closed: هیچ داده‌ای ساخته نمی‌شود و کد خطای واقعی نمایش داده می‌شود.'
+              : 'The Live Testnet endpoint failed — Fail-Closed: no invented data is shown; the real error code is displayed.'}
+          </Banner>
+        </div>
       ) : null}
 
       {route.name === 'home' || route.name === 'block' ? (
@@ -362,6 +411,7 @@ export default function App() {
           <BlockFeed
             page={page}
             tip={tip}
+            genesisHash={genesisHash}
             status={feedStatus}
             errorCode={feedError}
             lang={lang}
@@ -386,10 +436,11 @@ export default function App() {
                           prev <bdi dir="ltr" className="font-mono">{b.prev_hash}</bdi>
                         </div>
                         <div>
-                          note_root <bdi dir="ltr" className="font-mono">{b.note_root}</bdi>
+                          note_root <bdi dir="ltr" className="font-mono">{b.note_root ?? '—'}</bdi>
                         </div>
                         <div>
-                          note_tree_size <bdi dir="ltr" className="font-mono tabular-nums">{b.note_tree_size}</bdi> · txs{' '}
+                          note_tree_size{' '}
+                          <bdi dir="ltr" className="font-mono tabular-nums">{b.note_tree_size ?? '—'}</bdi> · txs{' '}
                           <bdi dir="ltr" className="font-mono tabular-nums">{b.txs.length}</bdi>
                         </div>
                       </>
@@ -417,11 +468,11 @@ export default function App() {
                                       hash: h.hash,
                                       prev_hash: h.prev_hash ?? '',
                                       timestamp: h.timestamp,
-                                      note_tree_size: h.note_tree_size ?? 0,
-                                      note_root: h.note_root ?? '',
-                                      nullifier_tree_size: h.nullifier_tree_size ?? 0,
-                                      nullifier_root: h.nullifier_root ?? '',
-                                      finality: h.finality_state ?? 'POW_UNFINALIZED',
+                                      note_tree_size: h.note_tree_size,
+                                      note_root: h.note_root,
+                                      nullifier_tree_size: h.nullifier_tree_size,
+                                      nullifier_root: h.nullifier_root,
+                                      finality: h.finality_state ?? 'UNKNOWN',
                                       txs: [],
                                     },
                                   ],
@@ -459,8 +510,8 @@ export default function App() {
         <EpochFeeScheduleCard
           tip={tip}
           fee={fee}
-          status={poolsStatus}
-          errorCode={poolsError ?? feedError}
+          status={feeError ? 'error' : poolsStatus}
+          errorCode={poolsError ?? feeError ?? feedError}
           lang={lang}
           onRetry={() => void fetchAll()}
         />

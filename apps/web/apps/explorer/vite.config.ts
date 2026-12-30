@@ -2,6 +2,18 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
+const LIVE_INDEXER_ORIGIN = 'https://q76fzl76-rust-lemonz-testnet.apps-6.websson.cloud';
+
+// Same-origin `/v1/*` development/preview proxy — mirrors the Cloudflare Pages Function
+// in functions/v1/[[path]].ts so the browser CSP stays `connect-src 'self'` for live data.
+const LIVE_PROXY = {
+  '/v1': {
+    target: LIVE_INDEXER_ORIGIN,
+    changeOrigin: true,
+    rewrite: (path: string) => `/app${path}`,
+  },
+};
+
 const HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -17,7 +29,7 @@ export default defineConfig({
   resolve: {
     alias: { '@lec/core': path.resolve(__dirname, '../../packages/core/src/index.ts') },
   },
-  server: { host: '127.0.0.1', port: 5174, headers: HEADERS },
-  preview: { host: '127.0.0.1', port: 4174, headers: HEADERS },
+  server: { host: '127.0.0.1', port: 5174, headers: HEADERS, proxy: LIVE_PROXY },
+  preview: { host: '127.0.0.1', port: 4174, headers: HEADERS, proxy: LIVE_PROXY },
   build: { target: 'es2022', sourcemap: false, assetsInlineLimit: 0 },
 });

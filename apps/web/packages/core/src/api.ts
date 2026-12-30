@@ -17,6 +17,10 @@ export function assertWalletSyncPath(path: string): void {
 export interface SnapshotInfo {
   height: number;
   hash: string;
+  tree_size?: number;
+  checkpoint_epoch?: number;
+  /** The wire format uses lowercase (`state`); the UI normalizes it to TitleCase. */
+  provenance?: string;
 }
 
 export interface ValuePools {
@@ -78,16 +82,33 @@ export interface HeaderResponse {
   validator_bitmap?: string;
 }
 
+export interface CompactBlockMetadataJson {
+  note_tree_size?: number;
+  nullifier_tree_size?: number;
+  note_root?: string;
+  nullifier_root?: string;
+  value_pools_root?: string;
+  turnstile_root?: string;
+  validator_set_root?: string;
+}
+
 export interface CompactBlockJson {
   height: number;
   hash: string;
   prev_hash: string;
   timestamp: number;
-  note_tree_size: number;
-  note_root: string;
-  nullifier_tree_size: number;
-  nullifier_root: string;
+  note_tree_size?: number;
+  note_root?: string;
+  nullifier_tree_size?: number;
+  nullifier_root?: string;
+  value_pools_root?: string;
+  turnstile_root?: string;
+  validator_set_root?: string;
   finality: string;
+  /** Raw wire field (the live indexer emits `finality_state`). */
+  finality_state?: string;
+  /** Raw wire nested metadata (the live indexer emits this shape). */
+  metadata?: CompactBlockMetadataJson;
   txs: Array<{
     txid: string;
     wtxid?: string;
@@ -112,6 +133,56 @@ export interface CompactPageResponse {
   start: number;
   count: number;
   blocks: CompactBlockJson[];
+}
+
+/** Normalize the live indexer's lowercase provenance label without changing its value. */
+export function normalizeSnapshotInfo(snapshot: SnapshotInfo | undefined): SnapshotInfo | undefined {
+  if (!snapshot) return undefined;
+  const p = snapshot.provenance;
+  if (typeof p !== 'string') return { ...snapshot };
+  const normalized = p === 'state' ? 'State' : p === 'fetch' ? 'Fetch' : p === 'hybrid' ? 'Hybrid' : p;
+  return { ...snapshot, provenance: normalized };
+}
+
+/**
+ * Flatten the live indexer's `{ finality_state, metadata: { note_root, ... } }` compact
+ * block shape into the explorer's canonical shape. Missing fields stay undefined (never 0).
+ */
+export function normalizeCompactBlockJson(raw: CompactBlockJson): CompactBlockJson {
+  const meta = raw.metadata ?? {};
+  const finality = raw.finality ?? raw.finality_state ?? 'UNKNOWN';
+  const noteRoot = raw.note_root ?? meta.note_root;
+  const nullifierRoot = raw.nullifier_root ?? meta.nullifier_root;
+  const noteTreeSize = raw.note_tree_size ?? meta.note_tree_size;
+  const nullifierTreeSize = raw.nullifier_tree_size ?? meta.nullifier_tree_size;
+  const valuePoolsRoot = raw.value_pools_root ?? meta.value_pools_root;
+  const turnstileRoot = raw.turnstile_root ?? meta.turnstile_root;
+  const validatorSetRoot = raw.validator_set_root ?? meta.validator_set_root;
+  const out: CompactBlockJson = {
+    height: raw.height,
+    hash: raw.hash,
+    prev_hash: raw.prev_hash,
+    timestamp: raw.timestamp,
+    finality,
+    txs: Array.isArray(raw.txs) ? raw.txs : [],
+  };
+  if (noteRoot !== undefined) out.note_root = noteRoot;
+  if (nullifierRoot !== undefined) out.nullifier_root = nullifierRoot;
+  if (noteTreeSize !== undefined) out.note_tree_size = noteTreeSize;
+  if (nullifierTreeSize !== undefined) out.nullifier_tree_size = nullifierTreeSize;
+  if (valuePoolsRoot !== undefined) out.value_pools_root = valuePoolsRoot;
+  if (turnstileRoot !== undefined) out.turnstile_root = turnstileRoot;
+  if (validatorSetRoot !== undefined) out.validator_set_root = validatorSetRoot;
+  return out;
+}
+
+export function normalizeCompactPageResponse(raw: CompactPageResponse): CompactPageResponse {
+  return {
+    snapshot: normalizeSnapshotInfo(raw.snapshot),
+    start: raw.start,
+    count: raw.count,
+    blocks: Array.isArray(raw.blocks) ? raw.blocks.map(normalizeCompactBlockJson) : [],
+  };
 }
 
 export interface SubtreeEntryJson {
@@ -170,6 +241,12 @@ export class IndexerClient {
         res.status,
       );
     }
+    if (body === null || typeof body !== 'object') {
+      // A 200 HTML fallback (e.g. an unconfigured SPA route) is not live indexer data.
+      throw new IndexerError('E-0404', 'indexer returned a non-JSON response', res.status);
+    }
+    const obj = body as { snapshot?: SnapshotInfo };
+    if (obj.snapshot) obj.snapshot = normalizeSnapshotInfo(obj.snapshot);
     return body as T;
   }
 
@@ -186,10 +263,11 @@ export class IndexerClient {
     return this.getJson(`/v1/headers/${encodeURIComponent(String(height))}`);
   }
   /** Wallet sync page (`count` ≤ indexer page max). */
-  compact(start: number, count: number): Promise<CompactPageResponse> {
+  async compact(start: number, count: number): Promise<CompactPageResponse> {
     const path = `/v1/compact?start=${start}&count=${count}`;
     assertWalletSyncPath(path);
-    return this.getJson(path);
+    const raw = await this.getJson<CompactPageResponse>(path);
+    return normalizeCompactPageResponse(raw);
   }
   /** Subtrees page for grafting. */
   subtrees(pool: number, start: number, count: number): Promise<SubtreesResponse> {

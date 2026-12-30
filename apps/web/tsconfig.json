@@ -17,6 +17,7 @@
     "apps/wallet-pwa/tests/**/*.tsx",
     "apps/explorer/src/**/*.ts",
     "apps/explorer/src/**/*.tsx",
+    "apps/explorer/functions/**/*.ts",
     "apps/explorer/tests/**/*.ts",
     "apps/explorer/tests/**/*.tsx",
     "apps/portal/src/**/*.ts",

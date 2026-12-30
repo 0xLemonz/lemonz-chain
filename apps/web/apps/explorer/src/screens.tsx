@@ -151,16 +151,17 @@ export function ValuePoolsCard({
 
 export function FinalityBadge({ finality }: { finality: string }) {
   const finalized = finality === 'FINALIZED_QC';
+  const label = finalized ? 'FINALIZED_QC' : finality === 'POW_UNFINALIZED' ? 'POW_UNFINALIZED' : 'UNKNOWN';
   return (
     <span
       data-testid="finality-badge"
-      data-finality={finalized ? 'FINALIZED_QC' : 'POW_UNFINALIZED'}
+      data-finality={label}
       className={cx(
         'inline-flex items-center gap-1 rounded-chip border px-1.5 py-0.5 font-mono text-[10px] font-semibold',
         finalized ? 'border-success/50 bg-success/10 text-success' : 'border-warning/50 bg-warning/10 text-warning',
       )}
     >
-      {finalized ? 'FINALIZED_QC' : 'POW_UNFINALIZED'}
+      {label}
     </span>
   );
 }
@@ -168,6 +169,7 @@ export function FinalityBadge({ finality }: { finality: string }) {
 export function BlockFeed({
   page,
   tip,
+  genesisHash = null,
   status,
   errorCode,
   lang = 'en',
@@ -176,6 +178,7 @@ export function BlockFeed({
 }: {
   page: CompactPageResponse | null;
   tip: TipResponse | null;
+  genesisHash?: string | null;
   status: LoadStatus;
   errorCode: string | null;
   lang?: Lang;
@@ -259,6 +262,10 @@ export function BlockFeed({
           </span>
         </div>
       ) : null}
+      <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2 text-[11px]">
+        <div className="text-fg3">{lang === 'fa' ? 'هش جنسیس (بلاک ۰)' : 'Genesis hash (block 0)'}</div>
+        <MonoAddress value={genesisHash ?? '—'} full testId="genesis-hash" />
+      </div>
     </SectionCard>
   );
 }

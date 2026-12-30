@@ -26,6 +26,7 @@ export const tokens = {
   info: '#53B1FD',
   violet: '#B692F6',
   trust: {
+    live: '#F69C0A',
     local: '#32D583',
     ohttp: '#53B1FD',
     tor: '#B692F6',

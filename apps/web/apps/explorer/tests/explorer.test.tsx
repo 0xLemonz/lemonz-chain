@@ -15,6 +15,7 @@ import {
   type DecodeResult,
 } from '../src/screens';
 import { EXPLORER_NAV, parseExplorerRoute } from '../src/routing';
+import { DEFAULT_TRANSPORT } from '../src/App';
 
 const noop = () => {};
 
@@ -92,6 +93,9 @@ const fee: FeeScheduleResponse = {
 };
 
 describe('explorer routing (no query strings)', () => {
+  it('defaults to the same-origin Live Testnet route', () => {
+    expect(DEFAULT_TRANSPORT).toEqual({ mode: 'live' });
+  });
   it('parses pathname-only routes and builds paths without query', () => {
     expect(parseExplorerRoute('/')).toEqual({ name: 'home' });
     expect(parseExplorerRoute('/block/12')).toEqual({ name: 'block', height: 12 });
@@ -140,9 +144,11 @@ describe('ValuePoolsCard (Turnstile & Value Pools live audit)', () => {
 describe('BlockFeed (PoW + Trailing BFT finality)', () => {
   it('renders FINALIZED_QC and POW_UNFINALIZED badges with tip summary', () => {
     const html = renderToStaticMarkup(
-      <BlockFeed page={page} tip={tip} status="ok" errorCode={null} onSelect={noop} />,
+      <BlockFeed page={page} tip={tip} genesisHash={'ab'.repeat(32)} status="ok" errorCode={null} onSelect={noop} />,
     );
     expect(html).toContain('data-testid="block-feed"');
+    expect(html).toContain('data-testid="genesis-hash"');
+    expect(html).toContain('ab'.repeat(32));
     expect(html).toContain('FINALIZED_QC');
     expect(html).toContain('POW_UNFINALIZED');
     expect((html.match(/data-testid="feed-row"/g) ?? []).length).toBe(2);
@@ -152,6 +158,19 @@ describe('BlockFeed (PoW + Trailing BFT finality)', () => {
     expect(html).toContain('validators: 64');
     expect(html).toContain('quorum: 43');
     expect(html).toContain('20'); // epoch column 1233/60
+  });
+  it('shows UNKNOWN instead of inventing finality when the field is missing', () => {
+    const html = renderToStaticMarkup(
+      <BlockFeed
+        page={{ ...page, blocks: [{ ...page.blocks[0]!, finality: 'UNKNOWN' }] }}
+        tip={null}
+        genesisHash={null}
+        status="ok"
+        errorCode={null}
+      />,
+    );
+    expect(html).toContain('data-finality="UNKNOWN"');
+    expect(html).toContain('—');
   });
   it('shows error code and hides rows on error', () => {
     const html = renderToStaticMarkup(

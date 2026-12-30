@@ -8,7 +8,7 @@
  */
 import { LecError } from './errors';
 
-export type TrustState = 'local' | 'ohttp' | 'tor' | 'blocked';
+export type TrustState = 'live' | 'local' | 'ohttp' | 'tor' | 'blocked';
 
 export interface TrustDescriptor {
   state: TrustState;
@@ -22,6 +22,16 @@ export interface TrustDescriptor {
 }
 
 export const TRUST_STATES: Record<TrustState, TrustDescriptor> = {
+  live: {
+    state: 'live',
+    labelEn: 'Live Testnet — same-origin indexer',
+    labelFa: 'تست‌نت زنده — ایندکسر هم‌مبدأ',
+    colorVar: 'var(--trust-live)',
+    icon: 'shield-check',
+    broadcastAllowed: false,
+    detailEn: 'Read-only public testnet data via same-origin /v1. No keys, txids or secrets are sent.',
+    detailFa: 'دادهٔ عمومی تست‌نت به‌صورت فقط‌خواندنی از /v1 هم‌مبدأ. هیچ کلید، txid یا رازی ارسال نمی‌شود.',
+  },
   local: {
     state: 'local',
     labelEn: 'Local node — direct verification',
@@ -65,8 +75,8 @@ export const TRUST_STATES: Record<TrustState, TrustDescriptor> = {
 };
 
 export interface TransportConfig {
-  /** Protected mode the user selected. */
-  mode: 'local' | 'ohttp' | 'tor';
+  /** Protected/live mode the user selected. */
+  mode: 'live' | 'local' | 'ohttp' | 'tor';
   /** Loopback JSON-RPC/indexer URL for `local` mode (must be 127.0.0.1 / localhost / [::1]). */
   localUrl?: string;
   /** OHTTP gateway base URL (https only). */
@@ -103,6 +113,11 @@ export type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<
 
 /** Resolves the current trust state from the selected mode + reachability. */
 export function resolveTrustState(config: TransportConfig): TrustState {
+  if (config.mode === 'live') {
+    // The live route is same-origin only: `/v1/*` is served by the Pages Function
+    // (or the Vite dev proxy), so the strict CSP needs no third-party connect-src.
+    return 'live';
+  }
   if (config.mode === 'local') {
     return config.localUrl && isLoopbackUrl(config.localUrl) ? 'local' : 'blocked';
   }
@@ -220,6 +235,10 @@ export class TransportController {
     if (!path.startsWith('/')) throw new LecError('E-0404', 'API path must be absolute');
     if (/viewkey|view_key|ivk|ovk|seed|mnemonic/i.test(path)) {
       throw new LecError('E-0404', 'secrets are never allowed in URLs');
+    }
+    if (state === 'live') {
+      if (!path.startsWith('/v1/')) throw new LecError('E-0404', 'live testnet route only serves /v1/*');
+      return this.rawFetch(path, { ...init, credentials: 'omit', cache: 'no-store' });
     }
     if (state === 'local') {
       const url = `${this.config.localUrl!.replace(/\/$/, '')}${path}`;

@@ -215,6 +215,7 @@ describe('address poisoning (Jack #311)', () => {
 
 describe('trust & fail-closed transport', () => {
   it('resolves trust states and blocks without fallback', async () => {
+    expect(resolveTrustState({ mode: 'live' })).toBe('live');
     expect(resolveTrustState({ mode: 'local', localUrl: 'http://127.0.0.1:17101' })).toBe('local');
     expect(resolveTrustState({ mode: 'local', localUrl: 'https://evil.example' })).toBe('blocked');
     expect(isLoopbackUrl('http://localhost:17101')).toBe(true);
@@ -244,6 +245,23 @@ describe('trust & fail-closed transport', () => {
     expect(tip.url).toBe('http://127.0.0.1:17101/v1/tip');
     expect(calls).toBe(1);
     await expect(local.fetch('/v1/tip?viewkey=secret')).rejects.toMatchObject({ code: 'E-0404' });
+
+    // Live testnet mode is same-origin `/v1/*` only (strict CSP connect-src 'self').
+    let liveUrl = '';
+    let liveInit: RequestInit | undefined;
+    const live = new TransportController({ mode: 'live' }, async (input, init) => {
+      liveUrl = String(input);
+      liveInit = init;
+      return new Response(JSON.stringify({ height: 0 }), { status: 200 });
+    });
+    expect(live.trustState).toBe('live');
+    expect(live.broadcastAllowed).toBe(false);
+    const liveTip = await live.fetchJson<{ height: number }>('/v1/tip');
+    expect(liveTip.height).toBe(0);
+    expect(liveUrl).toBe('/v1/tip');
+    expect(liveInit?.credentials).toBe('omit');
+    expect(liveInit?.cache).toBe('no-store');
+    await expect(live.fetch('/other/path')).rejects.toMatchObject({ code: 'E-0404' });
   });
 
   it('OHTTP mode seals 16,384-byte single frames and rejects bad responses', async () => {
@@ -408,6 +426,68 @@ describe('privacy allowlist & explorer URL safety', () => {
     const blocked = new TransportController({ mode: 'ohttp' });
     const client = new IndexerClient(blocked);
     expect(() => client.fetchTxById('aa'.repeat(32))).toThrow(/privacy/);
+  });
+  it('IndexerClient normalizes live wire shapes (metadata/finality_state/lowercase provenance) and rejects HTML', async () => {
+    const live = new TransportController({ mode: 'live' }, async (input) => {
+      const url = String(input);
+      if (url === '/v1/compact?start=0&count=1') {
+        return new Response(
+          JSON.stringify({
+            snapshot: { height: 0, hash: 'aa'.repeat(32), provenance: 'state' },
+            start: 0,
+            count: 1,
+            blocks: [
+              {
+                height: 0,
+                hash: 'bb'.repeat(32),
+                prev_hash: '00'.repeat(32),
+                timestamp: 1798618364,
+                finality_state: 'POW_UNFINALIZED',
+                metadata: {
+                  note_root: '11'.repeat(32),
+                  note_tree_size: 0,
+                  nullifier_root: '22'.repeat(32),
+                  nullifier_tree_size: 0,
+                },
+                txs: [],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === '/v1/value-pools') {
+        return new Response(
+          JSON.stringify({
+            snapshot: { height: 0, hash: 'aa'.repeat(32), provenance: 'state' },
+            transparent_supply: '0',
+            shielded_pool_supply: '0',
+            lockbox_supply: '0',
+            total_supply: '0',
+            cumulative_issuance: '0',
+            cumulative_fees: '0',
+            turnstile_root: '33'.repeat(32),
+            height: 0,
+            epoch: 0,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('<html>Spa fallback</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    });
+    const client = new IndexerClient(live);
+    const page = await client.compact(0, 1);
+    expect(page.snapshot?.provenance).toBe('State');
+    expect(page.blocks[0]!.finality).toBe('POW_UNFINALIZED');
+    expect(page.blocks[0]!.note_root).toBe('11'.repeat(32));
+    expect(page.blocks[0]!.nullifier_tree_size).toBe(0);
+    const vp = await client.valuePools();
+    expect(vp.snapshot?.provenance).toBe('State');
+    await expect(client.feeSchedule()).rejects.toMatchObject({ code: 'E-0404' });
+    const blocked = new TransportController({ mode: 'live' }, async () =>
+      new Response(JSON.stringify({ ok: false, error: { lec_code: 'E-0903', message: 'not found: /v1/nope' } }), { status: 404 }),
+    );
+    await expect(new IndexerClient(blocked).tip()).rejects.toMatchObject({ code: 'E-0903', status: 404 });
   });
   it('never places viewkey/txid/memo in explorer URLs and strips incoming ones', () => {
     expect(core.explorerPath({ name: 'home' })).toBe('/');
@@ -631,6 +711,7 @@ describe('VaultClient with WASM LecVault (multi-wrap DEK, PRF/recovery/password)
 describe('shared components (SSR render)', () => {
   it('TrustBadge renders all four states', () => {
     for (const [state, label] of [
+      ['live', 'Live Testnet'],
       ['local', 'Local node'],
       ['ohttp', 'OHTTP'],
       ['tor', 'Tor'],

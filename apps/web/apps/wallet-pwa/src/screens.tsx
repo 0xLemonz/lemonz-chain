@@ -74,6 +74,7 @@ export interface GraftingInfo {
 export function OnboardingScreen({
   lang,
   state,
+  wasmReady = true,
   onStart,
   onRestore,
   onDeferBackup,
@@ -83,6 +84,8 @@ export function OnboardingScreen({
 }: {
   lang: Lang;
   state: OnboardingState;
+  /** Phase 8 Wave 4 (P1): WASM crypto engine is loaded — CTAs stay disabled with a clear hint until ready. */
+  wasmReady?: boolean;
   onStart: () => void;
   /** Restore an existing wallet from a 24-word BIP-39 phrase (normalized + validated by WASM). */
   onRestore?: (phrase: string) => void;
@@ -110,20 +113,40 @@ export function OnboardingScreen({
           <li>• {lang === 'fa' ? 'کلید مشاهده هرگز قابل لغو نیست — قبل از اشتراک هشدار می‌بینی.' : 'Viewing access can never be revoked — you are warned before sharing.'}</li>
         </ul>
         {state.errorCode ? <ErrorCard code={state.errorCode} lang={lang} className="mb-3" /> : null}
+        {!wasmReady ? (
+          <p
+            role="status"
+            aria-live="polite"
+            data-testid="wasm-loading-hint"
+            className="mb-3 flex items-center gap-2 rounded-field border border-info/40 bg-info/10 px-2.5 py-2 text-xs text-fg2"
+          >
+            <span aria-hidden="true" className="inline-block h-2 w-2 animate-pulse rounded-full bg-info" />
+            {lang === 'fa' ? 'در حال بارگذاری موتور رمزنگاری WASM…' : 'Loading WASM crypto engine…'}
+          </p>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={onStart} disabled={state.step === 'creating'} data-testid="create-wallet" className="w-full sm:w-auto">
+          <Button
+            onClick={onStart}
+            disabled={state.step === 'creating' || !wasmReady}
+            data-testid="create-wallet"
+            className="w-full sm:w-auto"
+          >
             {state.step === 'creating'
               ? lang === 'fa'
                 ? 'در حال ساخت…'
                 : 'Creating…'
-              : lang === 'fa'
-                ? 'ساخت کیف‌پول (یک لمس)'
-                : 'Create wallet (1 tap)'}
+              : !wasmReady
+                ? lang === 'fa'
+                  ? 'در حال بارگذاری WASM…'
+                  : 'Loading WASM…'
+                : lang === 'fa'
+                  ? 'ساخت کیف‌پول (یک لمس)'
+                  : 'Create wallet (1 tap)'}
           </Button>
           <Button
             variant="secondary"
             onClick={() => setRestoreOpen((v) => !v)}
-            disabled={state.step === 'creating'}
+            disabled={state.step === 'creating' || !wasmReady}
             data-testid="restore-wallet"
             className="w-full sm:w-auto"
           >
@@ -156,7 +179,7 @@ export function OnboardingScreen({
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button
                 onClick={() => onRestore?.(restorePhrase)}
-                disabled={restorePhrase.trim().length === 0}
+                disabled={restorePhrase.trim().length === 0 || !wasmReady}
                 data-testid="restore-confirm"
               >
                 {lang === 'fa' ? 'بازیابی کیف‌پول' : 'Restore wallet'}
@@ -1972,6 +1995,7 @@ export function PublicSendCard({
 export function UnlockWalletScreen({
   lang,
   password,
+  wasmReady = true,
   onPassword,
   onUnlock,
   busy = false,
@@ -1980,6 +2004,8 @@ export function UnlockWalletScreen({
 }: {
   lang: Lang;
   password: string;
+  /** Phase 8 Wave 4 (P1): WASM crypto engine is loaded — Unlock stays disabled with a clear hint until ready. */
+  wasmReady?: boolean;
   onPassword: (v: string) => void;
   onUnlock: (passphrase: string) => void;
   busy?: boolean;
@@ -2015,15 +2041,40 @@ export function UnlockWalletScreen({
           value={password}
           onChange={(e) => onPassword(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') onUnlock(password);
+            if (e.key === 'Enter' && wasmReady) onUnlock(password);
           }}
           data-testid="unlock-wallet-password"
         />
       </Field>
+      {!wasmReady ? (
+        <p
+          role="status"
+          aria-live="polite"
+          data-testid="wasm-loading-hint"
+          className="mt-3 flex items-center gap-2 rounded-field border border-info/40 bg-info/10 px-2.5 py-2 text-xs text-fg2"
+        >
+          <span aria-hidden="true" className="inline-block h-2 w-2 animate-pulse rounded-full bg-info" />
+          {fa ? 'در حال بارگذاری موتور رمزنگاری WASM…' : 'Loading WASM crypto engine…'}
+        </p>
+      ) : null}
       {errorCode ? <ErrorCard code={errorCode} lang={lang} className="mt-3" /> : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button onClick={() => onUnlock(password)} disabled={busy || password.length === 0} data-testid="unlock-wallet-button">
-          {busy ? (fa ? 'در حال باز کردن…' : 'Unlocking…') : fa ? 'باز کردن قفل' : 'Unlock wallet'}
+        <Button
+          onClick={() => onUnlock(password)}
+          disabled={busy || password.length === 0 || !wasmReady}
+          data-testid="unlock-wallet-button"
+        >
+          {busy
+            ? fa
+              ? 'در حال باز کردن…'
+              : 'Unlocking…'
+            : !wasmReady
+              ? fa
+                ? 'در حال بارگذاری WASM…'
+                : 'Loading WASM…'
+              : fa
+                ? 'باز کردن قفل'
+                : 'Unlock wallet'}
         </Button>
       </div>
       <div className="mt-4 border-t border-borderSubtle pt-3">

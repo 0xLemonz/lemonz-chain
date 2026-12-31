@@ -9,6 +9,7 @@ import {
   cx,
   formatLem,
   inputClass,
+  type CloudStatusResponse,
   type CompactPageResponse,
   type DecodedCompactTx,
   type FeeScheduleResponse,
@@ -222,6 +223,7 @@ export function BlockFeed({
   page,
   tip,
   genesisHash = null,
+  nodeStatus = null,
   status,
   errorCode,
   lang = 'en',
@@ -231,6 +233,8 @@ export function BlockFeed({
   page: CompactPageResponse | null;
   tip: TipResponse | null;
   genesisHash?: string | null;
+  /** Phase 8 Wave 4 (P2): live /v1/status snapshot — validators/quorum come from here, never hardcoded. */
+  nodeStatus?: CloudStatusResponse | null;
   status: LoadStatus;
   errorCode: string | null;
   lang?: Lang;
@@ -238,6 +242,12 @@ export function BlockFeed({
   onRetry?: () => void;
 }) {
   const blocks = page ? [...page.blocks].reverse() : [];
+  // Live values from /v1/status; “—” when the node does not report them (never invented 64/43).
+  const validatorsText = typeof nodeStatus?.validator_count === 'number' ? String(nodeStatus.validator_count) : '—';
+  const quorumText =
+    typeof nodeStatus?.finality_quorum === 'string' && nodeStatus.finality_quorum.trim()
+      ? nodeStatus.finality_quorum.trim().slice(0, 16)
+      : '—';
   return (
     <SectionCard
       title={lang === 'fa' ? 'خوراک بلاک‌ها و QC (PoW + Trailing BFT)' : 'PoW + Trailing BFT block / QC feed'}
@@ -338,10 +348,12 @@ export function BlockFeed({
         </>
       ) : null}
       {tip ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3">
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-fg3" data-testid="block-feed-tip-summary">
           <FinalityBadge finality={tip.finality_state} />
-          <span>
-            {lang === 'fa' ? 'نوک فعلی · ویرایشگرها: ۶۴ · حد نصاب: ۴۳' : 'Current tip · validators: 64 · quorum: 43'}
+          <span data-testid="block-feed-validators-quorum">
+            {lang === 'fa'
+              ? `نوک فعلی · ویرایش‌گرها: ${validatorsText} · حد نصاب: ${quorumText}`
+              : `Current tip · validators: ${validatorsText} · quorum: ${quorumText}`}
           </span>
         </div>
       ) : null}

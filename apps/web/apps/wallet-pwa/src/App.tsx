@@ -150,6 +150,10 @@ export default function App() {
   const [pubSendBusy, setPubSendBusy] = useState(false);
   const [liveNode, setLiveNode] = useState<CloudStatusResponse | null>(null);
   const [liveNodeError, setLiveNodeError] = useState<string | null>(null);
+  // Phase 8 Wave 4 (P2): single-flight /v1/status refresh shared by the card Refresh button,
+  // refreshPublicAccount and resume refresh — stale responses are dropped via the seq guard.
+  const nodeStatusInFlightRef = useRef<Promise<void> | null>(null);
+  const nodeStatusSeqRef = useRef(0);
   const [faucetBalance, setFaucetBalance] = useState<FaucetBalanceResponse | null>(null);
   const [faucetBalanceError, setFaucetBalanceError] = useState<string | null>(null);
   const [faucetState, setFaucetState] = useState<FaucetUiState>({ phase: 'idle' });
@@ -293,29 +297,42 @@ export default function App() {
   const trustState = transport.trustState;
 
   // ---- Live Testnet node status (same-origin /v1 proxy) + honest faucet balance -------
-  useEffect(() => {
+  const refreshNodeStatus = (): Promise<void> => {
     if (transport.trustState === 'blocked') {
+      nodeStatusInFlightRef.current = null;
       setLiveNode(null);
       setLiveNodeError('E-0501');
-      return;
+      return Promise.resolve();
     }
-    let cancelled = false;
-    (async () => {
+    if (nodeStatusInFlightRef.current) return nodeStatusInFlightRef.current;
+    const seq = ++nodeStatusSeqRef.current;
+    const run = (async () => {
       try {
         const st = await new IndexerClient(transport).status();
-        if (cancelled) return;
+        if (seq !== nodeStatusSeqRef.current) return;
         setLiveNode(st);
         setLiveNodeError(null);
       } catch (e) {
         // Tab-suspend abort: keep the last valid node status — never flash a fake error.
-        if (cancelled || isAbortError(e)) return;
+        if (seq !== nodeStatusSeqRef.current || isAbortError(e)) return;
         setLiveNode(null);
         setLiveNodeError(fetchErrorCode(e, 'E-0404'));
+      } finally {
+        if (nodeStatusSeqRef.current === seq) nodeStatusInFlightRef.current = null;
       }
     })();
+    nodeStatusInFlightRef.current = run;
+    return run;
+  };
+
+  useEffect(() => {
+    void refreshNodeStatus();
     return () => {
-      cancelled = true;
+      // Invalidate an in-flight response from this transport/tick; the next effect run refetches once.
+      nodeStatusSeqRef.current += 1;
+      nodeStatusInFlightRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, trustTick]);
 
   useEffect(() => {
@@ -422,6 +439,9 @@ export default function App() {
       return;
     }
     setPublicLoading(true);
+    // P2: a confirmed block updates the public account view; refresh the node snapshot in the
+    // same sweep (single-flight — joins any /v1/status request already in progress).
+    const nodeRefresh = refreshNodeStatus();
     try {
       const acc = await new IndexerClient(transport).publicAccount(publicAddress);
       setPublicAccount(acc);
@@ -433,6 +453,7 @@ export default function App() {
     } finally {
       setPublicLoading(false);
     }
+    await nodeRefresh;
   };
 
   const setupPublicIdentity = (phrase: string) => {
@@ -1373,6 +1394,7 @@ export default function App() {
         <UnlockWalletScreen
           lang={lang}
           password={unlockPassword}
+          wasmReady={wasm !== null}
           onPassword={setUnlockPassword}
           onUnlock={(p) => void handleUnlockStored(p)}
           busy={unlockBusy}
@@ -1383,6 +1405,7 @@ export default function App() {
         <OnboardingScreen
           lang={lang}
           state={onboarding}
+          wasmReady={wasm !== null}
           onStart={handleCreate}
           onRestore={(phrase) => void handleRestore(phrase)}
           onDeferBackup={() => dispatchOnboarding({ type: 'defer-backup' })}
@@ -1427,7 +1450,9 @@ export default function App() {
             trustState={trustState}
             node={liveNode}
             error={liveNodeError}
-            onRefresh={() => setTrustTick((t) => t + 1)}
+            onRefresh={() => {
+              void refreshNodeStatus();
+            }}
           />
           <PublicLecCard
             lang={lang}

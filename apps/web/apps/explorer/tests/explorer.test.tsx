@@ -161,9 +161,54 @@ describe('BlockFeed (PoW + Trailing BFT finality)', () => {
     expect(html).toContain('Tip: block 1234');
     expect(html).toContain('epoch 20');
     expect(html).toContain('finalized height 1199');
-    expect(html).toContain('validators: 64');
-    expect(html).toContain('quorum: 43');
+    // Phase 8 Wave 4 (P2): no hardcoded 64/43 — without a live /v1/status the values are “—”.
+    expect(html).toContain('validators: —');
+    expect(html).toContain('quorum: —');
+    expect(html).not.toContain('validators: 64');
+    expect(html).not.toContain('quorum: 43');
     expect(html).toContain('20'); // epoch column 1233/60
+  });
+  it('renders live validators/quorum from /v1/status (7 / 5/7), never the hardcoded 64/43, and — when missing', () => {
+    const live = renderToStaticMarkup(
+      <BlockFeed
+        page={page}
+        tip={tip}
+        genesisHash={'ab'.repeat(32)}
+        nodeStatus={{ ok: true, validator_count: 7, finality_quorum: '5/7' }}
+        status="ok"
+        errorCode={null}
+        onSelect={noop}
+      />,
+    );
+    expect(live).toContain('data-testid="block-feed-validators-quorum"');
+    expect(live).toContain('validators: 7');
+    expect(live).toContain('quorum: 5/7');
+    expect(live).not.toContain('validators: 64');
+    expect(live).not.toContain('quorum: 43');
+
+    const legacy = renderToStaticMarkup(
+      <BlockFeed page={page} tip={tip} nodeStatus={{ ok: true }} status="ok" errorCode={null} onSelect={noop} />,
+    );
+    expect(legacy).toContain('validators: —');
+    expect(legacy).toContain('quorum: —');
+    expect(legacy).not.toContain('validators: 64');
+    expect(legacy).not.toContain('quorum: 43');
+
+    const fa = renderToStaticMarkup(
+      <BlockFeed
+        page={page}
+        tip={tip}
+        nodeStatus={{ ok: true, validator_count: 7, finality_quorum: '5/7' }}
+        status="ok"
+        errorCode={null}
+        lang="fa"
+        onSelect={noop}
+      />,
+    );
+    expect(fa).toContain('نوک فعلی');
+    expect(fa).toContain('نوک فعلی · ویرایش‌گرها: 7 · حد نصاب: 5/7');
+    expect(fa).not.toContain('۶۴');
+    expect(fa).not.toContain('۴۳');
   });
   it('shows UNKNOWN instead of inventing finality when the field is missing', () => {
     const html = renderToStaticMarkup(

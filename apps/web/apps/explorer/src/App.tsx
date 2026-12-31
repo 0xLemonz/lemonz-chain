@@ -943,6 +943,7 @@ export default function App() {
             page={page}
             tip={tip}
             genesisHash={genesisHash}
+            nodeStatus={nodeStatus}
             status={feedStatus}
             errorCode={feedError}
             lang={lang}

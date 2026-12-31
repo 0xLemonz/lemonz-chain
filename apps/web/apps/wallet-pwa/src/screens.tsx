@@ -344,8 +344,8 @@ export function HomeScreen({
       <Banner tone="info">
         <span data-testid="shielded-phase8b-note">
           {lang === 'fa'
-            ? 'استخر محرمانه (LECS1، BN254 Groth16) وریفایر واقعی روی زنجیره دارد؛ ولی خرج‌کردن از مرورگر فعلاً به WASM پروور ark-groth16 نیاز دارد که در این بیلد نیست. مسیر زنده و قابل خرج امروز «Public LEC» (tut…) پایین‌تر است — شفاف، نه محرمانه.'
-            : 'The Shielded pool (LECS1, BN254 Groth16) has a real verifier live on-chain, but spending from this browser needs the ark-groth16 prover WASM, which is not in this build yet. The live spendable path today is Public LEC (tut…) below — transparent, not private.'}
+            ? 'پروور ark-groth16 WASM (BN254 / LECS1) در این بیلد فعال است — ساخت اثبات خصوصی داخل WebWorker همان‌مبدأ انجام می‌شود (فاست شیلدد با الگوی Public Mint → Private Spend؛ وریفایر روی زنجیره فعال با تک‌کلید تست‌نت). مسیر شفاف Public LEC (tut…) هم همچنان پایین‌تر زنده است.'
+            : 'The ark-groth16 prover WASM (BN254 / LECS1) is bundled in this build — proving runs inside a dedicated same-origin Web Worker (Shielded faucet uses Public Mint → Private Spend; single-party testnet setup). Transparent Public LEC (tut…) is also live below.'}
         </span>
       </Banner>
       {kickingIdle ? (

@@ -106,6 +106,56 @@ import {
 export const MAX_SYNC_BRANCH_BLOCKS = 10_000;
 export const MAX_SYNC_BRANCH_BUNDLE_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Canonical root of the **empty** depth-32 `LEC_POSEIDON_NCT` Note Commitment Tree
+ * (`lec_state::merkle::empty_subtree(32)` == `lec_wallet_core::GraftFrontier::new().root()`,
+ * 32-byte little-endian canonical `Fp` encoding; pinned by the Rust test
+ * `empty_frontier_root_is_canonical_poseidon_depth32_empty`).
+ *
+ * Legacy Cloud-LEC Durable Objects persisted 32 zero bytes as `chain_meta.note_root` at
+ * `note_tree_size === 0` (genesis + empty mined blocks). The wallet's
+ * `LecWallet.scan_compact_page` compares its Poseidon frontier root against the served
+ * `note_root` and fails with `E-0402` (`GraftMismatch`) when handed zeros, so every
+ * read/write path canonicalizes the empty tree root **without re-mining** existing blocks.
+ */
+export const EMPTY_NOTE_TREE_ROOT_HEX =
+  '64a00486748725e63b49b556f9d0d763e8b53fcbc5fdc0733b91ec25ae16de0f';
+
+/** Legacy persisted spelling of an unset note root (32 zero bytes). */
+export const ZERO_NOTE_ROOT_HEX = '00'.repeat(32);
+
+/**
+ * Canonical state commitment for a Note Commitment Tree of `noteTreeSize` leaves:
+ * an empty tree (size 0) that still carries the legacy 32-zero placeholder is served
+ * and persisted as `EMPTY_NOTE_TREE_ROOT_HEX`. Non-empty states are returned unchanged.
+ */
+export function canonicalNoteRoot(noteTreeSize: number | bigint, noteRoot: string): string {
+  const size = typeof noteTreeSize === 'bigint' ? Number(noteTreeSize) : noteTreeSize;
+  const root = noteRoot.toLowerCase();
+  if (size === 0 && root === ZERO_NOTE_ROOT_HEX) return EMPTY_NOTE_TREE_ROOT_HEX;
+  return root;
+}
+
+/**
+ * Accept both spellings of the empty-tree commitment in a header's pre-state check
+ * (canonical Poseidon empty root, or the legacy 32-zero placeholder on blocks mined
+ * before the canonical root existed) so already-live blocks never require re-mining.
+ */
+export function noteRootMatchesHeader(
+  noteTreeSize: number | bigint,
+  stateNoteRoot: string,
+  headerNoteRoot: string,
+): boolean {
+  const size = typeof noteTreeSize === 'bigint' ? Number(noteTreeSize) : noteTreeSize;
+  const header = headerNoteRoot.toLowerCase();
+  const state = stateNoteRoot.toLowerCase();
+  if (size === 0) {
+    if (header === EMPTY_NOTE_TREE_ROOT_HEX || header === ZERO_NOTE_ROOT_HEX) return true;
+    return header === state;
+  }
+  return header === state;
+}
+
 export interface DurableObjectStorageLike {
   sql: SqlStorageLike;
   transactionSync<T>(fn: () => T): T;
@@ -882,7 +932,7 @@ export class ChainDO {
       finalized_hash: m.finalized_hash,
       note_tree_size: m.note_tree_size,
       nullifier_tree_size: m.nullifier_tree_size,
-      note_root: m.note_root,
+      note_root: canonicalNoteRoot(m.note_tree_size, m.note_root),
       nullifier_root: m.nullifier_root,
       value_pools_root: m.value_pools_root,
       turnstile_root: m.turnstile_root,
@@ -1472,7 +1522,7 @@ export class ChainDO {
         throw new LecError('E-1109', 'CIRCUIT_VERSION_MISMATCH: header circuit_version mismatch');
       }
       const rootMatches =
-        toHex(h.noteRoot) === meta.note_root.toLowerCase() &&
+        noteRootMatchesHeader(meta.note_tree_size, meta.note_root, toHex(h.noteRoot)) &&
         toHex(h.nullifierRoot) === meta.nullifier_root.toLowerCase() &&
         toHex(h.valuePoolsRoot) === meta.value_pools_root.toLowerCase() &&
         toHex(h.turnstileRoot) === meta.turnstile_root.toLowerCase() &&
@@ -1618,7 +1668,13 @@ export class ChainDO {
           epoch,
           candidate.height,
           toBlob(blockHashBytes),
-          toBlob(sha256(utf8Encode(`${nextMeta.note_root}:${nextMeta.nullifier_root}`))),
+          toBlob(
+            sha256(
+              utf8Encode(
+                `${canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root)}:${nextMeta.nullifier_root}`,
+              ),
+            ),
+          ),
           toBlob(fromHex(candidate.qc.signer_bitmap)),
           toBlob(fromHex(candidate.qc.aggregate_sig || '00')),
           candidate.qc.phase,
@@ -1635,6 +1691,7 @@ export class ChainDO {
       nextMeta.tip_timestamp = candidate.timestamp;
       nextMeta.epoch = epoch;
       nextMeta.note_tree_size = nextMeta.note_tree_size + actionWeight;
+      nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = leafIndex;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
       nextMeta.cumulative_work = cumulative;
@@ -1709,7 +1766,7 @@ export class ChainDO {
         hash: m.tip_hash,
         prev_hash: m.tip_prev_hash,
         timestamp: m.tip_timestamp,
-        note_root: m.note_root,
+        note_root: canonicalNoteRoot(m.note_tree_size, m.note_root),
         nullifier_root: m.nullifier_root,
         value_pools_root: m.value_pools_root,
         turnstile_root: m.turnstile_root,
@@ -1807,7 +1864,7 @@ export class ChainDO {
         hash: meta.tip_hash,
         prevHash: meta.tip_prev_hash,
         timestamp: meta.tip_timestamp,
-        note_root: meta.note_root,
+        note_root: canonicalNoteRoot(meta.note_tree_size, meta.note_root),
         nullifier_root: meta.nullifier_root,
         value_pools_root: meta.value_pools_root,
         turnstile_root: meta.turnstile_root,
@@ -1827,7 +1884,7 @@ export class ChainDO {
         hash: meta.genesis_hash,
         prevHash: '00'.repeat(32),
         timestamp: 0,
-        note_root: toHex(pre.noteRoot),
+        note_root: canonicalNoteRoot(Number(pre.noteTreeSize), toHex(pre.noteRoot)),
         nullifier_root: toHex(pre.nullifierRoot),
         value_pools_root: toHex(pre.valuePoolsRoot),
         turnstile_root: toHex(pre.turnstileRoot),
@@ -1845,7 +1902,7 @@ export class ChainDO {
       hash: toHex(row.hash),
       prevHash: toHex(row.prev_hash),
       timestamp: row.ts,
-      note_root: toHex(pre.noteRoot),
+      note_root: canonicalNoteRoot(Number(pre.noteTreeSize), toHex(pre.noteRoot)),
       nullifier_root: toHex(pre.nullifierRoot),
       value_pools_root: toHex(pre.valuePoolsRoot),
       turnstile_root: toHex(pre.turnstileRoot),
@@ -2169,7 +2226,7 @@ export class ChainDO {
         throw new LecError('E-1109', `CIRCUIT_VERSION_MISMATCH: branch block ${i} circuit_version != active ${simMeta.circuit_version}`);
       }
       const rootsMatch =
-        toHex(h.noteRoot) === simMeta.note_root.toLowerCase() &&
+        noteRootMatchesHeader(simMeta.note_tree_size, simMeta.note_root, toHex(h.noteRoot)) &&
         toHex(h.nullifierRoot) === simMeta.nullifier_root.toLowerCase() &&
         toHex(h.valuePoolsRoot) === simMeta.value_pools_root.toLowerCase() &&
         toHex(h.turnstileRoot) === simMeta.turnstile_root.toLowerCase() &&
@@ -2265,6 +2322,7 @@ export class ChainDO {
       nextMeta.tip_timestamp = Number(h.timestamp);
       nextMeta.epoch = epoch;
       nextMeta.note_tree_size = simMeta.note_tree_size + actionWeight;
+      nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
       nextMeta.cumulative_work = cumulative;
@@ -2742,7 +2800,13 @@ export class ChainDO {
         epoch,
         checkpoint.height,
         toBlob(fromHex(checkpointHash)),
-        toBlob(sha256(utf8Encode(`${meta.note_root}:${meta.nullifier_root}`))),
+        toBlob(
+          sha256(
+            utf8Encode(
+              `${canonicalNoteRoot(meta.note_tree_size, meta.note_root)}:${meta.nullifier_root}`,
+            ),
+          ),
+        ),
         toBlob(fromHex(qc.signer_bitmap)),
         toBlob(fromHex(qc.aggregate_sig || '00')),
         qc.phase,
@@ -3445,7 +3509,7 @@ export function defaultGenesisMeta(env: ChainDoEnv, nowSec: number): ChainMeta {
     finalized_epoch: 0,
     epoch: 0,
     note_tree_size: 0,
-    note_root: zero,
+    note_root: EMPTY_NOTE_TREE_ROOT_HEX,
     nullifier_tree_size: 0,
     nullifier_root: zero,
     value_pools_root: zero,

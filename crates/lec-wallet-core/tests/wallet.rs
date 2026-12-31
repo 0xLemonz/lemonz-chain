@@ -1486,3 +1486,13 @@ fn wallet_scanner_batch_sync_matches_batch_frontier() {
         assert_eq!(scanner.frontier.witness(idx), bf.witness(idx));
     }
 }
+
+#[test]
+fn empty_frontier_root_is_canonical_poseidon_depth32_empty() {
+    let root = lec_wallet_core::GraftFrontier::new().root();
+    let state_root = lec_crypto::field::fp_to_repr(lec_state::merkle::empty_subtree(32));
+    assert_eq!(root, state_root, "GraftFrontier::new().root() must equal lec_state empty_subtree(32)");
+    let tree = lec_state::merkle::NoteCommitmentTree::new();
+    assert_eq!(root, tree.root(), "and match the node NCT empty root");
+    println!("EMPTY_NOTE_TREE_ROOT_HEX={}", hex::encode(root));
+}

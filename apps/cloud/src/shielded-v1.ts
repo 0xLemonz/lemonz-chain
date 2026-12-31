@@ -338,6 +338,12 @@ export type ShieldedPolicyResult =
  * `inputs[0] == SHIELDED_DOMAIN_ID`, every public input strictly `< q`,
  * `Σ value_balance_i mod q == fee_lem`. Returns the non-zero nullifiers to insert
  * into `seenNf` (dummy `nf == 0` actions are skipped).
+ *
+ * H-1 (Phase 9 Wave 2A, Bob #739 / defense-in-depth): every `value_balance` must be a
+ * canonical **signed-64** encoding (`0`, `0 < x < 2^64`, or `q − 2^64 < x < q`) and the
+ * INTEGER sum of the signed values must equal `fee_lem` — modular wrap-around alone
+ * (e.g. `vb = q − 1` or a sum exceeding `q`) is rejected fail-closed. Honest proofs
+ * always satisfy this (in-circuit 64-bit range check + `vb = value_in − value_out`).
  */
 export function checkShieldedPolicy(bundle: ParsedShieldedBundle): ShieldedPolicyResult {
   const nInputs = SHIELDED_PUBLIC_INPUT_COUNTS[bundle.kind];
@@ -358,10 +364,25 @@ export function checkShieldedPolicy(bundle: ParsedShieldedBundle): ShieldedPolic
       message: `SHIELDED_DOMAIN: public input[0] ${String(domain)} != SHIELDED_DOMAIN_ID ${SHIELDED_DOMAIN_ID}`,
     };
   }
+  const TWO_64 = 1n << 64n;
   let sum = 0n;
+  let signedSum = 0n;
   const spendNullifiers: Uint8Array[] = [];
   for (const a of bundle.actions) {
     sum = (sum + a.valueBalanceFr) % BN254_FR_MODULUS;
+    const vb = a.valueBalanceFr;
+    let signed: bigint;
+    if (vb === 0n) signed = 0n;
+    else if (vb < TWO_64) signed = vb;
+    else if (vb > BN254_FR_MODULUS - TWO_64) signed = vb - BN254_FR_MODULUS;
+    else {
+      return {
+        ok: false,
+        code: 'VALUE_BALANCE',
+        message: `SHIELDED_VALUE_BALANCE: value_balance ${vb.toString()} is outside the signed-64 range (H-1)`,
+      };
+    }
+    signedSum += signed;
     if (!a.isDummy) spendNullifiers.push(a.nf);
   }
   if (sum !== bundle.feeLem % BN254_FR_MODULUS) {
@@ -369,6 +390,13 @@ export function checkShieldedPolicy(bundle: ParsedShieldedBundle): ShieldedPolic
       ok: false,
       code: 'VALUE_BALANCE',
       message: `SHIELDED_VALUE_BALANCE: Σ value_balance mod q = ${sum.toString()} != fee_lem ${bundle.feeLem.toString()}`,
+    };
+  }
+  if (signedSum !== bundle.feeLem) {
+    return {
+      ok: false,
+      code: 'VALUE_BALANCE',
+      message: `SHIELDED_VALUE_BALANCE: integer Σ value_balance ${signedSum.toString()} != fee_lem ${bundle.feeLem.toString()} (H-1: modular wraparound rejected)`,
     };
   }
   return { ok: true, feeLem: bundle.feeLem, sumValueBalanceModQ: sum, spendNullifiers };

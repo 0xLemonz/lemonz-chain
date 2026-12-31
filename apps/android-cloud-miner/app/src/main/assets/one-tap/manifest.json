@@ -22,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "d9aba9bb29e832161b2a71e7a1fa7fe37218082fbc01cbde4d0227922cc6afcc",
-        "size": 589307
+        "sha256": "1f7987bdd231ce1f75bd2db5141180a9d786ba1c976bbc71dbf4a4719d0db7f2",
+        "size": 625641
       },
       {
         "name": "node/gate.wasm",
@@ -145,8 +145,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "f6dc08a04f6225f3a051eebbc0644e632b2d600a690a3ecb8eae459a87b2acef",
-        "size": 125213
+        "sha256": "8febd1d663c8a65472d09ae59a6a4f7849bd5a7c6c67f202c82391c94c5e5340",
+        "size": 125261
       }
     ],
     "bindings": [

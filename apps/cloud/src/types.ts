@@ -101,6 +101,13 @@ export const LECT1_VERSION = 1;
 export const LECT1_KIND_TRANSFER = 1;
 /** kind=2: faucet mint (signed by the operator faucet Ed25519 key, `mint_nonce = claim_id`). */
 export const LECT1_KIND_MINT = 2;
+/**
+ * Phase 9 Wave 2A — kind=3: `SHIELD` (public `tut…` UTXOs → private BN254 note).
+ * Signed with the separate `LEC_SHIELD_V1\0` domain over inputs (incl. `spender_pk`),
+ * change outputs, `cm_out`, `shield_value_lem` and `fee_lem`. On chain only the
+ * client-computed note commitment `cm_out` + `shield_value_lem` are published.
+ */
+export const LECT1_KIND_SHIELD = 3;
 /** Testnet transparent address network byte (`tut…` payload byte 1). Bound into every signature. */
 export const LECT1_NETWORK_ID = 0x54;
 export const LECT1_MAX_TX_BYTES = 8192;
@@ -112,6 +119,31 @@ export const LECT1_INPUT_BYTES = 130;
 export const LECT1_OUTPUT_BYTES = 28;
 /** mint_nonce(8) + faucet_pk(32) + signature(64) */
 export const LECT1_MINT_TAIL_BYTES = 104;
+/** kind=3 tail: `cm_out[32] || shield_value_lem u64le[8]`. */
+export const LECT1_SHIELD_TAIL_BYTES = 40;
+/** Protocol constant for testnet v1 shield txs (still signed + in the conservation law). */
+export const LECT1_SHIELD_FEE_LEM = 0n;
+/** Dedicated signature domain for kind=3 (`LEC_SHIELD_V1\0`, NUL-terminated, 14 B). */
+export const LECT1_SHIELD_SIGHASH_DOMAIN = 'LEC_SHIELD_V1\0';
+export const LECT1_MAX_SHIELD_OUTPUTS = 16;
+/** Minimal kind=3 wire: base 51 + 1 input 130 + tail 40 + trailer 4 = 225 B. */
+export const LECT1_MIN_SHIELD_BYTES = 51 + 130 + 40 + 4;
+/** Stream-enforced body cap for `application/lecshield1` (413 E-1106 before any DO hop). */
+export const LECT1_SHIELD_MAX_TX_BYTES = 4096;
+/** Dedicated media type for `LECT1` v1 kind=3 (never JSON / octet-stream). */
+export const LECSHIELD1_MEDIA_TYPE = 'application/lecshield1';
+/** Reserved Stage-2 media type for `Unshield` (z→t) — fail-closed until circuit v2 ships. */
+export const LECUNSHIELD1_MEDIA_TYPE = 'application/lecunshield1';
+/** `value_pools_root` V2 composite commitment domain (first shield block onward). */
+export const VALUE_POOLS_ROOT_V2_DOMAIN = 'LEC_VALUE_POOLS_V2\0';
+/** Derived (read-only) Turnstile root v1 domain. */
+export const TURNSTILE_ROOT_V1_DOMAIN = 'LEC_TURNSTILE_V1\0';
+/** Pending-cm reservation TTL (seconds), mirrors pending input/nullifier reservations. */
+export const PENDING_CM_TTL_SECONDS = 3600;
+/** O-1: raw-byte budget for `pending.public_hex` in `/v1/work` (keeps the 16 KiB JSON cap). */
+export const WORK_PUBLIC_HEX_RAW_BUDGET = 5000;
+/** D-19: total verify weight (`Groth16 actionWeight + shield weight`) per `/v1/sync` call. */
+export const SYNC_MAX_VERIFY_WEIGHT = 8;
 export const LECT1_TRAILER_BYTES = 4;
 export const LECT1_ACCOUNT_ID_BYTES = 20;
 export const LECT1_PUBKEY_BYTES = 32;

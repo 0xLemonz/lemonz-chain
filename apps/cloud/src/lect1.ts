@@ -9,7 +9,7 @@
  *
  *   magic  "LECT1"                     5 B
  *   version u8 = 1                     1 B
- *   kind    u8  (1=transfer, 2=mint)   1 B
+ *   kind    u8  (1=transfer, 2=mint, 3=shield)  1 B
  *   reserved u8 = 0                    1 B
  *   genesis_hash  [32]                32 B
  *   network_id  u8 (0x54 testnet)      1 B
@@ -22,14 +22,20 @@
  *       value_lem u64 LE | account_id[20]
  *   mint_nonce u64 LE (kind=2 only)     8 B   (== faucet claim_id)
  *   mint tail (kind=2 only): faucet_pk[32] | signature[64]  96 B
+ *   kind=3 tail: cm_out[32] | shield_value_lem u64 LE  40 B
  *   tx_len  u32 LE                     4 B   (== total bytes; trailing bytes rejected)
  *
  * Binary domain separation (never JSON; Bob #685):
  *   canonical_signed_bytes(tx) = genesis_hash || version || kind || network_id ||
  *       expiry_height || inputs_count || outputs_count ||
  *       (prev_txid || prev_vout_u16le)×inputs || (value_lem || account_id)×outputs ||
- *       (kind==2 ? mint_nonce : nothing)
- *   signing_digest = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)
+ *       (kind==2 ? mint_nonce : nothing) ||
+ *       (kind==3 ? cm_out[32] || shield_value_lem u64le : nothing)
+ *   signing_digest (kind 1/2) = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)
+ *   signing_digest (kind 3)   = SHA-256(shield_v1_preimage)  — dedicated LEC_SHIELD_V1\0
+ *       preimage = "LEC_SHIELD_V1\0" || genesis_hash || network_id || expiry_height ||
+ *       inputs_count || (prev_txid || prev_vout || spender_pk)×inputs || outputs_count ||
+ *       (value_lem || account_id)×outputs || cm_out || shield_value_lem || fee_lem
  *   txid           = SHA-256("LECT1_TXID_V1\0" || canonical_signed_bytes)
  *
  *   account_id = SHA-256("LEC_TU_ED25519_V1" || ed25519_pk)[0..20]
@@ -46,16 +52,21 @@ import {
   LECT1_BASE_BYTES,
   LECT1_INPUT_BYTES,
   LECT1_KIND_MINT,
+  LECT1_KIND_SHIELD,
   LECT1_KIND_TRANSFER,
   LECT1_MAGIC,
   LECT1_MAGIC_BYTES,
   LECT1_MAX_INPUTS,
   LECT1_MAX_OUTPUTS,
+  LECT1_MAX_SHIELD_OUTPUTS,
   LECT1_MAX_TX_BYTES,
   LECT1_MAX_VALUE_LEM,
   LECT1_MINT_TAIL_BYTES,
   LECT1_NETWORK_ID,
   LECT1_OUTPUT_BYTES,
+  LECT1_SHIELD_FEE_LEM,
+  LECT1_SHIELD_SIGHASH_DOMAIN,
+  LECT1_SHIELD_TAIL_BYTES,
   LECT1_SIGHASH_DOMAIN,
   LECT1_TRAILER_BYTES,
   LECT1_TXID_DOMAIN,
@@ -65,6 +76,7 @@ import {
 } from './types';
 import { sha256, toHex, utf8Encode } from './crypto';
 import { FAUCET_DRIP_LEM } from './faucet';
+import { le32ToFrCanonical } from './poseidon-bn254';
 
 export interface Lect1TxInput {
   prevTxid: Uint8Array; // exactly 32
@@ -81,7 +93,7 @@ export interface Lect1TxOutput {
 
 export interface Lect1Tx {
   version: number;
-  kind: typeof LECT1_KIND_TRANSFER | typeof LECT1_KIND_MINT;
+  kind: typeof LECT1_KIND_TRANSFER | typeof LECT1_KIND_MINT | typeof LECT1_KIND_SHIELD;
   genesisHash: Uint8Array; // 32
   networkId: number;
   expiryHeight: bigint; // u64
@@ -91,9 +103,13 @@ export interface Lect1Tx {
   mintNonce?: bigint;
   faucetPk?: Uint8Array;
   faucetSig?: Uint8Array;
+  /** kind=3 only: canonical BN254 Fr, 32-byte LE, `0 < cm < q`. */
+  cmOut?: Uint8Array;
+  /** kind=3 only: amount entering the shielded pool (u64, `> 0`). */
+  shieldValueLem?: bigint;
 }
 
-export type Lect1KindName = 'public' | 'mint';
+export type Lect1KindName = 'public' | 'mint' | 'shield';
 
 export interface Lect1SigVerifyResult {
   ok: boolean;
@@ -161,7 +177,9 @@ export function outpointKey(txidHex: string, vout: number): string {
 }
 
 export function lect1KindName(kind: number): Lect1KindName {
-  return kind === LECT1_KIND_MINT ? 'mint' : 'public';
+  if (kind === LECT1_KIND_MINT) return 'mint';
+  if (kind === LECT1_KIND_SHIELD) return 'shield';
+  return 'public';
 }
 
 /** Expected total byte length of a transaction with these counts. */
@@ -171,6 +189,7 @@ export function lect1WireLength(kind: number, inputsCount: number, outputsCount:
     inputsCount * LECT1_INPUT_BYTES +
     outputsCount * LECT1_OUTPUT_BYTES +
     (kind === LECT1_KIND_MINT ? LECT1_MINT_TAIL_BYTES : 0) +
+    (kind === LECT1_KIND_SHIELD ? LECT1_SHIELD_TAIL_BYTES : 0) +
     LECT1_TRAILER_BYTES
   );
 }
@@ -204,11 +223,69 @@ export function canonicalSignedBytes(tx: Lect1Tx): Uint8Array {
     writeU64LE(nonce, 0, tx.mintNonce ?? 0n);
     parts.push(nonce);
   }
+  if (tx.kind === LECT1_KIND_SHIELD) {
+    if (!tx.cmOut || tx.cmOut.length !== 32) {
+      throw new LecError('E-1103', 'LECT1_INVALID: shield tx requires a 32-byte cm_out');
+    }
+    parts.push(tx.cmOut);
+    const val = new Uint8Array(8);
+    writeU64LE(val, 0, tx.shieldValueLem ?? 0n);
+    parts.push(val);
+  }
   return concatBytes(parts);
 }
 
-/** `signing_digest = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)`. */
+/**
+ * Phase 9 Wave 2A (Bob #739, D-3) — dedicated kind-3 signing preimage:
+ *   `"LEC_SHIELD_V1\0" || genesis_hash || network_id || expiry_height ||
+ *    inputs_count || (prev_txid || prev_vout || spender_pk)×inputs ||
+ *    outputs_count || (value_lem || account_id)×outputs ||
+ *    cm_out[32] || shield_value_lem u64le || fee_lem u64le`
+ * `spender_pk` and `fee_lem` are INCLUDED (unlike the kind-1 preimage), and the
+ * domain is separate from `LECT1_SIGN_V1\0` so a kind-3 tx can never be replayed
+ * as a kind-1 signature (or vice versa).
+ */
+export function shieldV1Preimage(tx: Lect1Tx): Uint8Array {
+  if (tx.kind !== LECT1_KIND_SHIELD) {
+    throw new LecError('E-1103', 'LECT1_INVALID: shieldV1Preimage requires a kind=3 tx');
+  }
+  if (!tx.cmOut || tx.cmOut.length !== 32) {
+    throw new LecError('E-1103', 'LECT1_INVALID: shield tx requires a 32-byte cm_out');
+  }
+  const parts: Uint8Array[] = [utf8Encode(LECT1_SHIELD_SIGHASH_DOMAIN)];
+  parts.push(tx.genesisHash);
+  parts.push(Uint8Array.of(tx.networkId & 0xff));
+  const expiry = new Uint8Array(8);
+  writeU64LE(expiry, 0, tx.expiryHeight);
+  parts.push(expiry);
+  parts.push(Uint8Array.of(tx.inputs.length & 0xff));
+  for (const inp of tx.inputs) {
+    parts.push(inp.prevTxid);
+    const vout = new Uint8Array(2);
+    new DataView(vout.buffer).setUint16(0, inp.prevVout, true);
+    parts.push(vout);
+    parts.push(inp.spenderPk);
+  }
+  parts.push(Uint8Array.of(tx.outputs.length & 0xff));
+  for (const o of tx.outputs) {
+    const val = new Uint8Array(8);
+    writeU64LE(val, 0, o.valueLem);
+    parts.push(val);
+    parts.push(o.accountId);
+  }
+  parts.push(tx.cmOut);
+  const shieldVal = new Uint8Array(8);
+  writeU64LE(shieldVal, 0, tx.shieldValueLem ?? 0n);
+  parts.push(shieldVal);
+  const fee = new Uint8Array(8);
+  writeU64LE(fee, 0, LECT1_SHIELD_FEE_LEM);
+  parts.push(fee);
+  return concatBytes(parts);
+}
+
+/** `signing_digest = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)` (kind 3: LEC_SHIELD_V1). */
 export function lect1SigHash(tx: Lect1Tx): Uint8Array {
+  if (tx.kind === LECT1_KIND_SHIELD) return sha256(shieldV1Preimage(tx));
   return sha256(concatBytes([utf8Encode(LECT1_SIGHASH_DOMAIN), canonicalSignedBytes(tx)]));
 }
 
@@ -223,7 +300,8 @@ export function lect1TxidHex(tx: Lect1Tx): string {
 
 /** Canonical encode (round-trips through `parseLect1Tx`). */
 export function encodeLect1Tx(tx: Lect1Tx): Uint8Array {
-  if (tx.inputs.length > LECT1_MAX_INPUTS || tx.outputs.length > LECT1_MAX_OUTPUTS) {
+  const maxOut = tx.kind === LECT1_KIND_SHIELD ? LECT1_MAX_SHIELD_OUTPUTS : LECT1_MAX_OUTPUTS;
+  if (tx.inputs.length > LECT1_MAX_INPUTS || tx.outputs.length > maxOut) {
     throw new LecError('E-1103', 'LECT1_INVALID: input/output count out of range');
   }
   const total = lect1WireLength(tx.kind, tx.inputs.length, tx.outputs.length);
@@ -277,6 +355,14 @@ export function encodeLect1Tx(tx: Lect1Tx): Uint8Array {
     out.set(sig, o);
     o += 64;
   }
+  if (tx.kind === LECT1_KIND_SHIELD) {
+    const cm = tx.cmOut;
+    if (!cm || cm.length !== 32) throw new LecError('E-1103', 'LECT1_INVALID: shield tx requires a 32-byte cm_out');
+    out.set(cm, o);
+    o += 32;
+    writeU64LE(out, o, tx.shieldValueLem ?? 0n);
+    o += 8;
+  }
   new DataView(out.buffer).setUint32(o, total, true);
   o += 4;
   if (o !== total) throw new LecError('E-1103', 'LECT1_INVALID: internal encoder length mismatch');
@@ -310,7 +396,7 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   if (version !== LECT1_VERSION) {
     throw new LecError('E-1103', `LECT1_INVALID: unsupported version ${version}`);
   }
-  if (kindRaw !== LECT1_KIND_TRANSFER && kindRaw !== LECT1_KIND_MINT) {
+  if (kindRaw !== LECT1_KIND_TRANSFER && kindRaw !== LECT1_KIND_MINT && kindRaw !== LECT1_KIND_SHIELD) {
     throw new LecError('E-1103', `LECT1_INVALID: unknown kind ${kindRaw}`);
   }
   const kind = kindRaw as Lect1Tx['kind'];
@@ -334,6 +420,13 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   if (kind === LECT1_KIND_MINT) {
     if (inputsCount !== 0) throw new LecError('E-1103', 'LECT1_INVALID: mint must have 0 inputs');
     if (outputsCount !== 1) throw new LecError('E-1103', 'LECT1_INVALID: mint must have exactly 1 output');
+  } else if (kind === LECT1_KIND_SHIELD) {
+    if (inputsCount < 1 || inputsCount > LECT1_MAX_INPUTS) {
+      throw new LecError('E-1103', `LECT1_INVALID: shield inputs ${inputsCount} outside [1, ${LECT1_MAX_INPUTS}]`);
+    }
+    if (outputsCount > LECT1_MAX_SHIELD_OUTPUTS) {
+      throw new LecError('E-1103', `LECT1_INVALID: shield outputs ${outputsCount} > ${LECT1_MAX_SHIELD_OUTPUTS}`);
+    }
   } else {
     if (inputsCount < 1 || inputsCount > LECT1_MAX_INPUTS) {
       throw new LecError('E-1103', `LECT1_INVALID: transfer inputs ${inputsCount} outside [1, ${LECT1_MAX_INPUTS}]`);
@@ -389,6 +482,8 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   let mintNonce: bigint | undefined;
   let faucetPk: Uint8Array | undefined;
   let faucetSig: Uint8Array | undefined;
+  let cmOut: Uint8Array | undefined;
+  let shieldValueLem: bigint | undefined;
   if (kind === LECT1_KIND_MINT) {
     mintNonce = readU64LE(bytes, o);
     o += 8;
@@ -404,12 +499,44 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
       );
     }
   }
+  if (kind === LECT1_KIND_SHIELD) {
+    cmOut = bytes.slice(o, o + 32);
+    o += 32;
+    const cmFr = le32ToFrCanonical(cmOut);
+    if (cmFr === null || cmFr === 0n) {
+      throw new LecError('E-1103', 'LECT1_INVALID: shield cm_out must be a canonical 0 < cm < q');
+    }
+    shieldValueLem = readU64LE(bytes, o);
+    o += 8;
+    if (shieldValueLem <= 0n) {
+      throw new LecError('E-1103', 'LECT1_INVALID: shield_value_lem must be > 0');
+    }
+    if (shieldValueLem > LECT1_MAX_VALUE_LEM || shieldValueLem > MAX_SAFE_BIGINT) {
+      throw new LecError('E-1103', 'LECT1_INVALID: shield_value_lem exceeds the allowed cap');
+    }
+    if (outSum + shieldValueLem > MAX_SUPPLY_LEM) {
+      throw new LecError('E-1106', 'LECT1_INVALID: total output value + shield_value exceeds MAX_SUPPLY');
+    }
+  }
   const declared = new DataView(bytes.buffer, bytes.byteOffset + o, 4).getUint32(0, true);
   o += 4;
   if (declared !== bytes.length || o !== bytes.length) {
     throw new LecError('E-1103', `LECT1_INVALID: tx_len trailer ${declared} != byte length ${bytes.length}`);
   }
-  return { version, kind, genesisHash, networkId, expiryHeight, inputs, outputs, mintNonce, faucetPk, faucetSig };
+  return {
+    version,
+    kind,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    inputs,
+    outputs,
+    mintNonce,
+    faucetPk,
+    faucetSig,
+    cmOut,
+    shieldValueLem,
+  };
 }
 
 /** RFC 8032 strict-canonical component checks (before WebCrypto verify). */

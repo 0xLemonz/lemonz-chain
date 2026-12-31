@@ -272,15 +272,18 @@ export const NCT_SCHEMA_STATEMENTS: readonly string[] = [
   ) WITHOUT ROWID`,
   // Phase 8B Wave 7C-3 — every appended BN254 note commitment (leaf cell) with its
   // provenance (`mint` = client-blind shielded faucet mint record, `shielded_tx` =
-  // `LECS1` bundle `cm_out`). Rolled back with the NCT on reorg (`height > forkHeight`).
+  // `LECS1` bundle `cm_out`, `shield` = Phase 9 `LECT1 kind=3` deposit). Rolled back
+  // with the NCT on reorg (`height > forkHeight`). `UNIQUE(cm)` (nct_leaves_cm_unique)
+  // closes Faerie-Gold: one commitment can only ever occupy one leaf position.
   `CREATE TABLE IF NOT EXISTS nct_leaves (
     leaf_index INTEGER PRIMARY KEY,
     cm BLOB NOT NULL CHECK(length(cm) = 32),
     height INTEGER NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx')),
+    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield')),
     txid BLOB NOT NULL CHECK(length(txid) = 32)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`,
   `CREATE TABLE IF NOT EXISTS nct_undo (
     height INTEGER PRIMARY KEY,
     prev_tree_size INTEGER NOT NULL,
@@ -377,16 +380,20 @@ export function recordNctSubtree(
 }
 
 /** Record one appended NCT leaf (`nct_leaves` row). */
+export type NctLeafSource = 'mint' | 'shielded_tx' | 'shield';
+
 export function recordNctLeaf(
   sql: SqlStorageLike,
-  leaf: { leafIndex: number; cm: Uint8Array; height: number; source: 'mint' | 'shielded_tx'; txid: Uint8Array },
+  leaf: { leafIndex: number; cm: Uint8Array; height: number; source: NctLeafSource; txid: Uint8Array },
 ): void {
   if (!Number.isSafeInteger(leaf.leafIndex) || leaf.leafIndex < 0 || leaf.leafIndex >= NCT_MAX_LEAVES) {
     throw new RangeError(`recordNctLeaf: bad leafIndex ${String(leaf.leafIndex)}`);
   }
   if (leaf.cm.length !== 32) throw new RangeError('recordNctLeaf: cm must be 32 bytes');
   if (leaf.txid.length !== 32) throw new RangeError('recordNctLeaf: txid must be 32 bytes');
-  if (leaf.source !== 'mint' && leaf.source !== 'shielded_tx') throw new RangeError('recordNctLeaf: bad source');
+  if (leaf.source !== 'mint' && leaf.source !== 'shielded_tx' && leaf.source !== 'shield') {
+    throw new RangeError('recordNctLeaf: bad source');
+  }
   sql.exec(
     `INSERT INTO nct_leaves (leaf_index, cm, height, source, txid) VALUES (?1, ?2, ?3, ?4, ?5)`,
     leaf.leafIndex,
@@ -401,7 +408,7 @@ export interface NctLeafRow {
   leaf_index: number;
   cm_hex: string;
   height: number;
-  source: 'mint' | 'shielded_tx';
+  source: NctLeafSource;
   txid_hex: string;
 }
 
@@ -418,9 +425,23 @@ export function listNctLeaves(sql: SqlStorageLike, from: number, limit: number):
     leaf_index: Number(r.leaf_index),
     cm_hex: toHex(toBytes(r.cm)),
     height: Number(r.height),
-    source: r.source === 'mint' ? 'mint' : 'shielded_tx',
+    source: r.source === 'mint' ? 'mint' : r.source === 'shield' ? 'shield' : 'shielded_tx',
     txid_hex: toHex(toBytes(r.txid)),
   }));
+}
+
+/** Phase 9 Wave 2A — leaf provenance counters (`mint` / `shielded_tx` / `shield`). */
+export function countNctLeavesBySource(sql: SqlStorageLike): Record<NctLeafSource, number> {
+  const out: Record<NctLeafSource, number> = { mint: 0, shielded_tx: 0, shield: 0 };
+  for (const r of queryAll<{ source: string; c: number }>(
+    sql,
+    `SELECT source, COUNT(*) AS c FROM nct_leaves GROUP BY source`,
+  )) {
+    if (r.source === 'mint' || r.source === 'shielded_tx' || r.source === 'shield') {
+      out[r.source] = Number(r.c);
+    }
+  }
+  return out;
 }
 
 export function countNctLeaves(sql: SqlStorageLike): number {

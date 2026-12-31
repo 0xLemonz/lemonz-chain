@@ -43,6 +43,10 @@ import {
   ERROR_HTTP_STATUS,
   FINALITY_MODEL,
   LECT1_KIND_MINT,
+  LECT1_KIND_SHIELD,
+  LECSHIELD1_MEDIA_TYPE,
+  LECUNSHIELD1_MEDIA_TYPE,
+  LECT1_SHIELD_MAX_TX_BYTES,
   LECT1_MAX_TX_BYTES,
   LECT1_NETWORK_ID,
   LECT1_VERSION,
@@ -53,6 +57,7 @@ import {
   PUBLIC_BLOCK_MAX_TXS,
   SENSITIVE_QUERY_PARAMS,
   SOLO_REQ_CAP,
+  SYNC_MAX_VERIFY_WEIGHT,
   WORK_CACHE_TTL_SECONDS,
   WORK_CLIENT_BURST,
   WORK_CLIENT_REFILL_S,
@@ -174,6 +179,8 @@ import {
 export const SUBMIT_ALLOWED_CONTENT_TYPES = [
   'application/lecs1',
   'application/lect1',
+  // Phase 9 Wave 2A (D-16) — dedicated media type for `LECT1` v1 kind=3 (Shield).
+  'application/lecshield1',
   'application/lecb1',
   'application/lec-action-bundle',
   'application/octet-stream',
@@ -1818,6 +1825,15 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // binary wire types are accepted; JSON / text / form / missing ⇒ 415 before any
       // body read or DO call (the Pages proxies already enforced this; the edge did not).
       const submitCt = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      // Phase 9 Wave 2A (D-11/D-16) — Unshield (`z→t`) is fail-closed (501) until the
+      // `ShieldedActionCircuit v2` recipient-binding circuit ships. Never a fake path.
+      if (submitCt === LECUNSHIELD1_MEDIA_TYPE) {
+        throw new LecError(
+          'E-1103',
+          'UNSHIELD_DISABLED: Unshield (z→t) requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in Stage 1',
+          { httpStatus: 501 },
+        );
+      }
       if (!(SUBMIT_ALLOWED_CONTENT_TYPES as readonly string[]).includes(submitCt)) {
         throw new LecError(
           'E-1103',
@@ -1825,14 +1841,34 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           { httpStatus: 415 },
         );
       }
+      // Phase 9 Wave 2A (Suçuk #741) — streamed byte cap for Shield BEFORE `arrayBuffer()`
+      // / DO hop: `application/lecshield1` ≤ 4 KiB (`413 E-1106`); other media keep
+      // the existing 32 KiB cap.
+      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : MAX_TX_BODY_BYTES;
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
-        if (!Number.isFinite(n) || n < 0 || n > MAX_TX_BODY_BYTES) {
-          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${MAX_TX_BODY_BYTES} B`);
+        if (!Number.isFinite(n) || n < 0 || n > bodyCap) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: content-length ${declared} exceeds ${bodyCap} B`);
         }
       }
-      const buf = await readBodyCapped(request, MAX_TX_BODY_BYTES);
+      const buf = await readBodyCapped(request, bodyCap);
+      // Phase 9 Wave 2A — strict media ↔ magic/kind match (D-16). `application/lecshield1`
+      // carries ONLY `LECT1` v1 kind=3; `application/lect1` carries kind=1 (kind 3 → 400
+      // E-1103); a Shield tx (kind 3) over ANY other media (incl. octet-stream/JSON) is
+      // rejected 400 E-1103. JSON is already 415 before the body is read.
+      if (hasLect1Magic(buf) && buf.length > 6 && buf[6] === LECT1_KIND_SHIELD && submitCt !== LECSHIELD1_MEDIA_TYPE) {
+        throw new LecError(
+          'E-1103',
+          `MEDIA_MAGIC_MISMATCH: Shield (LECT1 kind=3) requires Content-Type ${LECSHIELD1_MEDIA_TYPE}, got ${submitCt}`,
+        );
+      }
+      if ((submitCt === LECSHIELD1_MEDIA_TYPE || submitCt === 'application/lect1') && hasShieldedMagic(buf)) {
+        throw new LecError(
+          'E-1103',
+          `MEDIA_MAGIC_MISMATCH: LECS1 shielded bundle requires Content-Type application/lecs1, got ${submitCt}`,
+        );
+      }
       // Phase 8B Wave 2 — magic dispatch: real shielded BN254 Groth16 bundles
       // (magic "LECS1") are verified through the dedicated `lec-groth16-gate.wasm`
       // shielded verifier (embedded `vk2_shielded.bin` / `vk8_shielded.bin`).
@@ -1875,10 +1911,25 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // Phase 8 Wave 2A — magic dispatch: LECT1 public txs (magic "LECT1") take the
       // Ed25519 path; everything else stays on the untouched LECB1 Groth16 path.
       if (hasLect1Magic(buf)) {
+        if (submitCt === LECSHIELD1_MEDIA_TYPE && (buf.length < 8 || buf[6] !== LECT1_KIND_SHIELD)) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: ${LECSHIELD1_MEDIA_TYPE} requires LECT1 v1 kind=${LECT1_KIND_SHIELD} (got kind ${buf.length > 6 ? buf[6] : -1})`,
+          );
+        }
+        if (submitCt === LECSHIELD1_MEDIA_TYPE && buf.length > LECT1_SHIELD_MAX_TX_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: shield tx ${buf.length} B exceeds ${LECT1_SHIELD_MAX_TX_BYTES} B`);
+        }
         if (buf.length > LECT1_MAX_TX_BYTES) {
           throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: LECT1 tx ${buf.length} B exceeds ${LECT1_MAX_TX_BYTES} B`);
         }
         const tx = parseLect1Tx(buf);
+        if (tx.kind === LECT1_KIND_SHIELD && submitCt !== LECSHIELD1_MEDIA_TYPE) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: Shield (LECT1 kind=3) requires Content-Type ${LECSHIELD1_MEDIA_TYPE}, got ${submitCt}`,
+          );
+        }
         if (tx.kind === LECT1_KIND_MINT) {
           throw new LecError('E-1103', 'MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)', {
             httpStatus: 403,
@@ -1902,6 +1953,12 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
         headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
         return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
+      if (submitCt === LECSHIELD1_MEDIA_TYPE || submitCt === 'application/lect1') {
+        throw new LecError(
+          'E-1103',
+          `MEDIA_MAGIC_MISMATCH: ${submitCt} requires magic LECT1 (LECT1 kind=${submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_KIND_SHIELD : 1})`,
+        );
       }
       // P0-04: parseBundle rejects weight > 8 / invalid shapes BEFORE any proof verification.
       const bundle = parseBundle(buf);
@@ -2415,6 +2472,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       const parsedShieldedAll: Array<{ blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundle }> = [];
       const sanitizedBranch: Array<Record<string, unknown>> = [];
       let totalShieldedWeight = 0;
+      let totalVerifyWeight = 0;
       for (let bi = 0; bi < branchIn.length; bi++) {
         const item = branchIn[bi] as unknown;
         if (item === null || typeof item !== 'object' || Array.isArray(item)) {
@@ -2453,10 +2511,17 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             );
           }
           totalShieldedWeight += parsed.actionWeight;
+          totalVerifyWeight += parsed.actionWeight;
           if (totalShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
             throw new LecError(
               'E-1112',
               `SYNC_BRANCH: total shielded action weight ${totalShieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT} per /v1/sync call`,
+            );
+          }
+          if (totalVerifyWeight > SYNC_MAX_VERIFY_WEIGHT) {
+            throw new LecError(
+              'E-1112',
+              `SYNC_BRANCH: total verify weight ${totalVerifyWeight} > SYNC_MAX_VERIFY_WEIGHT=${SYNC_MAX_VERIFY_WEIGHT} per /v1/sync call`,
             );
           }
           parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
@@ -2496,6 +2561,45 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         delete rest.proof_verified;
         if (sanitizedShielded.length > 0) rest.shielded_bundles = sanitizedShielded;
         if (sanitizedMints.length > 0) rest.shielded_mints = sanitizedMints;
+        // Phase 9 Wave 2A (D-19, Suçuk #741) — `/v1/sync` charges Shield/Unshield
+        // verification inside the same `413 E-1112` budget as Groth16 action weight:
+        // weight = 1 per shield tx + 1 per 4 inputs, enforced BEFORE any Ed25519/Groth16
+        // work so a huge branch cannot burn Worker CPU on shield verification.
+        const rawBranchPublic = itemObj.public_txs ?? [];
+        if (!Array.isArray(rawBranchPublic)) {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} public_txs must be an array`);
+        }
+        if (rawBranchPublic.length > PUBLIC_BLOCK_MAX_TXS) {
+          throw new LecError(
+            'E-1112',
+            `SYNC_BRANCH: branch block ${bi + 1} carries ${rawBranchPublic.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`,
+          );
+        }
+        for (let pi = 0; pi < rawBranchPublic.length; pi++) {
+          const pp = rawBranchPublic[pi] as { bytes_hex?: unknown } | null;
+          if (!pp || typeof pp.bytes_hex !== 'string') {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} public tx ${pi} without bytes_hex`);
+          }
+          let pBytes: Uint8Array;
+          try {
+            pBytes = fromHex(pp.bytes_hex);
+          } catch {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} public tx ${pi} bytes_hex is not valid hex`);
+          }
+          if (pBytes.length > LECT1_MAX_TX_BYTES) {
+            throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: branch block ${bi + 1} public tx ${pi} exceeds ${LECT1_MAX_TX_BYTES} B`);
+          }
+          const ptx = parseLect1Tx(pBytes);
+          if (ptx.kind === LECT1_KIND_SHIELD) {
+            totalVerifyWeight += 1 + Math.ceil(ptx.inputs.length / 4);
+            if (totalVerifyWeight > SYNC_MAX_VERIFY_WEIGHT) {
+              throw new LecError(
+                'E-1112',
+                `SYNC_BRANCH: total verify weight ${totalVerifyWeight} > SYNC_MAX_VERIFY_WEIGHT=${SYNC_MAX_VERIFY_WEIGHT} per /v1/sync call`,
+              );
+            }
+          }
+        }
         sanitizedBranch.push(rest);
       }
       if (parsedShieldedAll.length > 0) {

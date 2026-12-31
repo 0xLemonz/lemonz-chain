@@ -17,6 +17,15 @@
  */
 import type { TransportController, EdgeTelemetry } from './trust';
 import {
+  LECTK1_MAGIC,
+  LECTK1_MEDIA_TYPE,
+  LECTK1_SUBMIT_MAX_BYTES,
+  LECAMM1_MAGIC,
+  LECAMM1_MEDIA_TYPE,
+  LECAMM1_SUBMIT_MAX_BYTES,
+  MAX_ICON_BYTES,
+} from './asset-tokens';
+import {
   parseLoadHeaders,
   parseRetryAfter,
   isHttpsOrigin,
@@ -792,6 +801,160 @@ function assertPublicAddressArg(address: string): void {
 }
 
 /** Strict typed indexer client over the protected transport. */
+/** Phase 10 Wave 2B — token / AMM API response shapes (mirror apps/cloud views). */
+export interface TokenIconMeta {
+  sha256: string;
+  mime: 'image/png' | 'image/webp';
+  width: number;
+  height: number;
+  byte_len: number;
+  url: string;
+}
+
+export interface TokenView {
+  asset_id: string;
+  asset_id_short: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  total_supply: string;
+  max_supply: string;
+  initial_supply: string;
+  minted_total: string;
+  burned_total: string;
+  mint_authority_pkh: string | null;
+  freeze_authority_pkh: string | null;
+  metadata_mutable: boolean;
+  metadata_locked: boolean;
+  official_testnet: boolean;
+  testnet_demo?: boolean;
+  unverified: boolean;
+  verified?: 'testnet_demo' | 'unverified';
+  has_icon: boolean;
+  icon_sha256: string | null;
+  icon_mime: string | null;
+  icon: TokenIconMeta | null;
+  description: string;
+  metadata_hash: string;
+  creator_pkh: string;
+  creator_pk: string;
+  creation_txid: string;
+  created_height: number;
+  holders: number;
+  labels?: string[];
+}
+
+export interface TokenListResponse {
+  ok: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  tokens: TokenView[];
+}
+
+export interface PoolAssetDescriptor {
+  asset_id: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  native: boolean;
+  official_testnet: boolean;
+  unverified: boolean;
+  icon_url: string | null;
+}
+
+export interface PoolView {
+  pair_id: string;
+  asset_a: PoolAssetDescriptor;
+  asset_b: PoolAssetDescriptor;
+  reserve_a: string;
+  reserve_b: string;
+  spot: { asset_b_per_asset_a: string; asset_a_per_asset_b: string };
+  lp_supply: string;
+  lp_locked: string;
+  lp_locked_pkh: string;
+  fee_bps: number;
+  swap_count: number;
+  created_height: number;
+  last_swap_height: number | null;
+  volume_a: string;
+  volume_b: string;
+  k_last: string | null;
+  seed: string | null;
+  labels: string[];
+}
+
+export interface TokenDetailResponse {
+  ok: boolean;
+  asset: TokenView;
+  pool: PoolView | null;
+}
+
+export interface TokenBalancesResponse {
+  ok: boolean;
+  account_id: string;
+  balances: Array<{
+    asset_id: string;
+    asset_id_short: string;
+    symbol: string;
+    name: string;
+    decimals: number;
+    balance: string;
+    frozen: boolean;
+    updated_height: number;
+    official_testnet: boolean;
+    unverified: boolean;
+    icon: Omit<TokenIconMeta, 'url'> & { url: string } | null;
+  }>;
+}
+
+export interface PoolsListResponse {
+  ok: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  pools: PoolView[];
+}
+
+export interface PoolDetailResponse {
+  ok: boolean;
+  pool: PoolView;
+}
+
+export interface PoolQuoteResponse {
+  ok: boolean;
+  pair_id: string;
+  direction: number;
+  asset_in: string;
+  asset_out: string;
+  amount_in: string;
+  amount_out: string;
+  fee_bps: number;
+  reserve_in: string;
+  reserve_out: string;
+  spot_price: string;
+  price_impact_bps: number;
+  note?: string;
+}
+
+export interface TokenIconUploadResponse {
+  ok: boolean;
+  sha256?: string;
+  mime?: string;
+  width?: number;
+  height?: number;
+  byte_len?: number;
+  icon?: { sha256: string; mime: string; width: number; height: number; byte_len: number };
+}
+
+export interface TokenTxSubmitResponse {
+  ok: boolean;
+  txid?: string;
+  state?: string;
+  kind?: string;
+  duplicate?: boolean;
+}
+
 export class IndexerClient {
   private readonly etagCache = new Map<string, { etag: string; body: unknown }>();
 
@@ -1225,6 +1388,133 @@ export class IndexerClient {
    * Explorer decode is local-only: deliberately refuses to fetch `/v1/tx/{txid}` or
    * any path containing secrets (Agent #314). Always throws.
    */
+  // ---- Phase 10 Wave 2B — token factory / balances / AMM pools ---------------------------
+
+  /** `GET /v1/tokens` — public token list (optional creator/owner 40-hex filters). */
+  async listTokens(
+    params: { limit?: number; offset?: number; creator?: string; owner?: string } = {},
+    opts: IndexerRequestOptions = {},
+  ): Promise<TokenListResponse> {
+    const q = new URLSearchParams();
+    if (params.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 0 || params.limit > 100) {
+        throw new IndexerError('E-1103', 'limit must be an integer 0..100', 0);
+      }
+      q.set('limit', String(params.limit));
+    }
+    if (params.offset !== undefined) {
+      if (!Number.isSafeInteger(params.offset) || params.offset < 0) {
+        throw new IndexerError('E-1103', 'offset must be a non-negative integer', 0);
+      }
+      q.set('offset', String(params.offset));
+    }
+    if (params.creator) {
+      if (!/^[0-9a-fA-F]{40}$/.test(params.creator)) throw new IndexerError('E-1103', 'creator must be 40-hex account id', 0);
+      q.set('creator', params.creator.toLowerCase());
+    }
+    if (params.owner) {
+      if (!/^[0-9a-fA-F]{40}$/.test(params.owner)) throw new IndexerError('E-1103', 'owner must be 40-hex account id', 0);
+      q.set('owner', params.owner.toLowerCase());
+    }
+    const qs = q.toString();
+    return this.getJson<TokenListResponse>(`/v1/tokens${qs ? `?${qs}` : ''}`, opts);
+  }
+
+  /** `GET /v1/tokens/:asset_id` — token detail + its canonical pool. */
+  async getToken(assetId: string, opts: IndexerRequestOptions = {}): Promise<TokenDetailResponse> {
+    const id = String(assetId ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new IndexerError('E-1103', 'asset_id must be 64 hex chars', 0);
+    return this.getJson<TokenDetailResponse>(`/v1/tokens/${id}`, opts);
+  }
+
+  /** `POST /v1/tokens/icon` — raw PNG/WebP binary upload (≤ 32,768 B). */
+  async uploadTokenIcon(
+    bytes: Uint8Array,
+    mime: 'image/png' | 'image/webp',
+    opts: IndexerRequestOptions = {},
+  ): Promise<TokenIconUploadResponse> {
+    if (mime !== 'image/png' && mime !== 'image/webp') {
+      throw new IndexerError('E-1103', 'icon Content-Type must be image/png or image/webp', 0);
+    }
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > MAX_ICON_BYTES) {
+      throw new IndexerError('E-1106', `icon bytes must be 1..${MAX_ICON_BYTES} B`, 0);
+    }
+    return this.postBinary<TokenIconUploadResponse>('/v1/tokens/icon', bytes, mime, opts);
+  }
+
+  /** `GET /v1/balances/:account_id` — token balances held by a 20-byte account id. */
+  async getAccountTokenBalances(accountId: string, opts: IndexerRequestOptions = {}): Promise<TokenBalancesResponse> {
+    const id = String(accountId ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(id)) throw new IndexerError('E-1103', 'account_id must be 40 hex chars', 0);
+    return this.getJson<TokenBalancesResponse>(`/v1/balances/${id}`, opts);
+  }
+
+  /** `GET /v1/pools` — live AMM pools. */
+  async listPools(params: { limit?: number; offset?: number } = {}, opts: IndexerRequestOptions = {}): Promise<PoolsListResponse> {
+    const q = new URLSearchParams();
+    if (params.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 0 || params.limit > 100) {
+        throw new IndexerError('E-1103', 'limit must be an integer 0..100', 0);
+      }
+      q.set('limit', String(params.limit));
+    }
+    if (params.offset !== undefined) {
+      if (!Number.isSafeInteger(params.offset) || params.offset < 0) {
+        throw new IndexerError('E-1103', 'offset must be a non-negative integer', 0);
+      }
+      q.set('offset', String(params.offset));
+    }
+    const qs = q.toString();
+    return this.getJson<PoolsListResponse>(`/v1/pools${qs ? `?${qs}` : ''}`, opts);
+  }
+
+  /** `GET /v1/pools/:pair_id` — one pool detail. */
+  async getPool(pairId: string, opts: IndexerRequestOptions = {}): Promise<PoolDetailResponse> {
+    const id = String(pairId ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new IndexerError('E-1103', 'pair_id must be 64 hex chars', 0);
+    return this.getJson<PoolDetailResponse>(`/v1/pools/${id}`, opts);
+  }
+
+  /** `GET /v1/pools/quote?pair_id=&direction=&amount_in=` — live reserve-based quote. */
+  async quoteSwap(
+    pairId: string,
+    direction: 0 | 1,
+    amountIn: bigint | string,
+    opts: IndexerRequestOptions = {},
+  ): Promise<PoolQuoteResponse> {
+    const id = String(pairId ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new IndexerError('E-1103', 'pair_id must be 64 hex chars', 0);
+    if (direction !== 0 && direction !== 1) throw new IndexerError('E-1103', 'direction must be 0 or 1', 0);
+    const amt = typeof amountIn === 'bigint' ? amountIn.toString() : String(amountIn).trim();
+    if (!/^\d{1,17}$/.test(amt) || BigInt(amt) <= 0n) throw new IndexerError('E-1103', 'amount_in must be a positive decimal integer', 0);
+    return this.getJson<PoolQuoteResponse>(
+      `/v1/pools/quote?pair_id=${id}&direction=${direction}&amount_in=${amt}`,
+      opts,
+    );
+  }
+
+  /** `POST /v1/submit` — signed `LECTK1` token tx (`Content-Type: application/lectk1`, ≤ 40 KiB). */
+  async submitLectK1(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<TokenTxSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 6 || bytes.length > LECTK1_SUBMIT_MAX_BYTES) {
+      throw new IndexerError('E-1106', `LECTK1 tx bytes must be 6..${LECTK1_SUBMIT_MAX_BYTES} B`, 0);
+    }
+    for (let i = 0; i < LECTK1_MAGIC.length; i++) {
+      if (bytes[i] !== LECTK1_MAGIC.charCodeAt(i)) throw new IndexerError('E-1103', 'LECTK1 tx magic mismatch', 0);
+    }
+    return this.postBinary<TokenTxSubmitResponse>('/v1/submit', bytes, LECTK1_MEDIA_TYPE, opts);
+  }
+
+  /** `POST /v1/submit` — signed `LECAMM1` AMM tx (`Content-Type: application/lecamm1`, ≤ 4 KiB). */
+  async submitLecAmm1(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<TokenTxSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 7 || bytes.length > LECAMM1_SUBMIT_MAX_BYTES) {
+      throw new IndexerError('E-1106', `LECAMM1 tx bytes must be 7..${LECAMM1_SUBMIT_MAX_BYTES} B`, 0);
+    }
+    for (let i = 0; i < LECAMM1_MAGIC.length; i++) {
+      if (bytes[i] !== LECAMM1_MAGIC.charCodeAt(i)) throw new IndexerError('E-1103', 'LECAMM1 tx magic mismatch', 0);
+    }
+    return this.postBinary<TokenTxSubmitResponse>('/v1/submit', bytes, LECAMM1_MEDIA_TYPE, opts);
+  }
+
   fetchTxById(txid: string): never {
     throw new IndexerError(
       'E-0404',

@@ -73,8 +73,71 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/peers',
   // P0-1: browser WebWorker miner work template (GET, read-only; miner id hex).
   '/v1/work',
+  // Phase 10 Wave 2B — public token / pool reads (live AMM market)
+  '/v1/tokens',
+  '/v1/pools',
+  '/v1/pools/quote',
 ];
-const ALLOWED_GET_PATTERNS: readonly RegExp[] = [/^\/v1\/headers\/\d+$/, /^\/v1\/bundles\/\d+$/];
+const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
+  /^\/v1\/headers\/\d+$/,
+  /^\/v1\/bundles\/\d+$/,
+  /^\/v1\/balances\/[0-9a-f]{40}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
+  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
+  /^\/v1\/pools\/[0-9a-f]{64}$/,
+];
+
+export function isIconGetPath(pathname: string): boolean {
+  return /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(pathname) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(pathname);
+}
+
+export function validateTokenPoolQuery(url: URL): Response | null {
+  const p = url.pathname;
+  const keys = [...url.searchParams.keys()];
+  const only = (allowed: readonly string[]): Response | null => {
+    if (url.search === '') return null;
+    for (const k of keys) {
+      if (!allowed.includes(k)) return jsonError(400, 'E-0903', `query parameter "${k}" is not allowed on ${p}`);
+    }
+    return null;
+  };
+  if (p === '/v1/tokens') {
+    const bad = only(['limit', 'offset', 'creator', 'owner']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    for (const k of ['creator', 'owner']) {
+      const v = url.searchParams.get(k);
+      if (v !== null && !/^[0-9a-fA-F]{40}$/.test(v)) return jsonError(400, 'E-0903', `${k} must be 40-hex account id`);
+    }
+    return null;
+  }
+  if (p === '/v1/pools') {
+    const bad = only(['limit', 'offset']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    return null;
+  }
+  if (p === '/v1/pools/quote') {
+    const bad = only(['pair_id', 'direction', 'amount_in']);
+    if (bad) return bad;
+    const pairId = url.searchParams.get('pair_id') ?? '';
+    const direction = url.searchParams.get('direction') ?? '';
+    const amountIn = url.searchParams.get('amount_in') ?? '';
+    if (!/^[0-9a-fA-F]{64}$/.test(pairId)) return jsonError(400, 'E-0903', 'pair_id must be 64-hex');
+    if (direction !== '0' && direction !== '1') return jsonError(400, 'E-0903', 'direction must be 0 or 1');
+    if (!/^\d{1,17}$/.test(amountIn)) return jsonError(400, 'E-0903', 'amount_in must be a decimal integer');
+    return null;
+  }
+  if (url.search !== '') return jsonError(400, 'E-0903', `query string is not allowed on ${p}`);
+  return null;
+}
 
 /** Validated miner identifier forwarded on GET /v1/work (`^[0-9a-f]{16,32}$`). */
 export const MINER_ID_RE = /^[0-9a-f]{16,32}$/i;
@@ -386,6 +449,19 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   if (!isAllowedGetPath(url.pathname)) {
     return jsonError(404, 'E-0404', `route ${url.pathname} is not proxied`);
   }
+  if (
+    url.pathname === '/v1/tokens' ||
+    url.pathname === '/v1/pools' ||
+    url.pathname === '/v1/pools/quote' ||
+    /^\/v1\/balances\/[0-9a-f]{40}$/.test(url.pathname) ||
+    /^\/v1\/tokens\/[0-9a-f]{64}$/.test(url.pathname) ||
+    /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(url.pathname) ||
+    /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(url.pathname) ||
+    /^\/v1\/pools\/[0-9a-f]{64}$/.test(url.pathname)
+  ) {
+    const qErr = validateTokenPoolQuery(url);
+    if (qErr) return qErr;
+  }
 
   // P0-1: /v1/work accepts a validated `X-LEC-Miner-Id` header (never forwarded on
   // any other route). Anything else present is rejected fail-closed (400).
@@ -402,10 +478,48 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   }
 
   const target = `${upstreamBase}${validated.path}${validated.search}`;
+  if (isIconGetPath(url.pathname)) {
+    return handleIconGet(target, fetchImpl, timeoutMs);
+  }
   const upstreamHeaders: Record<string, string> = { Accept: 'application/json' };
   if (minerId) upstreamHeaders['X-LEC-Miner-Id'] = minerId;
 
   return fetchUpstream(target, { method: 'GET', headers: upstreamHeaders }, fetchImpl, timeoutMs);
+}
+
+/** Fetch an icon upstream and enforce sandboxed binary response headers. */
+async function handleIconGet(target: string, fetchImpl: typeof fetch, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const upstream = await fetchImpl(target, { method: 'GET', headers: { Accept: 'image/png, image/webp' }, redirect: 'manual', signal: controller.signal });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return jsonError(502, 'E-0404', 'live indexer redirected; refusing to follow');
+    }
+    const ct = (upstream.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (upstream.ok && ct !== 'image/png' && ct !== 'image/webp') {
+      return jsonError(502, 'E-0404', 'upstream icon had an invalid content-type');
+    }
+    const body = await upstream.arrayBuffer();
+    if (!upstream.ok) return new Response(body, { status: upstream.status, headers: buildUpstreamHeaders(upstream) });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': ct === 'image/webp' ? 'image/webp' : 'image/png',
+        'cache-control': 'public, max-age=31536000, immutable',
+        'content-security-policy': "sandbox; default-src 'none'",
+        'x-content-type-options': 'nosniff',
+        'cross-origin-resource-policy': 'same-origin',
+        'referrer-policy': 'no-referrer',
+        'x-robots-tag': 'noindex, nofollow',
+      },
+    });
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'network error';
+    return jsonError(502, 'E-0404', `live indexer unreachable: ${reason}`);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /** Cloudflare Pages Functions entry point for `/v1/*`. */

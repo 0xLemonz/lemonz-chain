@@ -38,7 +38,9 @@ import {
   type Lang,
   type ShieldedParamsResponse,
   type ShieldedStatusResponse,
+  type PoolView,
   type TipResponse,
+  type TokenView,
   type TransportConfig,
   type ValuePools,
 } from '@lec/core';
@@ -78,6 +80,7 @@ import {
   type BundleFetchResult,
 } from './cloud';
 import { EXPLORER_NAV, parseExplorerRoute } from './routing';
+import { TokensPoolsPanel } from './tokens';
 
 export const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
@@ -93,6 +96,7 @@ const NAV_ICONS: Record<string, UiNavItem['icon']> = {
   tx: 'cpu',
   epoch: 'clock',
   verify: 'shield',
+  tokens: 'layers',
 };
 
 export default function App() {
@@ -145,6 +149,13 @@ export default function App() {
   const [bundleLoading, setBundleLoading] = useState(false);
   // P1-6: header-fetch 404s stay scoped to the block detail card (never the global banner).
   const [blockDetailError, setBlockDetailError] = useState<string | null>(null);
+  // Phase 10 Wave 2B — live tokens + AMM pools for the `Tokens & Pools` tab.
+  const [tokensList, setTokensList] = useState<TokenView[]>([]);
+  const [poolsList, setPoolsList] = useState<PoolView[]>([]);
+  const [tokensStatus, setTokensStatus] = useState<LoadStatus>('idle');
+  const [tokensError, setTokensError] = useState<string | null>(null);
+  const [poolsListStatus, setPoolsListStatus] = useState<LoadStatus>('idle');
+  const [poolsListError, setPoolsListError] = useState<string | null>(null);
 
   const [decodeKind, setDecodeKind] = useState<DecodeKind>('compact-tx');
   const [decodeInput, setDecodeInput] = useState('');
@@ -235,6 +246,12 @@ export default function App() {
     setShieldedError(code);
     setShieldedParams(null);
     setShieldedParamsError(code);
+    setTokensList([]);
+    setPoolsList([]);
+    setTokensError(code);
+    setPoolsListError(code);
+    setTokensStatus('error');
+    setPoolsListStatus('error');
   }, []);
 
   const fetchAll = useCallback(async () => {
@@ -523,6 +540,47 @@ export default function App() {
     setTrustTick((t) => t + 1);
   };
 
+  const fetchTokensPools = useCallback(async () => {
+    if (!wasmReady) return;
+    if (transport.trustState === 'blocked') {
+      setTokensError('E-0501');
+      setPoolsListError('E-0501');
+      setTokensStatus('error');
+      setPoolsListStatus('error');
+      return;
+    }
+    const client = new IndexerClient(transport);
+    setTokensStatus('loading');
+    setPoolsListStatus('loading');
+    try {
+      const res = await client.listTokens({ limit: 100 });
+      setTokensList(Array.isArray(res.tokens) ? res.tokens : []);
+      setTokensError(null);
+      setTokensStatus('ok');
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setTokensList([]);
+      setTokensError(fetchErrorCode(e, 'E-0404'));
+      setTokensStatus('error');
+    }
+    try {
+      const res = await client.listPools({ limit: 100 });
+      setPoolsList(Array.isArray(res.pools) ? res.pools : []);
+      setPoolsListError(null);
+      setPoolsListStatus('ok');
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setPoolsList([]);
+      setPoolsListError(fetchErrorCode(e, 'E-0404'));
+      setPoolsListStatus('error');
+    }
+  }, [transport, wasmReady]);
+
+  useEffect(() => {
+    if (route.name === 'tokens' && wasmReady) void fetchTokensPools();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.name, wasmReady, trustState, fetchTokensPools]);
+
   const navItems: UiNavItem[] = EXPLORER_NAV.map((n) => {
     const active = route.name === n.key || (n.key === 'home' && route.name === 'block');
     return {
@@ -558,6 +616,8 @@ export default function App() {
         return lang === 'fa' ? 'مبدل محرمانه (پورتال)' : 'Shielded Swap (Portal)';
       case 'mempool':
         return lang === 'fa' ? 'mempool خصوصی' : 'Private mempool';
+      case 'tokens':
+        return lang === 'fa' ? 'توکن‌ها و استخرها' : 'Tokens & Pools';
       default:
         return '';
     }
@@ -1073,6 +1133,19 @@ export default function App() {
       ) : null}
 
       {route.name === 'dex' ? <ExplorerDexCard lang={lang} portalUrl={PORTAL_URL} /> : null}
+
+      {route.name === 'tokens' ? (
+        <TokensPoolsPanel
+          lang={lang}
+          tokens={tokensList}
+          tokensError={tokensError}
+          tokensStatus={tokensStatus}
+          pools={poolsList}
+          poolsError={poolsListError}
+          poolsStatus={poolsListStatus}
+          onRetry={() => void fetchTokensPools()}
+        />
+      ) : null}
 
       {route.name === 'mempool' ? <ExplorerMempoolCard lang={lang} onHome={() => navigate({ name: 'home' })} /> : null}
 

@@ -145,8 +145,85 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/shielded/status',
   '/v1/shielded/params',
   '/v1/shielded/leaves',
+  // Phase 10 Wave 2B — public token / pool reads
+  '/v1/tokens',
+  '/v1/pools',
+  '/v1/pools/quote',
 ];
-const ALLOWED_GET_PATTERNS: readonly RegExp[] = [/^\/v1\/headers\/\d+$/, /^\/v1\/bundles\/\d+$/];
+const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
+  /^\/v1\/headers\/\d+$/,
+  /^\/v1\/bundles\/\d+$/,
+  /^\/v1\/balances\/[0-9a-f]{40}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
+  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
+  /^\/v1\/pools\/[0-9a-f]{64}$/,
+];
+
+// ── Phase 10 Wave 2B — token / AMM proxy constants ──────────────────────────
+export const MAX_ICON_PROXY_BODY_BYTES = 32768;
+export const LECTK1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lectk1';
+export const LECAMM1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecamm1';
+export const MAX_LECTK1_SUBMIT_PROXY_BODY_BYTES = 40 * 1024;
+export const MAX_LECAMM1_SUBMIT_PROXY_BODY_BYTES = 4096;
+const LECTK1_MAGIC = 'LECTK1';
+const LECAMM1_MAGIC = 'LECAMM1';
+const ICON_PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+/** True for the three icon GET routes (binary response with sandbox headers). */
+export function isIconGetPath(pathname: string): boolean {
+  return /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(pathname) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(pathname);
+}
+
+/** Strict query allowlist for the new read routes. */
+export function validateTokenPoolQuery(url: URL): Response | null {
+  const p = url.pathname;
+  const keys = [...url.searchParams.keys()];
+  const only = (allowed: readonly string[]): Response | null => {
+    if (url.search === '') return null;
+    for (const k of keys) {
+      if (!allowed.includes(k)) return jsonError(400, 'E-0903', `query parameter "${k}" is not allowed on ${p}`);
+    }
+    return null;
+  };
+  if (p === '/v1/tokens') {
+    const bad = only(['limit', 'offset', 'creator', 'owner']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    for (const k of ['creator', 'owner']) {
+      const v = url.searchParams.get(k);
+      if (v !== null && !/^[0-9a-fA-F]{40}$/.test(v)) return jsonError(400, 'E-0903', `${k} must be 40-hex account id`);
+    }
+    return null;
+  }
+  if (p === '/v1/pools') {
+    const bad = only(['limit', 'offset']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    return null;
+  }
+  if (p === '/v1/pools/quote') {
+    const bad = only(['pair_id', 'direction', 'amount_in']);
+    if (bad) return bad;
+    const pairId = url.searchParams.get('pair_id') ?? '';
+    const direction = url.searchParams.get('direction') ?? '';
+    const amountIn = url.searchParams.get('amount_in') ?? '';
+    if (!/^[0-9a-fA-F]{64}$/.test(pairId)) return jsonError(400, 'E-0903', 'pair_id must be 64-hex');
+    if (direction !== '0' && direction !== '1') return jsonError(400, 'E-0903', 'direction must be 0 or 1');
+    if (!/^\d{1,17}$/.test(amountIn)) return jsonError(400, 'E-0903', 'amount_in must be a decimal integer');
+    return null;
+  }
+  if (url.search !== '') {
+    return jsonError(400, 'E-0903', `query string is not allowed on ${p}`);
+  }
+  return null;
+}
 
 /** True when `pathname` is on the wallet's read-only GET allowlist. */
 export function isAllowedGetPath(pathname: string): boolean {
@@ -710,11 +787,18 @@ async function handleSubmitPost(
   if (ct === LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleShieldSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
   }
+  // Phase 10 Wave 2B — token factory / AMM wires (strict media ↔ magic match).
+  if (ct === LECTK1_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleLectK1Submit(request, url, upstreamBase, fetchImpl, timeoutMs);
+  }
+  if (ct === LECAMM1_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleLecAmm1Submit(request, url, upstreamBase, fetchImpl, timeoutMs);
+  }
   if (ct !== SUBMIT_PROXY_CONTENT_TYPE) {
     return jsonError(
       415,
       'E-0903',
-      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE} or ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}`,
+      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}, ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}, ${LECTK1_SUBMIT_PROXY_CONTENT_TYPE} or ${LECAMM1_SUBMIT_PROXY_CONTENT_TYPE}`,
     );
   }
   const declared = request.headers.get('content-length');
@@ -947,7 +1031,10 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     if (url.pathname === '/v1/submit') {
       return handleSubmitPost(request, url, upstreamBase, fetchImpl, timeoutMs);
     }
-    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet, /v1/faucet/shielded and /v1/submit', { allow: 'GET' });
+    if (url.pathname === '/v1/tokens/icon') {
+      return handleTokenIconPost(request, url, upstreamBase, fetchImpl, timeoutMs);
+    }
+    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet, /v1/faucet/shielded, /v1/submit and /v1/tokens/icon', { allow: 'GET' });
   }
   if (method !== 'GET') {
     return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/faucet, /v1/faucet/shielded and /v1/submit)', {
@@ -968,9 +1055,184 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   if ((url.pathname === '/v1/shielded/status' || url.pathname === '/v1/shielded/params') && url.search !== '') {
     return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
   }
+  if (
+    url.pathname === '/v1/tokens' ||
+    url.pathname === '/v1/pools' ||
+    url.pathname === '/v1/pools/quote' ||
+    /^\/v1\/tokens\/[0-9a-f]{64}$/.test(url.pathname) ||
+    /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(url.pathname) ||
+    /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(url.pathname) ||
+    /^\/v1\/pools\/[0-9a-f]{64}$/.test(url.pathname) ||
+    /^\/v1\/balances\/[0-9a-f]{40}$/.test(url.pathname)
+  ) {
+    const qErr = validateTokenPoolQuery(url);
+    if (qErr) return qErr;
+  }
 
   const target = `${upstreamBase}${validated.path}${validated.search}`;
+  if (isIconGetPath(url.pathname)) {
+    return handleIconGet(target, fetchImpl, timeoutMs);
+  }
   return fetchUpstream(target, { method: 'GET', headers: { Accept: 'application/json' } }, fetchImpl, timeoutMs);
+}
+
+/** Fetch an icon upstream and enforce the sandboxed binary response headers. */
+async function handleIconGet(target: string, fetchImpl: typeof fetch, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const upstream = await fetchImpl(target, { method: 'GET', headers: { Accept: 'image/png, image/webp' }, redirect: 'manual', signal: controller.signal });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return jsonError(502, 'E-0404', 'live indexer redirected; refusing to follow');
+    }
+    const ct = (upstream.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (upstream.ok) {
+      if (ct !== 'image/png' && ct !== 'image/webp') {
+        return jsonError(502, 'E-0404', 'upstream icon had an invalid content-type');
+      }
+    }
+    const body = await upstream.arrayBuffer();
+    if (!upstream.ok) return new Response(body, { status: upstream.status, headers: buildUpstreamHeaders(upstream) });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': ct === 'image/webp' ? 'image/webp' : 'image/png',
+        'cache-control': 'public, max-age=31536000, immutable',
+        'content-security-policy': "sandbox; default-src 'none'",
+        'x-content-type-options': 'nosniff',
+        'cross-origin-resource-policy': 'same-origin',
+        'referrer-policy': 'no-referrer',
+        'x-robots-tag': 'noindex, nofollow',
+      },
+    });
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'network error';
+    return jsonError(502, 'E-0404', `live indexer unreachable: ${reason}`);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** `POST /v1/tokens/icon` — raw PNG/WebP upload (≤ 32,768 B, same-origin only). */
+async function handleTokenIconPost(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  if (url.search !== '') return jsonError(400, 'E-0903', 'query string is not allowed on /v1/tokens/icon');
+  if (!hasSameOriginProof(request, url)) return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
+  const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (ct !== 'image/png' && ct !== 'image/webp') {
+    return jsonError(415, 'E-1103', `icon upload requires Content-Type image/png or image/webp (got ${ct === '' ? 'none' : ct})`);
+  }
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_ICON_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `icon body exceeds ${MAX_ICON_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_ICON_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) return jsonError(413, 'E-1106', `icon body exceeds ${MAX_ICON_PROXY_BODY_BYTES} B`);
+  if (bytes.length === 0) return jsonError(400, 'E-1103', 'empty icon body');
+  // Cheap magic ↔ declared media check (the edge re-validates PNG/WebP fully).
+  const isPng = bytes.length >= 8 && ICON_PNG_SIG.every((b, i) => bytes[i] === b);
+  const isWebp = bytes.length >= 12 && asciiAt(bytes, 0, 4) === 'RIFF' && asciiAt(bytes, 8, 4) === 'WEBP';
+  if (ct === 'image/png' && !isPng) return jsonError(400, 'E-1103', 'icon body is not a PNG binary');
+  if (ct === 'image/webp' && !isWebp) return jsonError(400, 'E-1103', 'icon body is not a WebP binary');
+  return fetchUpstream(
+    `${upstreamBase}/v1/tokens/icon`,
+    { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': ct }, body: bytes as unknown as BodyInit },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+function asciiAt(bytes: Uint8Array, off: number, len: number): string {
+  let s = '';
+  for (let i = 0; i < len; i++) s += String.fromCharCode(bytes[off + i] ?? 0);
+  return s;
+}
+
+/** `application/lectk1` on `POST /v1/submit` — cap, magic, version, op, reserved. */
+async function handleLectK1Submit(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_LECTK1_SUBMIT_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `LECTK1 body exceeds ${MAX_LECTK1_SUBMIT_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_LECTK1_SUBMIT_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) return jsonError(413, 'E-1106', `LECTK1 body exceeds ${MAX_LECTK1_SUBMIT_PROXY_BODY_BYTES} B`);
+  if (bytes.length < 12) return jsonError(400, 'E-1103', 'LECTK1 tx truncated');
+  for (let i = 0; i < LECTK1_MAGIC.length; i++) {
+    if (bytes[i]! !== LECTK1_MAGIC.charCodeAt(i)) return jsonError(400, 'E-1103', 'LECTK1 tx magic invalid');
+  }
+  if (bytes[6]! !== 1) return jsonError(400, 'E-1103', 'LECTK1 version must be 1');
+  if (bytes[7]! < 1 || bytes[7]! > 10) return jsonError(400, 'E-1103', 'LECTK1 op must be 1..10');
+  if (bytes[8]! !== 0) return jsonError(400, 'E-1103', 'LECTK1 reserved byte must be 0');
+  return fetchUpstream(
+    `${upstreamBase}${url.pathname}`,
+    { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': LECTK1_SUBMIT_PROXY_CONTENT_TYPE }, body: bytes as unknown as BodyInit },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+/** `application/lecamm1` on `POST /v1/submit` — cap 4 KiB, magic, version, op, reserved. */
+async function handleLecAmm1Submit(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_LECAMM1_SUBMIT_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `LECAMM1 body exceeds ${MAX_LECAMM1_SUBMIT_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_LECAMM1_SUBMIT_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) return jsonError(413, 'E-1106', `LECAMM1 body exceeds ${MAX_LECAMM1_SUBMIT_PROXY_BODY_BYTES} B`);
+  if (bytes.length < 12) return jsonError(400, 'E-1103', 'LECAMM1 tx truncated');
+  for (let i = 0; i < LECAMM1_MAGIC.length; i++) {
+    if (bytes[i]! !== LECAMM1_MAGIC.charCodeAt(i)) return jsonError(400, 'E-1103', 'LECAMM1 tx magic invalid');
+  }
+  if (bytes[7]! !== 1) return jsonError(400, 'E-1103', 'LECAMM1 version must be 1');
+  if (bytes[8]! < 1 || bytes[8]! > 3) return jsonError(400, 'E-1103', 'LECAMM1 op must be 1..3');
+  if (bytes[9]! !== 0) return jsonError(400, 'E-1103', 'LECAMM1 reserved byte must be 0');
+  return fetchUpstream(
+    `${upstreamBase}${url.pathname}`,
+    { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': LECAMM1_SUBMIT_PROXY_CONTENT_TYPE }, body: bytes as unknown as BodyInit },
+    fetchImpl,
+    timeoutMs,
+  );
 }
 
 /** Cloudflare Pages Functions entry point for `/v1/*`. */

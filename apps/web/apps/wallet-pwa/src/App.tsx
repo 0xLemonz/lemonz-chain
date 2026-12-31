@@ -143,6 +143,7 @@ import {
 } from './shielded-witness';
 import { ShieldedProverClient, proveAndSubmitShielded } from './prover-client';
 import { ProverError, type ProverProgress } from './prover-protocol';
+import { TokensScreen, type TokenSubTab } from './tokens-screens';
 
 export const WALLET_WALLET_URL = '/';
 const WALLET_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
@@ -150,7 +151,7 @@ const WALLET_VITE_ENV = (import.meta as unknown as { env?: Record<string, string
 export const WALLET_EXPLORER_URL = WALLET_VITE_ENV.VITE_EXPLORER_URL || 'https://lemonz-explorer-6zt.pages.dev';
 export const WALLET_PORTAL_URL = WALLET_VITE_ENV.VITE_PORTAL_URL || 'https://lemonz-portal-quu.pages.dev';
 
-type Tab = 'home' | 'receive' | 'send' | 'vault' | 'settings';
+type Tab = 'home' | 'receive' | 'send' | 'tokens' | 'vault' | 'settings';
 type WasmLecWallet = InstanceType<LecWasm['LecWallet']>;
 type WasmLecVault = Awaited<ReturnType<LecWasm['LecVault']['create']>>;
 
@@ -169,7 +170,24 @@ const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
-  const [tab, setTab] = useState<Tab>('home');
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      const h = typeof window !== 'undefined' ? window.location.hash : '';
+      if (h === '#swap' || h === '#tokens') return 'tokens';
+    } catch {
+      /* ignore */
+    }
+    return 'home';
+  });
+  const [tokenSubTab, setTokenSubTab] = useState<TokenSubTab>(() => {
+    try {
+      const h = typeof window !== 'undefined' ? window.location.hash : '';
+      if (h === '#swap') return 'swap';
+    } catch {
+      /* ignore */
+    }
+    return 'gallery';
+  });
   const [networkId, setNetworkId] = useState<NetworkId>(DEFAULT_WALLET_NETWORK_ID);
   const [wasm, setWasm] = useState<LecWasm | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
@@ -2001,6 +2019,7 @@ export default function App() {
     { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '#home', active: ready ? tab === 'home' : true, icon: 'home', onSelect: () => setTab('home') },
     { key: 'receive', label: lang === 'fa' ? 'دریافت' : 'Receive', href: '#receive', active: ready && tab === 'receive', icon: 'receive', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('receive') },
     { key: 'send', label: lang === 'fa' ? 'ارسال' : 'Send', href: '#send', active: ready && tab === 'send', icon: 'send', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('send') },
+    { key: 'tokens', label: lang === 'fa' ? 'توکن‌ها' : 'Tokens', href: '#tokens', active: ready && tab === 'tokens', icon: 'layers', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => { setTokenSubTab('gallery'); setTab('tokens'); } },
     { key: 'vault', label: lang === 'fa' ? 'قفل و پشتیبان' : 'Vault', href: '#vault', active: ready && tab === 'vault', icon: 'vault', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('vault') },
     { key: 'settings', label: lang === 'fa' ? 'شبکه و مسیر' : 'Network', href: '#settings', active: ready && tab === 'settings', icon: 'network', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('settings') },
   ];
@@ -2443,6 +2462,18 @@ export default function App() {
             noSpendableNotes={balance.scanComplete && balance.noteCount === 0}
           />
         </div>
+      ) : null}
+
+      {walletReady(onboarding) && tab === 'tokens' ? (
+        <TokensScreen
+          lang={lang}
+          transport={transport}
+          publicKeypair={publicKeypair}
+          publicAccount={publicAccount}
+          liveNode={liveNode}
+          initialSubTab={tokenSubTab}
+          onRefreshPublic={() => void refreshPublicAccount()}
+        />
       ) : null}
 
       {walletReady(onboarding) && tab === 'vault' ? (

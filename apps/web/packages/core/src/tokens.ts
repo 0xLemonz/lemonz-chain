@@ -45,6 +45,8 @@ export const NETWORKS: Record<NetworkId, NetworkInfo> = {
   0x52: { id: 0x52, name: 'regtest', zuHrp: 'zur', tuHrp: 'tur', p2pPort: 37100, rpcPort: 37101 },
 };
 
+export * from './asset-tokens';
+
 export const LEM_PER_LEC = 100_000_000n;
 
 /** Consensus display constants (Blueprint §1.2). */

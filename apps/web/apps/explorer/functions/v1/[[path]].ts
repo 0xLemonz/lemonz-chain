@@ -75,6 +75,71 @@ export function validateShieldedLeavesQuery(url: URL): Response | null {
   return null;
 }
 
+// ── Phase 10 Wave 2B — token / pool read routes ─────────────────────────────
+export const TOKEN_POOL_GET_EXACT: readonly string[] = ['/v1/tokens', '/v1/pools', '/v1/pools/quote'];
+export const TOKEN_POOL_GET_PATTERNS: readonly RegExp[] = [
+  /^\/v1\/balances\/[0-9a-f]{40}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
+  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
+  /^\/v1\/pools\/[0-9a-f]{64}$/,
+];
+
+export function isTokenPoolGetPath(pathname: string): boolean {
+  return TOKEN_POOL_GET_EXACT.includes(pathname) || TOKEN_POOL_GET_PATTERNS.some((re) => re.test(pathname));
+}
+
+export function isIconGetPath(pathname: string): boolean {
+  return /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(pathname) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(pathname);
+}
+
+export function validateTokenPoolQuery(url: URL): Response | null {
+  const p = url.pathname;
+  const keys = [...url.searchParams.keys()];
+  const only = (allowed: readonly string[]): Response | null => {
+    if (url.search === '') return null;
+    for (const k of keys) {
+      if (!allowed.includes(k)) return jsonError(400, 'E-0903', `query parameter "${k}" is not allowed on ${p}`);
+    }
+    return null;
+  };
+  if (p === '/v1/tokens') {
+    const bad = only(['limit', 'offset', 'creator', 'owner']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    for (const k of ['creator', 'owner']) {
+      const v = url.searchParams.get(k);
+      if (v !== null && !/^[0-9a-fA-F]{40}$/.test(v)) return jsonError(400, 'E-0903', `${k} must be 40-hex account id`);
+    }
+    return null;
+  }
+  if (p === '/v1/pools') {
+    const bad = only(['limit', 'offset']);
+    if (bad) return bad;
+    const limit = url.searchParams.get('limit');
+    if (limit !== null && !/^\d{1,4}$/.test(limit)) return jsonError(400, 'E-0903', 'limit must be an integer 0..100');
+    const offset = url.searchParams.get('offset');
+    if (offset !== null && !/^\d{1,9}$/.test(offset)) return jsonError(400, 'E-0903', 'offset must be a non-negative integer');
+    return null;
+  }
+  if (p === '/v1/pools/quote') {
+    const bad = only(['pair_id', 'direction', 'amount_in']);
+    if (bad) return bad;
+    const pairId = url.searchParams.get('pair_id') ?? '';
+    const direction = url.searchParams.get('direction') ?? '';
+    const amountIn = url.searchParams.get('amount_in') ?? '';
+    if (!/^[0-9a-fA-F]{64}$/.test(pairId)) return jsonError(400, 'E-0903', 'pair_id must be 64-hex');
+    if (direction !== '0' && direction !== '1') return jsonError(400, 'E-0903', 'direction must be 0 or 1');
+    if (!/^\d{1,17}$/.test(amountIn)) return jsonError(400, 'E-0903', 'amount_in must be a decimal integer');
+    return null;
+  }
+  if (url.search !== '') return jsonError(400, 'E-0903', `query string is not allowed on ${p}`);
+  return null;
+}
+
 const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-load',
   'x-lec-quota',
@@ -310,6 +375,10 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
       return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
     }
   }
+  if (isTokenPoolGetPath(url.pathname)) {
+    const qErr = validateTokenPoolQuery(url);
+    if (qErr) return qErr;
+  }
   for (const key of url.searchParams.keys()) {
     if (/viewkey|view_key|ivk|ovk|fvk|seed|mnemonic|spend_key|tx_key/i.test(key)) {
       return jsonError(400, 'E-0404', 'secrets are never allowed in URLs');
@@ -362,6 +431,26 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   }
 
   const body = await upstream.arrayBuffer();
+  if (isIconGetPath(url.pathname)) {
+    const ct = (upstream.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (upstream.ok && ct !== 'image/png' && ct !== 'image/webp') {
+      return jsonError(502, 'E-0404', 'upstream icon had an invalid content-type');
+    }
+    if (upstream.ok) {
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': ct === 'image/webp' ? 'image/webp' : 'image/png',
+          'cache-control': 'public, max-age=31536000, immutable',
+          'content-security-policy': "sandbox; default-src 'none'",
+          'x-content-type-options': 'nosniff',
+          'cross-origin-resource-policy': 'same-origin',
+          'referrer-policy': 'no-referrer',
+          'x-robots-tag': 'noindex, nofollow',
+        },
+      });
+    }
+  }
   const headers = new Headers(LIVE_PROXY_HEADERS);
   const upstreamType = upstream.headers.get('content-type');
   headers.set(

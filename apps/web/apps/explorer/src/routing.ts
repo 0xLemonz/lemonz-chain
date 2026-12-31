@@ -9,6 +9,7 @@ export function parseExplorerRoute(pathname: string): ExplorerRoute {
   if (clean === '/verify') return { name: 'verify' };
   if (clean === '/epoch') return { name: 'epoch' };
   if (clean === '/dex') return { name: 'dex' };
+  if (clean === '/tokens') return { name: 'tokens' };
   const m = /^\/block\/(\d+)$/.exec(clean);
   if (m) {
     const h = Number(m[1]);
@@ -22,4 +23,5 @@ export const EXPLORER_NAV: Array<{ key: ExplorerRoute['name']; href: string; lab
   { key: 'tx', href: '/tx', labelEn: 'Local decode', labelFa: 'رمزگشایی محلی' },
   { key: 'epoch', href: '/epoch', labelEn: 'Epoch & fees', labelFa: 'دور و کارمزد' },
   { key: 'verify', href: '/verify', labelEn: 'Verify disclosure', labelFa: 'تأیید افشا' },
+  { key: 'tokens', href: '/tokens', labelEn: 'Tokens & Pools', labelFa: 'توکن‌ها و استخرها' },
 ];

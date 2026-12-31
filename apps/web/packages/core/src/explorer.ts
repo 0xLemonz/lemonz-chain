@@ -13,7 +13,7 @@ import { bech32mDecode } from './address';
 const SECRET_PARAM_KEYS = ['viewkey', 'view_key', 'ivk', 'ovk', 'fvk', 'seed', 'mnemonic', 'tx_key', 'spend_key', 'memo', 'txid', 'tx', 'wtxid'];
 
 export interface ExplorerRoute {
-  name: 'home' | 'block' | 'tx' | 'mempool' | 'verify' | 'epoch' | 'dex';
+  name: 'home' | 'block' | 'tx' | 'mempool' | 'verify' | 'epoch' | 'dex' | 'tokens';
   height?: number;
 }
 
@@ -52,6 +52,8 @@ export function explorerPath(route: ExplorerRoute): string {
       return '/epoch';
     case 'dex':
       return '/dex';
+    case 'tokens':
+      return '/tokens';
   }
 }
 

@@ -5,9 +5,11 @@
  *   GET  /health
  *   GET  /v1/tip
  *   GET  /v1/status
- *   POST /v1/submit                 (P0-04 pre-verify weight gate → 413 E-1112)
+ *   POST /v1/submit                 (P0-04 pre-verify weight gate → 413 E-1112; strict 415 media-type gate)
  *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate;
- *                                    LECBLK3 shielded bundles are re-verified through the shielded gate)
+ *                                    LECBLK3 shielded bundles are re-verified through the shielded gate;
+ *                                    sends the canonical `body_root` to the DO)
+ *   POST /v1/sync                   (peer branch sync: Worker-layer LECS1 Groth16 re-verification → DO /internal/sync)
  *   GET  /v1/pow                    (LWMA window + expected next target for miners)
  *   GET  /v1/compact?start&count     (compact block feed for the explorer, count ≤ 64)
  *   GET  /v1/subtrees?pool&start&count (wallet subtree grafting page, count ≤ 64)
@@ -81,6 +83,7 @@ import {
   CLOUD_HEADER_BYTES,
   LWMA1_N,
   assertEmptyBlockAllowed,
+  computeBodyRootHex,
   encodeLightPowHeader,
   lwma1NextTarget,
   parseBlockWire,
@@ -144,6 +147,25 @@ import {
 } from './faucet';
 
 // ───────────────────────────── Environment / bindings ─────────────────────────────
+
+/**
+ * Phase 8B Wave 4 — strict media types accepted on `POST /v1/submit` (anything else,
+ * including `application/json` and a missing Content-Type, is `415 Unsupported Media
+ * Type` before the body is read). `application/lec-action-bundle` is the legacy LECB1
+ * bundle media type documented in `bundle.ts` and kept for existing clients.
+ */
+export const SUBMIT_ALLOWED_CONTENT_TYPES = [
+  'application/lecs1',
+  'application/lect1',
+  'application/lecb1',
+  'application/lec-action-bundle',
+  'application/octet-stream',
+] as const;
+
+/** Request-body cap for `POST /v1/sync` (hex JSON of a ≤ 16 MiB branch + overhead). */
+export const MAX_SYNC_REQUEST_BYTES = 40 * 1024 * 1024;
+/** Mirrors `MAX_SYNC_BRANCH_BLOCKS` in chain-do (the DO re-enforces the cap). */
+const MAX_SYNC_BRANCH_BLOCKS = 10_000;
 
 export interface ChainDoStubLike {
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;
@@ -1236,7 +1258,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
           /^\/v1\/headers\/\d+$/.test(path) ||
           path === '/v1/faucet/balance')) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/checkpoint'));
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/checkpoint' || path === '/v1/sync'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -1608,6 +1630,17 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     // ---- POST /v1/submit ----
     if (method === 'POST' && path === '/v1/submit') {
+      // Phase 8B Wave 4 (Suçuk #707) — strict media-type gate: only the canonical
+      // binary wire types are accepted; JSON / text / form / missing ⇒ 415 before any
+      // body read or DO call (the Pages proxies already enforced this; the edge did not).
+      const submitCt = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      if (!(SUBMIT_ALLOWED_CONTENT_TYPES as readonly string[]).includes(submitCt)) {
+        throw new LecError(
+          'E-1103',
+          `UNSUPPORTED_MEDIA_TYPE: /v1/submit requires Content-Type one of ${SUBMIT_ALLOWED_CONTENT_TYPES.join(', ')} (got ${submitCt === '' ? 'none' : submitCt})`,
+          { httpStatus: 415 },
+        );
+      }
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
@@ -2022,6 +2055,10 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume('rows_written', 4);
+      // Phase 8B Wave 4 — canonical body commitment over the complete wire body
+      // (bundles + public txs + shielded bundles); the DO re-computes it and rejects
+      // any mismatch fail-closed (`BODY_ROOT_MISMATCH`).
+      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw);
       const r = await doRpc(env, '/internal/block', {
         method: 'POST',
         body: {
@@ -2036,6 +2073,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
             public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
             shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
+            body_root: blockBodyRoot,
             qc: null,
             transition: null,
           },
@@ -2099,6 +2137,118 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- POST /v1/sync — peer branch sync: Worker-layer LECS1 Groth16 gate → DO /internal/sync ----
+    if (method === 'POST' && path === '/v1/sync') {
+      const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      if (ct !== 'application/json') {
+        throw new LecError('E-1103', 'INVALID_BODY: content-type must be application/json', { httpStatus: 415 });
+      }
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_SYNC_REQUEST_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: sync body ${declared} exceeds ${MAX_SYNC_REQUEST_BYTES} B`);
+        }
+      }
+      const raw = await readBodyCapped(request, MAX_SYNC_REQUEST_BYTES);
+      let parsedBody: Record<string, unknown>;
+      try {
+        parsedBody = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+      } catch {
+        throw new LecError('E-1103', 'INVALID_BODY: sync body must be valid JSON');
+      }
+      if (parsedBody === null || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        throw new LecError('E-1103', 'INVALID_BODY: sync body must be a JSON object');
+      }
+      const branchIn = parsedBody.branch as unknown;
+      if (!Array.isArray(branchIn)) throw new LecError('E-1103', 'INVALID_BODY: branch array required');
+      if (branchIn.length > MAX_SYNC_BRANCH_BLOCKS) {
+        throw new LecError(
+          'E-1106',
+          `SYNC_BRANCH: branch too large (${branchIn.length} blocks > ${MAX_SYNC_BRANCH_BLOCKS})`,
+        );
+      }
+      // Phase 8B Wave 4 — fail-closed `LECS1` re-verification in the Worker layer:
+      // every shielded bundle of the peer branch is parsed strictly (`LECS1` wire,
+      // canonical < q) and verified through the real `lec-groth16-gate.wasm` shielded
+      // verifier (pinned `vk2_shielded` / `vk8_shielded`) BEFORE the DO is called.
+      // Any client-supplied `proof_verified` flag is stripped and re-attested ONLY
+      // after the real Groth16 check succeeds.
+      const parsedShieldedAll: Array<{ blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundle }> = [];
+      const sanitizedBranch: Array<Record<string, unknown>> = [];
+      for (let bi = 0; bi < branchIn.length; bi++) {
+        const item = branchIn[bi] as unknown;
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+          throw new LecError('E-1103', `INVALID_BODY: branch[${bi}] must be an object`);
+        }
+        const itemObj = item as Record<string, unknown>;
+        const rawShielded = itemObj.shielded_bundles ?? [];
+        if (!Array.isArray(rawShielded)) {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded_bundles must be an array`);
+        }
+        if (rawShielded.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+          throw new LecError(
+            'E-1112',
+            `SYNC_BRANCH: branch block ${bi + 1} carries ${rawShielded.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+          );
+        }
+        const sanitizedShielded: Array<{ bytes_hex: string; proof_verified: true }> = [];
+        for (let si = 0; si < rawShielded.length; si++) {
+          const s = rawShielded[si] as { bytes_hex?: unknown } | null;
+          if (!s || typeof s.bytes_hex !== 'string') {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} without bytes_hex`);
+          }
+          let bundleBytes: Uint8Array;
+          try {
+            bundleBytes = fromHex(s.bytes_hex);
+          } catch {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} bytes_hex is not valid hex`);
+          }
+          const parsed = parseShieldedBundle(bundleBytes);
+          parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
+          sanitizedShielded.push({ bytes_hex: toHex(bundleBytes), proof_verified: true });
+        }
+        const rest: Record<string, unknown> = { ...itemObj };
+        delete rest.shielded_bundles;
+        delete rest.proof_verified;
+        if (sanitizedShielded.length > 0) rest.shielded_bundles = sanitizedShielded;
+        sanitizedBranch.push(rest);
+      }
+      if (parsedShieldedAll.length > 0) {
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === 'failed') {
+          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === 'none') {
+          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
+        }
+        for (const entry of parsedShieldedAll) {
+          const gateResult = srv.verifier.verifyBundle(entry.parsed);
+          if (!gateResult.ok) {
+            const gateErr = shieldedGateError(gateResult);
+            throw new LecError(
+              gateErr.lecCode,
+              `branch block ${entry.blockIndex + 1} shielded bundle ${entry.bundleIndex}: ${gateErr.message}`,
+              { httpStatus: gateErr.httpStatus },
+            );
+          }
+        }
+      }
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_written', 8);
+      const r = await doRpc(env, '/internal/sync', {
+        method: 'POST',
+        body: { branch: sanitizedBranch, nowSec: nowOf(env) },
+      });
+      if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
 
     // ---- GET /v1/bundles/:height ----

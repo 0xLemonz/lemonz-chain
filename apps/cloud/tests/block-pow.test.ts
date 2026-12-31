@@ -61,10 +61,12 @@ function postBlock(body: Uint8Array): Request {
 }
 
 function postSubmit(body: Uint8Array, headers: Record<string, string> = {}): Request {
+  // Phase 8B Wave 4: POST /v1/submit requires an allowed binary media type (415 otherwise).
+  const hdrs: Record<string, string> = { 'content-type': 'application/lec-action-bundle', ...headers };
   return new Request(`${ORIGIN}/v1/submit`, {
     method: 'POST',
     body: body as unknown as BodyInit,
-    headers,
+    headers: hdrs,
   });
 }
 

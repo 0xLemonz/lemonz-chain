@@ -48,7 +48,12 @@ function get(path: string, headers: Record<string, string> = {}): Request {
 }
 
 function post(path: string, body: Uint8Array | string, headers: Record<string, string> = {}): Request {
-  return new Request(`${ORIGIN}${path}`, { method: 'POST', body: body as BodyInit, headers });
+  const hdrs: Record<string, string> = { ...headers };
+  // Phase 8B Wave 4: POST /v1/submit requires an allowed binary media type (415 otherwise).
+  if (path === '/v1/submit' && hdrs['content-type'] === undefined && hdrs['Content-Type'] === undefined) {
+    hdrs['content-type'] = 'application/lec-action-bundle';
+  }
+  return new Request(`${ORIGIN}${path}`, { method: 'POST', body: body as BodyInit, headers: hdrs });
 }
 
 function assertCommonHeaders(res: Response, nodeFirst8 = 'abc12345', cors = false): void {
@@ -614,6 +619,7 @@ describe('Phase 6 — streaming body cap without Content-Length (no unbounded is
       method: 'POST',
       body: stream,
       duplex: 'half',
+      headers: { 'content-type': 'application/lec-action-bundle' },
     } as unknown as RequestInit);
     expect(req.headers.get('content-length')).toBeNull();
     const res = await handleRequest(req, env);

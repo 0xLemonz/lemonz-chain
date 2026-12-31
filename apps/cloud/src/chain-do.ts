@@ -46,6 +46,7 @@ import {
   SOLO_MIN_INTERVAL_S,
   SOLO_REQ_CAP,
   SYNC_LEASE_SECONDS,
+  LECT1_MAX_TX_BYTES,
   LecError,
   type FinalityState,
   type QcPhase,
@@ -77,11 +78,14 @@ export const MAX_IDEMPOTENCY_ROWS = 4096;
 import {
   CLOUD_HEADER_BYTES,
   EMPTY_BLOCK_STARVATION_LIMIT,
+  EMPTY_BODY_ROOT_HEX,
   GENESIS_TARGET_U64,
   LWMA1_N,
   MAX_TARGET_U64,
   assertEmptyBlockAllowed,
   chooseForkTip,
+  computeBlockIdHex,
+  computeBodyRootHex,
   decodeLightPowHeader,
   lwma1NextTarget,
   validateBlockTimestamp,
@@ -271,7 +275,9 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     cumulative_work BLOB NOT NULL,
     finality TEXT NOT NULL DEFAULT 'POW_UNFINALIZED' CHECK (finality IN ('FINALIZED_QC','POW_UNFINALIZED')),
     qc_phase TEXT NOT NULL DEFAULT 'bootstrap_5_7' CHECK (qc_phase IN ('bootstrap_5_7','bft_43_64')),
-    compact BLOB
+    compact BLOB,
+    body_root TEXT,
+    block_id BLOB
   )`,
   `CREATE TABLE IF NOT EXISTS orphan_blocks (
     hash BLOB PRIMARY KEY,
@@ -892,6 +898,12 @@ export interface BlockCandidateInput {
   publicTxs?: BlockPublicTxInput[];
   /** Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block. */
   shieldedBundles?: BlockShieldedBundleInput[];
+  /**
+   * Phase 8B Wave 4: canonical `body_root` over `(bundles, public_txs, shielded_bundles)`.
+   * Verified against the parsed body when supplied (the `/internal/block` handler always
+   * supplies it); when omitted (legacy in-process callers) the DO derives it from the body.
+   */
+  bodyRoot?: string;
   /** Pinned faucet operator pubkey (hex) resolved by the DO fetch handler from env/secrets. */
   faucetOperatorPubkey?: string | null;
   qc?: QuorumCertificate | null;
@@ -914,6 +926,10 @@ export interface AdmitBlockResult {
   finalizedEpoch: number | null;
   /** `Σ floor(2^256 / (target256 + 1))` after this block (decimal string). */
   cumulativeWork: string;
+  /** Phase 8B Wave 4: canonical body commitment stored on the block. */
+  bodyRoot: string;
+  /** Phase 8B Wave 4: body-committed block identifier `BLAKE3("LEC_BLOCK_ID_V1" || hash || body_root)`. */
+  blockId: string;
 }
 
 export interface SubmitPublicTxResult {
@@ -968,8 +984,17 @@ export interface SyncBlockInput {
   /** Canonical 316-byte Light-PoW header (hex); hash/height/prev/target/nonce are read from it. */
   header_hex: string;
   bundles: Array<{ bytes_hex: string }>;
-  /** Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block. */
-  shielded_bundles?: Array<{ bytes_hex: string }>;
+  /** Phase 8B Wave 4: `LECT1` public txs carried by this block (part of `body_root`). */
+  public_txs?: Array<{ bytes_hex: string }>;
+  /**
+   * Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block.
+   * `proof_verified` is set to `true` ONLY by the Worker layer after a real
+   * `ShieldedVerifier.verifyBundle` Groth16 check; the DO rejects any shielded
+   * bundle without it (`E-1103 SHIELDED_NOT_VERIFIED`).
+   */
+  shielded_bundles?: Array<{ bytes_hex: string; proof_verified?: boolean }>;
+  /** Phase 8B Wave 4: optional canonical `body_root` claim, verified against the body. */
+  body_root?: string;
   qc?: QuorumCertificate | null;
   transition?: ValidatorSetTransition | null;
 }
@@ -982,7 +1007,12 @@ export interface SyncBlockView {
   cumulative_work: string;
   header_hex: string;
   bundles: Array<{ bytes_hex: string }>;
+  public_txs?: Array<{ bytes_hex: string }>;
   shielded_bundles?: Array<{ bytes_hex: string }>;
+  /** Phase 8B Wave 4: canonical body commitment (stored, or derived for legacy blocks). */
+  body_root: string;
+  /** Phase 8B Wave 4: body-committed block identifier. */
+  block_id: string;
 }
 
 export interface SyncBranchResult {
@@ -1000,6 +1030,9 @@ export interface SyncBranchResult {
   orphanedTipHashes: string[];
   requeuedTxs: number;
   reason: string | null;
+  /** Phase 8B Wave 4: body commitment + body-committed identifier of the resulting tip. */
+  bodyRoot: string;
+  blockId: string;
 }
 
 function cumulativeFromBytes(v: unknown): string {
@@ -1040,6 +1073,11 @@ export class ChainDO {
   /** Idempotent schema + seed. */
   init(): void {
     execStatements(this.sql, CHAIN_SCHEMA_STATEMENTS);
+    // Phase 8B Wave 4 — additive block body-commitment columns on pre-existing DO
+    // databases (live `lec-edge` chain): `CREATE TABLE IF NOT EXISTS` never alters an
+    // existing table, so add the columns in place when missing.
+    this.ensureColumn('blocks', 'body_root', 'body_root TEXT');
+    this.ensureColumn('blocks', 'block_id', 'block_id BLOB');
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`,
@@ -1069,6 +1107,78 @@ export class ChainDO {
   /** Overwrite metadata (used by genesis/bootstrap tests and admin flows). */
   replaceMeta(meta: ChainMeta): void {
     this.writeMeta(meta);
+  }
+
+  /** Add a column to an existing SQLite table when it is missing (idempotent). */
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    try {
+      const cols = queryAll<{ name: unknown }>(this.sql, `PRAGMA table_info(${table})`);
+      if (cols.some((c) => String(c.name).toLowerCase() === column.toLowerCase())) return;
+    } catch {
+      /* PRAGMA unavailable on this SQLite build: fall through to ALTER (duplicate ignored) */
+    }
+    try {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column/i.test(msg)) throw err;
+    }
+  }
+
+  // ─────────── Phase 8B Wave 4 — block body commitment (`body_root` / `block_id`) ───────────
+
+  /**
+   * Canonical block body of a persisted block from its storage tables: legacy bundles
+   * (`archive_outbox` `block:*`), `LECT1` public txs (`public_txs.raw`) and `LECS1`
+   * shielded bundles (`shielded_txs.raw`) in wire order.
+   */
+  private storedBlockBody(height: number): {
+    bundles: Uint8Array[];
+    publicTxs: Uint8Array[];
+    shieldedBundles: Uint8Array[];
+  } {
+    const bundles = queryAll<{ payload: unknown }>(
+      this.sql,
+      `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
+      String(height),
+    ).map((r) => toBytes(r.payload));
+    const publicTxs = queryAll<{ raw: unknown }>(
+      this.sql,
+      `SELECT raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+      height,
+    ).map((r) => toBytes(r.raw));
+    const shieldedBundles = queryAll<{ raw: unknown }>(
+      this.sql,
+      `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
+      height,
+    ).map((r) => toBytes(r.raw));
+    return { bundles, publicTxs, shieldedBundles };
+  }
+
+  /**
+   * Canonical `body_root` of a block on the local chain (genesis `0` ⇒ empty body root).
+   * New blocks store `body_root` at admission; legacy blocks mined before Phase 8B Wave 4
+   * (live heights `0..N`) derive it deterministically from their stored body — no
+   * re-genesis, no header rewrite, `GENESIS_HASH` untouched.
+   */
+  blockBodyRootHex(height: number): string {
+    if (height === 0) return EMPTY_BODY_ROOT_HEX;
+    const row = queryOne<{ body_root: string | null }>(
+      this.sql,
+      `SELECT body_root FROM blocks WHERE height = ?1`,
+      height,
+    );
+    if (!row) throw new LecError('E-1102', `body_root: block ${height} missing`);
+    if (typeof row.body_root === 'string' && /^[0-9a-f]{64}$/i.test(row.body_root)) {
+      return row.body_root.toLowerCase();
+    }
+    const b = this.storedBlockBody(height);
+    return computeBodyRootHex(b.bundles, b.publicTxs, b.shieldedBundles);
+  }
+
+  /** Body-committed block identifier `BLAKE3("LEC_BLOCK_ID_V1" || hash || body_root)`. */
+  blockIdHexFor(hashHex: string, bodyRootHex: string): string {
+    return computeBlockIdHex(hashHex, bodyRootHex);
   }
 
   // ─────────── Phase 8 Wave 2A — public UTXO set helpers ───────────
@@ -2424,6 +2534,27 @@ export class ChainDO {
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
     }
+    // Phase 8B Wave 4 — canonical block body commitment: always computed over the
+    // complete body in wire order (legacy bundles, LECT1 public txs, LECS1 shielded
+    // bundles). When the caller supplies `bodyRoot` (the `/internal/block` handler and
+    // `syncBranch` always do) it must equal the computed digest, fail-closed.
+    const computedBodyRoot = computeBodyRootHex(
+      candidate.bundles.map((b) => b.bytes),
+      (candidate.publicTxs ?? []).map((p) => p.bytes),
+      (candidate.shieldedBundles ?? []).map((s) => s.bytes),
+    );
+    if (candidate.bodyRoot !== undefined) {
+      if (typeof candidate.bodyRoot !== 'string' || !/^[0-9a-f]{64}$/i.test(candidate.bodyRoot)) {
+        throw new LecError('E-1103', 'BODY_ROOT_INVALID: body_root must be 32-byte hex');
+      }
+      if (candidate.bodyRoot.toLowerCase() !== computedBodyRoot) {
+        throw new LecError(
+          'E-1103',
+          `BODY_ROOT_MISMATCH: declared body_root ${candidate.bodyRoot.toLowerCase().slice(0, 16)}… != computed ${computedBodyRoot.slice(0, 16)}…`,
+        );
+      }
+    }
+    const computedBlockId = computeBlockIdHex(candidate.hash.toLowerCase(), computedBodyRoot);
     const meta = this.readMeta();
     for (const b of parsed) {
       if (b.circuitVersion !== meta.circuit_version) {
@@ -2669,8 +2800,8 @@ export class ChainDO {
       const blockQcPhase = nextMeta.qc_phase;
 
       this.sql.exec(
-        `INSERT INTO blocks (height, hash, prev_hash, header, ts, epoch, tx_count, action_count, cumulative_work, finality, qc_phase)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+        `INSERT INTO blocks (height, hash, prev_hash, header, ts, epoch, tx_count, action_count, cumulative_work, finality, qc_phase, body_root, block_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
         candidate.height,
         toBlob(blockHashBytes),
         toBlob(prevHashBytes),
@@ -2685,6 +2816,8 @@ export class ChainDO {
         toBlob(cumBytes),
         finality,
         blockQcPhase,
+        computedBodyRoot,
+        toBlob(fromHex(computedBlockId)),
       );
 
       // Phase 8 Wave 2A — apply LECT1 public txs atomically inside this transaction.
@@ -3045,6 +3178,8 @@ export class ChainDO {
         finalized,
         finalizedEpoch: finalized ? epoch : null,
         cumulativeWork: cumulative,
+        bodyRoot: computedBodyRoot,
+        blockId: computedBlockId,
       };
     });
   }
@@ -3275,24 +3410,37 @@ export class ChainDO {
         `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
         String(height),
       );
+      const publicTxs = queryAll<{ raw: unknown }>(
+        this.sql,
+        `SELECT raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height,
+      );
+      const shielded = queryAll<{ raw: unknown }>(
+        this.sql,
+        `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height,
+      );
+      const hashHex = toHex(toBytes(r.hash));
+      // Phase 8B Wave 4 — export the body_root + body-committed block_id. Legacy blocks
+      // (mined before the commitment existed) derive body_root deterministically from
+      // their stored body; no header or hash is changed.
+      const bodyRoot = this.blockBodyRootHex(height);
       out.push({
         height,
-        hash: toHex(toBytes(r.hash)),
+        hash: hashHex,
         prev_hash: toHex(toBytes(r.prev_hash)),
         timestamp: Number(r.ts),
         cumulative_work: cumulativeFromBytes(r.cumulative_work),
         header_hex: toHex(toBytes(r.header)),
         bundles: bundles.map((b) => ({ bytes_hex: toHex(toBytes(b.payload)) })),
-        ...(() => {
-          const shielded = queryAll<{ raw: unknown }>(
-            this.sql,
-            `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
-            height,
-          );
-          return shielded.length > 0
-            ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) }
-            : {};
-        })(),
+        ...(publicTxs.length > 0
+          ? { public_txs: publicTxs.map((p) => ({ bytes_hex: toHex(toBytes(p.raw)) })) }
+          : {}),
+        ...(shielded.length > 0
+          ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) }
+          : {}),
+        body_root: bodyRoot,
+        block_id: this.blockIdHexFor(hashHex, bodyRoot),
       });
     }
     return out;
@@ -3344,10 +3492,29 @@ export class ChainDO {
    *  4. on a winning branch: local blocks above the fork go to `orphan_blocks` (never silently
    *     deleted), their bundles are returned to `pending_txs` + `pending_nullifiers`, their
    *     nullifiers are freed, then the branch suffix is admitted through `admitBlock`.
+   *
+   * Phase 8B Wave 4 (consensus hardening):
+   *  - **body commitment**: the common-ancestor scan compares the PoW hash AND the canonical
+   *    `body_root` of every height (`body_root` over bundles + public txs + shielded
+   *    bundles). Two blocks with identical headers but different bodies (empty vs shielded)
+   *    are NEVER treated as a common ancestor; the fork starts below them.
+   *  - **fail-closed `LECS1`**: a peer-synced shielded bundle must carry `proof_verified: true`
+   *    (set only by the Worker layer after a real `ShieldedVerifier.verifyBundle` Groth16
+   *    check through `lec-groth16-gate.wasm`) or already be locally verified in
+   *    `shielded_pending`/`shielded_txs`; otherwise `E-1103 SHIELDED_NOT_VERIFIED` with
+   *    zero state mutation.
+   *  - **`LECT1` public txs**: carried in the branch, Ed25519-verified by the DO fetch handler
+   *    (`publicSigsVerified`), dry-run against a virtual UTXO overlay and applied atomically.
    */
-  syncBranch(branch: SyncBlockInput[], nowSec?: number): SyncBranchResult {
+  syncBranch(
+    branch: SyncBlockInput[],
+    nowSec?: number,
+    opts: { publicSigsVerified?: boolean; faucetOperatorPubkey?: string | null } = {},
+  ): SyncBranchResult {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
+    const tipBodyRoot = this.blockBodyRootHex(meta.tip_height);
+    const tipBlockId = this.blockIdHexFor(meta.tip_hash.toLowerCase(), tipBodyRoot);
     const mkNoop = (
       forkHeight: number,
       chosen: 'local' | 'branch',
@@ -3367,6 +3534,8 @@ export class ChainDO {
       orphanedTipHashes: [],
       requeuedTxs: 0,
       reason,
+      bodyRoot: tipBodyRoot,
+      blockId: tipBlockId,
     });
     if (!Array.isArray(branch) || branch.length === 0) return mkNoop(meta.tip_height, 'local', 'empty branch');
     if (branch.length > MAX_SYNC_BRANCH_BLOCKS) {
@@ -3380,7 +3549,20 @@ export class ChainDO {
     const branchHeaders: LightPowHeader[] = [];
     const branchBytes: Uint8Array[] = [];
     const branchHashes: string[] = [];
+    const branchBundleBytes: Uint8Array[][] = [];
+    const branchPublicBytes: Uint8Array[][] = [];
+    const branchShieldedBytes: Uint8Array[][] = [];
+    const branchBodyRoots: string[] = [];
     let totalBundleHexChars = 0;
+    const addHexBudget = (hexLen: number): void => {
+      totalBundleHexChars += hexLen;
+      if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+        throw new LecError(
+          'E-1106',
+          `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`,
+        );
+      }
+    };
     for (let i = 0; i < branch.length; i++) {
       const item = branch[i]!;
       // Bundle-count + cumulative bundle-byte budget BEFORE any PoW/bundle work.
@@ -3391,17 +3573,39 @@ export class ChainDO {
           `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawBundles) ? rawBundles.length : 'invalid'} bundles > ${MAX_BUNDLES_PER_BLOCK}`,
         );
       }
+      const bundleBytes: Uint8Array[] = [];
       for (const b of rawBundles) {
         if (typeof b?.bytes_hex !== 'string') {
           throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} bundle without bytes_hex`);
         }
-        totalBundleHexChars += b.bytes_hex.length;
-        if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
-          throw new LecError(
-            'E-1106',
-            `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`,
-          );
+        addHexBudget(b.bytes_hex.length);
+        bundleBytes.push(fromHex(b.bytes_hex));
+      }
+      // Phase 8B Wave 4: `LECT1` public txs are part of the canonical body commitment.
+      const rawPublicIn = item.public_txs ?? [];
+      if (!Array.isArray(rawPublicIn) || rawPublicIn.length > PUBLIC_BLOCK_MAX_TXS) {
+        throw new LecError(
+          'E-1112',
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawPublicIn) ? rawPublicIn.length : 'invalid'} public txs > ${PUBLIC_BLOCK_MAX_TXS}`,
+        );
+      }
+      const publicBytes: Uint8Array[] = [];
+      for (let pi = 0; pi < rawPublicIn.length; pi++) {
+        const p = rawPublicIn[pi];
+        if (typeof p?.bytes_hex !== 'string') {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} public tx ${pi} without bytes_hex`);
         }
+        if (p.bytes_hex.length > LECT1_MAX_TX_BYTES * 2) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: branch block ${i + 1} public tx ${pi} exceeds ${LECT1_MAX_TX_BYTES} B`);
+        }
+        addHexBudget(p.bytes_hex.length);
+        publicBytes.push(fromHex(p.bytes_hex));
+      }
+      if (publicBytes.length > 0 && opts.publicSigsVerified !== true) {
+        throw new LecError(
+          'E-1103',
+          `PUBLIC_TX_NOT_VERIFIED: branch block ${i + 1} carries public txs whose Ed25519 signatures were not verified by the DO sync handler`,
+        );
       }
       const rawShieldedIn = item.shielded_bundles ?? [];
       if (!Array.isArray(rawShieldedIn) || rawShieldedIn.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
@@ -3410,15 +3614,58 @@ export class ChainDO {
           `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawShieldedIn) ? rawShieldedIn.length : 'invalid'} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
         );
       }
-      for (const s of rawShieldedIn) {
+      const shieldedBytes: Uint8Array[] = [];
+      for (let si = 0; si < rawShieldedIn.length; si++) {
+        const s = rawShieldedIn[si];
         if (typeof s?.bytes_hex !== 'string') {
           throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} shielded bundle without bytes_hex`);
         }
-        totalBundleHexChars += s.bytes_hex.length;
-        if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+        addHexBudget(s.bytes_hex.length);
+        const rawSb = fromHex(s.bytes_hex);
+        // Phase 8B Wave 4 — fail-closed Groth16 attestation: `proof_verified: true` is
+        // set ONLY by the Worker layer after a real `ShieldedVerifier.verifyBundle`
+        // check. A bundle already verified locally (edge `/v1/submit` →
+        // `shielded_pending.verified = 1`, or already mined in `shielded_txs`) is also
+        // accepted. Anything else is rejected BEFORE any state is touched.
+        if (s.proof_verified !== true) {
+          let txidBlob: ArrayBuffer | null = null;
+          try {
+            parseShieldedBundle(rawSb);
+            txidBlob = toBlob(computeShieldedTxid(rawSb));
+          } catch {
+            txidBlob = null;
+          }
+          const pendingOk = txidBlob
+            ? queryOne<{ txid: unknown }>(
+                this.sql,
+                `SELECT txid FROM shielded_pending WHERE txid = ?1 AND verified = 1`,
+                txidBlob,
+              )
+            : null;
+          const minedOk = pendingOk
+            ? null
+            : txidBlob
+              ? queryOne<{ txid: unknown }>(this.sql, `SELECT txid FROM shielded_txs WHERE txid = ?1`, txidBlob)
+              : null;
+          if (!pendingOk && !minedOk) {
+            throw new LecError(
+              'E-1103',
+              `SHIELDED_NOT_VERIFIED: branch block ${i + 1} shielded bundle ${si} has no Worker Groth16 attestation (proof_verified) and is not locally verified`,
+            );
+          }
+        }
+        shieldedBytes.push(rawSb);
+      }
+      // Canonical body commitment over the complete branch body (wire order).
+      const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes);
+      if (item.body_root !== undefined) {
+        if (typeof item.body_root !== 'string' || !/^[0-9a-f]{64}$/i.test(item.body_root)) {
+          throw new LecError('E-1103', `BODY_ROOT_INVALID: branch block ${i + 1} body_root must be 32-byte hex`);
+        }
+        if (item.body_root.toLowerCase() !== bodyRoot) {
           throw new LecError(
-            'E-1106',
-            `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`,
+            'E-1103',
+            `BODY_ROOT_MISMATCH: branch block ${i + 1} declared body_root ${item.body_root.toLowerCase().slice(0, 16)}… != computed ${bodyRoot.slice(0, 16)}…`,
           );
         }
       }
@@ -3443,9 +3690,16 @@ export class ChainDO {
       branchHeaders.push(h);
       branchBytes.push(raw);
       branchHashes.push(pow.powHashHex);
+      branchBundleBytes.push(bundleBytes);
+      branchPublicBytes.push(publicBytes);
+      branchShieldedBytes.push(shieldedBytes);
+      branchBodyRoots.push(bodyRoot);
     }
 
-    // Common ancestor with the local canonical chain.
+    // Common ancestor with the local canonical chain: the PoW header hash AND the
+    // canonical body_root must both match at a height. Two blocks with identical
+    // headers but different bodies (empty vs shielded) have the same PoW hash but
+    // different body_root ⇒ never a common ancestor (the fork starts below them).
     const localRows = queryAll<{ height: number; hash: unknown }>(
       this.sql,
       `SELECT height, hash FROM blocks ORDER BY height ASC`,
@@ -3454,9 +3708,17 @@ export class ChainDO {
     for (const r of localRows) localHashes.set(Number(r.height), toHex(toBytes(r.hash)));
     let forkHeight = 0;
     const maxCommon = Math.min(meta.tip_height, branch.length);
+    const localBodyRoots = new Map<number, string>();
     for (let h = 1; h <= maxCommon; h++) {
-      if (localHashes.get(h) === branchHashes[h - 1]) forkHeight = h;
-      else break;
+      const localHash = localHashes.get(h);
+      if (localHash !== branchHashes[h - 1]) break;
+      let localBodyRoot = localBodyRoots.get(h);
+      if (localBodyRoot === undefined) {
+        localBodyRoot = this.blockBodyRootHex(h);
+        localBodyRoots.set(h, localBodyRoot);
+      }
+      if (localBodyRoot !== branchBodyRoots[h - 1]) break;
+      forkHeight = h;
     }
 
     // Sticky finalized: never roll back below (or fork away from) the latest finalized checkpoint.
@@ -3597,13 +3859,74 @@ export class ChainDO {
     )) {
       simShieldedNf.add(toHex(toBytes(r.nf)));
     }
+    // Phase 8B Wave 4 — dry-run `LECT1` public state at forkHeight: virtual UTXO overlay
+    // (the fork-height UTXO set = live rows of height ≤ forkHeight not spent by a surviving
+    // tx), surviving-chain txids and burned mint nonces, so every suffix header's
+    // `value_pools_root` commitment is checked against the branch's public txs.
+    interface SimUtxo {
+      txid: Uint8Array;
+      vout: number;
+      valueLem: bigint;
+      accountId: Uint8Array;
+    }
+    const orphanPublicTxids = new Set<string>();
+    for (const r of queryAll<{ txid: unknown }>(this.sql, `SELECT txid FROM public_txs WHERE height > ?1`, forkHeight)) {
+      orphanPublicTxids.add(toHex(toBytes(r.txid)));
+    }
+    const simPublicUtxos = new Map<string, SimUtxo>();
+    const simSpentPublicKeys = new Set<string>();
+    for (const r of queryAll<{
+      txid: unknown;
+      vout: number;
+      value_lem: number;
+      account_id: unknown;
+      spent_txid: unknown | null;
+    }>(
+      this.sql,
+      `SELECT txid, vout, value_lem, account_id, spent_txid FROM public_utxos WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      const txid = toBytes(r.txid);
+      const vout = Number(r.vout);
+      const key = outpointKey(toHex(txid), vout);
+      const spentTxid = r.spent_txid === null || r.spent_txid === undefined ? null : toHex(toBytes(r.spent_txid));
+      if (spentTxid !== null && !orphanPublicTxids.has(spentTxid)) {
+        simSpentPublicKeys.add(key);
+        continue;
+      }
+      simPublicUtxos.set(key, {
+        txid,
+        vout,
+        valueLem: BigInt(Number(r.value_lem)),
+        accountId: toBytes(r.account_id),
+      });
+    }
+    const simMinedPublicTxids = new Set<string>();
+    for (const r of queryAll<{ txid: unknown }>(this.sql, `SELECT txid FROM public_txs WHERE height <= ?1`, forkHeight)) {
+      simMinedPublicTxids.add(toHex(toBytes(r.txid)));
+    }
+    const simMintNonces = new Map<string, string>();
+    for (const r of queryAll<{ mint_nonce: string; txid: unknown }>(
+      this.sql,
+      `SELECT mint_nonce, txid FROM public_mints`,
+    )) {
+      simMintNonces.set(String(r.mint_nonce), toHex(toBytes(r.txid)));
+    }
+    const faucetEnabledHere = isFaucetEnabled({
+      TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+      CHAIN_ID: this.env.CHAIN_ID,
+      NETWORK_ID: this.env.NETWORK_ID,
+    });
+    const expectedFaucet = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
     interface PlanEntry {
       height: number;
       header: LightPowHeader;
       bytes: Uint8Array;
       hashHex: string;
       bundles: Uint8Array[];
+      publicTxs: Uint8Array[];
       shieldedBundles: Uint8Array[];
+      bodyRoot: string;
       qc: QuorumCertificate | null;
       transition: ValidatorSetTransition | null;
     }
@@ -3655,10 +3978,7 @@ export class ChainDO {
         nowSec: now,
       });
 
-      const bundles: Uint8Array[] = (item.bundles ?? []).map((b) => {
-        if (typeof b.bytes_hex !== 'string') throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i} bundle without bytes_hex`);
-        return fromHex(b.bytes_hex);
-      });
+      const bundles: Uint8Array[] = branchBundleBytes[i - 1]!;
       if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
         throw new LecError('E-1112', `branch block ${i} carries ${bundles.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
       }
@@ -3669,12 +3989,7 @@ export class ChainDO {
         }
       }
       const actionWeight = assertBlockShape(parsed);
-      const shieldedBytes: Uint8Array[] = (item.shielded_bundles ?? []).map((s) => {
-        if (typeof s?.bytes_hex !== 'string') {
-          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i} shielded bundle without bytes_hex`);
-        }
-        return fromHex(s.bytes_hex);
-      });
+      const shieldedBytes: Uint8Array[] = branchShieldedBytes[i - 1]!;
       const parsedShielded = shieldedBytes.map((b) => parseShieldedBundle(b));
       let shieldWeight = 0;
       for (const sb of parsedShielded) {
@@ -3703,6 +4018,112 @@ export class ChainDO {
           `shielded action weight ${shieldWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
         );
       }
+      // Phase 8B Wave 4 — dry-run the block's `LECT1` public txs against the virtual
+      // fork-height UTXO overlay (mirrors `admitBlock`; signatures were verified by the
+      // DO `/internal/sync` handler before `syncBranch` was called).
+      const publicBytes: Uint8Array[] = branchPublicBytes[i - 1]!;
+      const parsedPublic: Array<{ tx: Lect1Tx; raw: Uint8Array; txid: Uint8Array; txidHex: string }> = [];
+      for (let pi = 0; pi < publicBytes.length; pi++) {
+        const rawPt = publicBytes[pi]!;
+        const tx = parseLect1Tx(rawPt);
+        if (toHex(tx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
+          throw new LecError('E-1103', `GENESIS_MISMATCH: branch block ${i} public tx ${pi} genesis_hash does not match this chain`);
+        }
+        const txid = lect1Txid(tx);
+        const txidHex = toHex(txid);
+        if (parsedPublic.some((p) => p.txidHex === txidHex)) {
+          throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} appears twice in branch block ${i}`, { httpStatus: 409 });
+        }
+        if (simMinedPublicTxids.has(txidHex)) {
+          throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} already mined on the surviving chain`, { httpStatus: 409 });
+        }
+        if (tx.expiryHeight !== 0n && BigInt(i) > tx.expiryHeight) {
+          throw new LecError(
+            'E-1103',
+            `LECT1_EXPIRED: branch block ${i} public tx ${txidHex} expired at height ${tx.expiryHeight.toString()}`,
+          );
+        }
+        if (tx.kind === LECT1_KIND_MINT) {
+          if (!faucetEnabledHere) {
+            throw new LecError('E-1103', `FAUCET_DISABLED: branch block ${i} carries a mint tx but the testnet faucet is disabled`);
+          }
+          if (!expectedFaucet) {
+            throw new LecError(
+              'E-1103',
+              `FAUCET_OPERATOR_KEY_UNCONFIGURED: branch block ${i} mint cannot be validated without the pinned faucet operator pubkey`,
+            );
+          }
+          if (toHex(tx.faucetPk!) !== expectedFaucet.toLowerCase()) {
+            throw new LecError('E-1103', `MINT_OPERATOR_MISMATCH: branch block ${i} faucet_pk does not match the pinned operator key`);
+          }
+          const nonceKey = (tx.mintNonce ?? 0n).toString();
+          const burned = simMintNonces.get(nonceKey);
+          if (burned !== undefined && burned !== txidHex) {
+            throw new LecError(
+              'E-1104',
+              `DUPLICATE_MINT: mint_nonce ${nonceKey} already bound to another mint tx`,
+              { httpStatus: 409 },
+            );
+          }
+          simMintNonces.set(nonceKey, txidHex);
+          for (let vout = 0; vout < tx.outputs.length; vout++) {
+            const o = tx.outputs[vout]!;
+            if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError('E-1106', 'VALUE_OVERFLOW: output exceeds safe integer');
+            }
+            simPublicUtxos.set(outpointKey(txidHex, vout), { txid, vout, valueLem: o.valueLem, accountId: o.accountId });
+          }
+        } else {
+          let inSum = 0n;
+          let outSum = 0n;
+          const spendKeys: string[] = [];
+          for (const inp of tx.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const utxo = simPublicUtxos.get(key);
+            if (!utxo) {
+              if (simSpentPublicKeys.has(key)) {
+                throw new LecError('E-1104', `NULLIFIER_SPENT: outpoint ${key} already spent`, { httpStatus: 409 });
+              }
+              throw new LecError('E-1104', `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+            }
+            if (toHex(utxo.accountId).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+              throw new LecError(
+                'E-1103',
+                `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+                { httpStatus: 422 },
+              );
+            }
+            if (spendKeys.includes(key)) {
+              throw new LecError('E-1104', `NULLIFIER_SPENT: duplicate outpoint ${key} inside one public tx`, { httpStatus: 409 });
+            }
+            spendKeys.push(key);
+            inSum += utxo.valueLem;
+          }
+          for (const o of tx.outputs) outSum += o.valueLem;
+          if (inSum !== outSum) {
+            throw new LecError(
+              'E-1103',
+              `VALUE_CONSERVATION: Σin ${inSum.toString()} != Σout ${outSum.toString()} (fee must be 0 in testnet v1)`,
+            );
+          }
+          if (inSum > MAX_SUPPLY_LEM) {
+            throw new LecError('E-1106', 'VALUE_OVERFLOW: amount exceeds MAX_SUPPLY');
+          }
+          for (const key of spendKeys) {
+            simPublicUtxos.delete(key);
+            simSpentPublicKeys.add(key);
+          }
+          for (let vout = 0; vout < tx.outputs.length; vout++) {
+            const o = tx.outputs[vout]!;
+            if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError('E-1106', 'VALUE_OVERFLOW: output exceeds safe integer');
+            }
+            simPublicUtxos.set(outpointKey(txidHex, vout), { txid, vout, valueLem: o.valueLem, accountId: o.accountId });
+          }
+        }
+        parsedPublic.push({ tx, raw: rawPt, txid, txidHex });
+      }
+      for (const p of parsedPublic) simMinedPublicTxids.add(p.txidHex);
       let simShieldLeafCount = 0;
       let simShieldRootHex: string | null = null;
       const simShieldNfHex: string[] = [];
@@ -3745,7 +4166,7 @@ export class ChainDO {
         this.verifiedPublicPendingCount(forkHeight) +
         this.getPendingShieldedHex(now).length;
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedShielded.length,
+        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length,
         consecutiveEmptyBlocks: streak,
         verifiedPendingTxs: verifiedPending,
       });
@@ -3801,6 +4222,10 @@ export class ChainDO {
           );
         }
       }
+      // Phase 8B Wave 4 — public UTXO-set commitment after this block's LECT1 txs.
+      if (parsedPublic.length > 0 || simMeta.value_pools_root.toLowerCase() !== ZERO_NOTE_ROOT_HEX) {
+        nextMeta.value_pools_root = publicUtxoRoot([...simPublicUtxos.values()]);
+      }
       nextMeta.cumulative_work = cumulative;
       if (finalized && qc) {
         nextMeta.finalized_height = i;
@@ -3808,12 +4233,23 @@ export class ChainDO {
         nextMeta.finalized_epoch = epoch;
       }
       for (const nf of seenNf) spentSuffix.add(nf);
-      if (parsed.length > 0 || parsedShielded.length > 0) streak = 0;
+      if (parsed.length > 0 || parsedPublic.length > 0 || parsedShielded.length > 0) streak = 0;
       else streak += 1;
       simMeta = nextMeta;
       simTarget = h.target;
       simTimestamps.push(h.timestamp);
-      plan.push({ height: i, header: h, bytes: raw, hashHex, bundles, shieldedBundles: shieldedBytes, qc, transition });
+      plan.push({
+        height: i,
+        header: h,
+        bytes: raw,
+        hashHex,
+        bundles,
+        publicTxs: publicBytes,
+        shieldedBundles: shieldedBytes,
+        bodyRoot: branchBodyRoots[i - 1]!,
+        qc,
+        transition,
+      });
     }
 
     // Fork choice: heaviest cumulative work, deterministic tie-break on lower block hash.
@@ -4110,13 +4546,16 @@ export class ChainDO {
         this.dataWrites += 1 + policy.spendNullifiers.length;
       }
       // Phase 8B Wave 2 — atomically roll back shielded NCT state / nullifiers /
-      // subtrees / anchors above the fork using `nct_undo` (restores note_root and
-      // nullifier_root from the lowest orphan undo snapshot).
-      const shieldRollback = rollbackShieldedState(this.sql, forkHeight);
-      if (shieldRollback.restored) {
-        if (shieldRollback.prevNoteRoot) forkMeta.note_root = shieldRollback.prevNoteRoot;
-        if (shieldRollback.prevNullifierRoot) forkMeta.nullifier_root = shieldRollback.prevNullifierRoot;
-      }
+      // subtrees / anchors above the fork using `nct_undo` (restores the NCT frontier).
+      // Phase 8B Wave 4 fix: the post-fork meta MUST be the exact state at `forkHeight`
+      // (`stateAt(forkHeight)` : pre-state of local block forkHeight+1). The lowest orphan
+      // undo row is at the first orphaned SHIELDED block `h >= forkHeight+1`; when empty
+      // blocks sit between the fork and `h`, its `prev_nullifier_root` is the root BEFORE
+      // block `h` (already advanced by those empty blocks: every block hashes
+      // `nullifier_root:actionWeight`), not the state at `forkHeight`. So `forkMeta`
+      // (note_root/nullifier_root/value_pools_root from `stateAt`) is authoritative and the
+      // undo snapshot is used only for the NCT frontier restore.
+      rollbackShieldedState(this.sql, forkHeight);
       // Recompute the real public supply fields on the unwound state.
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
@@ -4134,7 +4573,10 @@ export class ChainDO {
         nonce: p.header.nonce.toString(),
         header: p.bytes,
         bundles: p.bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        publicTxs: p.publicTxs.map((bytes) => ({ bytes, sigVerified: true })),
         shieldedBundles: p.shieldedBundles.map((bytes) => ({ bytes, proofVerified: true })),
+        bodyRoot: p.bodyRoot,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey ?? null,
         qc: p.qc,
         transition: p.transition,
       };
@@ -4170,6 +4612,7 @@ export class ChainDO {
     requeuedTxs += requeuedShielded;
 
     const after = this.readMeta();
+    const afterBodyRoot = this.blockBodyRootHex(after.tip_height);
     return {
       ok: true,
       action: orphanedAsc.length > 0 ? 'reorged' : 'extended',
@@ -4185,6 +4628,8 @@ export class ChainDO {
       orphanedTipHashes,
       requeuedTxs,
       reason: null,
+      bodyRoot: afterBodyRoot,
+      blockId: this.blockIdHexFor(after.tip_hash.toLowerCase(), afterBodyRoot),
     };
   }
 
@@ -4222,6 +4667,8 @@ export class ChainDO {
           finality_state: 'FINALIZED_QC',
           shielded_bundle_count: 0,
           shielded_leaf_count: 0,
+          body_root: EMPTY_BODY_ROOT_HEX,
+          block_id: this.blockIdHexFor(m.genesis_hash.toLowerCase(), EMPTY_BODY_ROOT_HEX),
           metadata: {
             note_tree_size: st.note_tree_size,
             nullifier_tree_size: st.nullifier_tree_size,
@@ -4305,6 +4752,11 @@ export class ChainDO {
         finality_state: finality,
         shielded_bundle_count: shieldedByHeight.get(h)?.bundles ?? 0,
         shielded_leaf_count: shieldedByHeight.get(h)?.leaves ?? 0,
+        // Phase 8B Wave 4 — body commitment + body-committed block identifier.
+        ...(() => {
+          const bodyRoot = this.blockBodyRootHex(h);
+          return { body_root: bodyRoot, block_id: this.blockIdHexFor(toHex(row.hash), bodyRoot) };
+        })(),
         metadata: {
           note_tree_size: post.note_tree_size,
           nullifier_tree_size: post.nullifier_tree_size,
@@ -4352,6 +4804,8 @@ export class ChainDO {
         nullifier_tree_size: st.nullifier_tree_size,
         shielded_bundle_count: 0,
         shielded_leaf_count: 0,
+        body_root: EMPTY_BODY_ROOT_HEX,
+        block_id: this.blockIdHexFor(m.genesis_hash.toLowerCase(), EMPTY_BODY_ROOT_HEX),
         finalized_epoch: m.finalized_epoch,
         finalized_hash: m.finalized_hash,
         finality_state: 'FINALIZED_QC',
@@ -4389,6 +4843,10 @@ export class ChainDO {
       nullifier_tree_size: post.nullifier_tree_size,
       shielded_bundle_count: Number(shieldedRow?.c ?? 0),
       shielded_leaf_count: Number(shieldedRow?.s ?? 0),
+      ...(() => {
+        const bodyRoot = this.blockBodyRootHex(height);
+        return { body_root: bodyRoot, block_id: this.blockIdHexFor(toHex(row.hash), bodyRoot) };
+      })(),
       finalized_epoch: m.finalized_epoch,
       finalized_hash: m.finalized_hash,
       finality_state: finality,
@@ -5272,12 +5730,20 @@ export class ChainDO {
             bundles: Array<{ bytes_hex: string; proofVerified: boolean }>;
             public_txs?: Array<{ bytes_hex: string }>;
             shielded_bundles?: Array<{ bytes_hex: string }>;
+            /** Phase 8B Wave 4: canonical body_root over the complete body (required). */
+            body_root?: string;
             qc?: QuorumCertificate | null;
             transition?: ValidatorSetTransition | null;
           };
           nowSec?: number;
         };
         const c = body.candidate;
+        // Phase 8B Wave 4 — the canonical body commitment is REQUIRED on every
+        // `/internal/block` admission; the Worker computes it from the wire body and
+        // `admitBlock` re-computes + compares (fail-closed `BODY_ROOT_MISMATCH`).
+        if (typeof c.body_root !== 'string' || !/^[0-9a-f]{64}$/i.test(c.body_root)) {
+          throw new LecError('E-1103', 'BODY_ROOT_REQUIRED: candidate.body_root must be 32-byte hex');
+        }
         // Defense in depth: re-verify every LECT1 Ed25519 signature asynchronously here.
         const rawPublic = c.public_txs ?? [];
         if (!Array.isArray(rawPublic) || rawPublic.length > PUBLIC_BLOCK_MAX_TXS) {
@@ -5381,6 +5847,7 @@ export class ChainDO {
             bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
             publicTxs,
             shieldedBundles,
+            bodyRoot: c.body_root,
             faucetOperatorPubkey,
             qc: c.qc ?? null,
             transition: c.transition ?? null,
@@ -5435,7 +5902,50 @@ export class ChainDO {
       if (request.method === 'POST' && path === '/internal/sync') {
         const body = (await request.json()) as { branch?: SyncBlockInput[]; nowSec?: number };
         if (!Array.isArray(body.branch)) throw new LecError('E-1103', 'branch required');
-        return jsonResponse(this.syncBranch(body.branch, body.nowSec), 202);
+        // Phase 8B Wave 4 — defense in depth: re-verify every LECT1 Ed25519 signature
+        // of the branch's public txs asynchronously here (the Worker layer already did),
+        // so `syncBranch`'s dry-run and apply only ever see verified public txs.
+        for (let bi = 0; bi < body.branch.length; bi++) {
+          const item = body.branch[bi];
+          const pts = item?.public_txs ?? [];
+          if (!Array.isArray(pts) || pts.length > PUBLIC_BLOCK_MAX_TXS) {
+            throw new LecError(
+              'E-1112',
+              `SYNC_BRANCH: branch block ${bi + 1} carries ${Array.isArray(pts) ? pts.length : 'invalid'} public txs > ${PUBLIC_BLOCK_MAX_TXS}`,
+            );
+          }
+          for (let i = 0; i < pts.length; i++) {
+            const pi = pts[i]!;
+            if (typeof pi?.bytes_hex !== 'string') {
+              throw new LecError('E-1103', `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex required`);
+            }
+            let rawTx: Uint8Array;
+            try {
+              rawTx = fromHex(pi.bytes_hex);
+            } catch {
+              throw new LecError('E-1103', `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex is not valid hex`);
+            }
+            const tx = parseLect1Tx(rawTx);
+            const sig = await verifyLect1Signatures(tx);
+            if (!sig.ok) {
+              throw new LecError(
+                'E-1103',
+                `PROOF_INVALID: branch block ${bi + 1} public tx ${i} ${sig.reason ?? 'Ed25519 signature invalid'}`,
+              );
+            }
+          }
+        }
+        let faucetOperatorPubkey: string | null = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return jsonResponse(
+          this.syncBranch(body.branch, body.nowSec, { publicSigsVerified: true, faucetOperatorPubkey }),
+          202,
+        );
       }
       if (request.method === 'GET' && path === '/internal/sync/blocks') {
         return jsonResponse({ blocks: this.getSyncBlocks() });

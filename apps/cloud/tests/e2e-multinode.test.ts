@@ -129,7 +129,12 @@ async function httpJson(
   body?: Uint8Array | string,
   headers: Record<string, string> = {},
 ): Promise<{ status: number; body: Record<string, any> | null; res: Response }> {
-  const init: RequestInit = { method, headers: { ...headers } };
+  const hdrs: Record<string, string> = { ...headers };
+  // Phase 8B Wave 4: POST /v1/submit requires an allowed binary media type (415 otherwise).
+  if (method === 'POST' && p === '/v1/submit' && hdrs['content-type'] === undefined && hdrs['Content-Type'] === undefined) {
+    hdrs['content-type'] = 'application/lec-action-bundle';
+  }
+  const init: RequestInit = { method, headers: hdrs };
   if (body !== undefined) init.body = body as unknown as BodyInit;
   const res = await handleRequest(new Request(`${ORIGIN}${p}`, init), node.env);
   const text = await res.text();

@@ -38,6 +38,7 @@ import { bech32mEncodeRaw } from './helpers/faucet-address';
 import {
   encodeBlockWire,
   encodeLightPowHeader,
+  computeBodyRootHex,
   lwma1NextTarget,
   parseBlockWire,
   type LightPowHeader,
@@ -170,7 +171,12 @@ async function httpJson(
   headers: Record<string, string>,
   env: WorkerEnv,
 ): Promise<{ status: number; body: Record<string, any> | null }> {
-  const init: RequestInit = { method, headers: { ...headers } };
+  const hdrs: Record<string, string> = { ...headers };
+  // Phase 8B Wave 4: POST /v1/submit requires an allowed binary media type (415 otherwise).
+  if (method === 'POST' && p === '/v1/submit' && hdrs['content-type'] === undefined && hdrs['Content-Type'] === undefined) {
+    hdrs['content-type'] = 'application/lecs1';
+  }
+  const init: RequestInit = { method, headers: hdrs };
   if (body !== undefined) init.body = body as unknown as BodyInit;
   const res = await handleRequest(new Request(`${ORIGIN}${p}`, init), env);
   const text = await res.text();
@@ -1307,6 +1313,7 @@ describe('LECBLK3 adversarial — edge re-verification, caps and double-spend re
             bundles: [],
             public_txs: [],
             shielded_bundles: [{ bytes_hex: toHex(bundle8Bytes) }],
+            body_root: computeBodyRootHex([], [], [bundle8Bytes]),
             qc: null,
             transition: null,
           },
@@ -1344,6 +1351,7 @@ describe('LECBLK3 adversarial — edge re-verification, caps and double-spend re
             bundles: [],
             public_txs: [],
             shielded_bundles: [{ bytes_hex: toHex(bundle2Bytes) }],
+            body_root: computeBodyRootHex([], [], [bundle2Bytes]),
             qc: null,
             transition: null,
           },

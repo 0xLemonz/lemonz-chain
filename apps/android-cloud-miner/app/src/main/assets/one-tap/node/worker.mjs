@@ -42,6 +42,32 @@ var BOOTSTRAP_RENEWAL_EPOCHS = 120;
 var HANDOFF_MIN_BONDED_VALIDATORS = 4;
 var LIVE_VALIDATORS = 64;
 var LIVE_QUORUM_CAP = 43;
+var LECT1_MAGIC = "LECT1";
+var LECT1_MAGIC_BYTES = 5;
+var LECT1_VERSION = 1;
+var LECT1_KIND_TRANSFER = 1;
+var LECT1_KIND_MINT = 2;
+var LECT1_NETWORK_ID = 84;
+var LECT1_MAX_TX_BYTES = 8192;
+var LECT1_MAX_INPUTS = 8;
+var LECT1_MAX_OUTPUTS = 16;
+var LECT1_BASE_BYTES = 51;
+var LECT1_INPUT_BYTES = 130;
+var LECT1_OUTPUT_BYTES = 28;
+var LECT1_MINT_TAIL_BYTES = 104;
+var LECT1_TRAILER_BYTES = 4;
+var LECT1_MAX_VALUE_LEM = 10n ** 16n;
+var PUBLIC_MEMPOOL_CAP = 256;
+var PUBLIC_BLOCK_MAX_TXS = 8;
+var LECBLK2_MAGIC = "LECBLK2";
+var LECBLK3_MAGIC = "LECBLK3";
+var PUBLIC_UTXO_ROOT_DOMAIN = "LEC_PUBLIC_UTXO_ROOT_V1\0";
+var LECT1_SIGHASH_DOMAIN = "LECT1_SIGN_V1\0";
+var LECT1_TXID_DOMAIN = "LECT1_TXID_V1\0";
+var LECT1_ACCOUNT_DOMAIN = "LEC_TU_ED25519_V1";
+var QC_SIGNING_DOMAIN = "LEC_QC_V1\0";
+var MAX_SUPPLY_LEM = 21000000n * 100000000n;
+var FINALITY_MODEL = "single-operator testnet bootstrap set (7 keys, 5/7)";
 var REQUESTS_LIMIT = 1e5;
 var ROWS_READ_LIMIT = 5e6;
 var ROWS_WRITTEN_LIMIT = 1e5;
@@ -188,7 +214,7 @@ var LecError = class extends Error {
     super(message, opts.cause === void 0 ? void 0 : { cause: opts.cause });
     this.name = "LecError";
     this.lecCode = lecCode;
-    this.httpStatus = ERROR_HTTP_STATUS[lecCode];
+    this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[lecCode];
     this.retryAfterSeconds = opts.retryAfterSeconds;
     this.extraHeaders = opts.headers ?? {};
   }
@@ -551,6 +577,531 @@ function computeTxid(bundle) {
   return sha256(concatBytes(parts));
 }
 
+// src/faucet.ts
+var LEM_PER_LEC = 1e8;
+var FAUCET_DRIP_LEM = 10 * LEM_PER_LEC;
+var FAUCET_COOLDOWN_SECONDS = 600;
+var MAX_FAUCET_CLAIMS_PER_DAY = 50;
+var MAX_FAUCET_ROWS = 2048;
+var FAUCET_ROW_TTL_SECONDS = 86400;
+var MAX_FAUCET_BODY_BYTES = 4096;
+var FAUCET_ADDRESS_MAX_CHARS = 4096;
+var FAUCET_CLAIMS_WRITE_COST = 4;
+var FAUCET_BALANCE_READ_COST = 2;
+var FAUCET_TESTNET_CHAIN_ID = "lec-cloud-1";
+var FAUCET_TESTNET_NETWORK_ID = 1;
+var MAINNET_NETWORK_ID = 76;
+function isTestnetChainId(chainId) {
+  return chainId === FAUCET_TESTNET_CHAIN_ID;
+}
+function isFaucetEnabled(env) {
+  if (env.TESTNET_FAUCET_ENABLED !== "1") return false;
+  if (!isTestnetChainId(env.CHAIN_ID)) return false;
+  if (env.NETWORK_ID === void 0 || env.NETWORK_ID === "") return false;
+  if (Number(env.NETWORK_ID) !== FAUCET_TESTNET_NETWORK_ID) return false;
+  return true;
+}
+var FAUCET_DISABLED_MESSAGE = "FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and NETWORK_ID=1)";
+var BIDI_AND_FORMAT_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+function canonicalAddressText(address) {
+  return address.replace(BIDI_AND_FORMAT_RE, "").trim();
+}
+var CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+var BECH32M_CONST = 734539939;
+function polymod(values) {
+  const GEN = [996825010, 642813549, 513874426, 1027748829, 705979059];
+  let chk = 1;
+  for (const v of values) {
+    const b = chk >>> 25;
+    chk = ((chk & 33554431) << 5 ^ v) >>> 0;
+    for (let i = 0; i < 5; i++) if ((b >>> i & 1) === 1) chk = (chk ^ GEN[i]) >>> 0;
+  }
+  return chk >>> 0;
+}
+function hrpExpand(hrp) {
+  const out = [];
+  for (const c of hrp) out.push(c.charCodeAt(0) >>> 5);
+  out.push(0);
+  for (const c of hrp) out.push(c.charCodeAt(0) & 31);
+  return out;
+}
+function convertBits(data, from, to, pad) {
+  let acc = 0;
+  let bits = 0;
+  const out = [];
+  const maxv = (1 << to) - 1;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (v < 0 || v >>> from !== 0) return null;
+    acc = (acc << from | v) >>> 0;
+    bits += from;
+    while (bits >= to) {
+      bits -= to;
+      out.push(acc >>> bits & maxv);
+    }
+  }
+  if (pad) {
+    if (bits > 0) out.push(acc << to - bits & maxv);
+  } else if (bits >= from || (acc << to - bits & maxv) !== 0) {
+    return null;
+  }
+  return out;
+}
+var ADDRESS_HRP_NETWORK = {
+  zu: { networkId: 76, shielded: true },
+  zut: { networkId: 84, shielded: true },
+  zud: { networkId: 68, shielded: true },
+  zur: { networkId: 82, shielded: true },
+  tu: { networkId: 76, shielded: false },
+  tut: { networkId: 84, shielded: false },
+  tud: { networkId: 68, shielded: false },
+  tur: { networkId: 82, shielded: false }
+};
+function validateFaucetAddress(input) {
+  if (typeof input !== "string") return { ok: false, reason: "address must be a string" };
+  const s = input;
+  if (s.length === 0) return { ok: false, reason: "address is empty" };
+  if (s.length > FAUCET_ADDRESS_MAX_CHARS) return { ok: false, reason: "address is too long" };
+  if (/[\u0000-\u001f\u007f\s]/.test(s) || /[^\x21-\x7e]/.test(s)) return { ok: false, reason: "address contains invalid characters" };
+  if (/[A-Z]/.test(s)) return { ok: false, reason: "bech32m addresses must be lowercase" };
+  const sep = s.lastIndexOf("1");
+  if (sep <= 0 || sep + 7 > s.length) return { ok: false, reason: "not a bech32m address" };
+  const hrp = s.slice(0, sep);
+  const info = ADDRESS_HRP_NETWORK[hrp];
+  if (!info) return { ok: false, reason: "unknown Lemonz address prefix" };
+  const dataPart = s.slice(sep + 1);
+  const data = [];
+  for (const ch of dataPart) {
+    const v = CHARSET.indexOf(ch);
+    if (v < 0) return { ok: false, reason: "address contains a non-bech32 character" };
+    data.push(v);
+  }
+  if (data.length < 7) return { ok: false, reason: "address payload is too short" };
+  const check = [...hrpExpand(hrp), ...data];
+  if (polymod(check) !== BECH32M_CONST) return { ok: false, reason: "address checksum failed" };
+  const bytes = convertBits(data.slice(0, -6), 5, 8, false);
+  if (!bytes || bytes.length < 2) return { ok: false, reason: "address payload is malformed" };
+  const p = Uint8Array.from(bytes);
+  if (p[0] !== 1) return { ok: false, reason: "unsupported address version" };
+  if (p[1] !== info.networkId) return { ok: false, reason: "address network byte does not match its prefix" };
+  if (info.networkId === MAINNET_NETWORK_ID) {
+    return { ok: false, reason: "mainnet-network-id (0x4c) addresses are not accepted by the testnet faucet; use a testnet address (zut\u2026/tut\u2026)" };
+  }
+  if (!info.shielded) {
+    if (p.length !== 22) return { ok: false, reason: "transparent address payload has the wrong length" };
+    return { ok: true, address: s, kind: "transparent-tu" };
+  }
+  let pos = 2;
+  let lastType = 0;
+  let hasOrchard = false;
+  let hasPq = false;
+  let hasQk = false;
+  while (pos < p.length) {
+    if (pos + 3 > p.length) return { ok: false, reason: "shielded address is truncated" };
+    const ty = p[pos];
+    const len = p[pos + 1] | p[pos + 2] << 8;
+    pos += 3;
+    if (pos + len > p.length) return { ok: false, reason: "shielded address is truncated" };
+    if (ty <= lastType) return { ok: false, reason: "shielded address has duplicate or out-of-order receivers" };
+    lastType = ty;
+    if (ty === 1 && len === 43) hasOrchard = true;
+    else if (ty === 2 && len === 1602) hasPq = true;
+    else if (ty === 3 && len === 32) hasQk = true;
+    else if (ty === 4 && len === 20) {
+    } else {
+      return { ok: false, reason: "shielded address has an unknown receiver" };
+    }
+    pos += len;
+  }
+  if (!hasOrchard || !hasPq || !hasQk) {
+    return { ok: false, reason: "shielded address needs Orchard + PQ + recovery receivers" };
+  }
+  return { ok: true, address: s, kind: "shielded-zu" };
+}
+function decodeFaucetAddressPayload(input) {
+  const checked = validateFaucetAddress(input);
+  if (!checked.ok) return checked;
+  const s = checked.address;
+  const sep = s.lastIndexOf("1");
+  const hrp = s.slice(0, sep);
+  const data = [];
+  for (const ch of s.slice(sep + 1)) data.push(CHARSET.indexOf(ch));
+  const bytes = convertBits(data.slice(0, -6), 5, 8, false);
+  if (!bytes) return { ok: false, reason: "address payload is malformed" };
+  return { ok: true, hrp, kind: checked.kind, payload: Uint8Array.from(bytes) };
+}
+function decodeTransparentAccountId(input) {
+  const checked = validateFaucetAddress(input);
+  if (!checked.ok) return checked;
+  if (checked.kind !== "transparent-tu") {
+    return { ok: false, reason: "LECT1 public path requires a transparent tut\u2026 address (shielded zut\u2026 has no public account_id)" };
+  }
+  const dec = decodeFaucetAddressPayload(checked.address);
+  if (!dec.ok) return dec;
+  if (dec.payload.length !== 22) return { ok: false, reason: "transparent address payload has the wrong length" };
+  return { ok: true, accountId: dec.payload.slice(2, 22), address: checked.address };
+}
+function parseFaucetClaimBody(raw) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new LecError("E-1103", 'INVALID_BODY: body must be a JSON object {"address":"<address>"}');
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== "address") {
+    throw new LecError("E-1103", 'INVALID_BODY: body must be exactly {"address":"<address>"} with no extra fields');
+  }
+  const checked = validateFaucetAddress(raw.address);
+  if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
+  return { ok: true, address: checked.address };
+}
+function faucetStatusSummary(env, claimsToday, totalDripped) {
+  return {
+    enabled: isFaucetEnabled(env),
+    drip_lem: FAUCET_DRIP_LEM,
+    cooldown_s: FAUCET_COOLDOWN_SECONDS,
+    max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+    claims_today: claimsToday,
+    total_dripped_lem: totalDripped,
+    testnet_only: true
+  };
+}
+
+// src/lect1.ts
+var MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+var ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+var ED25519_P = (1n << 255n) - 19n;
+function concatBytes2(parts) {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function writeU64LE(buf, off, v) {
+  if (v < 0n || v > 0xffffffffffffffffn) throw new LecError("E-1103", "LECT1_INVALID: u64 out of range");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  dv.setUint32(off, Number(v & 0xffffffffn), true);
+  dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
+}
+function readU64LE(buf, off) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const lo = BigInt(dv.getUint32(off, true));
+  const hi = BigInt(dv.getUint32(off + 4, true));
+  return lo | hi << 32n;
+}
+function leBytesToBigInt(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) v = v << 8n | BigInt(bytes[i]);
+  return v;
+}
+function publicAccountId(pk) {
+  if (!(pk instanceof Uint8Array) || pk.length !== 32) {
+    throw new LecError("E-1103", "LECT1_INVALID: ed25519 public key must be exactly 32 bytes");
+  }
+  return sha256(concatBytes2([utf8Encode(LECT1_ACCOUNT_DOMAIN), pk])).slice(0, 20);
+}
+function isZeroBytes(b) {
+  for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false;
+  return true;
+}
+function outpointKey(txidHex, vout) {
+  return `${txidHex.toLowerCase()}:${vout}`;
+}
+function lect1KindName(kind) {
+  return kind === LECT1_KIND_MINT ? "mint" : "public";
+}
+function lect1WireLength(kind, inputsCount, outputsCount) {
+  return LECT1_BASE_BYTES + inputsCount * LECT1_INPUT_BYTES + outputsCount * LECT1_OUTPUT_BYTES + (kind === LECT1_KIND_MINT ? LECT1_MINT_TAIL_BYTES : 0) + LECT1_TRAILER_BYTES;
+}
+function canonicalSignedBytes(tx) {
+  const parts = [];
+  parts.push(tx.genesisHash);
+  parts.push(Uint8Array.from([tx.version & 255, tx.kind & 255, tx.networkId & 255]));
+  const expiry = new Uint8Array(8);
+  writeU64LE(expiry, 0, tx.expiryHeight);
+  parts.push(expiry);
+  parts.push(Uint8Array.from([tx.inputs.length & 255, tx.outputs.length & 255]));
+  for (const inp of tx.inputs) {
+    parts.push(inp.prevTxid);
+    const vout = new Uint8Array(2);
+    new DataView(vout.buffer).setUint16(0, inp.prevVout, true);
+    parts.push(vout);
+  }
+  for (const out of tx.outputs) {
+    const val = new Uint8Array(8);
+    writeU64LE(val, 0, out.valueLem);
+    parts.push(val);
+    parts.push(out.accountId);
+  }
+  if (tx.kind === LECT1_KIND_MINT) {
+    const nonce = new Uint8Array(8);
+    writeU64LE(nonce, 0, tx.mintNonce ?? 0n);
+    parts.push(nonce);
+  }
+  return concatBytes2(parts);
+}
+function lect1SigHash(tx) {
+  return sha256(concatBytes2([utf8Encode(LECT1_SIGHASH_DOMAIN), canonicalSignedBytes(tx)]));
+}
+function lect1Txid(tx) {
+  return sha256(concatBytes2([utf8Encode(LECT1_TXID_DOMAIN), canonicalSignedBytes(tx)]));
+}
+function lect1TxidHex(tx) {
+  return toHex(lect1Txid(tx));
+}
+function encodeLect1Tx(tx) {
+  if (tx.inputs.length > LECT1_MAX_INPUTS || tx.outputs.length > LECT1_MAX_OUTPUTS) {
+    throw new LecError("E-1103", "LECT1_INVALID: input/output count out of range");
+  }
+  const total = lect1WireLength(tx.kind, tx.inputs.length, tx.outputs.length);
+  if (total > LECT1_MAX_TX_BYTES) {
+    throw new LecError("E-1106", `LECT1_INVALID: tx is ${total} B > ${LECT1_MAX_TX_BYTES} B`);
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (let i = 0; i < LECT1_MAGIC_BYTES; i++) out[o++] = LECT1_MAGIC.charCodeAt(i);
+  out[o++] = tx.version & 255;
+  out[o++] = tx.kind & 255;
+  out[o++] = 0;
+  if (tx.genesisHash.length !== 32) throw new LecError("E-1103", "LECT1_INVALID: genesis_hash must be 32 bytes");
+  out.set(tx.genesisHash, o);
+  o += 32;
+  out[o++] = tx.networkId & 255;
+  writeU64LE(out, o, tx.expiryHeight);
+  o += 8;
+  out[o++] = tx.inputs.length & 255;
+  out[o++] = tx.outputs.length & 255;
+  for (const inp of tx.inputs) {
+    if (inp.prevTxid.length !== 32 || inp.spenderPk.length !== 32 || inp.signature.length !== 64) {
+      throw new LecError("E-1103", "LECT1_INVALID: input field length mismatch (txid 32 / pk 32 / sig 64)");
+    }
+    out.set(inp.prevTxid, o);
+    o += 32;
+    new DataView(out.buffer).setUint16(o, inp.prevVout, true);
+    o += 2;
+    out.set(inp.spenderPk, o);
+    o += 32;
+    out.set(inp.signature, o);
+    o += 64;
+  }
+  for (const op of tx.outputs) {
+    if (op.accountId.length !== 20) throw new LecError("E-1103", "LECT1_INVALID: account_id must be 20 bytes");
+    writeU64LE(out, o, op.valueLem);
+    o += 8;
+    out.set(op.accountId, o);
+    o += 20;
+  }
+  if (tx.kind === LECT1_KIND_MINT) {
+    const pk = tx.faucetPk ?? new Uint8Array(32);
+    const sig = tx.faucetSig ?? new Uint8Array(64);
+    if (pk.length !== 32 || sig.length !== 64) {
+      throw new LecError("E-1103", "LECT1_INVALID: mint tail length mismatch (pk 32 / sig 64)");
+    }
+    writeU64LE(out, o, tx.mintNonce ?? 0n);
+    o += 8;
+    out.set(pk, o);
+    o += 32;
+    out.set(sig, o);
+    o += 64;
+  }
+  new DataView(out.buffer).setUint32(o, total, true);
+  o += 4;
+  if (o !== total) throw new LecError("E-1103", "LECT1_INVALID: internal encoder length mismatch");
+  return out;
+}
+function parseLect1Tx(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECT1_INVALID: tx must be bytes");
+  if (bytes.length > LECT1_MAX_TX_BYTES) {
+    throw new LecError("E-1106", `LECT1_INVALID: tx ${bytes.length} B exceeds ${LECT1_MAX_TX_BYTES} B`);
+  }
+  if (bytes.length < LECT1_BASE_BYTES + LECT1_TRAILER_BYTES) {
+    throw new LecError("E-1103", `LECT1_INVALID: tx truncated (${bytes.length} B)`);
+  }
+  for (let i = 0; i < LECT1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECT1_MAGIC.charCodeAt(i)) {
+      throw new LecError("E-1103", "LECT1_INVALID: bad magic (expected LECT1)");
+    }
+  }
+  let o = LECT1_MAGIC_BYTES;
+  const version = bytes[o++];
+  const kindRaw = bytes[o++];
+  const reserved = bytes[o++];
+  if (version !== LECT1_VERSION) {
+    throw new LecError("E-1103", `LECT1_INVALID: unsupported version ${version}`);
+  }
+  if (kindRaw !== LECT1_KIND_TRANSFER && kindRaw !== LECT1_KIND_MINT) {
+    throw new LecError("E-1103", `LECT1_INVALID: unknown kind ${kindRaw}`);
+  }
+  const kind = kindRaw;
+  if (reserved !== 0) throw new LecError("E-1103", "LECT1_INVALID: reserved byte must be 0");
+  const genesisHash = bytes.slice(o, o + 32);
+  o += 32;
+  const networkId = bytes[o++];
+  if (networkId !== LECT1_NETWORK_ID) {
+    throw new LecError(
+      "E-1103",
+      `LECT1_INVALID: network_id 0x${networkId.toString(16)} != expected testnet 0x${LECT1_NETWORK_ID.toString(16)}`
+    );
+  }
+  const expiryHeight = readU64LE(bytes, o);
+  o += 8;
+  if (expiryHeight > MAX_SAFE_BIGINT) {
+    throw new LecError("E-1103", "LECT1_INVALID: expiry_height outside the safe integer range");
+  }
+  const inputsCount = bytes[o++];
+  const outputsCount = bytes[o++];
+  if (kind === LECT1_KIND_MINT) {
+    if (inputsCount !== 0) throw new LecError("E-1103", "LECT1_INVALID: mint must have 0 inputs");
+    if (outputsCount !== 1) throw new LecError("E-1103", "LECT1_INVALID: mint must have exactly 1 output");
+  } else {
+    if (inputsCount < 1 || inputsCount > LECT1_MAX_INPUTS) {
+      throw new LecError("E-1103", `LECT1_INVALID: transfer inputs ${inputsCount} outside [1, ${LECT1_MAX_INPUTS}]`);
+    }
+    if (outputsCount < 1 || outputsCount > LECT1_MAX_OUTPUTS) {
+      throw new LecError("E-1103", `LECT1_INVALID: transfer outputs ${outputsCount} outside [1, ${LECT1_MAX_OUTPUTS}]`);
+    }
+  }
+  const expectedLen = lect1WireLength(kind, inputsCount, outputsCount);
+  if (bytes.length !== expectedLen) {
+    throw new LecError(
+      "E-1103",
+      `LECT1_INVALID: wire length ${bytes.length} != expected ${expectedLen} (trailing bytes rejected)`
+    );
+  }
+  const inputs = [];
+  const seenOutpoints = /* @__PURE__ */ new Set();
+  for (let i = 0; i < inputsCount; i++) {
+    const prevTxid = bytes.slice(o, o + 32);
+    o += 32;
+    const prevVout = new DataView(bytes.buffer, bytes.byteOffset + o, 2).getUint16(0, true);
+    o += 2;
+    const spenderPk = bytes.slice(o, o + 32);
+    o += 32;
+    const signature = bytes.slice(o, o + 64);
+    o += 64;
+    const key = outpointKey(toHex(prevTxid), prevVout);
+    if (seenOutpoints.has(key)) {
+      throw new LecError("E-1103", `LECT1_INVALID: duplicate input outpoint ${key} inside one transaction`);
+    }
+    seenOutpoints.add(key);
+    if (isZeroBytes(spenderPk)) throw new LecError("E-1103", "LECT1_INVALID: spender_pk must not be zero");
+    inputs.push({ prevTxid, prevVout, spenderPk, signature });
+  }
+  const outputs = [];
+  let outSum = 0n;
+  for (let i = 0; i < outputsCount; i++) {
+    const rawValue = readU64LE(bytes, o);
+    o += 8;
+    const accountId = bytes.slice(o, o + 20);
+    o += 20;
+    if (rawValue <= 0n) throw new LecError("E-1103", `LECT1_INVALID: output ${i} value_lem must be > 0`);
+    if (rawValue > LECT1_MAX_VALUE_LEM || rawValue > MAX_SAFE_BIGINT) {
+      throw new LecError("E-1103", `LECT1_INVALID: output ${i} value_lem exceeds the allowed cap`);
+    }
+    if (isZeroBytes(accountId)) throw new LecError("E-1103", `LECT1_INVALID: output ${i} account_id is zero`);
+    outSum += rawValue;
+    if (outSum > MAX_SUPPLY_LEM) {
+      throw new LecError("E-1106", "LECT1_INVALID: total output value exceeds MAX_SUPPLY");
+    }
+    outputs.push({ valueLem: rawValue, accountId });
+  }
+  let mintNonce;
+  let faucetPk;
+  let faucetSig;
+  if (kind === LECT1_KIND_MINT) {
+    mintNonce = readU64LE(bytes, o);
+    o += 8;
+    faucetPk = bytes.slice(o, o + 32);
+    o += 32;
+    faucetSig = bytes.slice(o, o + 64);
+    o += 64;
+    if (isZeroBytes(faucetPk)) throw new LecError("E-1103", "LECT1_INVALID: faucet_pk must not be zero");
+    if (outputs[0].valueLem !== BigInt(FAUCET_DRIP_LEM)) {
+      throw new LecError(
+        "E-1103",
+        `LECT1_INVALID: mint value_lem ${outputs[0].valueLem.toString()} != FAUCET_DRIP_LEM ${FAUCET_DRIP_LEM}`
+      );
+    }
+  }
+  const declared = new DataView(bytes.buffer, bytes.byteOffset + o, 4).getUint32(0, true);
+  o += 4;
+  if (declared !== bytes.length || o !== bytes.length) {
+    throw new LecError("E-1103", `LECT1_INVALID: tx_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  return { version, kind, genesisHash, networkId, expiryHeight, inputs, outputs, mintNonce, faucetPk, faucetSig };
+}
+function ed25519StrictCheck(pubkey, sig) {
+  if (!(pubkey instanceof Uint8Array) || pubkey.length !== 32) return { ok: false, reason: "pubkey must be exactly 32 bytes" };
+  if (!(sig instanceof Uint8Array) || sig.length !== 64) return { ok: false, reason: "signature must be exactly 64 bytes" };
+  const s = leBytesToBigInt(sig.subarray(32, 64));
+  if (s >= ED25519_L) return { ok: false, reason: "non-canonical signature: S >= L" };
+  const rEnc = sig.slice(0, 32);
+  rEnc[31] = rEnc[31] & 127;
+  if (leBytesToBigInt(rEnc) >= ED25519_P) return { ok: false, reason: "non-canonical signature: R encoding >= p" };
+  const pkEnc = pubkey.slice();
+  pkEnc[31] = pkEnc[31] & 127;
+  if (leBytesToBigInt(pkEnc) >= ED25519_P) return { ok: false, reason: "non-canonical public key encoding >= p" };
+  return { ok: true };
+}
+async function verifyLect1Signatures(tx) {
+  const msg = lect1SigHash(tx);
+  if (tx.kind === LECT1_KIND_MINT) {
+    if (!tx.faucetPk || !tx.faucetSig) return { ok: false, reason: "mint missing faucet signature" };
+    const ok = await verifyEd25519(tx.faucetPk, tx.faucetSig, msg);
+    return ok ? { ok: true } : { ok: false, reason: "mint faucet signature invalid" };
+  }
+  for (let i = 0; i < tx.inputs.length; i++) {
+    const inp = tx.inputs[i];
+    const ok = await verifyEd25519(inp.spenderPk, inp.signature, msg);
+    if (!ok) return { ok: false, reason: `input ${i} Ed25519 signature invalid`, failedIndex: i };
+  }
+  return { ok: true };
+}
+async function verifyEd25519(pubkey, sig, msg) {
+  const strict = ed25519StrictCheck(pubkey, sig);
+  if (!strict.ok) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", pubkey, { name: "Ed25519" }, false, ["verify"]);
+    const msgBuf = new Uint8Array(msg.length);
+    msgBuf.set(msg);
+    const sigBuf = new Uint8Array(sig.length);
+    sigBuf.set(sig);
+    return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBuf, msgBuf);
+  } catch {
+    return false;
+  }
+}
+function hasLect1Magic(bytes) {
+  if (bytes.length < LECT1_MAGIC_BYTES) return false;
+  for (let i = 0; i < LECT1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECT1_MAGIC.charCodeAt(i)) return false;
+  }
+  return true;
+}
+function publicUtxoRoot(entries) {
+  const rows = entries.map((e) => {
+    if (e.txid.length !== 32 || e.accountId.length !== 20) {
+      throw new LecError("E-1103", "publicUtxoRoot: entry field length mismatch");
+    }
+    const row = new Uint8Array(64);
+    row.set(e.txid, 0);
+    new DataView(row.buffer).setUint32(32, e.vout, true);
+    writeU64LE(row, 36, e.valueLem);
+    row.set(e.accountId, 44);
+    return row;
+  });
+  rows.sort((a, b) => {
+    for (let i = 0; i < 36; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+  });
+  return toHex(sha256(concatBytes2([utf8Encode(PUBLIC_UTXO_ROOT_DOMAIN), ...rows])));
+}
+
 // src/blake3.ts
 var IV = new Uint32Array([
   1779033703,
@@ -777,1424 +1328,8 @@ var Blake3Hasher = class _Blake3Hasher {
     return h;
   }
 };
-
-// src/light-pow.ts
-var CLOUD_HEADER_BYTES = 316;
-var CLOUD_HEADER_PREFIX_BYTES = 308;
-var CLOUD_HEADER_VERSION = 1;
-var CLOUD_BLOCK_MAGIC = "LECBLK1";
-var CLOUD_BLOCK_MAGIC_BYTES = 7;
-var CLOUD_BLOCK_MIN_BYTES = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES + 1 + 4;
-var LIGHT_POW_DOMAIN = "LEC_LPOW_V1";
-var LWMA1_N = 60;
-var LWMA1_T = 60n;
-var LWMA1_MIN_STEP = 1n;
-var LWMA1_MAX_STEP = 360n;
-var LWMA1_CLAMP_NUM = 4n;
-var LWMA1_CLAMP_DEN = 3n;
-var MTP_WINDOW = 11;
-var MAX_FUTURE_DRIFT_SECONDS = 90;
-var U64_MAX = (1n << 64n) - 1n;
-var MAX_TARGET_U64 = 1n << 52n;
-var GENESIS_TARGET_U64 = MAX_TARGET_U64;
-var MAX_TARGET_256 = MAX_TARGET_U64 << 192n;
-var EMPTY_BLOCK_STARVATION_LIMIT = 3;
-function isU64(v) {
-  return v >= 0n && v <= U64_MAX;
-}
-function isU8(v) {
-  return Number.isInteger(v) && v >= 0 && v <= 255;
-}
-function isU16(v) {
-  return Number.isInteger(v) && v >= 0 && v <= 65535;
-}
-function writeU64LE(dv, off, v) {
-  dv.setUint32(off, Number(v & 0xffffffffn), true);
-  dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
-}
-function readU64LE(dv, off) {
-  const lo = BigInt(dv.getUint32(off, true));
-  const hi = BigInt(dv.getUint32(off + 4, true));
-  return lo | hi << 32n;
-}
-function u64ToLE(v) {
-  const out = new Uint8Array(8);
-  writeU64LE(new DataView(out.buffer), 0, v);
-  return out;
-}
-function assertBytes32(v, name) {
-  if (!(v instanceof Uint8Array) || v.length !== 32) throw new Error(`${name} must be 32 bytes`);
-}
-function encodeLightPowHeader(h) {
-  if (!isU8(h.version)) throw new Error("header.version must be u8");
-  if (!isU8(h.networkId)) throw new Error("header.networkId must be u8");
-  if (!isU64(h.height)) throw new Error("header.height must be u64");
-  if (!isU64(h.timestamp)) throw new Error("header.timestamp must be u64");
-  if (!isU64(h.noteTreeSize)) throw new Error("header.noteTreeSize must be u64");
-  if (!isU64(h.nullifierTreeSize)) throw new Error("header.nullifierTreeSize must be u64");
-  if (!isU64(h.feeStep)) throw new Error("header.feeStep must be u64");
-  if (!isU16(h.circuitVersion)) throw new Error("header.circuitVersion must be u16");
-  if (!isU64(h.target)) throw new Error("header.target must be u64");
-  if (!isU64(h.nonce)) throw new Error("header.nonce must be u64");
-  assertBytes32(h.prevHash, "prevHash");
-  assertBytes32(h.noteRoot, "noteRoot");
-  assertBytes32(h.nullifierRoot, "nullifierRoot");
-  assertBytes32(h.valuePoolsRoot, "valuePoolsRoot");
-  assertBytes32(h.turnstileRoot, "turnstileRoot");
-  assertBytes32(h.validatorSetRoot, "validatorSetRoot");
-  assertBytes32(h.minerPk, "minerPk");
-  assertBytes32(h.payoutAddrHash, "payoutAddrHash");
-  const out = new Uint8Array(CLOUD_HEADER_BYTES);
-  const dv = new DataView(out.buffer);
-  let o = 0;
-  out[o++] = h.version;
-  out[o++] = h.networkId;
-  writeU64LE(dv, o, h.height);
-  o += 8;
-  out.set(h.prevHash, o);
-  o += 32;
-  writeU64LE(dv, o, h.timestamp);
-  o += 8;
-  out.set(h.noteRoot, o);
-  o += 32;
-  out.set(h.nullifierRoot, o);
-  o += 32;
-  out.set(h.valuePoolsRoot, o);
-  o += 32;
-  out.set(h.turnstileRoot, o);
-  o += 32;
-  out.set(h.validatorSetRoot, o);
-  o += 32;
-  writeU64LE(dv, o, h.noteTreeSize);
-  o += 8;
-  writeU64LE(dv, o, h.nullifierTreeSize);
-  o += 8;
-  writeU64LE(dv, o, h.feeStep);
-  o += 8;
-  dv.setUint16(o, h.circuitVersion, true);
-  o += 2;
-  out.set(h.minerPk, o);
-  o += 32;
-  out.set(h.payoutAddrHash, o);
-  o += 32;
-  writeU64LE(dv, o, h.target);
-  o += 8;
-  writeU64LE(dv, o, h.nonce);
-  o += 8;
-  if (o !== CLOUD_HEADER_BYTES) throw new Error(`header encoder drift: ${o} != ${CLOUD_HEADER_BYTES}`);
-  return out;
-}
-function decodeLightPowHeader(bytes) {
-  if (bytes.length !== CLOUD_HEADER_BYTES) {
-    throw new LecError(
-      "E-1103",
-      `CANONICAL_HEADER: header must be exactly ${CLOUD_HEADER_BYTES} bytes, got ${bytes.length}`
-    );
-  }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let o = 0;
-  const version = bytes[o++];
-  if (version !== CLOUD_HEADER_VERSION) {
-    throw new LecError("E-1103", `CANONICAL_HEADER: unsupported version ${version} (expected ${CLOUD_HEADER_VERSION})`);
-  }
-  const networkId = bytes[o++];
-  const height = readU64LE(dv, o);
-  o += 8;
-  const prevHash = bytes.slice(o, o + 32);
-  o += 32;
-  const timestamp = readU64LE(dv, o);
-  o += 8;
-  const noteRoot = bytes.slice(o, o + 32);
-  o += 32;
-  const nullifierRoot = bytes.slice(o, o + 32);
-  o += 32;
-  const valuePoolsRoot = bytes.slice(o, o + 32);
-  o += 32;
-  const turnstileRoot = bytes.slice(o, o + 32);
-  o += 32;
-  const validatorSetRoot = bytes.slice(o, o + 32);
-  o += 32;
-  const noteTreeSize = readU64LE(dv, o);
-  o += 8;
-  const nullifierTreeSize = readU64LE(dv, o);
-  o += 8;
-  const feeStep = readU64LE(dv, o);
-  o += 8;
-  const circuitVersion = dv.getUint16(o, true);
-  o += 2;
-  const minerPk = bytes.slice(o, o + 32);
-  o += 32;
-  const payoutAddrHash = bytes.slice(o, o + 32);
-  o += 32;
-  const target = readU64LE(dv, o);
-  o += 8;
-  const nonce = readU64LE(dv, o);
-  o += 8;
-  if (o !== CLOUD_HEADER_BYTES) throw new LecError("E-1103", "CANONICAL_HEADER: decode drift");
-  return {
-    version,
-    networkId,
-    height,
-    prevHash,
-    timestamp,
-    noteRoot,
-    nullifierRoot,
-    valuePoolsRoot,
-    turnstileRoot,
-    validatorSetRoot,
-    noteTreeSize,
-    nullifierTreeSize,
-    feeStep,
-    circuitVersion,
-    minerPk,
-    payoutAddrHash,
-    target,
-    nonce
-  };
-}
-function domainPrefix(domain) {
-  const genesis = typeof domain.genesisHash === "string" ? fromHex(domain.genesisHash) : domain.genesisHash;
-  if (genesis.length !== 32) throw new Error("genesisHash must be 32 bytes");
-  const domainTag = utf8Encode(LIGHT_POW_DOMAIN);
-  const chainId = utf8Encode(domain.chainId);
-  const out = new Uint8Array(domainTag.length + 32 + chainId.length);
-  out.set(domainTag, 0);
-  out.set(genesis, domainTag.length);
-  out.set(chainId, domainTag.length + 32);
-  return out;
-}
-function powHashPrefix(headerBytes, domain) {
-  if (headerBytes.length !== CLOUD_HEADER_BYTES) throw new Error("header must be 316 bytes");
-  const dom = domainPrefix(domain);
-  const out = new Uint8Array(dom.length + CLOUD_HEADER_PREFIX_BYTES);
-  out.set(dom, 0);
-  out.set(headerBytes.subarray(0, CLOUD_HEADER_PREFIX_BYTES), dom.length);
-  return out;
-}
-function powPrefixHasher(headerBytes, domain) {
-  return new Blake3Hasher().update(powHashPrefix(headerBytes, domain));
-}
-function powHash(headerBytes, nonce, domain) {
-  if (!isU64(nonce)) throw new Error("nonce must be u64");
-  const h = powPrefixHasher(headerBytes, domain);
-  h.update(u64ToLE(nonce));
-  return h.finalize(32);
-}
-function bytesToBigIntBE(bytes) {
-  let v = 0n;
-  for (const b of bytes) v = v << 8n | BigInt(b);
-  return v;
-}
-function target256FromCompact(targetU64) {
-  if (!isU64(targetU64) || targetU64 < 1n || targetU64 > MAX_TARGET_U64) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: target ${targetU64.toString()} is outside [1, MAX_TARGET=${MAX_TARGET_U64.toString()}]`
-    );
-  }
-  return targetU64 << 192n;
-}
-function verifyLightPow(header, headerBytes, domain) {
-  const target256 = target256FromCompact(header.target);
-  if (header.nonce < 0n || header.nonce > U64_MAX) {
-    throw new LecError("E-1110", "POW_INVALID: nonce outside u64");
-  }
-  const reencoded = encodeLightPowHeader(header);
-  if (reencoded.length !== headerBytes.length) throw new LecError("E-1103", "CANONICAL_HEADER: re-encode length mismatch");
-  for (let i = 0; i < CLOUD_HEADER_BYTES; i++) {
-    if (reencoded[i] !== headerBytes[i]) {
-      throw new LecError("E-1110", `CANONICAL_HEADER: non-canonical header byte at offset ${i}`);
-    }
-  }
-  const powHashBytes = powHash(headerBytes, header.nonce, domain);
-  const powHashInt = bytesToBigIntBE(powHashBytes);
-  if (!(powHashInt < target256)) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: pow_hash ${toHex(powHashBytes).slice(0, 16)}\u2026 >= target ${target256.toString(16).slice(0, 16)}\u2026`
-    );
-  }
-  return { powHash: powHashBytes, powHashHex: toHex(powHashBytes), target256 };
-}
-function lwma1NextTarget(prevTarget, timestampsAsc) {
-  if (!isU64(prevTarget) || prevTarget < 1n || prevTarget > MAX_TARGET_U64) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: LWMA prevTarget ${prevTarget.toString()} outside [1, ${MAX_TARGET_U64.toString()}]`
-    );
-  }
-  if (timestampsAsc.length < 2) return prevTarget;
-  const l = Math.min(LWMA1_N, timestampsAsc.length - 1);
-  let weightedSum = 0n;
-  let weightSum = 0n;
-  for (let i = 1; i <= l; i++) {
-    const newer = timestampsAsc[timestampsAsc.length - i];
-    const older = timestampsAsc[timestampsAsc.length - i - 1];
-    const raw = newer - older;
-    const dt = raw < LWMA1_MIN_STEP ? LWMA1_MIN_STEP : raw > LWMA1_MAX_STEP ? LWMA1_MAX_STEP : raw;
-    const weight = BigInt(l - i + 1);
-    weightedSum += dt * weight;
-    weightSum += weight;
-  }
-  const avg = weightedSum / weightSum;
-  if (avg <= 0n) return prevTarget;
-  const rawNext = prevTarget * avg / LWMA1_T;
-  const lower = (prevTarget * LWMA1_CLAMP_DEN + (LWMA1_CLAMP_NUM - 1n)) / LWMA1_CLAMP_NUM;
-  const upper = prevTarget * (LWMA1_CLAMP_NUM + 1n) / LWMA1_CLAMP_NUM;
-  let next = rawNext < lower ? lower : rawNext > upper ? upper : rawNext;
-  if (next < 1n) next = 1n;
-  if (next > MAX_TARGET_U64) next = MAX_TARGET_U64;
-  return next;
-}
-function workForTarget(targetU64) {
-  const target256 = target256FromCompact(targetU64);
-  return (1n << 256n) / (target256 + 1n);
-}
-function chooseForkTip(candidates) {
-  if (candidates.length === 0) return null;
-  const sticky = candidates.filter((c) => c.stickyFinalized === true);
-  const pool = sticky.length > 0 ? sticky : candidates;
-  let best = pool[0];
-  for (let i = 1; i < pool.length; i++) {
-    const c = pool[i];
-    if (c.cumulativeWork > best.cumulativeWork) {
-      best = c;
-    } else if (c.cumulativeWork === best.cumulativeWork) {
-      const ch = c.hash.toLowerCase();
-      const bh = best.hash.toLowerCase();
-      if (ch < bh) best = c;
-    }
-  }
-  return best;
-}
-function medianTimePast11(recentTimestampsAsc) {
-  if (recentTimestampsAsc.length === 0) return 0n;
-  const window = recentTimestampsAsc.slice(-MTP_WINDOW);
-  const sorted = [...window].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-  return sorted[Math.floor((sorted.length - 1) / 2)];
-}
-function validateBlockTimestamp(p) {
-  if (typeof p.timestamp !== "bigint" || !isU64(p.timestamp)) {
-    throw new LecError("E-1110", "POW_INVALID: timestamp must be an unsigned u64 integer");
-  }
-  if (typeof p.parentTimestamp !== "bigint" || !isU64(p.parentTimestamp)) {
-    throw new LecError("E-1110", "POW_INVALID: parent timestamp must be an unsigned u64 integer");
-  }
-  const window = p.recentTimestampsAsc;
-  for (let i = 0; i < window.length; i++) {
-    const t = window[i];
-    if (typeof t !== "bigint" || !isU64(t)) {
-      throw new LecError("E-1110", "POW_INVALID: BROKEN_MTP_WINDOW: timestamp outside u64 range");
-    }
-    if (i > 0 && !(t > window[i - 1])) {
-      throw new LecError("E-1110", "POW_INVALID: BROKEN_MTP_WINDOW: recent timestamps are not strictly increasing");
-    }
-  }
-  const mtp = medianTimePast11(window);
-  const minTs = p.parentTimestamp > mtp ? p.parentTimestamp : mtp;
-  if (!(p.timestamp > minTs)) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: timestamp ${p.timestamp.toString()} must exceed max(parent.timestamp=${p.parentTimestamp.toString()}, MTP(11)=${mtp.toString()}) = ${minTs.toString()}`
-    );
-  }
-  const maxTs = BigInt(Math.floor(p.nowSec)) + BigInt(MAX_FUTURE_DRIFT_SECONDS);
-  if (p.timestamp > maxTs) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: timestamp ${p.timestamp.toString()} is more than ${MAX_FUTURE_DRIFT_SECONDS}s in the future (now=${Math.floor(p.nowSec)})`
-    );
-  }
-}
-function assertEmptyBlockAllowed(p) {
-  if (p.bundleCount === 0 && p.verifiedPendingTxs > 0 && p.consecutiveEmptyBlocks >= EMPTY_BLOCK_STARVATION_LIMIT) {
-    throw new LecError(
-      "E-1110",
-      `EMPTY_BLOCK_GUARD: ${p.verifiedPendingTxs} verified pending tx(s) waiting and ${p.consecutiveEmptyBlocks} consecutive empty blocks already admitted (limit ${EMPTY_BLOCK_STARVATION_LIMIT}); include at least one bundle`
-    );
-  }
-}
-var MAGIC_BYTES2 = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
-function parseBlockWire(bytes) {
-  if (bytes.length > MAX_BLOCK_BYTES) {
-    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: block body ${bytes.length} B exceeds ${MAX_BLOCK_BYTES} B`);
-  }
-  if (bytes.length < CLOUD_BLOCK_MIN_BYTES) {
-    throw new LecError("E-1103", `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
-  }
-  for (let i = 0; i < MAGIC_BYTES2.length; i++) {
-    if (bytes[i] !== MAGIC_BYTES2[i]) throw new LecError("E-1103", "BLOCK_WIRE: invalid magic, expected LECBLK1");
-  }
-  const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
-  const header = decodeLightPowHeader(headerBytes);
-  const countOff = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
-  const bundleCount = bytes[countOff];
-  if (bundleCount > MAX_BUNDLES_PER_BLOCK) {
-    throw new LecError(
-      "E-1112",
-      `block carries ${bundleCount} bundles; MAX_BUNDLES_PER_BLOCK=${MAX_BUNDLES_PER_BLOCK}`
-    );
-  }
-  const trailerOff = bytes.length - 4;
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const declared = dv.getUint32(trailerOff, true);
-  if (declared !== bytes.length) {
-    throw new LecError("E-1103", `BLOCK_WIRE: block_len trailer ${declared} != byte length ${bytes.length}`);
-  }
-  let cursor = countOff + 1;
-  const bundles = [];
-  for (let i = 0; i < bundleCount; i++) {
-    if (cursor + 4 > trailerOff) throw new LecError("E-1103", `BLOCK_WIRE: truncated bundle length at index ${i}`);
-    const len = dv.getUint32(cursor, true);
-    cursor += 4;
-    if (len > MAX_TX_BODY_BYTES) {
-      throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: bundle ${i} is ${len} B > ${MAX_TX_BODY_BYTES} B`);
-    }
-    if (len === 0 || cursor + len > trailerOff) {
-      throw new LecError("E-1103", `BLOCK_WIRE: bundle ${i} length ${len} overruns the block body`);
-    }
-    bundles.push(bytes.slice(cursor, cursor + len));
-    cursor += len;
-  }
-  if (cursor !== trailerOff) {
-    throw new LecError(
-      "E-1103",
-      `BLOCK_WIRE: ${trailerOff - cursor} trailing byte(s) between bundles and trailer`
-    );
-  }
-  return { header, headerBytes, bundles, totalBytes: bytes.length };
-}
-function validateHeaderAgainstTip(p) {
-  const h = p.header;
-  if (h.networkId !== p.domain.networkId) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: header network_id ${h.networkId} != chain network_id ${p.domain.networkId}`
-    );
-  }
-  if (h.circuitVersion !== p.domain.circuitVersion) {
-    throw new LecError(
-      "E-1109",
-      `CIRCUIT_VERSION_MISMATCH: header circuit_version ${h.circuitVersion} != active ${p.domain.circuitVersion}`
-    );
-  }
-  if (h.height !== BigInt(p.tip.height + 1)) {
-    throw new LecError("E-1105", `BAD_PARENT: header height ${h.height.toString()} != tip+1 (${p.tip.height + 1})`);
-  }
-  if (toHex(h.prevHash) !== p.tip.hash.toLowerCase()) {
-    throw new LecError("E-1105", "BAD_PARENT: header prev_hash does not match tip hash");
-  }
-  const rootPairs = [
-    ["note_root", p.tip.note_root, h.noteRoot],
-    ["nullifier_root", p.tip.nullifier_root, h.nullifierRoot],
-    ["value_pools_root", p.tip.value_pools_root, h.valuePoolsRoot],
-    ["turnstile_root", p.tip.turnstile_root, h.turnstileRoot],
-    ["validator_set_root", p.tip.validator_set_root, h.validatorSetRoot]
-  ];
-  for (const [name, tipHex, hBytes] of rootPairs) {
-    if (toHex(hBytes) !== tipHex.toLowerCase()) {
-      throw new LecError("E-1105", `BAD_PARENT: header ${name} does not match the tip state`);
-    }
-  }
-  if (h.noteTreeSize !== BigInt(p.tip.note_tree_size)) {
-    throw new LecError("E-1105", "BAD_PARENT: header note_tree_size does not match the tip state");
-  }
-  if (h.nullifierTreeSize !== BigInt(p.tip.nullifier_tree_size)) {
-    throw new LecError("E-1105", "BAD_PARENT: header nullifier_tree_size does not match the tip state");
-  }
-  if (h.feeStep !== BigInt(p.tip.fee_step)) {
-    throw new LecError("E-1105", "BAD_PARENT: header fee_step does not match the tip state");
-  }
-  if (h.target !== p.expectedTarget) {
-    throw new LecError(
-      "E-1110",
-      `POW_INVALID: target ${h.target.toString()} != LWMA expected_target ${p.expectedTarget.toString()}`
-    );
-  }
-  const target256 = target256FromCompact(h.target);
-  validateBlockTimestamp({
-    timestamp: h.timestamp,
-    parentTimestamp: BigInt(p.tip.timestamp),
-    recentTimestampsAsc: p.recentTimestampsAsc,
-    nowSec: p.nowSec
-  });
-  const headerBytes = encodeLightPowHeader(h);
-  const pow = verifyLightPow(h, headerBytes, p.domain);
-  return { hash: pow.powHashHex, target256: target256.toString(), powHashHex: pow.powHashHex };
-}
-function windowTimestamps(rows) {
-  return rows.map((r) => BigInt(r.timestamp));
-}
-
-// src/verifier.ts
-var GATE_ABI_VERSION = 1;
-var GATE_KEY_SLOT_BY_KIND = { 2: 0, 8: 1 };
-var GATE_ERROR_CODES = {
-  OK: 0,
-  InvalidEncoding: -1,
-  TrailingBytes: -2,
-  SubgroupCheckFailed: -3,
-  IdentityPoint: -4,
-  DegenerateVerifyingKey: -5,
-  EmptyGammaAbc: -6,
-  TooManyPublicInputs: -7,
-  MalformedPublicInput: -8,
-  NonCanonicalScalar: -9,
-  PublicInputCountMismatch: -10,
-  PvkHashMismatch: -11,
-  VerificationFailed: -12,
-  VerifyError: -13,
-  BadArgument: -14,
-  NotInitialized: -15
-};
-function gateErrorTag(code) {
-  for (const [name, value] of Object.entries(GATE_ERROR_CODES)) {
-    if (value === code) return name;
-  }
-  return "UnknownError";
-}
-var SLOT_VK = 0;
-var SLOT_PROOF = 1;
-var SLOT_INPUTS = 2;
-var SLOT_EXPECTED = 3;
-var SLOT_G1_IN = 4;
-var SLOT_G1_OUT = 5;
-var FR_BYTES = 32;
-var GateWasm = class _GateWasm {
-  exports;
-  wasmCalls = 0;
-  constructor(instance) {
-    const ex = instance.exports;
-    if (!(ex.memory instanceof WebAssembly.Memory)) {
-      throw new Error("lec-groth16-gate wasm: missing exported memory");
-    }
-    for (const fn of [
-      "lec_gate_abi_version",
-      "lec_gate_alloc",
-      "lec_gate_ptr",
-      "lec_gate_init",
-      "lec_gate_input_count",
-      "lec_gate_verify",
-      "lec_gate_decompress_g1"
-    ]) {
-      if (typeof ex[fn] !== "function") {
-        throw new Error(`lec-groth16-gate wasm: missing export ${fn}`);
-      }
-    }
-    if (ex.lec_gate_abi_version() !== GATE_ABI_VERSION) {
-      throw new Error(`lec-groth16-gate wasm: ABI ${ex.lec_gate_abi_version()} != ${GATE_ABI_VERSION}`);
-    }
-    this.exports = ex;
-  }
-  static async instantiate(source) {
-    let mod;
-    if (typeof WebAssembly.Module === "function" && source instanceof WebAssembly.Module) {
-      mod = source;
-    } else if (source instanceof Uint8Array) {
-      mod = await WebAssembly.compile(source);
-    } else if (source instanceof ArrayBuffer) {
-      mod = await WebAssembly.compile(source);
-    } else {
-      throw new Error("lec-groth16-gate wasm: unsupported source (expected WebAssembly.Module or byte array)");
-    }
-    const instance = await WebAssembly.instantiate(mod, {});
-    return new _GateWasm(instance);
-  }
-  writeSlot(slot, bytes) {
-    const ptr = this.exports.lec_gate_alloc(slot, bytes.length) >>> 0;
-    if (ptr === 0) throw new Error(`lec-groth16-gate: alloc failed for slot ${slot} (${bytes.length} B)`);
-    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
-  }
-  readSlot(slot, len) {
-    const ptr = this.exports.lec_gate_ptr(slot) >>> 0;
-    if (ptr === 0) throw new Error(`lec-groth16-gate: ptr failed for slot ${slot}`);
-    return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
-  }
-  /** Write the pinned artifact + expected digest and initialize `keySlot`. Returns the gate code. */
-  initKey(keySlot, circuitVersion, nPublicInputs, artifactKind, artifact, expectedSha256) {
-    this.wasmCalls++;
-    this.writeSlot(SLOT_VK, artifact);
-    this.writeSlot(SLOT_EXPECTED, expectedSha256);
-    return this.exports.lec_gate_init(keySlot, circuitVersion, nPublicInputs, artifactKind === "vk" ? 0 : 1);
-  }
-  inputCount(keySlot) {
-    return this.exports.lec_gate_input_count(keySlot);
-  }
-  /** Verify a proof against `nPublicInputs × 32` canonical LE public-input bytes. */
-  verifyRaw(keySlot, nPublicInputs, proof, publicInputs) {
-    this.wasmCalls++;
-    this.writeSlot(SLOT_PROOF, proof);
-    this.writeSlot(SLOT_INPUTS, publicInputs);
-    return this.exports.lec_gate_verify(keySlot, nPublicInputs);
-  }
-  /** Decompress a compressed BN254 G1 point (32 B) into `x || y` (64 B, LE). */
-  decompressG1(compressed) {
-    if (compressed.length !== 32) return { code: GATE_ERROR_CODES.BadArgument, coords: null };
-    this.wasmCalls++;
-    this.writeSlot(SLOT_G1_IN, compressed);
-    this.writeSlot(SLOT_G1_OUT, new Uint8Array(64));
-    const code = this.exports.lec_gate_decompress_g1();
-    if (code !== 0) return { code, coords: null };
-    return { code, coords: this.readSlot(SLOT_G1_OUT, 64) };
-  }
-};
-function constantTimeEqualBytes(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-function parsePinHex(pin) {
-  if (typeof pin !== "string" || !/^[0-9a-fA-F]{64}$/.test(pin)) return null;
-  try {
-    return fromHex(pin.toLowerCase());
-  } catch {
-    return null;
-  }
-}
-function u64ToFrBytes(v) {
-  const out = new Uint8Array(FR_BYTES);
-  let x = v;
-  for (let i = 0; i < 8 && x > 0n; i++) {
-    out[i] = Number(x & 0xffn);
-    x >>= 8n;
-  }
-  return out;
-}
-var CloudProofVerifier = class _CloudProofVerifier {
-  constructor(wasm, cfg) {
-    this.wasm = wasm;
-    if (!Number.isInteger(cfg.circuitVersion) || cfg.circuitVersion < 0 || cfg.circuitVersion > 65535) {
-      throw new Error("verifier config: circuitVersion must be a u16");
-    }
-    if (!Number.isInteger(cfg.networkId) || cfg.networkId < 0 || cfg.networkId > 255) {
-      throw new Error("verifier config: networkId must be a u8");
-    }
-    this.circuitVersion = cfg.circuitVersion;
-    this.networkId = cfg.networkId;
-    this.consensusBranch = cfg.consensusBranch ?? CLOUD_CONSENSUS_BRANCH;
-    this.logger = cfg.logger;
-    for (const k of cfg.keys) {
-      if (k.kind !== BUNDLE_KIND_2 && k.kind !== BUNDLE_KIND_8) {
-        throw new Error(`verifier config: unsupported bundle kind ${String(k.kind)}`);
-      }
-      if (this.keys.has(k.kind)) throw new Error(`verifier config: duplicate key for kind ${k.kind}`);
-      if (!(k.artifact instanceof Uint8Array) || k.artifact.length === 0) {
-        throw new Error(`verifier config: empty artifact for kind ${k.kind}`);
-      }
-      this.keys.set(k.kind, {
-        kind: k.kind,
-        keySlot: GATE_KEY_SLOT_BY_KIND[k.kind],
-        nPublicInputs: k.nPublicInputs,
-        artifactKind: k.artifactKind ?? "vk",
-        artifact: k.artifact,
-        pinSha256: (k.pinSha256 ?? "").toLowerCase(),
-        pinBytes: parsePinHex(k.pinSha256)
-      });
-    }
-  }
-  stats = {
-    fastFailRejections: 0,
-    pinMismatches: 0,
-    wasmInits: 0,
-    wasmVerifyCalls: 0,
-    accepted: 0,
-    rejected: 0
-  };
-  keys = /* @__PURE__ */ new Map();
-  initialized = /* @__PURE__ */ new Set();
-  initFailures = /* @__PURE__ */ new Map();
-  circuitVersion;
-  networkId;
-  consensusBranch;
-  logger;
-  static async create(wasmSource, cfg) {
-    const wasm = await GateWasm.instantiate(wasmSource);
-    return new _CloudProofVerifier(wasm, cfg);
-  }
-  get wasmCallCount() {
-    return this.wasm.wasmCalls;
-  }
-  /**
-   * Pure-TS, synchronous pre-WASM fast-fail. Throws `LecError` (E-1103/E-1109/E-1112)
-   * without invoking WASM. Returns the matched pinned key on success.
-   */
-  preWasmFastFail(bundle) {
-    const reject = (err) => {
-      this.stats.fastFailRejections++;
-      throw err;
-    };
-    if (!(bundle.raw instanceof Uint8Array) || bundle.raw.length > MAX_TX_BODY_BYTES) {
-      return reject(new LecError("E-1106", `PAYLOAD_TOO_LARGE: bundle exceeds ${MAX_TX_BODY_BYTES} B`));
-    }
-    if (bundle.proof.length !== BUNDLE_PROOF_BYTES) {
-      return reject(
-        new LecError("E-1103", `BAD_WIRE_LEN: proof must be ${BUNDLE_PROOF_BYTES} B, got ${bundle.proof.length} B`)
-      );
-    }
-    const kind = bundle.kind;
-    if (kind !== BUNDLE_KIND_2 && kind !== BUNDLE_KIND_8) {
-      return reject(new LecError("E-1112", `BUNDLE_WEIGHT_EXCEEDED: bundle kind ${String(kind)} is not allowed`));
-    }
-    if (bundle.actionWeight > MAX_ACTION_WEIGHT) {
-      return reject(
-        new LecError("E-1112", `BUNDLE_WEIGHT_EXCEEDED: action weight ${bundle.actionWeight} > ${MAX_ACTION_WEIGHT}`)
-      );
-    }
-    const expectedLen = BUNDLE_OVERHEAD_BYTES + kind * ACTION_V1_WIRE + bundle.memo.length;
-    if (bundle.raw.length !== expectedLen) {
-      const actionBytes = bundle.raw.length - BUNDLE_OVERHEAD_BYTES - bundle.memo.length;
-      return reject(
-        new LecError(
-          "E-1103",
-          `BAD_WIRE_LEN: ACTION_V1_WIRE length must be ${kind * ACTION_V1_WIRE} B (${ACTION_V1_WIRE} B each), got ${actionBytes} B`
-        )
-      );
-    }
-    for (let i = 0; i < bundle.actions.length; i++) {
-      if (bundle.actions[i].length !== ACTION_V1_WIRE) {
-        return reject(
-          new LecError("E-1103", `BAD_WIRE_LEN: action ${i} is ${bundle.actions[i].length} B != ${ACTION_V1_WIRE} B`)
-        );
-      }
-    }
-    if (!Number.isInteger(bundle.circuitVersion) || bundle.circuitVersion !== this.circuitVersion) {
-      return reject(
-        new LecError(
-          "E-1109",
-          `UNKNOWN_CIRCUIT_VERSION: bundle circuit_version ${bundle.circuitVersion} != active ${this.circuitVersion}`
-        )
-      );
-    }
-    const expectedInputs = VERIFIER_INPUT_COUNTS[kind];
-    const key = this.keys.get(kind);
-    if (!key || key.nPublicInputs !== expectedInputs) {
-      return reject(
-        new LecError(
-          "E-1109",
-          `CIRCUIT_VERSION_MISMATCH: no pinned key with N_PUBLIC_INPUTS=${expectedInputs} for kind ${kind}`
-        )
-      );
-    }
-    if (expectedInputs !== (kind === BUNDLE_KIND_2 ? MAX_PUBLIC_INPUTS_2 : MAX_PUBLIC_INPUTS_8)) {
-      return reject(new LecError("E-1109", "CIRCUIT_VERSION_MISMATCH: public-input lock drift"));
-    }
-    if (!key.pinBytes) {
-      this.stats.pinMismatches++;
-      this.stats.fastFailRejections++;
-      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "missing_pin", kind }));
-      throw new LecError("E-1109", `PVK_PIN_MISMATCH: missing EXPECTED_PVK_SHA256 pin for kind ${kind}`);
-    }
-    if (key.pinBytes.every((b) => b === 0)) {
-      this.stats.pinMismatches++;
-      this.stats.fastFailRejections++;
-      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "zero_pin", kind }));
-      throw new LecError("E-1109", `PVK_PIN_MISMATCH: zero EXPECTED_PVK_SHA256 pin for kind ${kind}`);
-    }
-    const actualDigest = sha256(key.artifact);
-    if (!constantTimeEqualBytes(actualDigest, key.pinBytes)) {
-      this.stats.pinMismatches++;
-      this.stats.fastFailRejections++;
-      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "digest_mismatch", kind }));
-      throw new LecError(
-        "E-1109",
-        `PVK_PIN_MISMATCH: sha256(pinned key artifact for kind ${kind}) = ${toHex(actualDigest).slice(0, 16)}\u2026 != pinned ${key.pinSha256.slice(0, 16)}\u2026`
-      );
-    }
-    return key;
-  }
-  /** Initialize the pinned gate for `key` once per isolate; fail-closed on any error. */
-  ensureInitialized(key) {
-    if (this.initialized.has(key.kind)) return;
-    const failed = this.initFailures.get(key.kind);
-    if (failed) {
-      throw new LecError(
-        "E-1114",
-        `VERIFIER_UNAVAILABLE: gate init previously failed for kind ${key.kind} (${failed.tag})`
-      );
-    }
-    this.stats.wasmInits++;
-    const code = this.wasm.initKey(
-      key.keySlot,
-      this.circuitVersion,
-      key.nPublicInputs,
-      key.artifactKind,
-      key.artifact,
-      key.pinBytes
-    );
-    if (code !== GATE_ERROR_CODES.OK) {
-      const tag = gateErrorTag(code);
-      this.initFailures.set(key.kind, { code, tag });
-      this.logger?.(JSON.stringify({ event: "verifier_unavailable", kind: key.kind, code, tag }));
-      throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: Groth16 gate init failed for kind ${key.kind}: ${tag}`);
-    }
-    const count = this.wasm.inputCount(key.keySlot);
-    if (count !== key.nPublicInputs) {
-      this.initFailures.set(key.kind, { code: GATE_ERROR_CODES.PublicInputCountMismatch, tag: "PublicInputCountMismatch" });
-      throw new LecError(
-        "E-1114",
-        `VERIFIER_UNAVAILABLE: gate reports ${count} public inputs, pinned key expects ${key.nPublicInputs}`
-      );
-    }
-    this.initialized.add(key.kind);
-  }
-  /**
-   * Derive the 23/71 normative public inputs (concatenated 32-byte LE Fr words) from a
-   * parsed bundle. Uses the WASM G1 decompressor for `cv`/`rk`; rejects off-curve,
-   * identity or invalid encodings with `E-1103 PROOF_INVALID`.
-   */
-  derivePublicInputs(bundle) {
-    const kind = bundle.kind;
-    const nInputs = VERIFIER_INPUT_COUNTS[kind];
-    const out = new Uint8Array(nInputs * FR_BYTES);
-    let off = 0;
-    const write = (bytes) => {
-      if (bytes.length !== FR_BYTES) throw new LecError("E-1103", `PROOF_INVALID: public input must be ${FR_BYTES} B`);
-      out.set(bytes, off);
-      off += FR_BYTES;
-    };
-    write(u64ToFrBytes(BigInt(this.networkId)));
-    write(u64ToFrBytes(BigInt(this.consensusBranch)));
-    write(u64ToFrBytes(BigInt(kind)));
-    write(bundle.anchor);
-    write(new Uint8Array(FR_BYTES));
-    write(new Uint8Array(FR_BYTES));
-    write(new Uint8Array(FR_BYTES));
-    for (let i = 0; i < bundle.actions.length; i++) {
-      const action = bundle.actions[i];
-      const cvCompressed = action.slice(ACTION_V1_CV_OFFSET, ACTION_V1_CV_OFFSET + ACTION_V1_CV_BYTES);
-      const rkCompressed = action.slice(ACTION_V1_RK_OFFSET, ACTION_V1_RK_OFFSET + ACTION_V1_RK_BYTES);
-      const cv = this.wasm.decompressG1(cvCompressed);
-      if (cv.code !== 0 || !cv.coords) {
-        throw new LecError(
-          "E-1103",
-          `PROOF_INVALID: action ${i} cv is not a valid non-identity BN254 G1 point (${gateErrorTag(cv.code)})`
-        );
-      }
-      const rk = this.wasm.decompressG1(rkCompressed);
-      if (rk.code !== 0 || !rk.coords) {
-        throw new LecError(
-          "E-1103",
-          `PROOF_INVALID: action ${i} rk is not a valid non-identity BN254 G1 point (${gateErrorTag(rk.code)})`
-        );
-      }
-      write(cv.coords.subarray(0, 32));
-      write(cv.coords.subarray(32, 64));
-      write(action.slice(ACTION_V1_NF_OFFSET, ACTION_V1_NF_OFFSET + 32));
-      write(rk.coords.subarray(0, 32));
-      write(rk.coords.subarray(32, 64));
-      write(action.slice(ACTION_V1_CMX_OFFSET, ACTION_V1_CMX_OFFSET + 32));
-      write(action.slice(ACTION_V1_EPK_OFFSET, ACTION_V1_EPK_OFFSET + 32));
-      write(u64ToFrBytes(BigInt(action[ACTION_V1_VIEW_TAG_OFFSET])));
-    }
-    if (off !== nInputs * FR_BYTES) {
-      throw new LecError("E-1103", `PROOF_INVALID: derived ${off} public-input bytes, expected ${nInputs * FR_BYTES}`);
-    }
-    return out;
-  }
-  /** Raw proof verify (after pin/length checks) — used by tests and `verifyBundle`. */
-  verifyDerived(key, proof, publicInputs) {
-    this.ensureInitialized(key);
-    this.stats.wasmVerifyCalls++;
-    return this.wasm.verifyRaw(key.keySlot, key.nPublicInputs, proof, publicInputs);
-  }
-  /**
-   * Full bundle verification: pre-WASM fast-fail → gate init (once) → public-input
-   * derivation → WASM pairing check. Returns `true` only when the gate accepts.
-   * Throws `LecError` for fast-fail/config failures.
-   */
-  async verifyBundle(bundle) {
-    const key = this.preWasmFastFail(bundle);
-    const publicInputs = this.derivePublicInputs(bundle);
-    const code = this.verifyDerived(key, bundle.proof, publicInputs);
-    if (code === GATE_ERROR_CODES.OK) {
-      this.stats.accepted++;
-      return true;
-    }
-    this.stats.rejected++;
-    this.logger?.(JSON.stringify({ event: "proof_rejected", kind: key.kind, code, tag: gateErrorTag(code) }));
-    return false;
-  }
-  /** Direct proof verification against raw public inputs (array or concatenated bytes). */
-  async verifyProof(kind, proof, publicInputs) {
-    const key = this.keys.get(kind);
-    if (!key) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
-    if (!key.pinBytes || key.pinBytes.every((b) => b === 0)) {
-      this.stats.pinMismatches++;
-      return { ok: false, code: GATE_ERROR_CODES.PvkHashMismatch, tag: "PvkHashMismatch" };
-    }
-    const actual = sha256(key.artifact);
-    if (!constantTimeEqualBytes(actual, key.pinBytes)) {
-      this.stats.pinMismatches++;
-      return { ok: false, code: GATE_ERROR_CODES.PvkHashMismatch, tag: "PvkHashMismatch" };
-    }
-    if (proof.length !== BUNDLE_PROOF_BYTES) {
-      return { ok: false, code: GATE_ERROR_CODES.InvalidEncoding, tag: "InvalidEncoding" };
-    }
-    let packed;
-    if (Array.isArray(publicInputs)) {
-      if (publicInputs.length !== key.nPublicInputs) {
-        return { ok: false, code: GATE_ERROR_CODES.PublicInputCountMismatch, tag: "PublicInputCountMismatch" };
-      }
-      packed = new Uint8Array(publicInputs.length * FR_BYTES);
-      for (let i = 0; i < publicInputs.length; i++) {
-        if (publicInputs[i].length !== FR_BYTES) {
-          return { ok: false, code: GATE_ERROR_CODES.MalformedPublicInput, tag: "MalformedPublicInput" };
-        }
-        packed.set(publicInputs[i], i * FR_BYTES);
-      }
-    } else {
-      if (publicInputs.length !== key.nPublicInputs * FR_BYTES) {
-        return { ok: false, code: GATE_ERROR_CODES.MalformedPublicInput, tag: "MalformedPublicInput" };
-      }
-      packed = publicInputs;
-    }
-    const code = this.verifyDerived(key, proof, packed);
-    if (code === GATE_ERROR_CODES.OK) this.stats.accepted++;
-    else this.stats.rejected++;
-    return { ok: code === GATE_ERROR_CODES.OK, code, tag: gateErrorTag(code) };
-  }
-};
-function decodeBase64(b64) {
-  const clean = b64.replace(/\s+/g, "");
-  if (clean.length === 0 || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
-    throw new Error("invalid base64 string");
-  }
-  const atobFn = globalThis.atob;
-  if (typeof atobFn !== "function") throw new Error("atob() unavailable in this runtime");
-  const bin = atobFn(clean);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// src/sql.ts
-function queryAll(sql, query, ...bindings) {
-  return sql.exec(query, ...bindings).toArray();
-}
-function queryOne(sql, query, ...bindings) {
-  const rows = sql.exec(query, ...bindings).toArray();
-  return rows.length > 0 ? rows[0] : null;
-}
-function execStatements(sql, statements) {
-  for (const stmt of statements) {
-    sql.exec(stmt);
-  }
-}
-
-// src/quota-lease.ts
-var QUOTA_LEASE_DDL = `CREATE TABLE IF NOT EXISTS quota_lease (
-  day_utc TEXT PRIMARY KEY,
-  req_reserved INTEGER NOT NULL DEFAULT 0,
-  read_reserved INTEGER NOT NULL DEFAULT 0,
-  write_reserved INTEGER NOT NULL DEFAULT 0,
-  solo_req_reserved INTEGER NOT NULL DEFAULT 0,
-  alarm_write_used INTEGER NOT NULL DEFAULT 0,
-  ledger_writes INTEGER NOT NULL DEFAULT 0,
-  active_leases INTEGER NOT NULL DEFAULT 0,
-  state TEXT NOT NULL DEFAULT 'ok' CHECK (state IN ('ok','warn','limit','shed','paused')),
-  updated_at INTEGER NOT NULL
-) WITHOUT ROWID`;
-var WATCHDOG_STATE_DDL = `CREATE TABLE IF NOT EXISTS watchdog_state (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  day_utc TEXT NOT NULL DEFAULT '',
-  req_used INTEGER NOT NULL DEFAULT 0,
-  do_req_used INTEGER NOT NULL DEFAULT 0,
-  rows_read_used INTEGER NOT NULL DEFAULT 0,
-  rows_written_used INTEGER NOT NULL DEFAULT 0,
-  duration_used REAL NOT NULL DEFAULT 0,
-  storage_used INTEGER NOT NULL DEFAULT 0,
-  external_ratio REAL NOT NULL DEFAULT 0,
-  state TEXT NOT NULL DEFAULT 'unknown',
-  updated_at INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID`;
-var RESOURCE_COLUMN = {
-  requests: "req_reserved",
-  rows_read: "read_reserved",
-  rows_written: "write_reserved",
-  solo_requests: "solo_req_reserved"
-};
-var LEDGER_COLUMNS = "day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at";
-function utcDay(nowSec) {
-  if (!Number.isFinite(nowSec) || nowSec < 0) throw new RangeError(`invalid unix timestamp ${nowSec}`);
-  return new Date(nowSec * 1e3).toISOString().slice(0, 10);
-}
-function nextUtcMidnight(nowSec) {
-  return (Math.floor(nowSec / DAY_SECONDS) + 1) * DAY_SECONDS;
-}
-function secondsToUtcMidnight(nowSec) {
-  return nextUtcMidnight(nowSec) - nowSec;
-}
-function deriveJitter(seed) {
-  let bytes = seed;
-  if (!bytes) {
-    bytes = new Uint8Array(4);
-    crypto.getRandomValues(bytes);
-  }
-  if (bytes.length < 4) throw new RangeError("jitter seed needs 4 bytes");
-  const v = (bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]) >>> 0;
-  return v % (JITTER_MAX_SECONDS + 1);
-}
-function quotaRatios(ledger) {
-  const read = ledger.read_reserved / ROWS_READ_LIMIT;
-  const write = (ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes) / ROWS_WRITTEN_LIMIT;
-  const req = ledger.req_reserved / REQUESTS_LIMIT;
-  const solo = (ledger.solo_req_reserved ?? 0) / REQUESTS_LIMIT;
-  return { read, write, req, solo, max: Math.max(read, write, req, solo) };
-}
-function computeLoadState(ledger, externalRatio = 0) {
-  const ext = Number.isFinite(externalRatio) ? Math.max(0, externalRatio) : 0;
-  const m = Math.max(quotaRatios(ledger).max, ext);
-  if (m >= LOAD_PAUSED_RATIO) return "paused";
-  if (m >= LOAD_LIMIT_RATIO) return "limit";
-  if (m >= LOAD_WARN_RATIO) return "warn";
-  return "ok";
-}
-function toLedgerView(row, externalRatio = 0, watchdogState) {
-  const view = {
-    day_utc: row.day_utc,
-    req_reserved: Number(row.req_reserved),
-    read_reserved: Number(row.read_reserved),
-    write_reserved: Number(row.write_reserved),
-    solo_req_reserved: Number(row.solo_req_reserved ?? 0),
-    alarm_write_used: Number(row.alarm_write_used),
-    ledger_writes: Number(row.ledger_writes),
-    active_leases: Number(row.active_leases),
-    state: "ok",
-    updated_at: Number(row.updated_at),
-    external_ratio: externalRatio,
-    ...watchdogState !== void 0 ? { watchdog_state: watchdogState } : {}
-  };
-  view.state = computeLoadState(view, externalRatio);
-  return view;
-}
-function quotaHeaderValue(ledger, nowSec) {
-  const r = quotaRatios(ledger);
-  const pct = (x) => Math.min(999, Math.floor(x * 100));
-  const soloPct = Math.max(0, Math.min(100, Math.floor((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP * 100)));
-  return `read=${pct(r.read)};write=${pct(r.write)};req=${pct(r.req)};solo=${soloPct};reset=${nextUtcMidnight(nowSec)}`;
-}
-var QuotaLease = class {
-  constructor(resource, dayUtc, quantum, issuedAt, expiresAt) {
-    this.resource = resource;
-    this.dayUtc = dayUtc;
-    this.quantum = quantum;
-    this.issuedAt = issuedAt;
-    this.expiresAt = expiresAt;
-    if (!Number.isSafeInteger(quantum) || quantum <= 0) throw new RangeError("quantum must be a positive integer");
-  }
-  used = 0;
-  get consumed() {
-    return this.used;
-  }
-  get remaining() {
-    return this.quantum - this.used;
-  }
-  /** Consume `n` units atomically; returns false (no mutation) if insufficient. */
-  consume(n = 1) {
-    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("consume(n) requires n >= 0");
-    if (this.used + n > this.quantum) return false;
-    this.used += n;
-    return true;
-  }
-  /** Local refund for an aborted guarded operation (never credits the ledger). */
-  refund(n = 1) {
-    if (!Number.isSafeInteger(n) || n < 0 || n > this.used) {
-      throw new RangeError(`refund(${n}) exceeds consumed ${this.used}`);
-    }
-    this.used -= n;
-  }
-  /** Renew when 80% of the quantum has been consumed. */
-  shouldRenew() {
-    return this.used >= Math.ceil(this.quantum * LEASE_RENEW_RATIO);
-  }
-  isExpired(nowSec) {
-    return nowSec >= this.expiresAt;
-  }
-};
-var LeaseManager = class {
-  constructor(sql, now = () => Math.floor(Date.now() / 1e3), opts = {}) {
-    this.sql = sql;
-    this.now = now;
-    const ratio = opts.leaseCeilingRatio ?? LEASE_CEILING_RATIO;
-    this.leaseCeilingRatio = ratio;
-    this.caps = ratio === LEASE_CEILING_RATIO ? LEASE_CAPS : leaseCapsForRatio(ratio);
-  }
-  /** Effective lease caps for this manager (ratio 0.65 default; 0.59 for both+boost). */
-  caps;
-  soloColumnVerified = false;
-  watchdogCache = null;
-  leaseCeilingRatio;
-  /** Guarded migration for DOs created before Phase 7 Wave 2 (adds `solo_req_reserved`). */
-  ensureSoloColumn() {
-    if (this.soloColumnVerified) return;
-    try {
-      const cols = this.sql.exec(`PRAGMA table_info(quota_lease)`).toArray();
-      if (cols.length > 0 && !cols.some((c) => c.name === "solo_req_reserved")) {
-        this.sql.exec(`ALTER TABLE quota_lease ADD COLUMN solo_req_reserved INTEGER NOT NULL DEFAULT 0`);
-      }
-      this.soloColumnVerified = true;
-    } catch {
-    }
-  }
-  /** L1 watchdog external ratio for the day (cached; 1 read per day unless invalidated). */
-  externalRatioFor(day) {
-    if (this.watchdogCache && this.watchdogCache.day === day) return this.watchdogCache;
-    let ratio = 0;
-    let state = "unknown";
-    try {
-      const row = queryOne(
-        this.sql,
-        `SELECT day_utc, external_ratio, state FROM watchdog_state WHERE id = 1`
-      );
-      if (row && row.day_utc === day) {
-        ratio = Number.isFinite(Number(row.external_ratio)) ? Math.max(0, Number(row.external_ratio)) : 0;
-        state = String(row.state ?? "unknown");
-      }
-    } catch {
-      ratio = 0;
-      state = "unknown";
-    }
-    this.watchdogCache = { day, ratio, state };
-    return this.watchdogCache;
-  }
-  /** Drop the cached watchdog ratio (after a watchdog persist). */
-  invalidateWatchdog() {
-    this.watchdogCache = null;
-  }
-  readRow(dayUtc) {
-    const row = queryOne(
-      this.sql,
-      `SELECT ${LEDGER_COLUMNS} FROM quota_lease WHERE day_utc = ?1`,
-      dayUtc
-    );
-    if (!row) return null;
-    const wd = this.externalRatioFor(dayUtc);
-    return toLedgerView(row, wd.ratio, wd.state);
-  }
-  /** Create today's row if missing and drop older days (<= 2 row writes once per day). */
-  ensureDay(nowSec) {
-    this.ensureSoloColumn();
-    const t = nowSec ?? this.now();
-    const day = utcDay(t);
-    const latest = queryOne(
-      this.sql,
-      `SELECT ${LEDGER_COLUMNS} FROM quota_lease ORDER BY day_utc DESC LIMIT 1`
-    );
-    if (latest && latest.day_utc >= day) {
-      const wd = this.externalRatioFor(latest.day_utc);
-      return toLedgerView(latest, wd.ratio, wd.state);
-    }
-    this.sql.exec(
-      `INSERT INTO quota_lease (day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at)
-       VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 'ok', ?2)
-       ON CONFLICT(day_utc) DO NOTHING`,
-      day,
-      t
-    );
-    this.sql.exec(`DELETE FROM quota_lease WHERE day_utc < ?1`, day);
-    return this.readRow(day);
-  }
-  ledger(nowSec) {
-    return this.ensureDay(nowSec);
-  }
-  /**
-   * Atomic reservation: read the remaining headroom, then a single guarded
-   * `UPDATE ... RETURNING`. When fewer than `quantum` units remain under the
-   * 65% ceiling, a partial lease of exactly the remaining headroom is granted
-   * (`granted = min(quantum, cap - reserved)`); once the ceiling is reached
-   * every further attempt is refused. No overshoot is possible because the
-   * UPDATE itself re-checks `${col} + granted <= cap`.
-   */
-  grant(resource, quantum, nowSec) {
-    const t = nowSec ?? this.now();
-    const ledgerDay = this.ensureDay(t).day_utc;
-    const day = ledgerDay;
-    if (!(resource in RESOURCE_COLUMN)) {
-      throw new RangeError(`unknown quota resource ${String(resource)}`);
-    }
-    const cap = this.caps[resource];
-    if (!Number.isSafeInteger(quantum) || quantum <= 0 || quantum > cap) {
-      const ledger2 = this.readRow(day);
-      return { granted: false, reason: "INVALID_QUANTUM", quantum, ledger: ledger2 };
-    }
-    const col = RESOURCE_COLUMN[resource];
-    const current = this.readRow(day);
-    const currentReserved = resource === "requests" ? current.req_reserved : resource === "rows_read" ? current.read_reserved : resource === "rows_written" ? current.write_reserved : current.solo_req_reserved ?? 0;
-    const granted = Math.min(quantum, cap - currentReserved);
-    const writesAfter = current.write_reserved + (resource === "rows_written" ? granted : 0) + current.alarm_write_used + current.ledger_writes + 1;
-    const overDailyWrites = writesAfter > MAX_DAILY_ROWS_WRITTEN_CEILING;
-    if (granted <= 0) {
-      let reason2 = "CAP_REACHED";
-      if (current.state === "limit" || current.state === "shed" || current.state === "paused") reason2 = "STATE_BLOCKED";
-      else if (overDailyWrites) reason2 = "LEDGER_WRITE_CAP";
-      return { granted: false, reason: reason2, quantum, ledger: current };
-    }
-    const reqDelta = resource === "requests" ? "?1" : "0";
-    const readDelta = resource === "rows_read" ? "?1" : "0";
-    const writeDelta = resource === "rows_written" ? "?1" : "0";
-    const soloDelta = resource === "solo_requests" ? "?1" : "0";
-    const maxExpr = `MAX((req_reserved + ${reqDelta}) * 1.0 / ${REQUESTS_LIMIT},
-                    (read_reserved + ${readDelta}) * 1.0 / ${ROWS_READ_LIMIT},
-                    (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) * 1.0 / ${ROWS_WRITTEN_LIMIT},
-                    (solo_req_reserved + ${soloDelta}) * 1.0 / ${REQUESTS_LIMIT})`;
-    const wd = this.externalRatioFor(day);
-    const extBlocked = wd.ratio >= LOAD_LIMIT_RATIO;
-    if (extBlocked) {
-      const ledger2 = this.readRow(day);
-      return { granted: false, reason: "STATE_BLOCKED", quantum, ledger: ledger2 };
-    }
-    const extLiteral = Number(wd.ratio).toFixed(6);
-    const row = queryOne(
-      this.sql,
-      `UPDATE quota_lease SET
-         ${col} = ${col} + ?1,
-         ledger_writes = ledger_writes + 1,
-         active_leases = active_leases + 1,
-         updated_at = ?2,
-         state = CASE
-           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_PAUSED_RATIO} THEN 'paused'
-           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_LIMIT_RATIO} THEN 'limit'
-           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_WARN_RATIO} THEN 'warn'
-           ELSE 'ok'
-         END
-       WHERE day_utc = ?3
-         AND (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) <= ?4
-         AND ${col} + ?1 <= ?5
-         AND state IN ('ok','warn')
-       RETURNING ${LEDGER_COLUMNS}`,
-      granted,
-      t,
-      day,
-      MAX_DAILY_ROWS_WRITTEN_CEILING,
-      cap
-    );
-    if (row) {
-      const ledger2 = toLedgerView(row, wd.ratio, wd.state);
-      const lease = new QuotaLease(resource, day, granted, t, t + LEASE_TTL_SECONDS);
-      return { granted: true, quantum: granted, lease, ledger: ledger2 };
-    }
-    const ledger = this.readRow(day);
-    const totalWritten = ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes + 1;
-    let reason = "CAP_REACHED";
-    const currentReservedNow = resource === "requests" ? ledger.req_reserved : resource === "rows_read" ? ledger.read_reserved : resource === "rows_written" ? ledger.write_reserved : ledger.solo_req_reserved ?? 0;
-    if (ledger.state === "limit" || ledger.state === "shed" || ledger.state === "paused") reason = "STATE_BLOCKED";
-    else if (totalWritten > MAX_DAILY_ROWS_WRITTEN_CEILING) reason = "LEDGER_WRITE_CAP";
-    else if (currentReservedNow >= cap) reason = "CAP_REACHED";
-    return { granted: false, reason, quantum, ledger };
-  }
-  /**
-   * Ring-fenced alarm/archival writes. This budget (`11,520/day`) is separate
-   * from the 65% lease ceiling and only stops at `paused` (≥95%).
-   */
-  recordAlarmWrite(units, nowSec) {
-    const t = nowSec ?? this.now();
-    const day = this.ensureDay(t).day_utc;
-    if (!Number.isSafeInteger(units) || units <= 0) throw new RangeError("recordAlarmWrite requires positive integer units");
-    const wd = this.externalRatioFor(day);
-    const extLiteral = Number(wd.ratio).toFixed(6);
-    const maxExpr = `MAX(req_reserved * 1.0 / ${REQUESTS_LIMIT},
-                    read_reserved * 1.0 / ${ROWS_READ_LIMIT},
-                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT},
-                    ${extLiteral})`;
-    const row = queryOne(
-      this.sql,
-      `UPDATE quota_lease SET
-         alarm_write_used = alarm_write_used + ?1,
-         updated_at = ?2,
-         state = CASE
-           WHEN state = 'paused' OR ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
-           WHEN state = 'limit' OR ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
-           WHEN state = 'warn' OR ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
-           ELSE 'ok'
-         END
-       WHERE day_utc = ?3
-         AND alarm_write_used + ?1 <= ${RING_FENCE_ALARM}
-         AND state <> 'paused'
-       RETURNING ${LEDGER_COLUMNS}`,
-      units,
-      t,
-      day
-    );
-    if (row) {
-      return { ok: true, ledger: toLedgerView(row, wd.ratio, wd.state) };
-    }
-    return { ok: false, ledger: this.readRow(day) };
-  }
-};
-var EdgeQuotaClient = class {
-  leases = /* @__PURE__ */ new Map();
-  ledger = null;
-  deniedUntil = 0;
-  deniedLoad = null;
-  /** Solo-budget denial is isolated: exhausting `solo_requests` never opens the main breaker. */
-  soloDeniedUntil = 0;
-  soloDeniedLoad = null;
-  grantFn;
-  now;
-  jitter;
-  failoverUrl;
-  /** Count of `grant()` DO round-trips; tests assert it stops after limit. */
-  doGrantCalls = 0;
-  constructor(opts) {
-    this.grantFn = opts.grant;
-    this.now = opts.now ?? (() => Math.floor(Date.now() / 1e3));
-    this.jitter = opts.jitter ?? (() => deriveJitter());
-    this.failoverUrl = opts.failoverUrl ?? null;
-  }
-  /**
-   * Adaptive lease quantum for `resource`:
-   *  - cold start / missing or expired lease → tiny `BOOTSTRAP_QUANTA` (an evicted
-   *    isolate that served 1 request cannot burn a 2,500-request lease);
-   *  - active isolate that consumed ≥80% of its current lease within TTL → ×2 ramp,
-   *    hard-capped at the classic `QUANTA[resource]` maximum.
-   */
-  nextQuantum(resource, existing, now, day) {
-    const ladder = LEASE_QUANTUM_LADDER[resource];
-    if (existing && existing.dayUtc === day && !existing.isExpired(now) && existing.shouldRenew()) {
-      const idx = ladder.findIndex((q) => q >= existing.quantum);
-      if (idx === -1) return ladder[ladder.length - 1];
-      return ladder[Math.min(ladder.length - 1, idx + 1)];
-    }
-    return Math.min(QUANTA[resource], ladder[0]);
-  }
-  /** Ledger view only if it belongs to the current UTC day (stale midnight data is ignored). */
-  freshLedger(now) {
-    if (this.ledger && this.ledger.day_utc === utcDay(now)) return this.ledger;
-    return null;
-  }
-  currentLoad() {
-    const now = this.now();
-    if (now < this.deniedUntil && this.deniedLoad) return this.deniedLoad;
-    const fresh = this.freshLedger(now);
-    if (fresh) return computeLoadState(fresh, fresh.external_ratio ?? 0);
-    return "ok";
-  }
-  ledgerView() {
-    return this.freshLedger(this.now());
-  }
-  /** Single-flight: concurrent acquires for the same resource share one DO grant. */
-  pendingGrants = /* @__PURE__ */ new Map();
-  /** Obtain (or renew) a lease for `resource`. Never calls DO after a limit/shed/paused verdict. */
-  async acquire(resource) {
-    const now = this.now();
-    const day = utcDay(now);
-    const existing = this.leases.get(resource);
-    if (existing && existing.dayUtc === day && !existing.isExpired(now) && !existing.shouldRenew()) {
-      return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease: existing };
-    }
-    const pending = this.pendingGrants.get(resource);
-    if (pending) {
-      const r = await pending;
-      if (r.ok) {
-        const lease = this.leases.get(resource);
-        if (lease && lease.dayUtc === day && !lease.isExpired(now)) {
-          return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease };
-        }
-      }
-      return r;
-    }
-    const p = this.acquireInner(resource, now, day).finally(() => {
-      if (this.pendingGrants.get(resource) === p) this.pendingGrants.delete(resource);
-    });
-    this.pendingGrants.set(resource, p);
-    return p;
-  }
-  async acquireInner(resource, now, day) {
-    const isSolo = resource === "solo_requests";
-    if (isSolo && now < this.soloDeniedUntil && this.soloDeniedLoad) {
-      return {
-        ok: false,
-        load: this.soloDeniedLoad,
-        ledger: this.ledger,
-        retryAfterSeconds: Math.max(1, this.soloDeniedUntil - now),
-        reason: "SOLO_CAP_REACHED"
-      };
-    }
-    if (!isSolo && now < this.deniedUntil && this.deniedLoad) {
-      return {
-        ok: false,
-        load: this.deniedLoad,
-        ledger: this.ledger,
-        retryAfterSeconds: Math.max(1, this.deniedUntil - now),
-        reason: "LOCAL_BREAKER"
-      };
-    }
-    if (this.ledger && this.ledger.day_utc === day) {
-      const state = computeLoadState(this.ledger, this.ledger.external_ratio ?? 0);
-      if (state === "limit" || state === "shed" || state === "paused") {
-        return { ok: false, load: state, ledger: this.ledger, retryAfterSeconds: this.retryAfter(now), reason: "STATE_BLOCKED" };
-      }
-    }
-    this.doGrantCalls += 1;
-    let outcome;
-    const quantum = this.nextQuantum(resource, this.leases.get(resource), now, day);
-    try {
-      outcome = await this.grantFn(resource, quantum, now);
-    } catch {
-      outcome = { granted: false, reason: "LEDGER_UNAVAILABLE", ledger: null };
-    }
-    if (outcome.ledger) this.ledger = outcome.ledger;
-    if (outcome.granted) {
-      const lease = new QuotaLease(resource, day, outcome.quantum ?? quantum, now, now + LEASE_TTL_SECONDS);
-      this.leases.set(resource, lease);
-      if (isSolo) {
-        this.soloDeniedUntil = 0;
-        this.soloDeniedLoad = null;
-      } else {
-        this.deniedUntil = 0;
-        this.deniedLoad = null;
-      }
-      return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease };
-    }
-    const ledgerLoad = this.ledger ? computeLoadState(this.ledger, this.ledger.external_ratio ?? 0) : null;
-    const load = outcome.reason === "LEDGER_UNAVAILABLE" ? "limit" : ledgerLoad === "paused" || ledgerLoad === "shed" ? ledgerLoad : "limit";
-    const retryAfter = this.retryAfter(now);
-    if (isSolo) {
-      this.soloDeniedLoad = load;
-      this.soloDeniedUntil = now + retryAfter;
-      return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? "CAP_REACHED" };
-    }
-    this.deniedLoad = load;
-    this.deniedUntil = now + retryAfter;
-    return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? "CAP_REACHED" };
-  }
-  /** Consume units from an already-acquired lease. Returns false if absent/expired/empty. */
-  consume(resource, units = 1) {
-    const lease = this.leases.get(resource);
-    if (!lease) return false;
-    if (lease.isExpired(this.now())) return false;
-    return lease.consume(units);
-  }
-  /** Consume up to `units` from the lease, returning how many were actually consumed. */
-  consumeUpTo(resource, units) {
-    const lease = this.leases.get(resource);
-    if (!lease || lease.isExpired(this.now())) return 0;
-    const n = Math.max(0, Math.min(units, lease.remaining));
-    if (n > 0 && !lease.consume(n)) return 0;
-    return n;
-  }
-  /** Local refund after a guarded operation aborts before doing the work. */
-  refund(resource, units = 1) {
-    const lease = this.leases.get(resource);
-    if (lease && lease.consumed >= units) lease.refund(units);
-  }
-  retryAfter(now) {
-    return secondsToUtcMidnight(now) + this.jitter();
-  }
-};
-function loadHeaderValue(load) {
-  return load === "paused" ? "shed" : load;
-}
-function quotaFailureCode(load) {
-  return load === "paused" ? "E-1107" : "E-1102";
-}
-function parseLeaseCeilingRatio(raw) {
-  if (raw === void 0 || raw === null || raw === "") return LEASE_CEILING_RATIO;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0 || n > LEASE_CEILING_RATIO) return LEASE_RATIO_BOTH_BOOST;
-  if (n < LEASE_RATIO_BOTH_BOOST) return LEASE_RATIO_BOTH_BOOST;
-  return n;
+function blake3(data) {
+  return new Blake3Hasher().update(data).finalize(32);
 }
 
 // src/peer-card.ts
@@ -2752,6 +1887,2316 @@ async function buildSelfCard(params, seed) {
   return signed;
 }
 
+// src/finality.ts
+function concatBytes3(parts) {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function u64le(v) {
+  const out = new Uint8Array(8);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, Number(v & 0xffffffffn), true);
+  dv.setUint32(4, Number(v >> 32n & 0xffffffffn), true);
+  return out;
+}
+function isZero64(slot) {
+  for (let i = 0; i < slot.length; i++) if (slot[i] !== 0) return false;
+  return true;
+}
+function deriveValidatorSeeds(env) {
+  const rawKeys = env.VALIDATOR_SEED_KEYS?.trim();
+  if (rawKeys) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawKeys);
+    } catch {
+      throw new LecError("E-1103", "QC_INVALID: VALIDATOR_SEED_KEYS is not valid JSON");
+    }
+    if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
+      throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex seeds`);
+    }
+    return parsed.map((k, i) => {
+      if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
+        throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS[${i}] must be a 32-byte hex seed`);
+      }
+      return fromHex(k.trim());
+    });
+  }
+  const master = env.BOOTSTRAP_VALIDATOR_MASTER_SEED?.trim();
+  if (master) {
+    const masterBytes = /^[0-9a-fA-F]{64}$/.test(master) ? fromHex(master) : utf8Encode(master);
+    const seeds = [];
+    for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+      seeds.push(sha256(concatBytes3([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
+    }
+    return seeds;
+  }
+  return null;
+}
+function parseValidatorPubkeysEnv(raw) {
+  const s = raw?.trim();
+  if (!s) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS is not valid JSON");
+  }
+  if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
+    throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex pubkeys`);
+  }
+  const out = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const k = parsed[i];
+    if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
+      throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS[${i}] must be a 32-byte hex pubkey`);
+    }
+    out.push(k.trim().toLowerCase());
+  }
+  if (new Set(out).size !== out.length) {
+    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS contains duplicate validator pubkeys");
+  }
+  return out;
+}
+async function resolveValidatorPubkeys(env) {
+  const fromEnv = parseValidatorPubkeysEnv(env.BOOTSTRAP_VALIDATORS);
+  if (fromEnv) return fromEnv;
+  const seeds = deriveValidatorSeeds(env);
+  if (!seeds) return null;
+  const pubkeys = [];
+  for (const seed of seeds) pubkeys.push((await deriveEd25519PublicKey(seed)).toLowerCase());
+  if (new Set(pubkeys).size !== pubkeys.length) {
+    throw new LecError("E-1103", "QC_INVALID: derived validator pubkeys are not distinct");
+  }
+  return pubkeys;
+}
+async function tryResolveValidatorPubkeys(env) {
+  try {
+    return await resolveValidatorPubkeys(env);
+  } catch {
+    return null;
+  }
+}
+function qcMessageDigest(p) {
+  if (!Number.isSafeInteger(p.epoch) || p.epoch < 0) throw new LecError("E-1103", "QC_INVALID: bad epoch");
+  if (!Number.isSafeInteger(p.height) || p.height < 0) throw new LecError("E-1103", "QC_INVALID: bad height");
+  if (!isHexOfLength(p.genesisHash, 32) || !isHexOfLength(p.checkpointHash, 32) || !isHexOfLength(p.validatorSetRoot, 32)) {
+    throw new LecError("E-1103", "QC_INVALID: 32-byte hex field expected");
+  }
+  return sha256(
+    concatBytes3([
+      utf8Encode(QC_SIGNING_DOMAIN),
+      utf8Encode(p.chainId),
+      Uint8Array.from([p.networkId & 255]),
+      fromHex(p.genesisHash),
+      u64le(BigInt(p.epoch)),
+      u64le(BigInt(p.height)),
+      fromHex(p.checkpointHash),
+      fromHex(p.validatorSetRoot)
+    ])
+  );
+}
+function decodeSignerBitmap(bitmapHex, totalValidators) {
+  if (typeof bitmapHex !== "string" || bitmapHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(bitmapHex)) {
+    return { count: 0, ok: false, reason: "signer_bitmap is not hex" };
+  }
+  const bytes = fromHex(bitmapHex);
+  const expectedBytes = Math.ceil(totalValidators / 8);
+  if (bytes.length !== expectedBytes) return { count: 0, ok: false, reason: "signer_bitmap length mismatch" };
+  for (let i = totalValidators; i < expectedBytes * 8; i++) {
+    if (bytes[i >> 3] >> (i & 7) & 1) return { count: 0, ok: false, reason: "signer_bitmap padding bit set" };
+  }
+  let count = 0;
+  for (let i = 0; i < totalValidators; i++) if (bytes[i >> 3] >> (i & 7) & 1) count++;
+  return { count, ok: true };
+}
+async function verifyFinalityQc(qc, ctx) {
+  const required = BOOTSTRAP_QUORUM;
+  const fail = (reason, count = 0) => ({ ok: false, count, required, reason });
+  if (!qc || typeof qc !== "object") return fail("QC_NOT_OBJECT");
+  if (qc.phase !== "bootstrap_5_7") return fail("QC_PHASE_MISMATCH");
+  if (qc.total_validators !== BOOTSTRAP_VALIDATORS) return fail("QC_TOTAL_VALIDATORS_MISMATCH");
+  if (!isHexOfLength(qc.checkpoint_hash, 32)) return fail("QC_BAD_CHECKPOINT_HASH");
+  if (!isHexOfLength(qc.validator_set_root, 32)) return fail("QC_BAD_SET_ROOT");
+  if (qc.validator_set_root.toLowerCase() !== ctx.validatorSetRoot.toLowerCase()) {
+    return fail("QC_WRONG_VALIDATOR_SET_ROOT");
+  }
+  if (!Number.isSafeInteger(qc.height) || qc.height < 0) return fail("QC_BAD_HEIGHT");
+  if (!Number.isSafeInteger(qc.epoch) || qc.epoch < 0) return fail("QC_BAD_EPOCH");
+  if (qc.epoch !== Math.floor(qc.height / EPOCH_BLOCKS)) {
+    return fail(`QC_EPOCH_MISMATCH: epoch ${qc.epoch} != floor(${qc.height}/${EPOCH_BLOCKS})`);
+  }
+  const pubkeys = ctx.validatorPubkeys;
+  if (!pubkeys || pubkeys.length !== BOOTSTRAP_VALIDATORS) {
+    return fail("QC_VALIDATORS_UNCONFIGURED: BOOTSTRAP_VALIDATORS / validator seed secret is not configured");
+  }
+  if (new Set(pubkeys.map((p) => p.toLowerCase())).size !== BOOTSTRAP_VALIDATORS) {
+    return fail("QC_VALIDATORS_DUPLICATE");
+  }
+  const bm = decodeSignerBitmap(qc.signer_bitmap, BOOTSTRAP_VALIDATORS);
+  if (!bm.ok) return fail(`QC_BITMAP_INVALID: ${bm.reason}`);
+  if (bm.count < BOOTSTRAP_QUORUM) {
+    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${bm.count}/${required}`, bm.count);
+  }
+  if (typeof qc.aggregate_sig !== "string" || qc.aggregate_sig.length !== BOOTSTRAP_VALIDATORS * 64 * 2 || !/^[0-9a-fA-F]*$/.test(qc.aggregate_sig)) {
+    return fail(
+      `QC_BAD_AGGREGATE_SIG: aggregate_sig must be ${BOOTSTRAP_VALIDATORS}\xD764 B hex slots (got ${typeof qc.aggregate_sig === "string" ? qc.aggregate_sig.length / 2 : 0} B)`
+    );
+  }
+  const agg = fromHex(qc.aggregate_sig);
+  const digest = qcMessageDigest({
+    chainId: ctx.chainId,
+    networkId: ctx.networkId,
+    genesisHash: ctx.genesisHash,
+    epoch: qc.epoch,
+    height: qc.height,
+    checkpointHash: qc.checkpoint_hash.toLowerCase(),
+    validatorSetRoot: qc.validator_set_root.toLowerCase()
+  });
+  const bitmapBytes = fromHex(qc.signer_bitmap);
+  const seenSig = /* @__PURE__ */ new Set();
+  let verifiedCount = 0;
+  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+    const signed = (bitmapBytes[i >> 3] >> (i & 7) & 1) === 1;
+    const slot = agg.subarray(i * 64, (i + 1) * 64);
+    if (!signed) {
+      if (!isZero64(slot)) return fail(`QC_NON_SIGNER_SLOT_NOT_ZERO: validator ${i} is not in the bitmap but has a signature slot`);
+      continue;
+    }
+    const sigHex = toHex(slot);
+    if (seenSig.has(sigHex)) return fail(`QC_DUPLICATE_SIGNER: identical signature in two signer slots (index ${i})`);
+    seenSig.add(sigHex);
+    const ok = await verifyEd25519(fromHex(pubkeys[i]), slot, digest);
+    if (!ok) return fail(`QC_SIGNATURE_INVALID: Ed25519 verification failed for validator ${i}`, verifiedCount);
+    verifiedCount += 1;
+  }
+  if (verifiedCount < BOOTSTRAP_QUORUM) {
+    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${verifiedCount}/${required}`, verifiedCount);
+  }
+  return { ok: true, count: verifiedCount, required };
+}
+async function buildFinalityQc(p) {
+  const epoch = p.epoch ?? Math.floor(p.height / EPOCH_BLOCKS);
+  if (p.seeds.length !== BOOTSTRAP_VALIDATORS) {
+    throw new LecError("E-1103", `QC_INVALID: ${BOOTSTRAP_VALIDATORS} validator seeds required to build a QC`);
+  }
+  const digest = qcMessageDigest({
+    chainId: p.chainId,
+    networkId: p.networkId,
+    genesisHash: p.genesisHash,
+    epoch,
+    height: p.height,
+    checkpointHash: p.hash.toLowerCase(),
+    validatorSetRoot: p.validatorSetRoot.toLowerCase()
+  });
+  const slots = [];
+  const bitmap = new Uint8Array(Math.ceil(BOOTSTRAP_VALIDATORS / 8));
+  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+    const { key } = await getCachedSigningKey(p.seeds[i]);
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, digest));
+    if (sig.length !== 64) throw new LecError("E-1103", "QC_INVALID: Ed25519 sign produced a non-64-byte signature");
+    slots.push(sig);
+    bitmap[i >> 3] |= 1 << (i & 7);
+  }
+  const agg = new Uint8Array(BOOTSTRAP_VALIDATORS * 64);
+  slots.forEach((s, i) => agg.set(s, i * 64));
+  return {
+    phase: "bootstrap_5_7",
+    epoch,
+    height: p.height,
+    checkpoint_hash: p.hash.toLowerCase(),
+    validator_set_root: p.validatorSetRoot.toLowerCase(),
+    signer_bitmap: toHex(bitmap),
+    total_validators: BOOTSTRAP_VALIDATORS,
+    aggregate_sig: toHex(agg),
+    round: 0
+  };
+}
+function resolveFaucetSeed(env) {
+  const explicit = env.FAUCET_SIGNING_KEY?.trim();
+  if (explicit) return parseNodeSigningKey(explicit);
+  const nodeSeedRaw = env.NODE_SIGNING_KEY?.trim();
+  if (nodeSeedRaw) {
+    const nodeSeed = parseNodeSigningKey(nodeSeedRaw);
+    return sha256(concatBytes3([utf8Encode("LEC_FAUCET_KEY_V1"), nodeSeed]));
+  }
+  return null;
+}
+async function resolveFaucetOperatorPubkey(env) {
+  const pinned = env.FAUCET_OPERATOR_PUBKEY?.trim();
+  if (pinned) {
+    if (!isHexOfLength(pinned, 32)) {
+      throw new LecError("E-1103", "FAUCET_OPERATOR_PUBKEY must be a 32-byte hex Ed25519 public key");
+    }
+    return pinned.toLowerCase();
+  }
+  const seed = resolveFaucetSeed(env);
+  if (!seed) return null;
+  return (await deriveEd25519PublicKey(seed)).toLowerCase();
+}
+
+// src/verifier.ts
+var GATE_ABI_VERSION = 1;
+var GATE_KEY_SLOT_BY_KIND = { 2: 0, 8: 1 };
+var GATE_ERROR_CODES = {
+  OK: 0,
+  InvalidEncoding: -1,
+  TrailingBytes: -2,
+  SubgroupCheckFailed: -3,
+  IdentityPoint: -4,
+  DegenerateVerifyingKey: -5,
+  EmptyGammaAbc: -6,
+  TooManyPublicInputs: -7,
+  MalformedPublicInput: -8,
+  NonCanonicalScalar: -9,
+  PublicInputCountMismatch: -10,
+  PvkHashMismatch: -11,
+  VerificationFailed: -12,
+  VerifyError: -13,
+  BadArgument: -14,
+  NotInitialized: -15
+};
+function gateErrorTag(code) {
+  for (const [name, value] of Object.entries(GATE_ERROR_CODES)) {
+    if (value === code) return name;
+  }
+  return "UnknownError";
+}
+var SLOT_VK = 0;
+var SLOT_PROOF = 1;
+var SLOT_INPUTS = 2;
+var SLOT_EXPECTED = 3;
+var SLOT_G1_IN = 4;
+var SLOT_G1_OUT = 5;
+var FR_BYTES = 32;
+var GateWasm = class _GateWasm {
+  exports;
+  wasmCalls = 0;
+  constructor(instance) {
+    const ex = instance.exports;
+    if (!(ex.memory instanceof WebAssembly.Memory)) {
+      throw new Error("lec-groth16-gate wasm: missing exported memory");
+    }
+    for (const fn of [
+      "lec_gate_abi_version",
+      "lec_gate_alloc",
+      "lec_gate_ptr",
+      "lec_gate_init",
+      "lec_gate_input_count",
+      "lec_gate_verify",
+      "lec_gate_decompress_g1"
+    ]) {
+      if (typeof ex[fn] !== "function") {
+        throw new Error(`lec-groth16-gate wasm: missing export ${fn}`);
+      }
+    }
+    if (ex.lec_gate_abi_version() !== GATE_ABI_VERSION) {
+      throw new Error(`lec-groth16-gate wasm: ABI ${ex.lec_gate_abi_version()} != ${GATE_ABI_VERSION}`);
+    }
+    this.exports = ex;
+  }
+  static async instantiate(source) {
+    let mod;
+    if (typeof WebAssembly.Module === "function" && source instanceof WebAssembly.Module) {
+      mod = source;
+    } else if (source instanceof Uint8Array) {
+      mod = await WebAssembly.compile(source);
+    } else if (source instanceof ArrayBuffer) {
+      mod = await WebAssembly.compile(source);
+    } else {
+      throw new Error("lec-groth16-gate wasm: unsupported source (expected WebAssembly.Module or byte array)");
+    }
+    const instance = await WebAssembly.instantiate(mod, {});
+    return new _GateWasm(instance);
+  }
+  writeSlot(slot, bytes) {
+    const ptr = this.exports.lec_gate_alloc(slot, bytes.length) >>> 0;
+    if (ptr === 0) throw new Error(`lec-groth16-gate: alloc failed for slot ${slot} (${bytes.length} B)`);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+  }
+  readSlot(slot, len) {
+    const ptr = this.exports.lec_gate_ptr(slot) >>> 0;
+    if (ptr === 0) throw new Error(`lec-groth16-gate: ptr failed for slot ${slot}`);
+    return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
+  }
+  /** Write the pinned artifact + expected digest and initialize `keySlot`. Returns the gate code. */
+  initKey(keySlot, circuitVersion, nPublicInputs, artifactKind, artifact, expectedSha256) {
+    this.wasmCalls++;
+    this.writeSlot(SLOT_VK, artifact);
+    this.writeSlot(SLOT_EXPECTED, expectedSha256);
+    return this.exports.lec_gate_init(keySlot, circuitVersion, nPublicInputs, artifactKind === "vk" ? 0 : 1);
+  }
+  inputCount(keySlot) {
+    return this.exports.lec_gate_input_count(keySlot);
+  }
+  /** Verify a proof against `nPublicInputs × 32` canonical LE public-input bytes. */
+  verifyRaw(keySlot, nPublicInputs, proof, publicInputs) {
+    this.wasmCalls++;
+    this.writeSlot(SLOT_PROOF, proof);
+    this.writeSlot(SLOT_INPUTS, publicInputs);
+    return this.exports.lec_gate_verify(keySlot, nPublicInputs);
+  }
+  /** Decompress a compressed BN254 G1 point (32 B) into `x || y` (64 B, LE). */
+  decompressG1(compressed) {
+    if (compressed.length !== 32) return { code: GATE_ERROR_CODES.BadArgument, coords: null };
+    this.wasmCalls++;
+    this.writeSlot(SLOT_G1_IN, compressed);
+    this.writeSlot(SLOT_G1_OUT, new Uint8Array(64));
+    const code = this.exports.lec_gate_decompress_g1();
+    if (code !== 0) return { code, coords: null };
+    return { code, coords: this.readSlot(SLOT_G1_OUT, 64) };
+  }
+};
+function constantTimeEqualBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+function parsePinHex(pin) {
+  if (typeof pin !== "string" || !/^[0-9a-fA-F]{64}$/.test(pin)) return null;
+  try {
+    return fromHex(pin.toLowerCase());
+  } catch {
+    return null;
+  }
+}
+function u64ToFrBytes(v) {
+  const out = new Uint8Array(FR_BYTES);
+  let x = v;
+  for (let i = 0; i < 8 && x > 0n; i++) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+}
+var CloudProofVerifier = class _CloudProofVerifier {
+  constructor(wasm, cfg) {
+    this.wasm = wasm;
+    if (!Number.isInteger(cfg.circuitVersion) || cfg.circuitVersion < 0 || cfg.circuitVersion > 65535) {
+      throw new Error("verifier config: circuitVersion must be a u16");
+    }
+    if (!Number.isInteger(cfg.networkId) || cfg.networkId < 0 || cfg.networkId > 255) {
+      throw new Error("verifier config: networkId must be a u8");
+    }
+    this.circuitVersion = cfg.circuitVersion;
+    this.networkId = cfg.networkId;
+    this.consensusBranch = cfg.consensusBranch ?? CLOUD_CONSENSUS_BRANCH;
+    this.logger = cfg.logger;
+    for (const k of cfg.keys) {
+      if (k.kind !== BUNDLE_KIND_2 && k.kind !== BUNDLE_KIND_8) {
+        throw new Error(`verifier config: unsupported bundle kind ${String(k.kind)}`);
+      }
+      if (this.keys.has(k.kind)) throw new Error(`verifier config: duplicate key for kind ${k.kind}`);
+      if (!(k.artifact instanceof Uint8Array) || k.artifact.length === 0) {
+        throw new Error(`verifier config: empty artifact for kind ${k.kind}`);
+      }
+      this.keys.set(k.kind, {
+        kind: k.kind,
+        keySlot: GATE_KEY_SLOT_BY_KIND[k.kind],
+        nPublicInputs: k.nPublicInputs,
+        artifactKind: k.artifactKind ?? "vk",
+        artifact: k.artifact,
+        pinSha256: (k.pinSha256 ?? "").toLowerCase(),
+        pinBytes: parsePinHex(k.pinSha256)
+      });
+    }
+  }
+  stats = {
+    fastFailRejections: 0,
+    pinMismatches: 0,
+    wasmInits: 0,
+    wasmVerifyCalls: 0,
+    accepted: 0,
+    rejected: 0
+  };
+  keys = /* @__PURE__ */ new Map();
+  initialized = /* @__PURE__ */ new Set();
+  initFailures = /* @__PURE__ */ new Map();
+  circuitVersion;
+  networkId;
+  consensusBranch;
+  logger;
+  static async create(wasmSource, cfg) {
+    const wasm = await GateWasm.instantiate(wasmSource);
+    return new _CloudProofVerifier(wasm, cfg);
+  }
+  get wasmCallCount() {
+    return this.wasm.wasmCalls;
+  }
+  /**
+   * Pure-TS, synchronous pre-WASM fast-fail. Throws `LecError` (E-1103/E-1109/E-1112)
+   * without invoking WASM. Returns the matched pinned key on success.
+   */
+  preWasmFastFail(bundle) {
+    const reject = (err) => {
+      this.stats.fastFailRejections++;
+      throw err;
+    };
+    if (!(bundle.raw instanceof Uint8Array) || bundle.raw.length > MAX_TX_BODY_BYTES) {
+      return reject(new LecError("E-1106", `PAYLOAD_TOO_LARGE: bundle exceeds ${MAX_TX_BODY_BYTES} B`));
+    }
+    if (bundle.proof.length !== BUNDLE_PROOF_BYTES) {
+      return reject(
+        new LecError("E-1103", `BAD_WIRE_LEN: proof must be ${BUNDLE_PROOF_BYTES} B, got ${bundle.proof.length} B`)
+      );
+    }
+    const kind = bundle.kind;
+    if (kind !== BUNDLE_KIND_2 && kind !== BUNDLE_KIND_8) {
+      return reject(new LecError("E-1112", `BUNDLE_WEIGHT_EXCEEDED: bundle kind ${String(kind)} is not allowed`));
+    }
+    if (bundle.actionWeight > MAX_ACTION_WEIGHT) {
+      return reject(
+        new LecError("E-1112", `BUNDLE_WEIGHT_EXCEEDED: action weight ${bundle.actionWeight} > ${MAX_ACTION_WEIGHT}`)
+      );
+    }
+    const expectedLen = BUNDLE_OVERHEAD_BYTES + kind * ACTION_V1_WIRE + bundle.memo.length;
+    if (bundle.raw.length !== expectedLen) {
+      const actionBytes = bundle.raw.length - BUNDLE_OVERHEAD_BYTES - bundle.memo.length;
+      return reject(
+        new LecError(
+          "E-1103",
+          `BAD_WIRE_LEN: ACTION_V1_WIRE length must be ${kind * ACTION_V1_WIRE} B (${ACTION_V1_WIRE} B each), got ${actionBytes} B`
+        )
+      );
+    }
+    for (let i = 0; i < bundle.actions.length; i++) {
+      if (bundle.actions[i].length !== ACTION_V1_WIRE) {
+        return reject(
+          new LecError("E-1103", `BAD_WIRE_LEN: action ${i} is ${bundle.actions[i].length} B != ${ACTION_V1_WIRE} B`)
+        );
+      }
+    }
+    if (!Number.isInteger(bundle.circuitVersion) || bundle.circuitVersion !== this.circuitVersion) {
+      return reject(
+        new LecError(
+          "E-1109",
+          `UNKNOWN_CIRCUIT_VERSION: bundle circuit_version ${bundle.circuitVersion} != active ${this.circuitVersion}`
+        )
+      );
+    }
+    const expectedInputs = VERIFIER_INPUT_COUNTS[kind];
+    const key = this.keys.get(kind);
+    if (!key || key.nPublicInputs !== expectedInputs) {
+      return reject(
+        new LecError(
+          "E-1109",
+          `CIRCUIT_VERSION_MISMATCH: no pinned key with N_PUBLIC_INPUTS=${expectedInputs} for kind ${kind}`
+        )
+      );
+    }
+    if (expectedInputs !== (kind === BUNDLE_KIND_2 ? MAX_PUBLIC_INPUTS_2 : MAX_PUBLIC_INPUTS_8)) {
+      return reject(new LecError("E-1109", "CIRCUIT_VERSION_MISMATCH: public-input lock drift"));
+    }
+    if (!key.pinBytes) {
+      this.stats.pinMismatches++;
+      this.stats.fastFailRejections++;
+      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "missing_pin", kind }));
+      throw new LecError("E-1109", `PVK_PIN_MISMATCH: missing EXPECTED_PVK_SHA256 pin for kind ${kind}`);
+    }
+    if (key.pinBytes.every((b) => b === 0)) {
+      this.stats.pinMismatches++;
+      this.stats.fastFailRejections++;
+      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "zero_pin", kind }));
+      throw new LecError("E-1109", `PVK_PIN_MISMATCH: zero EXPECTED_PVK_SHA256 pin for kind ${kind}`);
+    }
+    const actualDigest = sha256(key.artifact);
+    if (!constantTimeEqualBytes(actualDigest, key.pinBytes)) {
+      this.stats.pinMismatches++;
+      this.stats.fastFailRejections++;
+      this.logger?.(JSON.stringify({ event: "pvk_pin_mismatch", reason: "digest_mismatch", kind }));
+      throw new LecError(
+        "E-1109",
+        `PVK_PIN_MISMATCH: sha256(pinned key artifact for kind ${kind}) = ${toHex(actualDigest).slice(0, 16)}\u2026 != pinned ${key.pinSha256.slice(0, 16)}\u2026`
+      );
+    }
+    return key;
+  }
+  /** Initialize the pinned gate for `key` once per isolate; fail-closed on any error. */
+  ensureInitialized(key) {
+    if (this.initialized.has(key.kind)) return;
+    const failed = this.initFailures.get(key.kind);
+    if (failed) {
+      throw new LecError(
+        "E-1114",
+        `VERIFIER_UNAVAILABLE: gate init previously failed for kind ${key.kind} (${failed.tag})`
+      );
+    }
+    this.stats.wasmInits++;
+    const code = this.wasm.initKey(
+      key.keySlot,
+      this.circuitVersion,
+      key.nPublicInputs,
+      key.artifactKind,
+      key.artifact,
+      key.pinBytes
+    );
+    if (code !== GATE_ERROR_CODES.OK) {
+      const tag = gateErrorTag(code);
+      this.initFailures.set(key.kind, { code, tag });
+      this.logger?.(JSON.stringify({ event: "verifier_unavailable", kind: key.kind, code, tag }));
+      throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: Groth16 gate init failed for kind ${key.kind}: ${tag}`);
+    }
+    const count = this.wasm.inputCount(key.keySlot);
+    if (count !== key.nPublicInputs) {
+      this.initFailures.set(key.kind, { code: GATE_ERROR_CODES.PublicInputCountMismatch, tag: "PublicInputCountMismatch" });
+      throw new LecError(
+        "E-1114",
+        `VERIFIER_UNAVAILABLE: gate reports ${count} public inputs, pinned key expects ${key.nPublicInputs}`
+      );
+    }
+    this.initialized.add(key.kind);
+  }
+  /**
+   * Derive the 23/71 normative public inputs (concatenated 32-byte LE Fr words) from a
+   * parsed bundle. Uses the WASM G1 decompressor for `cv`/`rk`; rejects off-curve,
+   * identity or invalid encodings with `E-1103 PROOF_INVALID`.
+   */
+  derivePublicInputs(bundle) {
+    const kind = bundle.kind;
+    const nInputs = VERIFIER_INPUT_COUNTS[kind];
+    const out = new Uint8Array(nInputs * FR_BYTES);
+    let off = 0;
+    const write = (bytes) => {
+      if (bytes.length !== FR_BYTES) throw new LecError("E-1103", `PROOF_INVALID: public input must be ${FR_BYTES} B`);
+      out.set(bytes, off);
+      off += FR_BYTES;
+    };
+    write(u64ToFrBytes(BigInt(this.networkId)));
+    write(u64ToFrBytes(BigInt(this.consensusBranch)));
+    write(u64ToFrBytes(BigInt(kind)));
+    write(bundle.anchor);
+    write(new Uint8Array(FR_BYTES));
+    write(new Uint8Array(FR_BYTES));
+    write(new Uint8Array(FR_BYTES));
+    for (let i = 0; i < bundle.actions.length; i++) {
+      const action = bundle.actions[i];
+      const cvCompressed = action.slice(ACTION_V1_CV_OFFSET, ACTION_V1_CV_OFFSET + ACTION_V1_CV_BYTES);
+      const rkCompressed = action.slice(ACTION_V1_RK_OFFSET, ACTION_V1_RK_OFFSET + ACTION_V1_RK_BYTES);
+      const cv = this.wasm.decompressG1(cvCompressed);
+      if (cv.code !== 0 || !cv.coords) {
+        throw new LecError(
+          "E-1103",
+          `PROOF_INVALID: action ${i} cv is not a valid non-identity BN254 G1 point (${gateErrorTag(cv.code)})`
+        );
+      }
+      const rk = this.wasm.decompressG1(rkCompressed);
+      if (rk.code !== 0 || !rk.coords) {
+        throw new LecError(
+          "E-1103",
+          `PROOF_INVALID: action ${i} rk is not a valid non-identity BN254 G1 point (${gateErrorTag(rk.code)})`
+        );
+      }
+      write(cv.coords.subarray(0, 32));
+      write(cv.coords.subarray(32, 64));
+      write(action.slice(ACTION_V1_NF_OFFSET, ACTION_V1_NF_OFFSET + 32));
+      write(rk.coords.subarray(0, 32));
+      write(rk.coords.subarray(32, 64));
+      write(action.slice(ACTION_V1_CMX_OFFSET, ACTION_V1_CMX_OFFSET + 32));
+      write(action.slice(ACTION_V1_EPK_OFFSET, ACTION_V1_EPK_OFFSET + 32));
+      write(u64ToFrBytes(BigInt(action[ACTION_V1_VIEW_TAG_OFFSET])));
+    }
+    if (off !== nInputs * FR_BYTES) {
+      throw new LecError("E-1103", `PROOF_INVALID: derived ${off} public-input bytes, expected ${nInputs * FR_BYTES}`);
+    }
+    return out;
+  }
+  /** Raw proof verify (after pin/length checks) — used by tests and `verifyBundle`. */
+  verifyDerived(key, proof, publicInputs) {
+    this.ensureInitialized(key);
+    this.stats.wasmVerifyCalls++;
+    return this.wasm.verifyRaw(key.keySlot, key.nPublicInputs, proof, publicInputs);
+  }
+  /**
+   * Full bundle verification: pre-WASM fast-fail → gate init (once) → public-input
+   * derivation → WASM pairing check. Returns `true` only when the gate accepts.
+   * Throws `LecError` for fast-fail/config failures.
+   */
+  async verifyBundle(bundle) {
+    const key = this.preWasmFastFail(bundle);
+    const publicInputs = this.derivePublicInputs(bundle);
+    const code = this.verifyDerived(key, bundle.proof, publicInputs);
+    if (code === GATE_ERROR_CODES.OK) {
+      this.stats.accepted++;
+      return true;
+    }
+    this.stats.rejected++;
+    this.logger?.(JSON.stringify({ event: "proof_rejected", kind: key.kind, code, tag: gateErrorTag(code) }));
+    return false;
+  }
+  /** Direct proof verification against raw public inputs (array or concatenated bytes). */
+  async verifyProof(kind, proof, publicInputs) {
+    const key = this.keys.get(kind);
+    if (!key) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    if (!key.pinBytes || key.pinBytes.every((b) => b === 0)) {
+      this.stats.pinMismatches++;
+      return { ok: false, code: GATE_ERROR_CODES.PvkHashMismatch, tag: "PvkHashMismatch" };
+    }
+    const actual = sha256(key.artifact);
+    if (!constantTimeEqualBytes(actual, key.pinBytes)) {
+      this.stats.pinMismatches++;
+      return { ok: false, code: GATE_ERROR_CODES.PvkHashMismatch, tag: "PvkHashMismatch" };
+    }
+    if (proof.length !== BUNDLE_PROOF_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.InvalidEncoding, tag: "InvalidEncoding" };
+    }
+    let packed;
+    if (Array.isArray(publicInputs)) {
+      if (publicInputs.length !== key.nPublicInputs) {
+        return { ok: false, code: GATE_ERROR_CODES.PublicInputCountMismatch, tag: "PublicInputCountMismatch" };
+      }
+      packed = new Uint8Array(publicInputs.length * FR_BYTES);
+      for (let i = 0; i < publicInputs.length; i++) {
+        if (publicInputs[i].length !== FR_BYTES) {
+          return { ok: false, code: GATE_ERROR_CODES.MalformedPublicInput, tag: "MalformedPublicInput" };
+        }
+        packed.set(publicInputs[i], i * FR_BYTES);
+      }
+    } else {
+      if (publicInputs.length !== key.nPublicInputs * FR_BYTES) {
+        return { ok: false, code: GATE_ERROR_CODES.MalformedPublicInput, tag: "MalformedPublicInput" };
+      }
+      packed = publicInputs;
+    }
+    const code = this.verifyDerived(key, proof, packed);
+    if (code === GATE_ERROR_CODES.OK) this.stats.accepted++;
+    else this.stats.rejected++;
+    return { ok: code === GATE_ERROR_CODES.OK, code, tag: gateErrorTag(code) };
+  }
+};
+function decodeBase64(b64) {
+  const clean = b64.replace(/\s+/g, "");
+  if (clean.length === 0 || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw new Error("invalid base64 string");
+  }
+  const atobFn = globalThis.atob;
+  if (typeof atobFn !== "function") throw new Error("atob() unavailable in this runtime");
+  const bin = atobFn(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// src/poseidon1-bn254-params.ts
+var POSEIDON1_BN254_PARAMS_SHA256 = "1bfa5f1379b5ba72dfed97670b8c4d75599a5dac26fad7e68c01775c791fdcb5";
+var POSEIDON1_BN254_MDS = [
+  ["14592161914559516814830937163504850059032242933610689562465469457717205663745", "16416182153879456416684804308942956316411273300312025757773653139931856371713", "8755297148735710088898562298102910035419345760166413737479281674630323398247"],
+  ["16416182153879456416684804308942956316411273300312025757773653139931856371713", "8755297148735710088898562298102910035419345760166413737479281674630323398247", "18240202393199396018538671454381062573790303667013361953081836822146507079681"],
+  ["8755297148735710088898562298102910035419345760166413737479281674630323398247", "18240202393199396018538671454381062573790303667013361953081836822146507079681", "3126891838834182174606629392179610726935480628630862049099743455225115499374"]
+];
+var POSEIDON1_BN254_ROUND_CONSTANTS = [
+  ["186181498126852516828288259983298361121625186578685754585395878863504236067", "20427273168824278199358322749753805237925396571414049753749842080049793901209", "6851794775906187229654471873892601472658290673886676349798503523300656383979"],
+  ["19612003286753013245348183338262629780189905989491840895606658179924567909380", "6428860502743379736603137960467678041883876348782023168266924857545484438567", "17178673747745568410781677172217771436987236319567950287685790265715482333858"],
+  ["19042222585309719171383208245935609659044664087910095522288502859786224479285", "14418981948220974048233688210364365230105200205000271557538077689050766746340", "4108691024577001276053232610030015491706224489683539472826977846623321821066"],
+  ["10614909987388715936529282637947366780927870671357500577595957383873339682572", "15266723458109893065903896489143545162731761220813534624238814470618522113193", "13322058202695033576956210390185328964839067838514463392644585865122944430509"],
+  ["7964789652983835267600437779074323619421865897655108599866442888953528640213", "4453553409118677486954969684580124499397166763565580349051390963664661752648", "12289577772495310834048858808876527082839987251307842550371152617516817298482"],
+  ["18495160913535762237659525588020576153027548184902588468106812727364623039510", "9459639159863709310371146803494527573426255289067924888592232425245224018726", "406174252533158367388719741088106733203894360595670269752022075983234213742"],
+  ["13664435369692648326266148864470453258886600830745978428174465471231429435067", "20175417712939061109117328172131215041302586352172546910516772038751000919348", "7193171173477355789798721960188621984687332900389046084903533272598965917680"],
+  ["1095677781955607991720343164349174060002421006755680705167767703946508871863", "16386225725639232577710518887867733161673593338845510767960081919683908528762", "8286383882021236874335121233375397059335501042005862507811495311858783410494"],
+  ["8986973615511892055492507613817578754614725477987684840313046828703403237813", "1350322591378308170958983570473523680704450038483796595237546053746116690577", "17289194638181974653594082895284781780896362686737070541436232900509225447425"],
+  ["20071095159468277254398047204066158807708749365322622120306191475438122049388", "14937653689792881465392908196891022982118463144518378130411585354488041097348", "13735018734321910927206212817344483110272508179762170663383226994735286672154"],
+  ["12157346233142299142807219318928026000614525333383742017027467841359900056008", "82577514321479708837966043580489165716835995958844669737365822048946442227", "19388943952849651316931718211191317406029104111981997407814273122896846507229"],
+  ["14732601801503664935397201341183153752341770680032602449167608494893909536913", "4019667000427998353961046870014873232201146287686668754778002617731473291501", "17834764244636942517378719454322574996500019234460169645127027973097566346227"],
+  ["10031115633943061579852066143539316575974251189317950063341014169734197841012", "16305345891519022000834020639825222287357427375646286254884201676186029000192", "14064138895910293096370628231500651023548155947612371754200798564730362499561"],
+  ["17711288982798863438566692175711385423847771983666542751522115239165306861915", "9893102454426872360147862668544448884136195637271124628486332734925880367999", "6347169319700276981187071415466524263812391751741894613846073382709632239551"],
+  ["1657952040044385430713614194177507588259526214461426878211842073011601415874", "18511897791558709886667135492535711922996375514703075303126831145286608043132", "5694518388630567221605467404398576168869601383157112677863015744689244456511"],
+  ["20645086676791381238963066895785303084875653961826652121431446320839285333629", "17582474741801827633167485887792660082085371240858039509097394953108601998588", "11263235345409403130841620680998014765426107285706691964239067732989659007323"],
+  ["940953084793302985810985587710036985807727679225730596176112208844685412018", "5192595640982710453980924949883339515916861184916155248297432537771582545169", "18063356177534240285319169179131201218591587740424887385466065966589491784101"],
+  ["16911080722353216275872724361673184815393576256604259372839335475739545616191", "17973846949801262143237229649628487206071265117488562613299058349535715842146", "20663428264298235299929011206599204476565895060978216620003360427279263025782"],
+  ["7424964907474046108039736016051837222421026146643240197541264221603171092338", "6591217705057671178367262313284166371752439598862677864457885386093713407828", "8583914773116597374727433977212070513618799284725090941575119539406455235013"],
+  ["15469117961512678054205512911823102464093923675988939981886569442747811795041", "1773502256422514613914831512916519982493639734019452631610208635832205966465", "3284881648590681820920415199496914097366531352812864257164781303687784817478"],
+  ["5353584904685932535916752035351118679289289211587239856682163086442070980621", "12247555342883042657112055117081391962639807905522011690097025073161821665100", "826920391831422827055807534239510431608300872783845545775374978839437851592"],
+  ["5971320677354917862380578283633741709120878033486432547635468230201081999688", "10599205928915799711857210251006039029422561406156508241740762708861136350678", "3308075214620386673906851693833066206958773307288360461307052891329930551902"],
+  ["589288603824773331182252152412356868366643135166161782453002441203444604773", "15610601325308703134811518397331263279419284853614019710142225648308061872150", "7929395261601208043757538298235954391844475592718005377018241172474944572806"],
+  ["2684475104772809476573363093872908709189048923059846854205653133313452287805", "1694097032172249492414754617035318189991882044286154272608013901652859802098", "13527354729590995318789917869203219363924247632423570344279854786474317056053"],
+  ["18519610416677972175731528261031312956864458958301281228031316269124978927812", "20050248646876834696285188625636227377042111281291338985484608954866050186269", "6686435786724513791665906383558717588481543971023796035978412616932275884649"],
+  ["4426187495164639116764738093365365428622034887476442317912920581146131428704", "2167579985810473621610601128405986416715189898742526650452069762305419087662", "20790989656400216978795325069516018160290987594249327441076065029439781352620"],
+  ["7644568231752652323061703271348056623747396761315297063005400928530372127425", "17176326215868909122417935132724422890188608584008805470697357189112541373346", "2597403221811929933295155198398358141583058310179026950026456431506143394435"],
+  ["15322212798891440260269672566774248044760437487146311820217572726396330097879", "8527931726231042534014571603887120969205117340758780638162853951047377727142", "15273677534231597940073959071420547521815423673659413596546680952067768564524"],
+  ["17035795463748201383640334452167203081247700966226930054104350457250697917471", "5723479359109982845378845670131260077979062386566711753809849457313395218742", "6711596640961825575165670369337970376700239340738579001178839826671623386626"],
+  ["13107980902613194577320939299875277311913845168803324810299954914235828572251", "15859578846781878577274559117231109722745338347735054523393866476439405004250", "17798626846554181210794188427882669488706886336595365500331432204462068407381"],
+  ["16433282373565572500272429138789530174950278189881935846567154365251563761086", "17779600011994534862023193070366431020928140783777441834433796898660516203115", "1437727198859026489644888467647488579077806215185128381321880434788435762997"],
+  ["759000854653468615365212503558839436278973947005918763314087206129511993835", "7378286866125099533984274338196829921056488063772276742035985395976335660133", "434615939380142116642446705857920315401863729459380156852098524439384923051"],
+  ["20463340321931979753931137323565357091131169070231665190341599186241662937801", "5493363542034901207446551303637665214856675674553195521234345436954138697840", "18806716996673101985095674523789023182503484532073248416077764863802690838047"],
+  ["11630444305630048622525539193014902552629383830429108910010422141453159397564", "17219405739566741570901050267460492657625039037342279661196005991295636944513", "11495390782115132509753401068408573844669529179886402732839906932246025995924"],
+  ["11965153002195933148090095146509291753859116006194751017049690285784903154911", "15399565534721286487954045460500755768820819164692638961823496571330904710219", "4866927261018222151331643840525660703923667597293990821880312748927309677046"],
+  ["7374521509788743255113125416090749920105450633868843254912531573592298562793", "1891371075994706400351995716352872292949931499800713497759472829429102193215", "471225106330760460678289763705937795657901031096768305397197866558708783550"],
+  ["658042355144115284919995539475396105348510722480997655537320620331158645014", "9970501056929672292325873467517984669210391624981067151690345999376101850624", "2651469363510799980140371250329139955379394465337746302060289858901124558912"],
+  ["8198193880879808833135863187134574397806528700272698388447287129887916449580", "11305927263311726774010952900008564437525230370709370369933274083947715382395", "1247058213385418512748027383144074727693652947206892902746303461944307596870"],
+  ["6300072154900701618284066587513104059161834062466354244199959072034947836357", "3974567278267206442310630741185520845239699809396309419030922569268548669956", "193535874262121257946422610594475892832546920473063638601588649337908480542"],
+  ["10342163908418478452237280124219517624928506608905159511847274301364350331114", "10461353628943593866074649209470146402217197593508321140887029361874553504401", "2402601020050551125948559521024403085661251480881221087672220715868233328175"],
+  ["4463809638302557936000129519373858838818179917607066775406666684264824745870", "18949068052780450192746603779356554077409206337486295090592346550376830635251", "2874916766838315873580134908565806197975424497840953006348045079913890159971"],
+  ["3837936778848236719474627388757932605804708645554264398199990555038881124828", "18182803606931532752510319921249167564236764146568867181275973824849007132702", "6003457862174730803981898705921814487900603560615176357993154794466584086496"],
+  ["16757806856957760584850452339257004790212640693597557225652803076392338481051", "4413671704714132314803868656521959003525740592638524363475530253952224704038", "16125960213440585888134370694411684449538784410608425911420930105296724025292"],
+  ["4531539762318245973706988537616032589609465748718682542600904480216196837184", "17676817687788671266896356169755665690302870201727479297892140593537691242441", "7247408227313388611077590889908586702138819000772295252249933285783951239384"],
+  ["17527582870648937206734052144293643609159071785846474708077230180878099690388", "13086148056709693124261088760176409175182201562400086788500408918204977041638", "21643374458099011340031925908709006166932235150212241576067028768384368603145"],
+  ["4233726917683053874600615173431105899113756578104656838064298215907740720115", "12881306603303608162731752549603005564789815014135266069125144784030374910061", "9914224901705641914393024793840134384102910102027209947208437184388932560765"],
+  ["11329398906146539464579907397200771402814430271813346079019861108123998796617", "1672938949263974961607024259499051783486618421714742411411055575065763701541", "10617285469593629391019486297241810145984163331149266707659442919240808472313"],
+  ["17748270322392627441313717897188281129223596853954098924502353085922897024800", "1070543138125113485316408966179767755874145868043034721384664367299549626942", "21699609736617739004877876772466680729523561423896766167055126186490131791440"],
+  ["3921654435243630713762383784872801121669933213083477673447325023122569444697", "14118902310773205583931264180474173937324814166674411409826876854673168253661", "6358181347849774341020642621440482639963083938251782385849222267690654913565"],
+  ["15735458427477965613208196328393833195846852257725116116522272109781130208139", "19157654948282485371866369362031125800401931671905363550355746024830316884059", "12998123038724338405789842052478905220621867578789579307341626032274765471536"],
+  ["12137923100492379139759827762150090834833472333262964472837348029694173294672", "9452370735649310734194960003596571043273664025985515463721055353835235231199", "17091331130491058516179170810747673491844415813296318242553357261894673896881"],
+  ["9553322844152211416002734627694762862736017225113368528825479005415744210570", "19395753169044285585561603925462380632684423571178063552175695168255157076573", "6761679819681641075761747894766224138439185986303682839845073118301546664062"],
+  ["17540553079276783162863548465069420501592686773686030356629450657602604411130", "17441746400890422689124368282499395888088703661838057339340726632139086347940", "13849019501122136466471823440213915134356326353056824091999037404297319654511"],
+  ["18788936364639255732759585402085454480264994002879613385936113246801305007728", "6673248845951998835037669734215807388744035877423312447009291607156767096998", "17959517676173047815078495011233026176387594881528277233155690731472571996538"],
+  ["12574787463845565344866388648934116872988834926800826573786004698471803084071", "20977159417113916343308432688746206177547571944886855486205859572739926907061", "4055981304031869882272775055543183620840426151518989819774398656652075254188"],
+  ["14725163163376474472897371149760973879658167183568584162405404132501048451456", "16035283920196896137721803874165125608854336526586950459474203441743799261435", "16463979262992122559854075895018577783911513678523640504054074074782653694941"],
+  ["944386276763893032896020672514249621450461703789259639865310331773447549956", "18399036825476486281205746143188043965638174461355798882035340245192052428148", "681112293984128221358572088150171437634585927129501527391284074418734231626"],
+  ["12873334817659168813826786245029023206997058676795554993804807688254756728291", "6650633673557051849944477541765838567335755327955093338586190639631928127996", "3528082451998820149684116060269028548526417915584837223049869634304697448965"],
+  ["6288896274105661424283295557150198457780122690102052251190831199957632188942", "6217653835597772232688080302326144939076132047538337430624250533080387246241", "155358616406974955059590582715606485932401044708457619546593255994760154298"],
+  ["4914620551966027873663522099737252715712290321872715946354632259278507053343", "12119925995473998176209124456647324648276641110928761418637500999216619838444", "12625259964968042918902175575421807754892418467223711305792204846364219630961"],
+  ["20787172124141322677293972003486874843366294246026940286224983744128477452528", "18730352890395304518122138752252959647818747792824520814746676865000634543997", "11586288208808225262510370103529516008822257578484698646032775265559160186634"],
+  ["21627313855517065384772186554232524792203700867608642142878434559804854618415", "11013167172596728700969325449151220300916951024967244557523513912700002421320", "18777827591103356561087892768998287777958829500695407699044480753844138813331"],
+  ["4874555185539724668349914262884519814865714250198737109984560198026685988662", "5142755693655866227545785646553755036346235949806941304864760793042571912721", "10805260078909690861437197145248341493954365926725461744452564300265953623056"],
+  ["11816616258812044773455179057451263202813422554872490233560851415912756016595", "12796604250557974200908895217556935078170448229838009430707817431782638540345", "6000847048204758018172675965654080087346215838219424308660650347208292117144"]
+];
+
+// src/shielded-vk-embedded.ts
+var SHIELDED_VK2_SHA256 = "7fb92c5dcfbf6657d96036c28fd5aee784115a0a827a439d43b601c91a02832f";
+var SHIELDED_VK8_SHA256 = "f558bf1b1341844e48958cc7da1e91013a92e21f63a4ade2e14d13ab3e733f1b";
+var SHIELDED_VK2_BYTES_LEN = 552;
+var SHIELDED_VK8_BYTES_LEN = 1320;
+var SHIELDED_VK2_B64 = "XuY5aKITuSvmX9zf12BLAUTFrEhLxBYCsAk9ZUDFpIhkhTsS3RYIN80ojCBYOAxGwcZAxPpUukRY3DtWBwTRAcNZimolB9tcEWBYkZhGJgTx9ia95TmpQRgB+AZ/sZoLz+pIHRmCHgYJxxI/+rh8fE2mv0NHbhR9lGaUlIpdNATm/rZwRM/SKmbIhgr8nn9N1pPPU61Ewog6MX3TPPHknWI51+tPw6+Gf6eChuyXg/rmSA4hFE+WJuFE991zmdsPXTFwxhL0YaBAReZRTfxt/Aph9Rs4JGQUvHXZX/FmDiMKAAAAAAAAAKJT2IHvIWXhg6zvUbl97Tp3zfTDQuwSrnJ+9OW8y8yfBMOnaZJc9Dm91B8vOtrvofDnYbR54XUku6VhO2XlZywCf1g0fBBuJUIGvcudP3sHSsoZwa8PZEnL1aJtzUP9ofZ/PPuL3HCT6ig2E1sZLJnI2qX3jmIN+oOmz4BI6cqtcAb1iXyURoEDqhkVYLHJlccDKw+rSPjvbNqPKs0zmYv/WP6i9h07vZVCk5UWgsddFlcHeImgsVOs1yun2ykfjFFj4e+uMF1+jrAefu/oYwiT71G17woxbTieB+ag0OccPIu38oBZSBzAhXIAvbj+fVcO7CaSrOukyQNAmGmvNRQmrGVnvg187LL1xnaRYAOaPyYQHip9adEPsAEH+fCggLx0WWsc+56F68obobbEX1MZb//iKNMruGyew5gon56O";
+var SHIELDED_VK8_B64 = "5xin/+4/aD0QI+lqRhbv7/qXlSu5ZQ/P8selUIxlxoqLFHfQUPs88yRz+05NslvRhE7dXWhv6q2rEk9Ia2hsIPgdxroFEtC43OJQa6dUPkzQO2TBSrc1EfD8C5hiiCOqgf2u7lEtNIH3djxDjERw6Gp3ekYpv/nv/R8h7YzvegP1+D4xJmTxh07GPn10W7zlc9Rs3Um0L0k0bbibW+GpmxrJUrC5DwoXmVRhZkSUgJ7JLGu7QtPIFDGk4LoRzIEGx8pw1ZB5I2yDm0SHD9DxjLqhAlwxil5LcHl9wZbLNQ8iAAAAAAAAAIk3KJaLBN5jcMZxSlL1cHJUCsuZc4Xdr00TKQjWx4KU6m8C6z39Ef5AoVBp5/OSh5gQmUf32vHHIxtrTQVhX4rRPWaJERNJFeNR+zcNAedGQwdxi6uRFHMUd+l4yayIBS4fghl7hVATvnUlfnHXK77U2sqrKdESYyhRP6jDHToussCLV/q3GUEoRniyu0ezfuhrbEkLFgehHR5qKAGd+I9TCGiAnc16DXI/UZ6l5G6iFjupYtAWspDtfkLAbhNLm1+zCnRVQnMCcjs6K82xNJwhDlm6DE2coi18FRVAcF+WMzmlmlvGwxumsI2q1n2hp93K8Xa788CRi9K6gc8M1hJQ9/615Gy9u/89z6XZulPwr8zLdFNE4h8ZCtnxkcGHLQ3MgvAmyaMslzBqTT4tl5vM8UFp2NoAAtSKNXQARAOGP4yse8Eq+8H1vzuM2VbVqzQQCM91RuDetKpRs1jBvxcQqJLwi8gsKuLMfk9mv6CpJzJ6r7cgrJnt2I9Jz2W0lYVMbqDlwME6G7kveHo/8ZATyJ9tR+jkNY/cfxrNCIopEiUx1u3JcRBZSAfFqVbJzPd+BaM+CGzjAlQ9zpsbEiAej7GPmBc22sf6eMsWubiYbeq3KU7TaIMmr8BAwpYLF5HvSSpNWF5GMv1d8020xO9VXXG8hlGKlzNhYdaaVbSUJZJKiaiSpatU+Gv7JyiCKAtgOreEfAuEGzB9JIgtFyeP84LRifRP1XL4MpUj75AufvQ7rOyyT0mrq9U1QCvylso3iKIUjJ7qRfuM2vzRpdWxUPqslEHvZKp6bKMqztogqk4IDszbF4WE6D8eJ+dJBg0m4m9OLzPBu2h84HJwm4vozJTHtT65378dqTUf9VpsBxoo0uebF6MSNYy1a+zamYYjDbeR7ff6q0aHYHv0VKO4n7xWAabc4Ax4TCVEC6eJPoKGhr9Ywiey+niBah0oGETbG3oQdg19Gmo+BlUbx5gZEs9giPeu1nNk+uLZQmGIvaNLAbNNDk0OXxjybS2MhLOQWMIoStW66YIpLz87qDcSVIGKDuele7of/X8y+jkcUFC4uaqkhJLeGz7U5RnDF5+1jqyVQxBUYK+zJMFesQuejffijGkO5X6EL+098EpdV5NBzrUsBKpLvUITECTMB+6KafbJBQ5Nob8N1txcnE1z9WHxHhf2aQqXX4YmlpWZFWaVpoKxPkmVFfjQaYBSUq6XwVapJuHzy0EociCmeisC1A6F806It4KVcfLwAWPLcFzNcVAc9T3ouO2xpHdnLZxoQ2CIL5+wbPTWa1L5RHU3PwK6cj0RKRKibMt0QlithsSfbXiZw1mpyS2vdZxCWjdNgy8R4aJhLTPzVRtJWqdv6Ug6fhSOixdyE6B3HkVvu4HCgxHqtzsF7dms2YE1AXkAZKW0KMyuCdEHJ3oEW8ddxckgBldflCRb9Rkp4vcv";
+var EMPTY_ROOTS_BN254_VECTOR_SHA256 = "9ab1a9d842ae70a3ca9c5ffb62436153fbae4b072f84c361f2f8de1b7383fc59";
+var EMPTY_ROOT_BN254_HEX = "690b7d6db82b135f272dbc8323bac7ab67b83dd49d0868f84531200b5f043308";
+
+// src/poseidon-bn254.ts
+var POSEIDON_FULL_ROUNDS = 8;
+var POSEIDON_PARTIAL_ROUNDS = 56;
+var POSEIDON_TOTAL_ROUNDS = 64;
+var BN254_FR_MODULUS = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+var POSEIDON_TAG = {
+  Cm: 1n,
+  Nf: 2n,
+  Merkle: 3n,
+  Ivk: 4n,
+  Imt: 5n
+};
+var MDS = POSEIDON1_BN254_MDS.map((row) => row.map((v) => BigInt(v)));
+var RC = POSEIDON1_BN254_ROUND_CONSTANTS.map(
+  (row) => row.map((v) => BigInt(v))
+);
+var M00 = MDS[0][0];
+var M01 = MDS[0][1];
+var M02 = MDS[0][2];
+var M10 = MDS[1][0];
+var M11 = MDS[1][1];
+var M12 = MDS[1][2];
+var M20 = MDS[2][0];
+var M21 = MDS[2][1];
+var M22 = MDS[2][2];
+var RC0 = RC.map((r) => r[0]);
+var RC1 = RC.map((r) => r[1]);
+var RC2 = RC.map((r) => r[2]);
+var q = BN254_FR_MODULUS;
+function sbox(x) {
+  const x2 = x * x % q;
+  const x4 = x2 * x2 % q;
+  return x4 * x % q;
+}
+function poseidon1Permute(state) {
+  let s0 = (state[0] % q + q) % q;
+  let s1 = (state[1] % q + q) % q;
+  let s2 = (state[2] % q + q) % q;
+  const half = POSEIDON_FULL_ROUNDS / 2;
+  for (let r = 0; r < POSEIDON_TOTAL_ROUNDS; r++) {
+    s0 = (s0 + RC0[r]) % q;
+    s1 = (s1 + RC1[r]) % q;
+    s2 = (s2 + RC2[r]) % q;
+    const full = r < half || r >= half + POSEIDON_PARTIAL_ROUNDS;
+    if (full) {
+      s0 = sbox(s0);
+      s1 = sbox(s1);
+      s2 = sbox(s2);
+    } else {
+      s0 = sbox(s0);
+    }
+    const n0 = (M00 * s0 + M01 * s1 + M02 * s2) % q;
+    const n1 = (M10 * s0 + M11 * s1 + M12 * s2) % q;
+    const n2 = (M20 * s0 + M21 * s1 + M22 * s2) % q;
+    s0 = n0;
+    s1 = n1;
+    s2 = n2;
+  }
+  return [s0, s1, s2];
+}
+function poseidonHashDomain(tag, inputs) {
+  const cap = tag % q;
+  let s0 = 0n;
+  let s1 = 0n;
+  let s2 = cap;
+  if (inputs.length === 0) {
+    s0 = 1n;
+    return poseidon1Permute([s0, s1, s2])[0];
+  }
+  let i = 0;
+  while (i < inputs.length) {
+    s0 = (s0 + inputs[i]) % q;
+    if (i + 1 < inputs.length) s1 = (s1 + inputs[i + 1]) % q;
+    else s1 = (s1 + 1n) % q;
+    const out = poseidon1Permute([s0, s1, s2]);
+    s0 = out[0];
+    s1 = out[1];
+    s2 = out[2];
+    i += 2;
+  }
+  return s0;
+}
+function merkleNode(level, left, right) {
+  if (!Number.isInteger(level) || level < 0 || level > 31) {
+    throw new RangeError(`merkleNode: level must be an integer in 0..31, got ${String(level)}`);
+  }
+  return poseidonHashDomain(POSEIDON_TAG.Merkle, [BigInt(level), left, right]);
+}
+function frToLe32(v) {
+  if (v < 0n || v >= q) throw new RangeError("frToLe32: value is not a canonical BN254 Fr element");
+  const out = new Uint8Array(32);
+  let x = v;
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+}
+function leBytesToBigInt2(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) v = v << 8n | BigInt(bytes[i]);
+  return v;
+}
+function le32ToFrCanonical(bytes) {
+  if (bytes.length !== 32) return null;
+  const v = leBytesToBigInt2(bytes);
+  return v < q ? v : null;
+}
+function frToLeHex(v) {
+  return Array.from(frToLe32(v), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+var cachedEmptyRoots = null;
+function emptyRootsBn254() {
+  if (cachedEmptyRoots) return cachedEmptyRoots;
+  const roots = new Array(33);
+  roots[0] = 0n;
+  for (let level = 0; level < 32; level++) {
+    const r = roots[level];
+    roots[level + 1] = merkleNode(level, r, r);
+  }
+  cachedEmptyRoots = roots;
+  return roots;
+}
+
+// src/shielded-v1.ts
+var SHIELDED_MAGIC = "LECS1";
+var SHIELDED_MAGIC_BYTES = 5;
+var SHIELDED_WIRE_VERSION = 1;
+var SHIELDED_CIRCUIT_VERSION = 1;
+var SHIELDED_CHAIN_ID = 84;
+var SHIELDED_DOMAIN_ID = SHIELDED_CHAIN_ID * 65536 + SHIELDED_CIRCUIT_VERSION;
+var SHIELDED_SETUP_LABEL = "single-party testnet setup (NOT mainnet MPC ceremony)";
+var SHIELDED_PROOF_BYTES = 128;
+var SHIELDED_ACTION_PUBLIC_BYTES = 128;
+var SHIELDED_HEADER_BYTES = SHIELDED_MAGIC_BYTES + 1 + 1 + 1 + 8;
+var SHIELDED_TRAILER_BYTES = 4;
+var SHIELDED_MAX_BUNDLE_BYTES = SHIELDED_HEADER_BYTES + SHIELDED_PROOF_BYTES + 8 * SHIELDED_ACTION_PUBLIC_BYTES + SHIELDED_TRAILER_BYTES;
+var SHIELDED_KIND_VALUES = [2, 8];
+var SHIELDED_PUBLIC_INPUT_COUNTS = { 2: 9, 8: 33 };
+var SHIELDED_MAX_ACTION_WEIGHT = 8;
+var SHIELDED_MAX_BUNDLES_PER_BLOCK = 2;
+var SHIELDED_VK2_PIN = "7fb92c5dcfbf6657d96036c28fd5aee784115a0a827a439d43b601c91a02832f";
+var SHIELDED_VK8_PIN = "f558bf1b1341844e48958cc7da1e91013a92e21f63a4ade2e14d13ab3e733f1b";
+var DOMAIN_ID_LE32 = frToLe32(BigInt(SHIELDED_DOMAIN_ID));
+function hasShieldedMagic(bytes) {
+  if (bytes.length < SHIELDED_MAGIC_BYTES) return false;
+  for (let i = 0; i < SHIELDED_MAGIC_BYTES; i++) {
+    if (bytes[i] !== SHIELDED_MAGIC.charCodeAt(i)) return false;
+  }
+  return true;
+}
+function readU64LE2(bytes, off) {
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
+  return v;
+}
+function readU32LE(bytes, off) {
+  return (bytes[off] | bytes[off + 1] << 8 | bytes[off + 2] << 16 | bytes[off + 3] << 24) >>> 0;
+}
+function parseFieldCanonical(bytes, label) {
+  const v = le32ToFrCanonical(bytes);
+  if (v === null) {
+    throw new LecError(
+      "E-1103",
+      `SHIELDED_WIRE: ${label} is not a canonical BN254 Fr element (< q required; from_bigint semantics)`
+    );
+  }
+  return v;
+}
+function parseShieldedBundle(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "SHIELDED_WIRE: bundle must be bytes");
+  if (bytes.length > 32768) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: shielded bundle ${bytes.length} B exceeds 32768 B`);
+  }
+  if (bytes.length < SHIELDED_HEADER_BYTES + SHIELDED_PROOF_BYTES + SHIELDED_TRAILER_BYTES) {
+    throw new LecError("E-1103", `SHIELDED_WIRE: bundle truncated (${bytes.length} B)`);
+  }
+  if (!hasShieldedMagic(bytes)) {
+    throw new LecError("E-1103", "SHIELDED_WIRE: invalid magic, expected LECS1");
+  }
+  const wireVersion = bytes[5];
+  if (wireVersion !== SHIELDED_WIRE_VERSION) {
+    throw new LecError(
+      "E-1109",
+      `SHIELDED_WIRE_VERSION: wire version ${wireVersion} != supported ${SHIELDED_WIRE_VERSION}`
+    );
+  }
+  const kindRaw = bytes[6];
+  if (kindRaw !== 2 && kindRaw !== 8) {
+    throw new LecError("E-1103", `SHIELDED_WIRE: unsupported bundle kind ${kindRaw} (expected 2 or 8)`);
+  }
+  const kind = kindRaw;
+  if (bytes[7] !== 0) {
+    throw new LecError("E-1103", `SHIELDED_WIRE: reserved flags byte must be 0, got ${bytes[7]}`);
+  }
+  const expectedLen = SHIELDED_HEADER_BYTES + SHIELDED_PROOF_BYTES + kind * SHIELDED_ACTION_PUBLIC_BYTES + SHIELDED_TRAILER_BYTES;
+  if (bytes.length !== expectedLen) {
+    throw new LecError(
+      "E-1103",
+      `SHIELDED_WIRE: bundle length ${bytes.length} B != ${expectedLen} B for kind ${kind}`
+    );
+  }
+  const declared = readU32LE(bytes, bytes.length - 4);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `SHIELDED_WIRE: total_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  const feeLem = readU64LE2(bytes, 8);
+  if (feeLem >= BN254_FR_MODULUS) {
+    throw new LecError("E-1103", "SHIELDED_WIRE: fee_lem must be < BN254 Fr modulus");
+  }
+  const proof = bytes.slice(SHIELDED_HEADER_BYTES, SHIELDED_HEADER_BYTES + SHIELDED_PROOF_BYTES);
+  const nInputs = SHIELDED_PUBLIC_INPUT_COUNTS[kind];
+  const publicInputs = new Uint8Array(nInputs * 32);
+  publicInputs.set(DOMAIN_ID_LE32, 0);
+  const actions = [];
+  let cursor = SHIELDED_HEADER_BYTES + SHIELDED_PROOF_BYTES;
+  for (let i = 0; i < kind; i++) {
+    const anchor = bytes.slice(cursor, cursor + 32);
+    const nf = bytes.slice(cursor + 32, cursor + 64);
+    const cmOut = bytes.slice(cursor + 64, cursor + 96);
+    const valueBalance = bytes.slice(cursor + 96, cursor + 128);
+    cursor += 128;
+    const anchorFr = parseFieldCanonical(anchor, `action[${i}].anchor`);
+    const nfFr = parseFieldCanonical(nf, `action[${i}].nf`);
+    const cmOutFr = parseFieldCanonical(cmOut, `action[${i}].cm_out`);
+    const valueBalanceFr = parseFieldCanonical(valueBalance, `action[${i}].value_balance`);
+    const off = (4 * i + 1) * 32;
+    publicInputs.set(anchor, off);
+    publicInputs.set(nf, off + 32);
+    publicInputs.set(cmOut, off + 64);
+    publicInputs.set(valueBalance, off + 96);
+    actions.push({
+      anchor,
+      nf,
+      cmOut,
+      valueBalance,
+      anchorFr,
+      nfFr,
+      cmOutFr,
+      valueBalanceFr,
+      isDummy: nfFr === 0n
+    });
+  }
+  return {
+    raw: bytes,
+    wireVersion,
+    kind,
+    actionWeight: kind,
+    feeLem,
+    proof,
+    actions,
+    publicInputs
+  };
+}
+function checkShieldedPolicy(bundle) {
+  const nInputs = SHIELDED_PUBLIC_INPUT_COUNTS[bundle.kind];
+  if (bundle.publicInputs.length !== nInputs * 32) {
+    return { ok: false, code: "NON_CANONICAL", message: `SHIELDED_POLICY: public-input length ${bundle.publicInputs.length} != ${nInputs * 32}` };
+  }
+  for (let i = 0; i < nInputs; i++) {
+    const v = le32ToFrCanonical(bundle.publicInputs.subarray(i * 32, i * 32 + 32));
+    if (v === null) {
+      return { ok: false, code: "NON_CANONICAL", message: `SHIELDED_POLICY: public input[${i}] is not < BN254 Fr modulus` };
+    }
+  }
+  const domain = le32ToFrCanonical(bundle.publicInputs.subarray(0, 32));
+  if (domain !== BigInt(SHIELDED_DOMAIN_ID)) {
+    return {
+      ok: false,
+      code: "DOMAIN_ID",
+      message: `SHIELDED_DOMAIN: public input[0] ${String(domain)} != SHIELDED_DOMAIN_ID ${SHIELDED_DOMAIN_ID}`
+    };
+  }
+  let sum = 0n;
+  const spendNullifiers = [];
+  for (const a of bundle.actions) {
+    sum = (sum + a.valueBalanceFr) % BN254_FR_MODULUS;
+    if (!a.isDummy) spendNullifiers.push(a.nf);
+  }
+  if (sum !== bundle.feeLem % BN254_FR_MODULUS) {
+    return {
+      ok: false,
+      code: "VALUE_BALANCE",
+      message: `SHIELDED_VALUE_BALANCE: \u03A3 value_balance mod q = ${sum.toString()} != fee_lem ${bundle.feeLem.toString()}`
+    };
+  }
+  return { ok: true, feeLem: bundle.feeLem, sumValueBalanceModQ: sum, spendNullifiers };
+}
+function pinBytes(hex) {
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error(`bad pin ${hex}`);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function embeddedShieldedKeyMaterial() {
+  const vk2 = decodeBase64(SHIELDED_VK2_B64);
+  const vk8 = decodeBase64(SHIELDED_VK8_B64);
+  if (vk2.length !== SHIELDED_VK2_BYTES_LEN || vk8.length !== SHIELDED_VK8_BYTES_LEN) {
+    throw new Error("embedded shielded VK length drift");
+  }
+  if (toHex(sha256(vk2)) !== SHIELDED_VK2_PIN || SHIELDED_VK2_SHA256 !== SHIELDED_VK2_PIN) {
+    throw new Error("embedded vk2_shielded.bin does not match pinned SHA-256");
+  }
+  if (toHex(sha256(vk8)) !== SHIELDED_VK8_PIN || SHIELDED_VK8_SHA256 !== SHIELDED_VK8_PIN) {
+    throw new Error("embedded vk8_shielded.bin does not match pinned SHA-256");
+  }
+  return [
+    { kind: 2, artifact: vk2, pinSha256: SHIELDED_VK2_PIN },
+    { kind: 8, artifact: vk8, pinSha256: SHIELDED_VK8_PIN }
+  ];
+}
+var SHIELDED_KEY_SLOT = { 2: 0, 8: 1 };
+var ShieldedVerifier = class _ShieldedVerifier {
+  constructor(wasm) {
+    this.wasm = wasm;
+  }
+  failed = /* @__PURE__ */ new Map();
+  ready = /* @__PURE__ */ new Set();
+  static async create(wasmSource) {
+    const wasm = await GateWasm.instantiate(wasmSource);
+    return new _ShieldedVerifier(wasm);
+  }
+  get wasmCallCount() {
+    return this.wasm.wasmCalls;
+  }
+  ensureKey(kind) {
+    if (this.ready.has(kind)) return true;
+    const failed = this.failed.get(kind);
+    if (failed) return false;
+    try {
+      const key = embeddedShieldedKeyMaterial().find((k) => k.kind === kind);
+      if (!key) throw new Error(`no embedded shielded VK for kind ${kind}`);
+      const nInputs = SHIELDED_PUBLIC_INPUT_COUNTS[kind];
+      const code = this.wasm.initKey(
+        SHIELDED_KEY_SLOT[kind],
+        SHIELDED_CIRCUIT_VERSION,
+        nInputs,
+        "vk",
+        key.artifact,
+        pinBytes(key.pinSha256)
+      );
+      if (code !== GATE_ERROR_CODES.OK) {
+        this.failed.set(kind, { code, tag: gateErrorTag(code) });
+        return false;
+      }
+      const count = this.wasm.inputCount(SHIELDED_KEY_SLOT[kind]);
+      if (count !== nInputs) {
+        this.failed.set(kind, { code: GATE_ERROR_CODES.PublicInputCountMismatch, tag: "PublicInputCountMismatch" });
+        return false;
+      }
+      this.ready.add(kind);
+      return true;
+    } catch {
+      this.failed.set(kind, { code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" });
+      return false;
+    }
+  }
+  initFailure(kind) {
+    const f = this.failed.get(kind);
+    return new LecError(
+      "E-1114",
+      `VERIFIER_UNAVAILABLE: shielded gate init failed for kind ${kind}: ${f?.tag ?? "UnknownError"}`
+    );
+  }
+  /**
+   * Verify a parsed `LECS1` bundle: policy (domain id, canonical `< q`, value sum)
+   * then the real `128 B` BN254 Groth16 proof through the pinned gate.
+   */
+  verifyBundle(bundle) {
+    const policy = checkShieldedPolicy(bundle);
+    if (!policy.ok) {
+      throw new LecError("E-1103", policy.message);
+    }
+    return this.verifyRaw(bundle.kind, bundle.proof, bundle.publicInputs);
+  }
+  /** Raw proof verification against `(1 + 4·K) × 32` canonical LE public inputs. */
+  verifyRaw(kind, proof, publicInputs) {
+    if (!this.ensureKey(kind)) throw this.initFailure(kind);
+    if (proof.length !== SHIELDED_PROOF_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.InvalidEncoding, tag: "InvalidEncoding" };
+    }
+    const nInputs = SHIELDED_PUBLIC_INPUT_COUNTS[kind];
+    if (publicInputs.length !== nInputs * 32) {
+      return { ok: false, code: GATE_ERROR_CODES.MalformedPublicInput, tag: "MalformedPublicInput" };
+    }
+    const code = this.wasm.verifyRaw(SHIELDED_KEY_SLOT[kind], nInputs, proof, publicInputs);
+    return { ok: code === GATE_ERROR_CODES.OK, code, tag: gateErrorTag(code) };
+  }
+};
+function shieldedGateError(result) {
+  if (result.code === GATE_ERROR_CODES.NotInitialized || result.code === GATE_ERROR_CODES.BadArgument) {
+    return new LecError("E-1114", `VERIFIER_UNAVAILABLE: shielded gate error ${result.tag}`);
+  }
+  if (result.code === GATE_ERROR_CODES.TooManyPublicInputs || result.code === GATE_ERROR_CODES.PublicInputCountMismatch || result.code === GATE_ERROR_CODES.PvkHashMismatch) {
+    return new LecError("E-1109", `SHIELDED_GATE: ${result.tag} (code ${result.code})`);
+  }
+  return new LecError("E-1103", `PROOF_INVALID: shielded Groth16 gate rejected the proof (${result.tag})`);
+}
+function shieldedParamsStatic() {
+  return {
+    ok: true,
+    shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+    shielded_chain_id: SHIELDED_CHAIN_ID,
+    shielded_domain_id: SHIELDED_DOMAIN_ID,
+    shielded_setup_label: SHIELDED_SETUP_LABEL,
+    shielded_wire_magic: SHIELDED_MAGIC,
+    shielded_wire_version: SHIELDED_WIRE_VERSION,
+    shielded_bundle_kinds: [...SHIELDED_KIND_VALUES],
+    shielded_public_inputs: { "2": SHIELDED_PUBLIC_INPUT_COUNTS[2], "8": SHIELDED_PUBLIC_INPUT_COUNTS[8] },
+    vk2_shielded_sha256: SHIELDED_VK2_PIN,
+    vk8_shielded_sha256: SHIELDED_VK8_PIN,
+    empty_root_bn254: EMPTY_ROOT_BN254_HEX,
+    empty_roots_vector_sha256: EMPTY_ROOTS_BN254_VECTOR_SHA256,
+    poseidon_params_sha256: POSEIDON1_BN254_PARAMS_SHA256,
+    value_model: "v1 explicit value_balance public input per action; \u03A3 value_balance mod q == fee_lem"
+  };
+}
+
+// src/light-pow.ts
+var CLOUD_HEADER_BYTES = 316;
+var CLOUD_HEADER_PREFIX_BYTES = 308;
+var CLOUD_HEADER_VERSION = 1;
+var CLOUD_BLOCK_MAGIC = "LECBLK1";
+var CLOUD_BLOCK_MAGIC_BYTES = 7;
+var CLOUD_BLOCK_MIN_BYTES = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES + 1 + 4;
+var LIGHT_POW_DOMAIN = "LEC_LPOW_V1";
+var LWMA1_N = 60;
+var LWMA1_T = 60n;
+var LWMA1_MIN_STEP = 1n;
+var LWMA1_MAX_STEP = 360n;
+var LWMA1_CLAMP_NUM = 4n;
+var LWMA1_CLAMP_DEN = 3n;
+var MTP_WINDOW = 11;
+var MAX_FUTURE_DRIFT_SECONDS = 90;
+var U64_MAX = (1n << 64n) - 1n;
+var MAX_TARGET_U64 = 1n << 52n;
+var GENESIS_TARGET_U64 = MAX_TARGET_U64;
+var MAX_TARGET_256 = MAX_TARGET_U64 << 192n;
+var EMPTY_BLOCK_STARVATION_LIMIT = 3;
+function isU64(v) {
+  return v >= 0n && v <= U64_MAX;
+}
+function isU8(v) {
+  return Number.isInteger(v) && v >= 0 && v <= 255;
+}
+function isU16(v) {
+  return Number.isInteger(v) && v >= 0 && v <= 65535;
+}
+function writeU64LE2(dv, off, v) {
+  dv.setUint32(off, Number(v & 0xffffffffn), true);
+  dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
+}
+function readU64LE3(dv, off) {
+  const lo = BigInt(dv.getUint32(off, true));
+  const hi = BigInt(dv.getUint32(off + 4, true));
+  return lo | hi << 32n;
+}
+function u64ToLE(v) {
+  const out = new Uint8Array(8);
+  writeU64LE2(new DataView(out.buffer), 0, v);
+  return out;
+}
+function assertBytes32(v, name) {
+  if (!(v instanceof Uint8Array) || v.length !== 32) throw new Error(`${name} must be 32 bytes`);
+}
+function encodeLightPowHeader(h) {
+  if (!isU8(h.version)) throw new Error("header.version must be u8");
+  if (!isU8(h.networkId)) throw new Error("header.networkId must be u8");
+  if (!isU64(h.height)) throw new Error("header.height must be u64");
+  if (!isU64(h.timestamp)) throw new Error("header.timestamp must be u64");
+  if (!isU64(h.noteTreeSize)) throw new Error("header.noteTreeSize must be u64");
+  if (!isU64(h.nullifierTreeSize)) throw new Error("header.nullifierTreeSize must be u64");
+  if (!isU64(h.feeStep)) throw new Error("header.feeStep must be u64");
+  if (!isU16(h.circuitVersion)) throw new Error("header.circuitVersion must be u16");
+  if (!isU64(h.target)) throw new Error("header.target must be u64");
+  if (!isU64(h.nonce)) throw new Error("header.nonce must be u64");
+  assertBytes32(h.prevHash, "prevHash");
+  assertBytes32(h.noteRoot, "noteRoot");
+  assertBytes32(h.nullifierRoot, "nullifierRoot");
+  assertBytes32(h.valuePoolsRoot, "valuePoolsRoot");
+  assertBytes32(h.turnstileRoot, "turnstileRoot");
+  assertBytes32(h.validatorSetRoot, "validatorSetRoot");
+  assertBytes32(h.minerPk, "minerPk");
+  assertBytes32(h.payoutAddrHash, "payoutAddrHash");
+  const out = new Uint8Array(CLOUD_HEADER_BYTES);
+  const dv = new DataView(out.buffer);
+  let o = 0;
+  out[o++] = h.version;
+  out[o++] = h.networkId;
+  writeU64LE2(dv, o, h.height);
+  o += 8;
+  out.set(h.prevHash, o);
+  o += 32;
+  writeU64LE2(dv, o, h.timestamp);
+  o += 8;
+  out.set(h.noteRoot, o);
+  o += 32;
+  out.set(h.nullifierRoot, o);
+  o += 32;
+  out.set(h.valuePoolsRoot, o);
+  o += 32;
+  out.set(h.turnstileRoot, o);
+  o += 32;
+  out.set(h.validatorSetRoot, o);
+  o += 32;
+  writeU64LE2(dv, o, h.noteTreeSize);
+  o += 8;
+  writeU64LE2(dv, o, h.nullifierTreeSize);
+  o += 8;
+  writeU64LE2(dv, o, h.feeStep);
+  o += 8;
+  dv.setUint16(o, h.circuitVersion, true);
+  o += 2;
+  out.set(h.minerPk, o);
+  o += 32;
+  out.set(h.payoutAddrHash, o);
+  o += 32;
+  writeU64LE2(dv, o, h.target);
+  o += 8;
+  writeU64LE2(dv, o, h.nonce);
+  o += 8;
+  if (o !== CLOUD_HEADER_BYTES) throw new Error(`header encoder drift: ${o} != ${CLOUD_HEADER_BYTES}`);
+  return out;
+}
+function decodeLightPowHeader(bytes) {
+  if (bytes.length !== CLOUD_HEADER_BYTES) {
+    throw new LecError(
+      "E-1103",
+      `CANONICAL_HEADER: header must be exactly ${CLOUD_HEADER_BYTES} bytes, got ${bytes.length}`
+    );
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let o = 0;
+  const version = bytes[o++];
+  if (version !== CLOUD_HEADER_VERSION) {
+    throw new LecError("E-1103", `CANONICAL_HEADER: unsupported version ${version} (expected ${CLOUD_HEADER_VERSION})`);
+  }
+  const networkId = bytes[o++];
+  const height = readU64LE3(dv, o);
+  o += 8;
+  const prevHash = bytes.slice(o, o + 32);
+  o += 32;
+  const timestamp = readU64LE3(dv, o);
+  o += 8;
+  const noteRoot = bytes.slice(o, o + 32);
+  o += 32;
+  const nullifierRoot = bytes.slice(o, o + 32);
+  o += 32;
+  const valuePoolsRoot = bytes.slice(o, o + 32);
+  o += 32;
+  const turnstileRoot = bytes.slice(o, o + 32);
+  o += 32;
+  const validatorSetRoot = bytes.slice(o, o + 32);
+  o += 32;
+  const noteTreeSize = readU64LE3(dv, o);
+  o += 8;
+  const nullifierTreeSize = readU64LE3(dv, o);
+  o += 8;
+  const feeStep = readU64LE3(dv, o);
+  o += 8;
+  const circuitVersion = dv.getUint16(o, true);
+  o += 2;
+  const minerPk = bytes.slice(o, o + 32);
+  o += 32;
+  const payoutAddrHash = bytes.slice(o, o + 32);
+  o += 32;
+  const target = readU64LE3(dv, o);
+  o += 8;
+  const nonce = readU64LE3(dv, o);
+  o += 8;
+  if (o !== CLOUD_HEADER_BYTES) throw new LecError("E-1103", "CANONICAL_HEADER: decode drift");
+  return {
+    version,
+    networkId,
+    height,
+    prevHash,
+    timestamp,
+    noteRoot,
+    nullifierRoot,
+    valuePoolsRoot,
+    turnstileRoot,
+    validatorSetRoot,
+    noteTreeSize,
+    nullifierTreeSize,
+    feeStep,
+    circuitVersion,
+    minerPk,
+    payoutAddrHash,
+    target,
+    nonce
+  };
+}
+function domainPrefix(domain) {
+  const genesis = typeof domain.genesisHash === "string" ? fromHex(domain.genesisHash) : domain.genesisHash;
+  if (genesis.length !== 32) throw new Error("genesisHash must be 32 bytes");
+  const domainTag = utf8Encode(LIGHT_POW_DOMAIN);
+  const chainId = utf8Encode(domain.chainId);
+  const out = new Uint8Array(domainTag.length + 32 + chainId.length);
+  out.set(domainTag, 0);
+  out.set(genesis, domainTag.length);
+  out.set(chainId, domainTag.length + 32);
+  return out;
+}
+function powHashPrefix(headerBytes, domain) {
+  if (headerBytes.length !== CLOUD_HEADER_BYTES) throw new Error("header must be 316 bytes");
+  const dom = domainPrefix(domain);
+  const out = new Uint8Array(dom.length + CLOUD_HEADER_PREFIX_BYTES);
+  out.set(dom, 0);
+  out.set(headerBytes.subarray(0, CLOUD_HEADER_PREFIX_BYTES), dom.length);
+  return out;
+}
+function powPrefixHasher(headerBytes, domain) {
+  return new Blake3Hasher().update(powHashPrefix(headerBytes, domain));
+}
+function powHash(headerBytes, nonce, domain) {
+  if (!isU64(nonce)) throw new Error("nonce must be u64");
+  const h = powPrefixHasher(headerBytes, domain);
+  h.update(u64ToLE(nonce));
+  return h.finalize(32);
+}
+function bytesToBigIntBE(bytes) {
+  let v = 0n;
+  for (const b of bytes) v = v << 8n | BigInt(b);
+  return v;
+}
+function target256FromCompact(targetU64) {
+  if (!isU64(targetU64) || targetU64 < 1n || targetU64 > MAX_TARGET_U64) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: target ${targetU64.toString()} is outside [1, MAX_TARGET=${MAX_TARGET_U64.toString()}]`
+    );
+  }
+  return targetU64 << 192n;
+}
+function verifyLightPow(header, headerBytes, domain) {
+  const target256 = target256FromCompact(header.target);
+  if (header.nonce < 0n || header.nonce > U64_MAX) {
+    throw new LecError("E-1110", "POW_INVALID: nonce outside u64");
+  }
+  const reencoded = encodeLightPowHeader(header);
+  if (reencoded.length !== headerBytes.length) throw new LecError("E-1103", "CANONICAL_HEADER: re-encode length mismatch");
+  for (let i = 0; i < CLOUD_HEADER_BYTES; i++) {
+    if (reencoded[i] !== headerBytes[i]) {
+      throw new LecError("E-1110", `CANONICAL_HEADER: non-canonical header byte at offset ${i}`);
+    }
+  }
+  const powHashBytes = powHash(headerBytes, header.nonce, domain);
+  const powHashInt = bytesToBigIntBE(powHashBytes);
+  if (!(powHashInt < target256)) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: pow_hash ${toHex(powHashBytes).slice(0, 16)}\u2026 >= target ${target256.toString(16).slice(0, 16)}\u2026`
+    );
+  }
+  return { powHash: powHashBytes, powHashHex: toHex(powHashBytes), target256 };
+}
+function lwma1NextTarget(prevTarget, timestampsAsc) {
+  if (!isU64(prevTarget) || prevTarget < 1n || prevTarget > MAX_TARGET_U64) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: LWMA prevTarget ${prevTarget.toString()} outside [1, ${MAX_TARGET_U64.toString()}]`
+    );
+  }
+  if (timestampsAsc.length < 2) return prevTarget;
+  const l = Math.min(LWMA1_N, timestampsAsc.length - 1);
+  let weightedSum = 0n;
+  let weightSum = 0n;
+  for (let i = 1; i <= l; i++) {
+    const newer = timestampsAsc[timestampsAsc.length - i];
+    const older = timestampsAsc[timestampsAsc.length - i - 1];
+    const raw = newer - older;
+    const dt = raw < LWMA1_MIN_STEP ? LWMA1_MIN_STEP : raw > LWMA1_MAX_STEP ? LWMA1_MAX_STEP : raw;
+    const weight = BigInt(l - i + 1);
+    weightedSum += dt * weight;
+    weightSum += weight;
+  }
+  const avg = weightedSum / weightSum;
+  if (avg <= 0n) return prevTarget;
+  const rawNext = prevTarget * avg / LWMA1_T;
+  const lower = (prevTarget * LWMA1_CLAMP_DEN + (LWMA1_CLAMP_NUM - 1n)) / LWMA1_CLAMP_NUM;
+  const upper = prevTarget * (LWMA1_CLAMP_NUM + 1n) / LWMA1_CLAMP_NUM;
+  let next = rawNext < lower ? lower : rawNext > upper ? upper : rawNext;
+  if (next < 1n) next = 1n;
+  if (next > MAX_TARGET_U64) next = MAX_TARGET_U64;
+  return next;
+}
+function workForTarget(targetU64) {
+  const target256 = target256FromCompact(targetU64);
+  return (1n << 256n) / (target256 + 1n);
+}
+function chooseForkTip(candidates) {
+  if (candidates.length === 0) return null;
+  const sticky = candidates.filter((c) => c.stickyFinalized === true);
+  const pool = sticky.length > 0 ? sticky : candidates;
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    const c = pool[i];
+    if (c.cumulativeWork > best.cumulativeWork) {
+      best = c;
+    } else if (c.cumulativeWork === best.cumulativeWork) {
+      const ch = c.hash.toLowerCase();
+      const bh = best.hash.toLowerCase();
+      if (ch < bh) best = c;
+    }
+  }
+  return best;
+}
+var BODY_ROOT_DOMAIN = "LEC_BODY_ROOT_V1";
+var BLOCK_ID_DOMAIN = "LEC_BLOCK_ID_V1";
+function u32le(n) {
+  if (!Number.isInteger(n) || n < 0 || n > 4294967295) throw new Error(`u32le: out of range ${n}`);
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, n, true);
+  return out;
+}
+function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = []) {
+  const h = new Blake3Hasher().update(utf8Encode(BODY_ROOT_DOMAIN));
+  const writeSection = (items) => {
+    h.update(u32le(items.length));
+    for (const item of items) {
+      if (!(item instanceof Uint8Array)) throw new Error("body_root: body item must be bytes");
+      h.update(u32le(item.length));
+      h.update(item);
+    }
+  };
+  writeSection(bundles);
+  writeSection(publicTxs);
+  writeSection(shieldedBundles);
+  return h.finalize(32);
+}
+function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = []) {
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles));
+}
+var EMPTY_BODY_ROOT_HEX = computeBodyRootHex([], [], []);
+function computeBlockIdHex(powHashHex, bodyRootHex) {
+  const pow = fromHex(powHashHex.toLowerCase());
+  const body = fromHex(bodyRootHex.toLowerCase());
+  if (pow.length !== 32) throw new Error("block_id: pow hash must be 32 bytes");
+  if (body.length !== 32) throw new Error("block_id: body_root must be 32 bytes");
+  const domain = utf8Encode(BLOCK_ID_DOMAIN);
+  const out = new Uint8Array(domain.length + 64);
+  out.set(domain, 0);
+  out.set(pow, domain.length);
+  out.set(body, domain.length + 32);
+  return toHex(blake3(out));
+}
+function medianTimePast11(recentTimestampsAsc) {
+  if (recentTimestampsAsc.length === 0) return 0n;
+  const window = recentTimestampsAsc.slice(-MTP_WINDOW);
+  const sorted = [...window].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  return sorted[Math.floor((sorted.length - 1) / 2)];
+}
+function validateBlockTimestamp(p) {
+  if (typeof p.timestamp !== "bigint" || !isU64(p.timestamp)) {
+    throw new LecError("E-1110", "POW_INVALID: timestamp must be an unsigned u64 integer");
+  }
+  if (typeof p.parentTimestamp !== "bigint" || !isU64(p.parentTimestamp)) {
+    throw new LecError("E-1110", "POW_INVALID: parent timestamp must be an unsigned u64 integer");
+  }
+  const window = p.recentTimestampsAsc;
+  for (let i = 0; i < window.length; i++) {
+    const t = window[i];
+    if (typeof t !== "bigint" || !isU64(t)) {
+      throw new LecError("E-1110", "POW_INVALID: BROKEN_MTP_WINDOW: timestamp outside u64 range");
+    }
+    if (i > 0 && !(t > window[i - 1])) {
+      throw new LecError("E-1110", "POW_INVALID: BROKEN_MTP_WINDOW: recent timestamps are not strictly increasing");
+    }
+  }
+  const mtp = medianTimePast11(window);
+  const minTs = p.parentTimestamp > mtp ? p.parentTimestamp : mtp;
+  if (!(p.timestamp > minTs)) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: timestamp ${p.timestamp.toString()} must exceed max(parent.timestamp=${p.parentTimestamp.toString()}, MTP(11)=${mtp.toString()}) = ${minTs.toString()}`
+    );
+  }
+  const maxTs = BigInt(Math.floor(p.nowSec)) + BigInt(MAX_FUTURE_DRIFT_SECONDS);
+  if (p.timestamp > maxTs) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: timestamp ${p.timestamp.toString()} is more than ${MAX_FUTURE_DRIFT_SECONDS}s in the future (now=${Math.floor(p.nowSec)})`
+    );
+  }
+}
+function assertEmptyBlockAllowed(p) {
+  if (p.bundleCount === 0 && p.verifiedPendingTxs > 0 && p.consecutiveEmptyBlocks >= EMPTY_BLOCK_STARVATION_LIMIT) {
+    throw new LecError(
+      "E-1110",
+      `EMPTY_BLOCK_GUARD: ${p.verifiedPendingTxs} verified pending tx(s) waiting and ${p.consecutiveEmptyBlocks} consecutive empty blocks already admitted (limit ${EMPTY_BLOCK_STARVATION_LIMIT}); include at least one bundle`
+    );
+  }
+}
+var MAGIC_BYTES2 = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
+var MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
+var MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
+function magicMatches(bytes, magic) {
+  for (let i = 0; i < magic.length; i++) {
+    if (bytes[i] !== magic[i]) return false;
+  }
+  return true;
+}
+function parseBlockWire(bytes) {
+  if (bytes.length > MAX_BLOCK_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: block body ${bytes.length} B exceeds ${MAX_BLOCK_BYTES} B`);
+  }
+  if (bytes.length < CLOUD_BLOCK_MIN_BYTES) {
+    throw new LecError("E-1103", `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
+  }
+  let wireVersion;
+  if (magicMatches(bytes, MAGIC_BYTES_V3)) {
+    wireVersion = 3;
+  } else if (magicMatches(bytes, MAGIC_BYTES_V2)) {
+    wireVersion = 2;
+  } else if (magicMatches(bytes, MAGIC_BYTES2)) {
+    wireVersion = 1;
+  } else {
+    throw new LecError("E-1103", "BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2 or LECBLK3");
+  }
+  const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
+  const header = decodeLightPowHeader(headerBytes);
+  const countOff = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
+  const bundleCount = bytes[countOff];
+  if (bundleCount > MAX_BUNDLES_PER_BLOCK) {
+    throw new LecError(
+      "E-1112",
+      `block carries ${bundleCount} bundles; MAX_BUNDLES_PER_BLOCK=${MAX_BUNDLES_PER_BLOCK}`
+    );
+  }
+  const trailerOff = bytes.length - 4;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const declared = dv.getUint32(trailerOff, true);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `BLOCK_WIRE: block_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  let cursor = countOff + 1;
+  const bundles = [];
+  for (let i = 0; i < bundleCount; i++) {
+    if (cursor + 4 > trailerOff) throw new LecError("E-1103", `BLOCK_WIRE: truncated bundle length at index ${i}`);
+    const len = dv.getUint32(cursor, true);
+    cursor += 4;
+    if (len > MAX_TX_BODY_BYTES) {
+      throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: bundle ${i} is ${len} B > ${MAX_TX_BODY_BYTES} B`);
+    }
+    if (len === 0 || cursor + len > trailerOff) {
+      throw new LecError("E-1103", `BLOCK_WIRE: bundle ${i} length ${len} overruns the block body`);
+    }
+    bundles.push(bytes.slice(cursor, cursor + len));
+    cursor += len;
+  }
+  const publicTxs = [];
+  if (wireVersion >= 2) {
+    if (cursor + 1 > trailerOff) {
+      throw new LecError("E-1103", `BLOCK_WIRE: missing public_count in ${wireVersion === 3 ? "LECBLK3" : "LECBLK2"} body`);
+    }
+    const publicCount = bytes[cursor++];
+    if (publicCount > PUBLIC_BLOCK_MAX_TXS) {
+      throw new LecError(
+        "E-1112",
+        `block carries ${publicCount} public txs; max ${PUBLIC_BLOCK_MAX_TXS}`
+      );
+    }
+    for (let i = 0; i < publicCount; i++) {
+      if (cursor + 4 > trailerOff) throw new LecError("E-1103", `BLOCK_WIRE: truncated public tx length at index ${i}`);
+      const len = dv.getUint32(cursor, true);
+      cursor += 4;
+      if (len > LECT1_MAX_TX_BYTES) {
+        throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: public tx ${i} is ${len} B > ${LECT1_MAX_TX_BYTES} B`);
+      }
+      if (len === 0 || cursor + len > trailerOff) {
+        throw new LecError("E-1103", `BLOCK_WIRE: public tx ${i} length ${len} overruns the block body`);
+      }
+      publicTxs.push(bytes.slice(cursor, cursor + len));
+      cursor += len;
+    }
+  }
+  const shieldedBundles = [];
+  let shieldedWeight = 0;
+  if (wireVersion === 3) {
+    if (cursor + 1 > trailerOff) throw new LecError("E-1103", "BLOCK_WIRE: missing shielded_count in LECBLK3 body");
+    const shieldedCount = bytes[cursor++];
+    if (shieldedCount === 0) {
+      throw new LecError(
+        "E-1103",
+        "BLOCK_WIRE: non-canonical LECBLK3 with zero shielded bundles (encode public-only blocks as LECBLK2)"
+      );
+    }
+    if (shieldedCount > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+      throw new LecError(
+        "E-1112",
+        `block carries ${shieldedCount} shielded bundles; max ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+      );
+    }
+    for (let i = 0; i < shieldedCount; i++) {
+      if (cursor + 4 > trailerOff) {
+        throw new LecError("E-1103", `BLOCK_WIRE: truncated shielded bundle length at index ${i}`);
+      }
+      const len = dv.getUint32(cursor, true);
+      cursor += 4;
+      if (len > SHIELDED_MAX_BUNDLE_BYTES) {
+        throw new LecError(
+          "E-1106",
+          `PAYLOAD_TOO_LARGE: shielded bundle ${i} is ${len} B > ${SHIELDED_MAX_BUNDLE_BYTES} B`
+        );
+      }
+      if (len === 0 || cursor + len > trailerOff) {
+        throw new LecError("E-1103", `BLOCK_WIRE: shielded bundle ${i} length ${len} overruns the block body`);
+      }
+      const rawShielded = bytes.slice(cursor, cursor + len);
+      cursor += len;
+      const parsedShielded = parseShieldedBundle(rawShielded);
+      shieldedWeight += parsedShielded.actionWeight;
+      if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          "E-1112",
+          `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`
+        );
+      }
+      shieldedBundles.push(rawShielded);
+    }
+  }
+  if (cursor !== trailerOff) {
+    throw new LecError(
+      "E-1103",
+      `BLOCK_WIRE: ${trailerOff - cursor} trailing byte(s) between txs and trailer`
+    );
+  }
+  return {
+    header,
+    headerBytes,
+    bundles,
+    publicTxs,
+    shieldedBundles,
+    shieldedWeight,
+    wireVersion,
+    totalBytes: bytes.length
+  };
+}
+function validateHeaderAgainstTip(p) {
+  const h = p.header;
+  if (h.networkId !== p.domain.networkId) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: header network_id ${h.networkId} != chain network_id ${p.domain.networkId}`
+    );
+  }
+  if (h.circuitVersion !== p.domain.circuitVersion) {
+    throw new LecError(
+      "E-1109",
+      `CIRCUIT_VERSION_MISMATCH: header circuit_version ${h.circuitVersion} != active ${p.domain.circuitVersion}`
+    );
+  }
+  if (h.height !== BigInt(p.tip.height + 1)) {
+    throw new LecError("E-1105", `BAD_PARENT: header height ${h.height.toString()} != tip+1 (${p.tip.height + 1})`);
+  }
+  if (toHex(h.prevHash) !== p.tip.hash.toLowerCase()) {
+    throw new LecError("E-1105", "BAD_PARENT: header prev_hash does not match tip hash");
+  }
+  const rootPairs = [
+    ["note_root", p.tip.note_root, h.noteRoot],
+    ["nullifier_root", p.tip.nullifier_root, h.nullifierRoot],
+    ["value_pools_root", p.tip.value_pools_root, h.valuePoolsRoot],
+    ["turnstile_root", p.tip.turnstile_root, h.turnstileRoot],
+    ["validator_set_root", p.tip.validator_set_root, h.validatorSetRoot]
+  ];
+  for (const [name, tipHex, hBytes] of rootPairs) {
+    if (toHex(hBytes) !== tipHex.toLowerCase()) {
+      throw new LecError("E-1105", `BAD_PARENT: header ${name} does not match the tip state`);
+    }
+  }
+  if (h.noteTreeSize !== BigInt(p.tip.note_tree_size)) {
+    throw new LecError("E-1105", "BAD_PARENT: header note_tree_size does not match the tip state");
+  }
+  if (h.nullifierTreeSize !== BigInt(p.tip.nullifier_tree_size)) {
+    throw new LecError("E-1105", "BAD_PARENT: header nullifier_tree_size does not match the tip state");
+  }
+  if (h.feeStep !== BigInt(p.tip.fee_step)) {
+    throw new LecError("E-1105", "BAD_PARENT: header fee_step does not match the tip state");
+  }
+  if (h.target !== p.expectedTarget) {
+    throw new LecError(
+      "E-1110",
+      `POW_INVALID: target ${h.target.toString()} != LWMA expected_target ${p.expectedTarget.toString()}`
+    );
+  }
+  const target256 = target256FromCompact(h.target);
+  validateBlockTimestamp({
+    timestamp: h.timestamp,
+    parentTimestamp: BigInt(p.tip.timestamp),
+    recentTimestampsAsc: p.recentTimestampsAsc,
+    nowSec: p.nowSec
+  });
+  const headerBytes = encodeLightPowHeader(h);
+  const pow = verifyLightPow(h, headerBytes, p.domain);
+  return { hash: pow.powHashHex, target256: target256.toString(), powHashHex: pow.powHashHex };
+}
+function windowTimestamps(rows) {
+  return rows.map((r) => BigInt(r.timestamp));
+}
+
+// src/sql.ts
+function queryAll(sql, query, ...bindings) {
+  return sql.exec(query, ...bindings).toArray();
+}
+function queryOne(sql, query, ...bindings) {
+  const rows = sql.exec(query, ...bindings).toArray();
+  return rows.length > 0 ? rows[0] : null;
+}
+function execStatements(sql, statements) {
+  for (const stmt of statements) {
+    sql.exec(stmt);
+  }
+}
+
+// src/quota-lease.ts
+var QUOTA_LEASE_DDL = `CREATE TABLE IF NOT EXISTS quota_lease (
+  day_utc TEXT PRIMARY KEY,
+  req_reserved INTEGER NOT NULL DEFAULT 0,
+  read_reserved INTEGER NOT NULL DEFAULT 0,
+  write_reserved INTEGER NOT NULL DEFAULT 0,
+  solo_req_reserved INTEGER NOT NULL DEFAULT 0,
+  alarm_write_used INTEGER NOT NULL DEFAULT 0,
+  ledger_writes INTEGER NOT NULL DEFAULT 0,
+  active_leases INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'ok' CHECK (state IN ('ok','warn','limit','shed','paused')),
+  updated_at INTEGER NOT NULL
+) WITHOUT ROWID`;
+var WATCHDOG_STATE_DDL = `CREATE TABLE IF NOT EXISTS watchdog_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  day_utc TEXT NOT NULL DEFAULT '',
+  req_used INTEGER NOT NULL DEFAULT 0,
+  do_req_used INTEGER NOT NULL DEFAULT 0,
+  rows_read_used INTEGER NOT NULL DEFAULT 0,
+  rows_written_used INTEGER NOT NULL DEFAULT 0,
+  duration_used REAL NOT NULL DEFAULT 0,
+  storage_used INTEGER NOT NULL DEFAULT 0,
+  external_ratio REAL NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'unknown',
+  updated_at INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID`;
+var RESOURCE_COLUMN = {
+  requests: "req_reserved",
+  rows_read: "read_reserved",
+  rows_written: "write_reserved",
+  solo_requests: "solo_req_reserved"
+};
+var LEDGER_COLUMNS = "day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at";
+function utcDay(nowSec) {
+  if (!Number.isFinite(nowSec) || nowSec < 0) throw new RangeError(`invalid unix timestamp ${nowSec}`);
+  return new Date(nowSec * 1e3).toISOString().slice(0, 10);
+}
+function nextUtcMidnight(nowSec) {
+  return (Math.floor(nowSec / DAY_SECONDS) + 1) * DAY_SECONDS;
+}
+function secondsToUtcMidnight(nowSec) {
+  return nextUtcMidnight(nowSec) - nowSec;
+}
+function deriveJitter(seed) {
+  let bytes = seed;
+  if (!bytes) {
+    bytes = new Uint8Array(4);
+    crypto.getRandomValues(bytes);
+  }
+  if (bytes.length < 4) throw new RangeError("jitter seed needs 4 bytes");
+  const v = (bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]) >>> 0;
+  return v % (JITTER_MAX_SECONDS + 1);
+}
+function quotaRatios(ledger) {
+  const read = ledger.read_reserved / ROWS_READ_LIMIT;
+  const write = (ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes) / ROWS_WRITTEN_LIMIT;
+  const req = ledger.req_reserved / REQUESTS_LIMIT;
+  const solo = (ledger.solo_req_reserved ?? 0) / REQUESTS_LIMIT;
+  return { read, write, req, solo, max: Math.max(read, write, req, solo) };
+}
+function computeLoadState(ledger, externalRatio = 0) {
+  const ext = Number.isFinite(externalRatio) ? Math.max(0, externalRatio) : 0;
+  const m = Math.max(quotaRatios(ledger).max, ext);
+  if (m >= LOAD_PAUSED_RATIO) return "paused";
+  if (m >= LOAD_LIMIT_RATIO) return "limit";
+  if (m >= LOAD_WARN_RATIO) return "warn";
+  return "ok";
+}
+function toLedgerView(row, externalRatio = 0, watchdogState) {
+  const view = {
+    day_utc: row.day_utc,
+    req_reserved: Number(row.req_reserved),
+    read_reserved: Number(row.read_reserved),
+    write_reserved: Number(row.write_reserved),
+    solo_req_reserved: Number(row.solo_req_reserved ?? 0),
+    alarm_write_used: Number(row.alarm_write_used),
+    ledger_writes: Number(row.ledger_writes),
+    active_leases: Number(row.active_leases),
+    state: "ok",
+    updated_at: Number(row.updated_at),
+    external_ratio: externalRatio,
+    ...watchdogState !== void 0 ? { watchdog_state: watchdogState } : {}
+  };
+  view.state = computeLoadState(view, externalRatio);
+  return view;
+}
+function quotaHeaderValue(ledger, nowSec) {
+  const r = quotaRatios(ledger);
+  const pct = (x) => Math.min(999, Math.floor(x * 100));
+  const soloPct = Math.max(0, Math.min(100, Math.floor((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP * 100)));
+  return `read=${pct(r.read)};write=${pct(r.write)};req=${pct(r.req)};solo=${soloPct};reset=${nextUtcMidnight(nowSec)}`;
+}
+var QuotaLease = class {
+  constructor(resource, dayUtc, quantum, issuedAt, expiresAt) {
+    this.resource = resource;
+    this.dayUtc = dayUtc;
+    this.quantum = quantum;
+    this.issuedAt = issuedAt;
+    this.expiresAt = expiresAt;
+    if (!Number.isSafeInteger(quantum) || quantum <= 0) throw new RangeError("quantum must be a positive integer");
+  }
+  used = 0;
+  get consumed() {
+    return this.used;
+  }
+  get remaining() {
+    return this.quantum - this.used;
+  }
+  /** Consume `n` units atomically; returns false (no mutation) if insufficient. */
+  consume(n = 1) {
+    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("consume(n) requires n >= 0");
+    if (this.used + n > this.quantum) return false;
+    this.used += n;
+    return true;
+  }
+  /** Local refund for an aborted guarded operation (never credits the ledger). */
+  refund(n = 1) {
+    if (!Number.isSafeInteger(n) || n < 0 || n > this.used) {
+      throw new RangeError(`refund(${n}) exceeds consumed ${this.used}`);
+    }
+    this.used -= n;
+  }
+  /** Renew when 80% of the quantum has been consumed. */
+  shouldRenew() {
+    return this.used >= Math.ceil(this.quantum * LEASE_RENEW_RATIO);
+  }
+  isExpired(nowSec) {
+    return nowSec >= this.expiresAt;
+  }
+};
+var LeaseManager = class {
+  constructor(sql, now = () => Math.floor(Date.now() / 1e3), opts = {}) {
+    this.sql = sql;
+    this.now = now;
+    const ratio = opts.leaseCeilingRatio ?? LEASE_CEILING_RATIO;
+    this.leaseCeilingRatio = ratio;
+    this.caps = ratio === LEASE_CEILING_RATIO ? LEASE_CAPS : leaseCapsForRatio(ratio);
+  }
+  /** Effective lease caps for this manager (ratio 0.65 default; 0.59 for both+boost). */
+  caps;
+  soloColumnVerified = false;
+  watchdogCache = null;
+  leaseCeilingRatio;
+  /** Guarded migration for DOs created before Phase 7 Wave 2 (adds `solo_req_reserved`). */
+  ensureSoloColumn() {
+    if (this.soloColumnVerified) return;
+    try {
+      const cols = this.sql.exec(`PRAGMA table_info(quota_lease)`).toArray();
+      if (cols.length > 0 && !cols.some((c) => c.name === "solo_req_reserved")) {
+        this.sql.exec(`ALTER TABLE quota_lease ADD COLUMN solo_req_reserved INTEGER NOT NULL DEFAULT 0`);
+      }
+      this.soloColumnVerified = true;
+    } catch {
+    }
+  }
+  /** L1 watchdog external ratio for the day (cached; 1 read per day unless invalidated). */
+  externalRatioFor(day) {
+    if (this.watchdogCache && this.watchdogCache.day === day) return this.watchdogCache;
+    let ratio = 0;
+    let state = "unknown";
+    try {
+      const row = queryOne(
+        this.sql,
+        `SELECT day_utc, external_ratio, state FROM watchdog_state WHERE id = 1`
+      );
+      if (row && row.day_utc === day) {
+        ratio = Number.isFinite(Number(row.external_ratio)) ? Math.max(0, Number(row.external_ratio)) : 0;
+        state = String(row.state ?? "unknown");
+      }
+    } catch {
+      ratio = 0;
+      state = "unknown";
+    }
+    this.watchdogCache = { day, ratio, state };
+    return this.watchdogCache;
+  }
+  /** Drop the cached watchdog ratio (after a watchdog persist). */
+  invalidateWatchdog() {
+    this.watchdogCache = null;
+  }
+  readRow(dayUtc) {
+    const row = queryOne(
+      this.sql,
+      `SELECT ${LEDGER_COLUMNS} FROM quota_lease WHERE day_utc = ?1`,
+      dayUtc
+    );
+    if (!row) return null;
+    const wd = this.externalRatioFor(dayUtc);
+    return toLedgerView(row, wd.ratio, wd.state);
+  }
+  /** Create today's row if missing and drop older days (<= 2 row writes once per day). */
+  ensureDay(nowSec) {
+    this.ensureSoloColumn();
+    const t = nowSec ?? this.now();
+    const day = utcDay(t);
+    const latest = queryOne(
+      this.sql,
+      `SELECT ${LEDGER_COLUMNS} FROM quota_lease ORDER BY day_utc DESC LIMIT 1`
+    );
+    if (latest && latest.day_utc >= day) {
+      const wd = this.externalRatioFor(latest.day_utc);
+      return toLedgerView(latest, wd.ratio, wd.state);
+    }
+    this.sql.exec(
+      `INSERT INTO quota_lease (day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at)
+       VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 'ok', ?2)
+       ON CONFLICT(day_utc) DO NOTHING`,
+      day,
+      t
+    );
+    this.sql.exec(`DELETE FROM quota_lease WHERE day_utc < ?1`, day);
+    return this.readRow(day);
+  }
+  ledger(nowSec) {
+    return this.ensureDay(nowSec);
+  }
+  /**
+   * Atomic reservation: read the remaining headroom, then a single guarded
+   * `UPDATE ... RETURNING`. When fewer than `quantum` units remain under the
+   * 65% ceiling, a partial lease of exactly the remaining headroom is granted
+   * (`granted = min(quantum, cap - reserved)`); once the ceiling is reached
+   * every further attempt is refused. No overshoot is possible because the
+   * UPDATE itself re-checks `${col} + granted <= cap`.
+   */
+  grant(resource, quantum, nowSec) {
+    const t = nowSec ?? this.now();
+    const ledgerDay = this.ensureDay(t).day_utc;
+    const day = ledgerDay;
+    if (!(resource in RESOURCE_COLUMN)) {
+      throw new RangeError(`unknown quota resource ${String(resource)}`);
+    }
+    const cap = this.caps[resource];
+    if (!Number.isSafeInteger(quantum) || quantum <= 0 || quantum > cap) {
+      const ledger2 = this.readRow(day);
+      return { granted: false, reason: "INVALID_QUANTUM", quantum, ledger: ledger2 };
+    }
+    const col = RESOURCE_COLUMN[resource];
+    const current = this.readRow(day);
+    const currentReserved = resource === "requests" ? current.req_reserved : resource === "rows_read" ? current.read_reserved : resource === "rows_written" ? current.write_reserved : current.solo_req_reserved ?? 0;
+    const granted = Math.min(quantum, cap - currentReserved);
+    const writesAfter = current.write_reserved + (resource === "rows_written" ? granted : 0) + current.alarm_write_used + current.ledger_writes + 1;
+    const overDailyWrites = writesAfter > MAX_DAILY_ROWS_WRITTEN_CEILING;
+    if (granted <= 0) {
+      let reason2 = "CAP_REACHED";
+      if (current.state === "limit" || current.state === "shed" || current.state === "paused") reason2 = "STATE_BLOCKED";
+      else if (overDailyWrites) reason2 = "LEDGER_WRITE_CAP";
+      return { granted: false, reason: reason2, quantum, ledger: current };
+    }
+    const reqDelta = resource === "requests" ? "?1" : "0";
+    const readDelta = resource === "rows_read" ? "?1" : "0";
+    const writeDelta = resource === "rows_written" ? "?1" : "0";
+    const soloDelta = resource === "solo_requests" ? "?1" : "0";
+    const maxExpr = `MAX((req_reserved + ${reqDelta}) * 1.0 / ${REQUESTS_LIMIT},
+                    (read_reserved + ${readDelta}) * 1.0 / ${ROWS_READ_LIMIT},
+                    (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) * 1.0 / ${ROWS_WRITTEN_LIMIT},
+                    (solo_req_reserved + ${soloDelta}) * 1.0 / ${REQUESTS_LIMIT})`;
+    const wd = this.externalRatioFor(day);
+    const extBlocked = wd.ratio >= LOAD_LIMIT_RATIO;
+    if (extBlocked) {
+      const ledger2 = this.readRow(day);
+      return { granted: false, reason: "STATE_BLOCKED", quantum, ledger: ledger2 };
+    }
+    const extLiteral = Number(wd.ratio).toFixed(6);
+    const row = queryOne(
+      this.sql,
+      `UPDATE quota_lease SET
+         ${col} = ${col} + ?1,
+         ledger_writes = ledger_writes + 1,
+         active_leases = active_leases + 1,
+         updated_at = ?2,
+         state = CASE
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_PAUSED_RATIO} THEN 'paused'
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_LIMIT_RATIO} THEN 'limit'
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_WARN_RATIO} THEN 'warn'
+           ELSE 'ok'
+         END
+       WHERE day_utc = ?3
+         AND (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) <= ?4
+         AND ${col} + ?1 <= ?5
+         AND state IN ('ok','warn')
+       RETURNING ${LEDGER_COLUMNS}`,
+      granted,
+      t,
+      day,
+      MAX_DAILY_ROWS_WRITTEN_CEILING,
+      cap
+    );
+    if (row) {
+      const ledger2 = toLedgerView(row, wd.ratio, wd.state);
+      const lease = new QuotaLease(resource, day, granted, t, t + LEASE_TTL_SECONDS);
+      return { granted: true, quantum: granted, lease, ledger: ledger2 };
+    }
+    const ledger = this.readRow(day);
+    const totalWritten = ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes + 1;
+    let reason = "CAP_REACHED";
+    const currentReservedNow = resource === "requests" ? ledger.req_reserved : resource === "rows_read" ? ledger.read_reserved : resource === "rows_written" ? ledger.write_reserved : ledger.solo_req_reserved ?? 0;
+    if (ledger.state === "limit" || ledger.state === "shed" || ledger.state === "paused") reason = "STATE_BLOCKED";
+    else if (totalWritten > MAX_DAILY_ROWS_WRITTEN_CEILING) reason = "LEDGER_WRITE_CAP";
+    else if (currentReservedNow >= cap) reason = "CAP_REACHED";
+    return { granted: false, reason, quantum, ledger };
+  }
+  /**
+   * Ring-fenced alarm/archival writes. This budget (`11,520/day`) is separate
+   * from the 65% lease ceiling and only stops at `paused` (≥95%).
+   */
+  recordAlarmWrite(units, nowSec) {
+    const t = nowSec ?? this.now();
+    const day = this.ensureDay(t).day_utc;
+    if (!Number.isSafeInteger(units) || units <= 0) throw new RangeError("recordAlarmWrite requires positive integer units");
+    const wd = this.externalRatioFor(day);
+    const extLiteral = Number(wd.ratio).toFixed(6);
+    const maxExpr = `MAX(req_reserved * 1.0 / ${REQUESTS_LIMIT},
+                    read_reserved * 1.0 / ${ROWS_READ_LIMIT},
+                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT},
+                    ${extLiteral})`;
+    const row = queryOne(
+      this.sql,
+      `UPDATE quota_lease SET
+         alarm_write_used = alarm_write_used + ?1,
+         updated_at = ?2,
+         state = CASE
+           WHEN state = 'paused' OR ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
+           WHEN state = 'limit' OR ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
+           WHEN state = 'warn' OR ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
+           ELSE 'ok'
+         END
+       WHERE day_utc = ?3
+         AND alarm_write_used + ?1 <= ${RING_FENCE_ALARM}
+         AND state <> 'paused'
+       RETURNING ${LEDGER_COLUMNS}`,
+      units,
+      t,
+      day
+    );
+    if (row) {
+      return { ok: true, ledger: toLedgerView(row, wd.ratio, wd.state) };
+    }
+    return { ok: false, ledger: this.readRow(day) };
+  }
+};
+var EdgeQuotaClient = class {
+  leases = /* @__PURE__ */ new Map();
+  ledger = null;
+  deniedUntil = 0;
+  deniedLoad = null;
+  /** Solo-budget denial is isolated: exhausting `solo_requests` never opens the main breaker. */
+  soloDeniedUntil = 0;
+  soloDeniedLoad = null;
+  grantFn;
+  now;
+  jitter;
+  failoverUrl;
+  /** Count of `grant()` DO round-trips; tests assert it stops after limit. */
+  doGrantCalls = 0;
+  constructor(opts) {
+    this.grantFn = opts.grant;
+    this.now = opts.now ?? (() => Math.floor(Date.now() / 1e3));
+    this.jitter = opts.jitter ?? (() => deriveJitter());
+    this.failoverUrl = opts.failoverUrl ?? null;
+  }
+  /**
+   * Adaptive lease quantum for `resource`:
+   *  - cold start / missing or expired lease → tiny `BOOTSTRAP_QUANTA` (an evicted
+   *    isolate that served 1 request cannot burn a 2,500-request lease);
+   *  - active isolate that consumed ≥80% of its current lease within TTL → ×2 ramp,
+   *    hard-capped at the classic `QUANTA[resource]` maximum.
+   */
+  nextQuantum(resource, existing, now, day) {
+    const ladder = LEASE_QUANTUM_LADDER[resource];
+    if (existing && existing.dayUtc === day && !existing.isExpired(now) && existing.shouldRenew()) {
+      const idx = ladder.findIndex((q2) => q2 >= existing.quantum);
+      if (idx === -1) return ladder[ladder.length - 1];
+      return ladder[Math.min(ladder.length - 1, idx + 1)];
+    }
+    return Math.min(QUANTA[resource], ladder[0]);
+  }
+  /** Ledger view only if it belongs to the current UTC day (stale midnight data is ignored). */
+  freshLedger(now) {
+    if (this.ledger && this.ledger.day_utc === utcDay(now)) return this.ledger;
+    return null;
+  }
+  currentLoad() {
+    const now = this.now();
+    if (now < this.deniedUntil && this.deniedLoad) return this.deniedLoad;
+    const fresh = this.freshLedger(now);
+    if (fresh) return computeLoadState(fresh, fresh.external_ratio ?? 0);
+    return "ok";
+  }
+  ledgerView() {
+    return this.freshLedger(this.now());
+  }
+  /** Single-flight: concurrent acquires for the same resource share one DO grant. */
+  pendingGrants = /* @__PURE__ */ new Map();
+  /** Obtain (or renew) a lease for `resource`. Never calls DO after a limit/shed/paused verdict. */
+  async acquire(resource) {
+    const now = this.now();
+    const day = utcDay(now);
+    const existing = this.leases.get(resource);
+    if (existing && existing.dayUtc === day && !existing.isExpired(now) && !existing.shouldRenew()) {
+      return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease: existing };
+    }
+    const pending = this.pendingGrants.get(resource);
+    if (pending) {
+      const r = await pending;
+      if (r.ok) {
+        const lease = this.leases.get(resource);
+        if (lease && lease.dayUtc === day && !lease.isExpired(now)) {
+          return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease };
+        }
+      }
+      return r;
+    }
+    const p = this.acquireInner(resource, now, day).finally(() => {
+      if (this.pendingGrants.get(resource) === p) this.pendingGrants.delete(resource);
+    });
+    this.pendingGrants.set(resource, p);
+    return p;
+  }
+  async acquireInner(resource, now, day) {
+    const isSolo = resource === "solo_requests";
+    if (isSolo && now < this.soloDeniedUntil && this.soloDeniedLoad) {
+      return {
+        ok: false,
+        load: this.soloDeniedLoad,
+        ledger: this.ledger,
+        retryAfterSeconds: Math.max(1, this.soloDeniedUntil - now),
+        reason: "SOLO_CAP_REACHED"
+      };
+    }
+    if (!isSolo && now < this.deniedUntil && this.deniedLoad) {
+      return {
+        ok: false,
+        load: this.deniedLoad,
+        ledger: this.ledger,
+        retryAfterSeconds: Math.max(1, this.deniedUntil - now),
+        reason: "LOCAL_BREAKER"
+      };
+    }
+    if (this.ledger && this.ledger.day_utc === day) {
+      const state = computeLoadState(this.ledger, this.ledger.external_ratio ?? 0);
+      if (state === "limit" || state === "shed" || state === "paused") {
+        return { ok: false, load: state, ledger: this.ledger, retryAfterSeconds: this.retryAfter(now), reason: "STATE_BLOCKED" };
+      }
+    }
+    this.doGrantCalls += 1;
+    let outcome;
+    const quantum = this.nextQuantum(resource, this.leases.get(resource), now, day);
+    try {
+      outcome = await this.grantFn(resource, quantum, now);
+    } catch {
+      outcome = { granted: false, reason: "LEDGER_UNAVAILABLE", ledger: null };
+    }
+    if (outcome.ledger) this.ledger = outcome.ledger;
+    if (outcome.granted) {
+      const lease = new QuotaLease(resource, day, outcome.quantum ?? quantum, now, now + LEASE_TTL_SECONDS);
+      this.leases.set(resource, lease);
+      if (isSolo) {
+        this.soloDeniedUntil = 0;
+        this.soloDeniedLoad = null;
+      } else {
+        this.deniedUntil = 0;
+        this.deniedLoad = null;
+      }
+      return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease };
+    }
+    const ledgerLoad = this.ledger ? computeLoadState(this.ledger, this.ledger.external_ratio ?? 0) : null;
+    const load = outcome.reason === "LEDGER_UNAVAILABLE" ? "limit" : ledgerLoad === "paused" || ledgerLoad === "shed" ? ledgerLoad : "limit";
+    const retryAfter = this.retryAfter(now);
+    if (isSolo) {
+      this.soloDeniedLoad = load;
+      this.soloDeniedUntil = now + retryAfter;
+      return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? "CAP_REACHED" };
+    }
+    this.deniedLoad = load;
+    this.deniedUntil = now + retryAfter;
+    return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? "CAP_REACHED" };
+  }
+  /** Consume units from an already-acquired lease. Returns false if absent/expired/empty. */
+  consume(resource, units = 1) {
+    const lease = this.leases.get(resource);
+    if (!lease) return false;
+    if (lease.isExpired(this.now())) return false;
+    return lease.consume(units);
+  }
+  /** Consume up to `units` from the lease, returning how many were actually consumed. */
+  consumeUpTo(resource, units) {
+    const lease = this.leases.get(resource);
+    if (!lease || lease.isExpired(this.now())) return 0;
+    const n = Math.max(0, Math.min(units, lease.remaining));
+    if (n > 0 && !lease.consume(n)) return 0;
+    return n;
+  }
+  /** Local refund after a guarded operation aborts before doing the work. */
+  refund(resource, units = 1) {
+    const lease = this.leases.get(resource);
+    if (lease && lease.consumed >= units) lease.refund(units);
+  }
+  retryAfter(now) {
+    return secondsToUtcMidnight(now) + this.jitter();
+  }
+};
+function loadHeaderValue(load) {
+  return load === "paused" ? "shed" : load;
+}
+function quotaFailureCode(load) {
+  return load === "paused" ? "E-1107" : "E-1102";
+}
+function parseLeaseCeilingRatio(raw) {
+  if (raw === void 0 || raw === null || raw === "") return LEASE_CEILING_RATIO;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || n > LEASE_CEILING_RATIO) return LEASE_RATIO_BOTH_BOOST;
+  if (n < LEASE_RATIO_BOTH_BOOST) return LEASE_RATIO_BOTH_BOOST;
+  return n;
+}
+
 // src/usage-watchdog.ts
 var CF_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
 var WATCHDOG_TIMEOUT_MS = 3e3;
@@ -2941,171 +4386,6 @@ async function persistWatchdog(rpc, snapshot) {
   }
 }
 var WATCHDOG_DAILY_LIMITS = { ...DAILY_LIMITS };
-
-// src/faucet.ts
-var LEM_PER_LEC = 1e8;
-var FAUCET_DRIP_LEM = 10 * LEM_PER_LEC;
-var FAUCET_COOLDOWN_SECONDS = 600;
-var MAX_FAUCET_CLAIMS_PER_DAY = 50;
-var MAX_FAUCET_ROWS = 2048;
-var FAUCET_ROW_TTL_SECONDS = 86400;
-var MAX_FAUCET_BODY_BYTES = 4096;
-var FAUCET_ADDRESS_MAX_CHARS = 4096;
-var FAUCET_CLAIMS_WRITE_COST = 4;
-var FAUCET_BALANCE_READ_COST = 2;
-var FAUCET_TESTNET_CHAIN_ID = "lec-cloud-1";
-var FAUCET_TESTNET_NETWORK_ID = 1;
-var MAINNET_NETWORK_ID = 76;
-function isTestnetChainId(chainId) {
-  return chainId === FAUCET_TESTNET_CHAIN_ID;
-}
-function isFaucetEnabled(env) {
-  if (env.TESTNET_FAUCET_ENABLED !== "1") return false;
-  if (!isTestnetChainId(env.CHAIN_ID)) return false;
-  if (env.NETWORK_ID === void 0 || env.NETWORK_ID === "") return false;
-  if (Number(env.NETWORK_ID) !== FAUCET_TESTNET_NETWORK_ID) return false;
-  return true;
-}
-var FAUCET_DISABLED_MESSAGE = "FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and NETWORK_ID=1)";
-var BIDI_AND_FORMAT_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
-function canonicalAddressText(address) {
-  return address.replace(BIDI_AND_FORMAT_RE, "").trim();
-}
-var CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-var BECH32M_CONST = 734539939;
-function polymod(values) {
-  const GEN = [996825010, 642813549, 513874426, 1027748829, 705979059];
-  let chk = 1;
-  for (const v of values) {
-    const b = chk >>> 25;
-    chk = ((chk & 33554431) << 5 ^ v) >>> 0;
-    for (let i = 0; i < 5; i++) if ((b >>> i & 1) === 1) chk = (chk ^ GEN[i]) >>> 0;
-  }
-  return chk >>> 0;
-}
-function hrpExpand(hrp) {
-  const out = [];
-  for (const c of hrp) out.push(c.charCodeAt(0) >>> 5);
-  out.push(0);
-  for (const c of hrp) out.push(c.charCodeAt(0) & 31);
-  return out;
-}
-function convertBits(data, from, to, pad) {
-  let acc = 0;
-  let bits = 0;
-  const out = [];
-  const maxv = (1 << to) - 1;
-  for (let i = 0; i < data.length; i++) {
-    const v = data[i];
-    if (v < 0 || v >>> from !== 0) return null;
-    acc = (acc << from | v) >>> 0;
-    bits += from;
-    while (bits >= to) {
-      bits -= to;
-      out.push(acc >>> bits & maxv);
-    }
-  }
-  if (pad) {
-    if (bits > 0) out.push(acc << to - bits & maxv);
-  } else if (bits >= from || (acc << to - bits & maxv) !== 0) {
-    return null;
-  }
-  return out;
-}
-var ADDRESS_HRP_NETWORK = {
-  zu: { networkId: 76, shielded: true },
-  zut: { networkId: 84, shielded: true },
-  zud: { networkId: 68, shielded: true },
-  zur: { networkId: 82, shielded: true },
-  tu: { networkId: 76, shielded: false },
-  tut: { networkId: 84, shielded: false },
-  tud: { networkId: 68, shielded: false },
-  tur: { networkId: 82, shielded: false }
-};
-function validateFaucetAddress(input) {
-  if (typeof input !== "string") return { ok: false, reason: "address must be a string" };
-  const s = input;
-  if (s.length === 0) return { ok: false, reason: "address is empty" };
-  if (s.length > FAUCET_ADDRESS_MAX_CHARS) return { ok: false, reason: "address is too long" };
-  if (/[\u0000-\u001f\u007f\s]/.test(s) || /[^\x21-\x7e]/.test(s)) return { ok: false, reason: "address contains invalid characters" };
-  if (/[A-Z]/.test(s)) return { ok: false, reason: "bech32m addresses must be lowercase" };
-  const sep = s.lastIndexOf("1");
-  if (sep <= 0 || sep + 7 > s.length) return { ok: false, reason: "not a bech32m address" };
-  const hrp = s.slice(0, sep);
-  const info = ADDRESS_HRP_NETWORK[hrp];
-  if (!info) return { ok: false, reason: "unknown Lemonz address prefix" };
-  const dataPart = s.slice(sep + 1);
-  const data = [];
-  for (const ch of dataPart) {
-    const v = CHARSET.indexOf(ch);
-    if (v < 0) return { ok: false, reason: "address contains a non-bech32 character" };
-    data.push(v);
-  }
-  if (data.length < 7) return { ok: false, reason: "address payload is too short" };
-  const check = [...hrpExpand(hrp), ...data];
-  if (polymod(check) !== BECH32M_CONST) return { ok: false, reason: "address checksum failed" };
-  const bytes = convertBits(data.slice(0, -6), 5, 8, false);
-  if (!bytes || bytes.length < 2) return { ok: false, reason: "address payload is malformed" };
-  const p = Uint8Array.from(bytes);
-  if (p[0] !== 1) return { ok: false, reason: "unsupported address version" };
-  if (p[1] !== info.networkId) return { ok: false, reason: "address network byte does not match its prefix" };
-  if (info.networkId === MAINNET_NETWORK_ID) {
-    return { ok: false, reason: "mainnet-network-id (0x4c) addresses are not accepted by the testnet faucet; use a testnet address (zut\u2026/tut\u2026)" };
-  }
-  if (!info.shielded) {
-    if (p.length !== 22) return { ok: false, reason: "transparent address payload has the wrong length" };
-    return { ok: true, address: s, kind: "transparent-tu" };
-  }
-  let pos = 2;
-  let lastType = 0;
-  let hasOrchard = false;
-  let hasPq = false;
-  let hasQk = false;
-  while (pos < p.length) {
-    if (pos + 3 > p.length) return { ok: false, reason: "shielded address is truncated" };
-    const ty = p[pos];
-    const len = p[pos + 1] | p[pos + 2] << 8;
-    pos += 3;
-    if (pos + len > p.length) return { ok: false, reason: "shielded address is truncated" };
-    if (ty <= lastType) return { ok: false, reason: "shielded address has duplicate or out-of-order receivers" };
-    lastType = ty;
-    if (ty === 1 && len === 43) hasOrchard = true;
-    else if (ty === 2 && len === 1602) hasPq = true;
-    else if (ty === 3 && len === 32) hasQk = true;
-    else if (ty === 4 && len === 20) {
-    } else {
-      return { ok: false, reason: "shielded address has an unknown receiver" };
-    }
-    pos += len;
-  }
-  if (!hasOrchard || !hasPq || !hasQk) {
-    return { ok: false, reason: "shielded address needs Orchard + PQ + recovery receivers" };
-  }
-  return { ok: true, address: s, kind: "shielded-zu" };
-}
-function parseFaucetClaimBody(raw) {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new LecError("E-1103", 'INVALID_BODY: body must be a JSON object {"address":"<address>"}');
-  }
-  const keys = Object.keys(raw);
-  if (keys.length !== 1 || keys[0] !== "address") {
-    throw new LecError("E-1103", 'INVALID_BODY: body must be exactly {"address":"<address>"} with no extra fields');
-  }
-  const checked = validateFaucetAddress(raw.address);
-  if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
-  return { ok: true, address: checked.address };
-}
-function faucetStatusSummary(env, claimsToday, totalDripped) {
-  return {
-    enabled: isFaucetEnabled(env),
-    drip_lem: FAUCET_DRIP_LEM,
-    cooldown_s: FAUCET_COOLDOWN_SECONDS,
-    max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
-    claims_today: claimsToday,
-    total_dripped_lem: totalDripped,
-    testnet_only: true
-  };
-}
 
 // src/cbor.ts
 var MAX_DEPTH = 32;
@@ -3663,7 +4943,7 @@ var NeonAdapter = class {
         method: "POST",
         headers: this.headers(),
         body: JSON.stringify({
-          queries: queries.map((q) => ({ query: q.query, params: this.encodeParams(q.params ?? []) }))
+          queries: queries.map((q2) => ({ query: q2.query, params: this.encodeParams(q2.params ?? []) }))
         })
       },
       this.timeoutMs
@@ -4298,10 +5578,314 @@ var SupabaseAdapter = class {
   }
 };
 
+// src/nct.ts
+var NCT_DEPTH = 32;
+var NCT_FRONTIER_BYTES = NCT_DEPTH * 32;
+var NCT_SUBTREE_HEIGHT = 16;
+var NCT_SUBTREE_LEAVES = 1 << NCT_SUBTREE_HEIGHT;
+var NCT_MAX_LEAVES = 2 ** NCT_DEPTH;
+function emptyNctState() {
+  const roots = emptyRootsBn254();
+  const frontier = new Array(NCT_DEPTH);
+  for (let l = 0; l < NCT_DEPTH; l++) frontier[l] = roots[l];
+  return { treeSize: 0, frontier };
+}
+function bitAt(value, level) {
+  return Math.floor(value / 2 ** level) & 1;
+}
+function nctRootFromFrontier(treeSize, frontier) {
+  if (!Number.isSafeInteger(treeSize) || treeSize < 0 || treeSize > NCT_MAX_LEAVES) {
+    throw new RangeError(`nctRootFromFrontier: bad treeSize ${String(treeSize)}`);
+  }
+  if (frontier.length !== NCT_DEPTH) {
+    throw new RangeError(`nctRootFromFrontier: frontier must have ${NCT_DEPTH} entries`);
+  }
+  const roots = emptyRootsBn254();
+  let cur = 0n;
+  for (let l = 0; l < NCT_DEPTH; l++) {
+    if (bitAt(treeSize, l) === 1) {
+      cur = merkleNode(l, frontier[l], cur);
+    } else {
+      cur = merkleNode(l, cur, roots[l]);
+    }
+  }
+  return cur;
+}
+function nctRoot(state) {
+  return nctRootFromFrontier(state.treeSize, state.frontier);
+}
+function nctRootHex(state) {
+  return frToLeHex(nctRoot(state));
+}
+function appendNctLeaves(state, leaves) {
+  const roots = emptyRootsBn254();
+  const frontier = state.frontier.slice();
+  let size = state.treeSize;
+  let hashes = 0;
+  const completedSubtrees = [];
+  for (const leaf of leaves) {
+    if (typeof leaf !== "bigint" || leaf < 0n || leaf >= BN254_FR_MODULUS) {
+      throw new RangeError("appendNctLeaves: leaf is not a canonical BN254 Fr element");
+    }
+    if (size >= NCT_MAX_LEAVES) {
+      throw new RangeError("appendNctLeaves: tree is full (2^32 leaves)");
+    }
+    let cur = leaf;
+    let l = 0;
+    let pos = size;
+    while (l < NCT_DEPTH && bitAt(pos, l) === 1) {
+      const left = frontier[l];
+      if (left >= BN254_FR_MODULUS) {
+        throw new Error(`appendNctLeaves: frontier[${l}] is not a canonical Fr element`);
+      }
+      cur = merkleNode(l, left, cur);
+      hashes += 1;
+      l += 1;
+    }
+    if (l >= NCT_DEPTH) throw new Error("appendNctLeaves: tree overflow");
+    frontier[l] = cur;
+    for (let k = 0; k < l; k++) frontier[k] = roots[k];
+    pos += 1;
+    size = pos;
+    if (size % NCT_SUBTREE_LEAVES === 0) {
+      completedSubtrees.push({
+        index: size / NCT_SUBTREE_LEAVES - 1,
+        root: frontier[NCT_SUBTREE_HEIGHT],
+        leafCount: NCT_SUBTREE_LEAVES,
+        completedTreeSize: size
+      });
+    }
+  }
+  nctRootFromFrontier(size, frontier);
+  hashes += NCT_DEPTH;
+  return { state: { treeSize: size, frontier }, completedSubtrees, hashes };
+}
+function encodeNctFrontier(frontier) {
+  if (frontier.length !== NCT_DEPTH) {
+    throw new RangeError(`encodeNctFrontier: expected ${NCT_DEPTH} entries`);
+  }
+  const out = new Uint8Array(NCT_FRONTIER_BYTES);
+  for (let l = 0; l < NCT_DEPTH; l++) out.set(frToLe32(frontier[l]), l * 32);
+  return out;
+}
+function decodeNctFrontier(blob) {
+  if (blob.length !== NCT_FRONTIER_BYTES) {
+    throw new RangeError(`decodeNctFrontier: expected ${NCT_FRONTIER_BYTES} B, got ${blob.length} B`);
+  }
+  const frontier = new Array(NCT_DEPTH);
+  for (let l = 0; l < NCT_DEPTH; l++) {
+    const v = le32ToFrCanonical(blob.subarray(l * 32, l * 32 + 32));
+    if (v === null) {
+      throw new RangeError(`decodeNctFrontier: frontier[${l}] is not a canonical BN254 Fr element`);
+    }
+    frontier[l] = v;
+  }
+  return frontier;
+}
+function snapshotNctState(state) {
+  return {
+    prevTreeSize: state.treeSize,
+    prevFrontierBlob: encodeNctFrontier(state.frontier),
+    prevNoteRoot: nctRootHex(state)
+  };
+}
+var EMPTY_NCT_ROOT_HEX = frToLeHex(emptyRootsBn254()[32]);
+var NCT_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS nct_frontier (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tree_size INTEGER NOT NULL,
+    note_root TEXT NOT NULL,
+    frontier BLOB NOT NULL CHECK(length(frontier) = 1024),
+    updated_height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS nct_subtrees (
+    subtree_index INTEGER PRIMARY KEY,
+    root TEXT NOT NULL,
+    leaf_count INTEGER NOT NULL,
+    completing_height INTEGER NOT NULL,
+    completing_hash TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS shielded_nullifiers (
+    nf BLOB PRIMARY KEY,
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL,
+    leaf_index INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS valid_anchors (
+    anchor TEXT PRIMARY KEY,
+    height INTEGER NOT NULL,
+    tree_size INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS nct_undo (
+    height INTEGER PRIMARY KEY,
+    prev_tree_size INTEGER NOT NULL,
+    prev_frontier_blob BLOB NOT NULL CHECK(length(prev_frontier_blob) = 1024),
+    prev_note_root TEXT NOT NULL,
+    prev_nullifier_root TEXT NOT NULL,
+    added_nfs_blob BLOB
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS shielded_txs (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 32768),
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS shielded_txs_height ON shielded_txs(height)`,
+  `CREATE TABLE IF NOT EXISTS shielded_pending (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    fee_lem TEXT NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 32768),
+    received_at INTEGER NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1))
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS pending_shielded_nullifiers (
+    nf BLOB PRIMARY KEY,
+    txid BLOB NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`
+];
+function loadNctState(sql) {
+  const row = queryOne(
+    sql,
+    `SELECT tree_size, note_root, frontier, updated_height FROM nct_frontier WHERE id = 1`
+  );
+  if (!row) {
+    const st = emptyNctState();
+    return {
+      ...st,
+      rootHex: EMPTY_NCT_ROOT_HEX,
+      updatedHeight: 0,
+      exists: false
+    };
+  }
+  const frontier = decodeNctFrontier(toBytes(row.frontier));
+  const state = { treeSize: Number(row.tree_size), frontier };
+  const derived = nctRootHex(state);
+  if (derived !== String(row.note_root).toLowerCase()) {
+    throw new Error(
+      `nct_frontier corrupt: stored note_root ${String(row.note_root)} != frontier-derived ${derived}`
+    );
+  }
+  return { ...state, rootHex: derived, updatedHeight: Number(row.updated_height), exists: true };
+}
+function writeNctState(sql, state, height) {
+  const rootHex = nctRootHex(state);
+  const blob = toBlob(encodeNctFrontier(state.frontier));
+  sql.exec(
+    `INSERT INTO nct_frontier (id, tree_size, note_root, frontier, updated_height) VALUES (1, ?1, ?2, ?3, ?4)
+     ON CONFLICT(id) DO UPDATE SET tree_size = excluded.tree_size, note_root = excluded.note_root,
+       frontier = excluded.frontier, updated_height = excluded.updated_height`,
+    state.treeSize,
+    rootHex,
+    blob,
+    height
+  );
+  return rootHex;
+}
+function recordNctSubtree(sql, sub, height, blockHashHex) {
+  sql.exec(
+    `INSERT INTO nct_subtrees (subtree_index, root, leaf_count, completing_height, completing_hash)
+     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(subtree_index) DO NOTHING`,
+    sub.index,
+    frToLeHex(sub.root),
+    sub.leafCount,
+    height,
+    blockHashHex
+  );
+}
+function recordValidAnchor(sql, anchorHex, height, treeSize) {
+  sql.exec(
+    `INSERT INTO valid_anchors (anchor, height, tree_size) VALUES (?1, ?2, ?3) ON CONFLICT(anchor) DO NOTHING`,
+    anchorHex.toLowerCase(),
+    height,
+    treeSize
+  );
+}
+function isValidAnchor(sql, anchorHex) {
+  const a = anchorHex.toLowerCase();
+  if (a === EMPTY_NCT_ROOT_HEX) return true;
+  const row = queryOne(sql, `SELECT anchor FROM valid_anchors WHERE anchor = ?1`, a);
+  return row !== null;
+}
+function rollbackShieldedState(sql, forkHeight) {
+  const undoRow = queryOne(
+    sql,
+    `SELECT height, prev_tree_size, prev_frontier_blob, prev_note_root, prev_nullifier_root, added_nfs_blob
+       FROM nct_undo WHERE height > ?1 ORDER BY height ASC LIMIT 1`,
+    forkHeight
+  );
+  sql.exec(`DELETE FROM nct_subtrees WHERE completing_height > ?1`, forkHeight);
+  sql.exec(`DELETE FROM shielded_nullifiers WHERE height > ?1`, forkHeight);
+  sql.exec(`DELETE FROM valid_anchors WHERE height > ?1 AND height > 0`, forkHeight);
+  sql.exec(`DELETE FROM shielded_txs WHERE height > ?1`, forkHeight);
+  sql.exec(`DELETE FROM nct_undo WHERE height > ?1`, forkHeight);
+  if (!undoRow) {
+    return { restored: false, prevNoteRoot: null, prevNullifierRoot: null };
+  }
+  const state = {
+    treeSize: Number(undoRow.prev_tree_size),
+    frontier: decodeNctFrontier(toBytes(undoRow.prev_frontier_blob))
+  };
+  const rootHex = nctRootHex(state);
+  if (state.treeSize > 0 && rootHex !== String(undoRow.prev_note_root).toLowerCase()) {
+    throw new Error("nct_undo corrupt: prev_note_root does not match prev_frontier_blob");
+  }
+  const blob = toBlob(encodeNctFrontier(state.frontier));
+  sql.exec(
+    `INSERT INTO nct_frontier (id, tree_size, note_root, frontier, updated_height) VALUES (1, ?1, ?2, ?3, ?4)
+     ON CONFLICT(id) DO UPDATE SET tree_size = excluded.tree_size, note_root = excluded.note_root,
+       frontier = excluded.frontier, updated_height = excluded.updated_height`,
+    state.treeSize,
+    rootHex,
+    blob,
+    forkHeight
+  );
+  return {
+    restored: true,
+    prevNoteRoot: String(undoRow.prev_note_root).toLowerCase(),
+    prevNullifierRoot: String(undoRow.prev_nullifier_root).toLowerCase()
+  };
+}
+function encodeAddedNullifiers(nfs) {
+  const out = new Uint8Array(nfs.length * 32);
+  for (let i = 0; i < nfs.length; i++) {
+    if (nfs[i].length !== 32) throw new Error("encodeAddedNullifiers: nf must be 32 bytes");
+    out.set(nfs[i], i * 32);
+  }
+  return out;
+}
+function computeShieldedTxid(raw) {
+  const domain = new TextEncoder().encode("LECS1_TXID_V1");
+  const buf = new Uint8Array(domain.length + raw.length);
+  buf.set(domain, 0);
+  buf.set(raw, domain.length);
+  return sha256(buf);
+}
+
 // src/chain-do.ts
 var MAX_IDEMPOTENCY_ROWS = 4096;
 var MAX_SYNC_BRANCH_BLOCKS = 1e4;
 var MAX_SYNC_BRANCH_BUNDLE_BYTES = 16 * 1024 * 1024;
+var EMPTY_NOTE_TREE_ROOT_HEX = "64a00486748725e63b49b556f9d0d763e8b53fcbc5fdc0733b91ec25ae16de0f";
+var ZERO_NOTE_ROOT_HEX = "00".repeat(32);
+function canonicalNoteRoot(noteTreeSize, noteRoot) {
+  const size = typeof noteTreeSize === "bigint" ? Number(noteTreeSize) : noteTreeSize;
+  const root = noteRoot.toLowerCase();
+  if (size === 0 && root === ZERO_NOTE_ROOT_HEX) return EMPTY_NOTE_TREE_ROOT_HEX;
+  return root;
+}
+function noteRootMatchesHeader(noteTreeSize, stateNoteRoot, headerNoteRoot) {
+  const size = typeof noteTreeSize === "bigint" ? Number(noteTreeSize) : noteTreeSize;
+  const header = headerNoteRoot.toLowerCase();
+  const state = stateNoteRoot.toLowerCase();
+  if (size === 0) {
+    if (header === EMPTY_NOTE_TREE_ROOT_HEX || header === ZERO_NOTE_ROOT_HEX) return true;
+    return header === state;
+  }
+  return header === state;
+}
 var CHAIN_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS chain_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -4319,7 +5903,9 @@ var CHAIN_SCHEMA_STATEMENTS = [
     cumulative_work BLOB NOT NULL,
     finality TEXT NOT NULL DEFAULT 'POW_UNFINALIZED' CHECK (finality IN ('FINALIZED_QC','POW_UNFINALIZED')),
     qc_phase TEXT NOT NULL DEFAULT 'bootstrap_5_7' CHECK (qc_phase IN ('bootstrap_5_7','bft_43_64')),
-    compact BLOB
+    compact BLOB,
+    body_root TEXT,
+    block_id BLOB
   )`,
   `CREATE TABLE IF NOT EXISTS orphan_blocks (
     hash BLOB PRIMARY KEY,
@@ -4446,7 +6032,74 @@ var CHAIN_SCHEMA_STATEMENTS = [
     claims_today INTEGER NOT NULL DEFAULT 0,
     claim_seq INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
-  ) WITHOUT ROWID`
+  ) WITHOUT ROWID`,
+  // ── Phase 8 Wave 2A — public (transparent) LECT1 UTXO set, mempool and per-height finality ──
+  // `public_utxos` is the real transparent UTXO set: the output of every admitted
+  // LECT1 tx, spent atomically inside `admitBlock`'s transaction. `value_pools_root`
+  // in chain_meta commits to this set (SHA-256 over the sorted unspent entries).
+  `CREATE TABLE IF NOT EXISTS public_utxos (
+    txid BLOB NOT NULL,
+    vout INTEGER NOT NULL,
+    account_id BLOB NOT NULL,
+    value_lem INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    spent_at INTEGER,
+    spent_txid BLOB,
+    PRIMARY KEY (txid, vout)
+  )`,
+  `CREATE INDEX IF NOT EXISTS public_utxos_acct ON public_utxos(account_id, spent_at)`,
+  `CREATE TABLE IF NOT EXISTS public_txs (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 8192),
+    fee_lem INTEGER NOT NULL DEFAULT 0,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS public_txs_height ON public_txs(height)`,
+  `CREATE TABLE IF NOT EXISTS pending_public_txs (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    expiry_height INTEGER NOT NULL,
+    payload BLOB NOT NULL CHECK(length(payload) <= 8192),
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1)),
+    mint_nonce TEXT
+  ) WITHOUT ROWID`,
+  // Burned faucet mint nonces: one row per mint_nonce, forever bound to its txid.
+  // A replay of the SAME mint tx is idempotent; any other tx with the same nonce
+  // is rejected `409 DUPLICATE_MINT` (never a double mint, even across a reorg).
+  `CREATE TABLE IF NOT EXISTS public_mints (
+    mint_nonce TEXT PRIMARY KEY,
+    txid BLOB NOT NULL UNIQUE,
+    height INTEGER,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS pending_public_inputs (
+    outpoint TEXT PRIMARY KEY,
+    txid BLOB NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS finality_checkpoints (
+    height INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL,
+    epoch INTEGER NOT NULL,
+    qc_bitmap BLOB NOT NULL,
+    qc_sig BLOB NOT NULL,
+    qc_phase TEXT NOT NULL,
+    roots BLOB NOT NULL,
+    finalized_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Canonical note-root history for the LECB1 bundle anchor check (#679 / B-3).
+  `CREATE TABLE IF NOT EXISTS note_roots_seen (
+    note_root TEXT PRIMARY KEY,
+    height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Phase 8B Wave 2 — real depth-32 Poseidon1-BN254 NCT tables (nct_frontier,
+  // nct_subtrees, shielded_nullifiers, valid_anchors, nct_undo, shielded_txs,
+  // shielded_pending, pending_shielded_nullifiers). Additive: blocks without
+  // shielded bundles never touch these tables (zero re-genesis for blocks 0..4).
+  ...NCT_SCHEMA_STATEMENTS
 ];
 function metaToCborObject(m) {
   return {
@@ -4488,8 +6141,14 @@ function metaToCborObject(m) {
       signer_bitmap: m.validator_transition.signer_bitmap,
       aggregate_sig: m.validator_transition.aggregate_sig
     } : null,
-    quota_day: m.quota_day
+    quota_day: m.quota_day,
+    public_utxo_supply_lem: m.public_utxo_supply_lem ?? "0",
+    faucet_minted_lem: m.faucet_minted_lem ?? "0"
   };
+}
+function cborStrOpt(o, k, dflt) {
+  const v = o[k];
+  return typeof v === "string" ? v : dflt;
 }
 function encodeChainMeta(m) {
   return cborEncode(metaToCborObject(m));
@@ -4565,7 +6224,9 @@ function decodeChainMeta(bytes) {
     bootstrap_vote_authorized: cborBool(o, "bootstrap_vote_authorized"),
     bonded_validators: cborNum(o, "bonded_validators"),
     validator_transition: transition,
-    quota_day: cborStr(o, "quota_day")
+    quota_day: cborStr(o, "quota_day"),
+    public_utxo_supply_lem: cborStrOpt(o, "public_utxo_supply_lem", "0"),
+    faucet_minted_lem: cborStrOpt(o, "faucet_minted_lem", "0")
   };
 }
 function validateSignerBitmap(bitmapHex, totalValidators) {
@@ -4719,6 +6380,8 @@ var ChainDO = class {
   /** Idempotent schema + seed. */
   init() {
     execStatements(this.sql, CHAIN_SCHEMA_STATEMENTS);
+    this.ensureColumn("blocks", "body_root", "body_root TEXT");
+    this.ensureColumn("blocks", "block_id", "block_id BLOB");
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`
@@ -4745,6 +6408,415 @@ var ChainDO = class {
   /** Overwrite metadata (used by genesis/bootstrap tests and admin flows). */
   replaceMeta(meta) {
     this.writeMeta(meta);
+  }
+  /** Add a column to an existing SQLite table when it is missing (idempotent). */
+  ensureColumn(table, column, ddl) {
+    try {
+      const cols = queryAll(this.sql, `PRAGMA table_info(${table})`);
+      if (cols.some((c) => String(c.name).toLowerCase() === column.toLowerCase())) return;
+    } catch {
+    }
+    try {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column/i.test(msg)) throw err;
+    }
+  }
+  // ─────────── Phase 8B Wave 4 — block body commitment (`body_root` / `block_id`) ───────────
+  /**
+   * Canonical block body of a persisted block from its storage tables: legacy bundles
+   * (`archive_outbox` `block:*`), `LECT1` public txs (`public_txs.raw`) and `LECS1`
+   * shielded bundles (`shielded_txs.raw`) in wire order.
+   */
+  storedBlockBody(height) {
+    const bundles = queryAll(
+      this.sql,
+      `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
+      String(height)
+    ).map((r) => toBytes(r.payload));
+    const publicTxs = queryAll(
+      this.sql,
+      `SELECT raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+      height
+    ).map((r) => toBytes(r.raw));
+    const shieldedBundles = queryAll(
+      this.sql,
+      `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
+      height
+    ).map((r) => toBytes(r.raw));
+    return { bundles, publicTxs, shieldedBundles };
+  }
+  /**
+   * Canonical `body_root` of a block on the local chain (genesis `0` ⇒ empty body root).
+   * New blocks store `body_root` at admission; legacy blocks mined before Phase 8B Wave 4
+   * (live heights `0..N`) derive it deterministically from their stored body — no
+   * re-genesis, no header rewrite, `GENESIS_HASH` untouched.
+   */
+  blockBodyRootHex(height) {
+    if (height === 0) return EMPTY_BODY_ROOT_HEX;
+    const row = queryOne(
+      this.sql,
+      `SELECT body_root FROM blocks WHERE height = ?1`,
+      height
+    );
+    if (!row) throw new LecError("E-1102", `body_root: block ${height} missing`);
+    if (typeof row.body_root === "string" && /^[0-9a-f]{64}$/i.test(row.body_root)) {
+      return row.body_root.toLowerCase();
+    }
+    const b = this.storedBlockBody(height);
+    return computeBodyRootHex(b.bundles, b.publicTxs, b.shieldedBundles);
+  }
+  /** Body-committed block identifier `BLAKE3("LEC_BLOCK_ID_V1" || hash || body_root)`. */
+  blockIdHexFor(hashHex, bodyRootHex) {
+    return computeBlockIdHex(hashHex, bodyRootHex);
+  }
+  // ─────────── Phase 8 Wave 2A — public UTXO set helpers ───────────
+  publicUtxoEntries() {
+    const rows = queryAll(
+      this.sql,
+      `SELECT txid, vout, value_lem, account_id FROM public_utxos WHERE spent_at IS NULL`
+    );
+    return rows.map((r) => ({
+      txid: toBytes(r.txid),
+      vout: Number(r.vout),
+      valueLem: BigInt(Number(r.value_lem)),
+      accountId: toBytes(r.account_id)
+    }));
+  }
+  /** Deterministic canonical commitment over the live unspent public UTXO set. */
+  publicUtxoRootHex() {
+    return publicUtxoRoot(this.publicUtxoEntries());
+  }
+  publicUtxoSupplyLem() {
+    let sum = 0n;
+    for (const e of this.publicUtxoEntries()) sum += e.valueLem;
+    return sum;
+  }
+  faucetMintedLem() {
+    const row = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(u.value_lem), 0) AS total FROM public_utxos u JOIN public_txs t ON t.txid = u.txid WHERE t.kind = 2`
+    );
+    return BigInt(Number(row?.total ?? 0));
+  }
+  recordNoteRootSeen(root, height) {
+    this.sql.exec(
+      `INSERT INTO note_roots_seen (note_root, height) VALUES (?1, ?2) ON CONFLICT(note_root) DO NOTHING`,
+      root.toLowerCase(),
+      height
+    );
+  }
+  /**
+   * LECB1 bundle anchor check against canonical note-root history (Suçuk #679 / B-3).
+   * While the chain's Poseidon note tree is empty (`note_tree_size === 0`) the
+   * dev-fixture Groth16 gate is the only bundle source and the anchor carries no
+   * note commitment; once any note exists the anchor must equal the current
+   * canonical note_root or a root previously committed on the canonical chain.
+   */
+  assertBundleAnchorCanonical(anchorHex, meta) {
+    if (meta.note_tree_size <= 0) return;
+    const current = canonicalNoteRoot(meta.note_tree_size, meta.note_root).toLowerCase();
+    if (current === EMPTY_NOTE_TREE_ROOT_HEX.toLowerCase()) return;
+    const anchor = anchorHex.toLowerCase();
+    if (anchor === current) {
+      this.recordNoteRootSeen(current, meta.tip_height);
+      return;
+    }
+    const seen = queryOne(
+      this.sql,
+      `SELECT note_root FROM note_roots_seen WHERE note_root = ?1`,
+      anchor
+    );
+    if (seen) return;
+    throw new LecError(
+      "E-1105",
+      `STALE_ANCHOR_OR_BAD_PARENT: bundle anchor ${anchor.slice(0, 16)}\u2026 is not a canonical note_root in chain history`
+    );
+  }
+  /** Drop expired pending public txs and stale outpoint reservations. */
+  purgeExpiredPublicPending(tipHeight, now) {
+    this.sql.exec(
+      `DELETE FROM pending_public_txs WHERE expiry_height > 0 AND expiry_height < ?1`,
+      tipHeight
+    );
+    this.sql.exec(
+      `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
+      now
+    );
+  }
+  verifiedPublicPendingCount(tipHeight) {
+    const row = queryOne(
+      this.sql,
+      `SELECT COUNT(*) AS c FROM pending_public_txs WHERE verified = 1 AND (expiry_height = 0 OR expiry_height >= ?1)`,
+      tipHeight
+    );
+    return Number(row?.c ?? 0);
+  }
+  /** Oldest-first hex payloads of verified, non-expired pending public txs (for /v1/work). */
+  getPendingPublicHex(limit = 8) {
+    const m = this.readMeta();
+    const rows = queryAll(
+      this.sql,
+      `SELECT payload FROM pending_public_txs
+       WHERE verified = 1 AND (expiry_height = 0 OR expiry_height >= ?1)
+       ORDER BY received_at ASC, txid ASC LIMIT ?2`,
+      m.tip_height,
+      Math.max(1, Math.min(limit, 8))
+    );
+    return rows.map((r) => toHex(toBytes(r.payload)));
+  }
+  /**
+   * Real confirmed + pending public balance for one 20-byte account id.
+   * Transparent coins are public data; no key or address is stored here.
+   */
+  getPublicAccount(accountIdHex, nowSec) {
+    const acct = accountIdHex.toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(acct)) {
+      throw new LecError("E-1103", "INVALID_ACCOUNT_ID: account_id must be 20-byte (40 hex)");
+    }
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    this.purgeExpiredPublicPending(meta.tip_height, now);
+    const rows = queryAll(
+      this.sql,
+      `SELECT txid, vout, value_lem, height FROM public_utxos
+       WHERE account_id = ?1 AND spent_at IS NULL ORDER BY height ASC, txid ASC, vout ASC`,
+      toBlob(fromHex(acct))
+    );
+    let confirmed = 0n;
+    let pendingOut = 0n;
+    const utxos = rows.map((r) => {
+      const txidHex = toHex(toBytes(r.txid));
+      const reservation = queryOne(
+        this.sql,
+        `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+        outpointKey(txidHex, Number(r.vout))
+      );
+      const reservedBy = reservation && Number(reservation.expires_at) > now ? toHex(toBytes(reservation.txid)) : null;
+      const value = BigInt(Number(r.value_lem));
+      confirmed += value;
+      if (reservedBy !== null) pendingOut += value;
+      const finalized = Number(r.height) <= meta.finalized_height;
+      return {
+        txid: txidHex,
+        vout: Number(r.vout),
+        value_lem: Number(r.value_lem),
+        height: Number(r.height),
+        finalized,
+        spendable: finalized && reservedBy === null,
+        reserved_by: reservedBy
+      };
+    });
+    let pendingIn = 0n;
+    const incoming = [];
+    const pendingRows = queryAll(
+      this.sql,
+      `SELECT txid, payload FROM pending_public_txs WHERE verified = 1`
+    );
+    for (const pr of pendingRows) {
+      try {
+        const pt = parseLect1Tx(toBytes(pr.payload));
+        for (let vout = 0; vout < pt.outputs.length; vout++) {
+          const o = pt.outputs[vout];
+          if (toHex(o.accountId) === acct) {
+            pendingIn += o.valueLem;
+            incoming.push({ txid: toHex(toBytes(pr.txid)), value_lem: Number(o.valueLem), vout });
+          }
+        }
+      } catch {
+      }
+    }
+    return {
+      ok: true,
+      account_id: acct,
+      confirmed_lem: Number(confirmed),
+      pending_in_lem: Number(pendingIn),
+      pending_out_lem: Number(pendingOut),
+      finalized_height: meta.finalized_height,
+      height: meta.tip_height,
+      utxo_count: utxos.length,
+      utxos,
+      incoming_pending: incoming
+    };
+  }
+  /**
+   * Validate and enqueue one `LECT1` public tx. Signature verification is the
+   * caller's job (edge verifier / DO fetch handler sets `verified: true`).
+   * All lem conservation math is bigint; value conservation needs the spent UTXOs.
+   */
+  submitPublicTx(bytes, opts = {}) {
+    const now = opts.nowSec ?? this.nowSec();
+    const tx = parseLect1Tx(bytes);
+    const meta = this.readMeta();
+    if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+      throw new LecError("E-1103", "GENESIS_MISMATCH: tx genesis_hash does not match this chain");
+    }
+    if (opts.verified !== true) {
+      throw new LecError("E-1103", "PROOF_NOT_VERIFIED: LECT1 tx requires edge Ed25519 verification");
+    }
+    const txidBytes = lect1Txid(tx);
+    const txidHex = toHex(txidBytes);
+    const kindName = tx.kind === LECT1_KIND_MINT ? "mint" : "public";
+    return this.ctx.storage.transactionSync(() => {
+      const mined = queryOne(
+        this.sql,
+        `SELECT txid FROM public_txs WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (mined) return { ok: true, txid: txidHex, state: "accepted", kind: kindName, duplicate: true };
+      const pendingSame = queryOne(
+        this.sql,
+        `SELECT txid FROM pending_public_txs WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (pendingSame) return { ok: true, txid: txidHex, state: "accepted", kind: kindName, duplicate: true };
+      if (tx.expiryHeight !== 0n && BigInt(meta.tip_height) > tx.expiryHeight) {
+        throw new LecError("E-1103", `LECT1_EXPIRED: tx expiry_height ${tx.expiryHeight.toString()} < tip ${meta.tip_height}`);
+      }
+      this.purgeExpiredPublicPending(meta.tip_height, now);
+      if (this.verifiedPublicPendingCount(meta.tip_height) >= PUBLIC_MEMPOOL_CAP) {
+        throw new LecError("E-1107", `NODE_PAUSED: public mempool full (${PUBLIC_MEMPOOL_CAP} pending txs)`);
+      }
+      if (tx.kind === LECT1_KIND_MINT) {
+        if (opts.allowMint !== true) {
+          throw new LecError("E-1103", "MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)", {
+            httpStatus: 403
+          });
+        }
+        if (!isFaucetEnabled({
+          TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+          CHAIN_ID: this.env.CHAIN_ID,
+          NETWORK_ID: this.env.NETWORK_ID
+        })) {
+          throw new LecError("E-1103", "FAUCET_DISABLED: the testnet faucet is not enabled on this node", { httpStatus: 403 });
+        }
+        const expectedOp = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+        if (!expectedOp) {
+          throw new LecError("E-1103", "FAUCET_OPERATOR_KEY_UNCONFIGURED: set FAUCET_SIGNING_KEY or FAUCET_OPERATOR_PUBKEY");
+        }
+        if (toHex(tx.faucetPk) !== expectedOp.toLowerCase()) {
+          throw new LecError("E-1103", "MINT_OPERATOR_MISMATCH: faucet_pk does not match the pinned operator key");
+        }
+        const nonceKey = (tx.mintNonce ?? 0n).toString();
+        const burned = queryOne(
+          this.sql,
+          `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+          nonceKey
+        );
+        if (burned && toHex(toBytes(burned.txid)) !== txidHex) {
+          throw new LecError("E-1104", `DUPLICATE_MINT: mint_nonce ${nonceKey} is already bound to another mint tx`, {
+            httpStatus: 409
+          });
+        }
+        const pendNonce = queryOne(
+          this.sql,
+          `SELECT txid FROM pending_public_txs WHERE mint_nonce = ?1`,
+          nonceKey
+        );
+        if (pendNonce && toHex(toBytes(pendNonce.txid)) !== txidHex) {
+          throw new LecError("E-1104", `DUPLICATE_MINT: mint_nonce ${nonceKey} already pending`, { httpStatus: 409 });
+        }
+        this.sql.exec(
+          `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+           VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)`,
+          toBlob(txidBytes),
+          tx.kind,
+          now,
+          Number(tx.expiryHeight),
+          toBlob(bytes),
+          nonceKey
+        );
+        this.dataWrites += 1;
+        return { ok: true, txid: txidHex, state: "accepted", kind: kindName };
+      }
+      const seenKeys = /* @__PURE__ */ new Set();
+      let inSum = 0n;
+      for (const inp of tx.inputs) {
+        const prevHex = toHex(inp.prevTxid);
+        const key = outpointKey(prevHex, inp.prevVout);
+        if (seenKeys.has(key)) {
+          throw new LecError("E-1103", `LECT1_INVALID: duplicate input outpoint ${key}`);
+        }
+        seenKeys.add(key);
+        const utxo = queryOne(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(inp.prevTxid),
+          inp.prevVout
+        );
+        if (!utxo) throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+        if (utxo.spent_at !== null) {
+          throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+        }
+        if (toHex(toBytes(utxo.account_id)).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+          throw new LecError(
+            "E-1103",
+            `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+            { httpStatus: 422 }
+          );
+        }
+        const reserved = queryOne(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+          key
+        );
+        if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+          throw new LecError("E-1104", `OUTPOINT_RESERVED: ${key} is reserved by another pending tx`, {
+            httpStatus: 409
+          });
+        }
+        inSum += BigInt(Number(utxo.value_lem));
+      }
+      let outSum = 0n;
+      for (const o of tx.outputs) outSum += o.valueLem;
+      if (inSum !== outSum) {
+        throw new LecError(
+          "E-1103",
+          `VALUE_CONSERVATION: \u03A3in ${inSum.toString()} != \u03A3out ${outSum.toString()} (fee must be 0 in testnet v1)`
+        );
+      }
+      if (inSum > MAX_SUPPLY_LEM) {
+        throw new LecError("E-1106", "VALUE_OVERFLOW: amount exceeds MAX_SUPPLY");
+      }
+      this.sql.exec(
+        `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+        toBlob(txidBytes),
+        tx.kind,
+        now,
+        Number(tx.expiryHeight),
+        toBlob(bytes)
+      );
+      for (const inp of tx.inputs) {
+        const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+        this.sql.exec(
+          `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          key,
+          toBlob(txidBytes),
+          now + 3600
+        );
+      }
+      this.dataWrites += 2 + tx.inputs.length;
+      return { ok: true, txid: txidHex, state: "accepted", kind: kindName };
+    });
+  }
+  /** Chain state needed by the worker finalizer to build a real 5/7 QC. */
+  getFinalityState() {
+    const m = this.readMeta();
+    return {
+      chain_id: m.chain_id,
+      network_id: m.network_id,
+      genesis_hash: m.genesis_hash,
+      validator_set_root: m.validator_set_root,
+      height: m.tip_height,
+      hash: m.tip_hash,
+      finalized_height: m.finalized_height,
+      finalized_hash: m.finalized_hash,
+      epoch: m.epoch,
+      qc_phase: m.qc_phase
+    };
   }
   // ─────────── Quota ledger (P0-01) ───────────
   grantLease(resource, quantum, nowSec) {
@@ -4784,7 +6856,7 @@ var ChainDO = class {
       finalized_hash: m.finalized_hash,
       note_tree_size: m.note_tree_size,
       nullifier_tree_size: m.nullifier_tree_size,
-      note_root: m.note_root,
+      note_root: canonicalNoteRoot(m.note_tree_size, m.note_root),
       nullifier_root: m.nullifier_root,
       value_pools_root: m.value_pools_root,
       turnstile_root: m.turnstile_root,
@@ -4844,6 +6916,10 @@ var ChainDO = class {
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
       faucet_drip_total_lem: Number(faucet?.total ?? 0),
       faucet_claims_today: faucetClaimsToday,
+      public_utxo_supply_lem: m.public_utxo_supply_lem ?? "0",
+      faucet_minted_lem: m.faucet_minted_lem ?? "0",
+      public_tx_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0),
+      ...this.getShieldedStateView(),
       ts: now
     };
   }
@@ -5086,7 +7162,9 @@ var ChainDO = class {
    */
   getWorkView(maxCount = LWMA1_N + 1) {
     const m = this.readMeta();
+    const now = this.nowSec();
     const pw = this.getPowWindow(maxCount);
+    const shieldedHex = this.getPendingShieldedHex(now);
     return {
       ...pw,
       pvk_sha256: m.pvk_sha256,
@@ -5095,7 +7173,14 @@ var ChainDO = class {
       epoch: m.epoch,
       fee_step: m.fee_step,
       note_tree_size: m.note_tree_size,
-      nullifier_tree_size: m.nullifier_tree_size
+      nullifier_tree_size: m.nullifier_tree_size,
+      // Phase 8 Wave 2A: verified pending LECT1 txs the next block should pack.
+      pending: {
+        public_hex: this.getPendingPublicHex(8),
+        public_count: this.verifiedPublicPendingCount(m.tip_height),
+        shielded_hex: shieldedHex,
+        shielded_count: shieldedHex.length
+      }
     };
   }
   // ─────────── Submission intake ───────────
@@ -5118,6 +7203,19 @@ var ChainDO = class {
     const txidBytes = computeTxid(bundle);
     const txidHex = toHex(txidBytes);
     const verified = opts.verified === true;
+    {
+      const seenNf = [];
+      const set = /* @__PURE__ */ new Set();
+      for (const nf of bundle.nullifiers) {
+        const hex = toHex(nf);
+        if (set.has(hex)) {
+          throw new LecError("E-1104", "NULLIFIER_SPENT: duplicate nullifier inside bundle");
+        }
+        set.add(hex);
+      }
+      void seenNf;
+    }
+    this.assertBundleAnchorCanonical(toHex(bundle.anchor), meta);
     return this.ctx.storage.transactionSync(() => {
       if (opts.idempotencyKey) {
         const prev = queryOne(
@@ -5130,13 +7228,24 @@ var ChainDO = class {
           if (prevHash !== txidHex) {
             throw new LecError("E-1108", "IDEMPOTENCY_CONFLICT: idempotency key reused with a different bundle");
           }
+          const storedRow = queryOne(
+            this.sql,
+            `SELECT verified FROM pending_txs WHERE txid = ?1`,
+            toBlob(txidBytes)
+          );
+          let storedVerified = storedRow ? Number(storedRow.verified) === 1 : false;
+          if (!storedRow && bundle.nullifiers.length > 0) {
+            storedVerified = bundle.nullifiers.every(
+              (nf) => queryOne(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf)) !== null
+            );
+          }
           return {
             ok: true,
             txid: prev.txid ? toHex(toBytes(prev.txid)) : txidHex,
-            state: verified ? "accepted" : "pending_verification",
+            state: storedVerified ? "accepted" : "pending_verification",
             bundleKind: bundle.kind,
             actionWeight: bundle.actionWeight,
-            verified
+            verified: storedVerified
           };
         }
       }
@@ -5157,9 +7266,21 @@ var ChainDO = class {
           if (staleHex !== txidHex) expiredReservationTxids.push(staleHex);
         }
       }
-      const pendingCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM pending_txs`)?.c ?? 0;
-      if (pendingCount >= 1024) {
-        throw new LecError("E-1107", "NODE_PAUSED: mempool full (1024 pending txs)");
+      if (verified) {
+        const pendingCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM pending_txs WHERE verified = 1`)?.c ?? 0;
+        if (pendingCount >= 1024) {
+          throw new LecError("E-1107", "NODE_PAUSED: mempool full (1024 verified pending txs)");
+        }
+      } else {
+        const unverifiedCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM pending_txs WHERE verified = 0`)?.c ?? 0;
+        if (unverifiedCount >= 1024) {
+          this.sql.exec(
+            `DELETE FROM pending_txs WHERE txid IN (
+               SELECT txid FROM pending_txs WHERE verified = 0 ORDER BY received_at ASC, txid ASC LIMIT ?1
+             )`,
+            unverifiedCount - 1023
+          );
+        }
       }
       this.sql.exec(
         `INSERT INTO pending_txs (txid, wtxid, received_at, fee_lem, payload, verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -5171,14 +7292,16 @@ var ChainDO = class {
         toBlob(bytes),
         verified ? 1 : 0
       );
-      for (const nf of bundle.nullifiers) {
-        this.sql.exec(
-          `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
-           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
-          toBlob(nf),
-          toBlob(txidBytes),
-          now + 3600
-        );
+      if (verified) {
+        for (const nf of bundle.nullifiers) {
+          this.sql.exec(
+            `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            toBlob(nf),
+            toBlob(txidBytes),
+            now + 3600
+          );
+        }
       }
       for (const staleHex of expiredReservationTxids) {
         const staleBlob = toBlob(fromHex(staleHex));
@@ -5203,7 +7326,7 @@ var ChainDO = class {
           );
         }
       }
-      this.dataWrites += 1 + bundle.nullifiers.length;
+      this.dataWrites += 1 + (verified ? bundle.nullifiers.length : 0);
       return {
         ok: true,
         txid: txidHex,
@@ -5214,17 +7337,320 @@ var ChainDO = class {
       };
     });
   }
+  // ─────────── Phase 8B Wave 2 — real `LECS1` shielded bundles ───────────
+  /** Current shielded NCT state + anchor/nullifier counts (read-only). */
+  getShieldedStateView() {
+    const nct = loadNctState(this.sql);
+    const shieldedNullifiers = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM shielded_nullifiers`)?.c ?? 0
+    );
+    const validAnchors = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM valid_anchors`)?.c ?? 0
+    );
+    const subtrees = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM nct_subtrees`)?.c ?? 0
+    );
+    return {
+      shielded_note_tree_size: nct.treeSize,
+      shielded_note_root: nct.rootHex,
+      shielded_nullifier_count: shieldedNullifiers,
+      shielded_valid_anchor_count: validAnchors,
+      shielded_subtree_count: subtrees
+    };
+  }
+  /**
+   * Phase 8B Wave 3 — live shielded-chain status for `GET /v1/shielded/status`:
+   * canonical BN254 NCT state, nullifier / anchor / subtree counts, shielded tx and
+   * block totals, plus the includable shielded mempool (what `/v1/work` would offer).
+   * Read-only; every number is read from the real SQLite tables, never estimated.
+   */
+  getShieldedStatusView() {
+    const m = this.readMeta();
+    const now = this.nowSec();
+    const nct = loadNctState(this.sql);
+    const count = (where = "1=1") => Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM ${where}`)?.c ?? 0);
+    const includable = this.getPendingShieldedHex(now);
+    const lastRow = queryOne(this.sql, `SELECT MAX(height) AS h FROM shielded_txs`);
+    const blockRow = queryOne(this.sql, `SELECT COUNT(DISTINCT height) AS c FROM shielded_txs`);
+    return {
+      ok: true,
+      height: m.tip_height,
+      shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+      shielded_domain_id: SHIELDED_DOMAIN_ID,
+      // Live canonical shielded state (BN254 Poseidon1 NCT, depth 32).
+      shielded_note_tree_size: nct.treeSize,
+      shielded_note_root: nct.rootHex,
+      note_tree_size: m.note_tree_size,
+      note_root: canonicalNoteRoot(m.note_tree_size, m.note_root),
+      shielded_nullifier_count: count("shielded_nullifiers"),
+      shielded_valid_anchor_count: count("valid_anchors"),
+      shielded_subtree_count: count("nct_subtrees"),
+      // Admits
+      shielded_tx_count: count("shielded_txs"),
+      shielded_block_count: Number(blockRow?.c ?? 0),
+      shielded_last_height: lastRow?.h !== null && lastRow?.h !== void 0 ? Number(lastRow.h) : null,
+      // Shielded mempool (verified rows + what is currently includable in the next block)
+      shielded_pending_count: count(`shielded_pending WHERE verified = 1`),
+      shielded_pending_includable: includable.length,
+      shielded_pending_nullifier_reservations: count("pending_shielded_nullifiers"),
+      ts: now
+    };
+  }
+  /** Canonical anchor-history check (`BAD_ANCHOR` ⇒ 422 E-1105). */
+  checkShieldedAnchors(anchorsHex) {
+    for (const a of anchorsHex) {
+      if (typeof a !== "string" || !/^[0-9a-fA-F]{64}$/.test(a)) {
+        throw new LecError("E-1103", "SHIELDED_ANCHOR: anchor must be 32-byte hex");
+      }
+      if (!isValidAnchor(this.sql, a.toLowerCase())) {
+        throw new LecError(
+          "E-1105",
+          `BAD_ANCHOR: anchor ${a.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 }
+        );
+      }
+    }
+    return { ok: true, valid: true };
+  }
+  purgeExpiredShieldedPending(now) {
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE expires_at <= ?1`, now);
+    this.sql.exec(
+      `DELETE FROM shielded_pending WHERE txid NOT IN (SELECT txid FROM pending_shielded_nullifiers)
+         AND received_at < ?1`,
+      now - 3600
+    );
+  }
+  /**
+   * Validate and enqueue one real `LECS1` shielded bundle (proof verified by the
+   * edge `ShieldedVerifier` through `lec-groth16-gate.wasm`).
+   *
+   *   - wire/policy re-check (`domain_id`, canonical `< q`, `Σ value_balance == fee`)
+   *   - anchor must be in canonical anchor history (`422 BAD_ANCHOR`)
+   *   - every non-zero `nf` is checked against `shielded_nullifiers` + pending
+   *     reservations (`409 NULLIFIER_SPENT`); `nf == 0` dummy actions are skipped
+   *     from the nullifier set (so a dummy bundle may be re-submitted freely)
+   */
+  submitShieldedBundle(bytes, opts = {}) {
+    const now = opts.nowSec ?? this.nowSec();
+    const bundle = parseShieldedBundle(bytes);
+    const policy = checkShieldedPolicy(bundle);
+    if (!policy.ok) throw new LecError("E-1103", policy.message);
+    if (opts.verified !== true) {
+      throw new LecError("E-1103", "PROOF_NOT_VERIFIED: shielded bundle requires edge Groth16 verification");
+    }
+    const txidBytes = computeShieldedTxid(bytes);
+    const txidHex = toHex(txidBytes);
+    for (const a of bundle.actions) {
+      const anchorHex = toHex(a.anchor);
+      if (!isValidAnchor(this.sql, anchorHex)) {
+        throw new LecError(
+          "E-1105",
+          `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 }
+        );
+      }
+    }
+    return this.ctx.storage.transactionSync(() => {
+      this.purgeExpiredShieldedPending(now);
+      const seen = /* @__PURE__ */ new Set();
+      for (const nf of policy.spendNullifiers) {
+        const hex = toHex(nf);
+        if (seen.has(hex)) {
+          throw new LecError("E-1104", "NULLIFIER_SPENT: duplicate nullifier inside shielded bundle");
+        }
+        seen.add(hex);
+        const spent = queryOne(
+          this.sql,
+          `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf)
+        );
+        if (spent) throw new LecError("E-1104", "NULLIFIER_SPENT: nullifier already spent on chain");
+        const reserved = queryOne(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf)
+        );
+        if (reserved && Number(reserved.expires_at) > now) {
+          throw new LecError("E-1104", "NULLIFIER_SPENT: nullifier reserved by a pending shielded transaction");
+        }
+        if (reserved) {
+          this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+        }
+      }
+      const minedSame = queryOne(
+        this.sql,
+        `SELECT txid FROM shielded_txs WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (minedSame) {
+        return {
+          ok: true,
+          txid: txidHex,
+          state: "accepted",
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true,
+          duplicate: true
+        };
+      }
+      const pendingSame = queryOne(
+        this.sql,
+        `SELECT txid FROM shielded_pending WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (pendingSame) {
+        return {
+          ok: true,
+          txid: txidHex,
+          state: "accepted",
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true,
+          duplicate: true
+        };
+      }
+      const pendingCount = Number(
+        queryOne(this.sql, `SELECT COUNT(*) AS c FROM shielded_pending WHERE verified = 1`)?.c ?? 0
+      );
+      if (pendingCount >= 1024) {
+        throw new LecError("E-1107", "NODE_PAUSED: shielded mempool full (1024 pending shielded bundles)");
+      }
+      this.sql.exec(
+        `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)`,
+        toBlob(txidBytes),
+        bundle.kind,
+        bundle.feeLem.toString(10),
+        toBlob(bytes),
+        now
+      );
+      for (const nf of policy.spendNullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(txidBytes),
+          now + 3600
+        );
+      }
+      this.dataWrites += 1 + policy.spendNullifiers.length;
+      return {
+        ok: true,
+        txid: txidHex,
+        state: "accepted",
+        bundleKind: bundle.kind,
+        actionWeight: bundle.actionWeight,
+        verified: true
+      };
+    });
+  }
+  /**
+   * Phase 8B Wave 3 — verified, currently-includable `LECS1` shielded bundles for
+   * `GET /v1/work` → `pending.shielded_hex` (oldest first, ≤ 2 bundles / weight ≤ 8).
+   *
+   * A queued bundle is offered ONLY while it can still be included in the next block:
+   *  - canonical `LECS1` parse + policy (`domain_id`, `< q`, `Σ value_balance == fee`);
+   *  - every action anchor is still in canonical anchor history (`valid_anchors`);
+   *  - every non-zero nullifier is unspent (`shielded_nullifiers`) and still actively
+   *    reserved for THIS bundle (`pending_shielded_nullifiers.txid == txid`, not expired);
+   *  - it fits the block cap: ≤ `SHIELDED_MAX_BUNDLES_PER_BLOCK` bundles and total
+   *    `SHIELDED_MAX_ACTION_WEIGHT` action weight (greedy, oldest first).
+   * Stale entries (expired reservation, spent nf, reorged anchor) are skipped, never
+   * offered — a block built purely from this list must pass block admission.
+   */
+  getPendingShieldedHex(nowSec, limit = SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+    const now = nowSec ?? this.nowSec();
+    const maxCount = Math.max(1, Math.min(Math.floor(limit), SHIELDED_MAX_BUNDLES_PER_BLOCK));
+    const rows = queryAll(
+      this.sql,
+      `SELECT txid, kind, raw FROM shielded_pending WHERE verified = 1 ORDER BY received_at ASC, txid ASC LIMIT ?1`,
+      Math.max(maxCount * 8, 16)
+    );
+    const out = [];
+    const chosenNf = /* @__PURE__ */ new Set();
+    let weight = 0;
+    for (const r of rows) {
+      if (out.length >= maxCount) break;
+      if (Number(r.kind) !== 2 && Number(r.kind) !== 8) continue;
+      let sb;
+      try {
+        sb = parseShieldedBundle(toBytes(r.raw));
+      } catch {
+        continue;
+      }
+      if (sb.kind !== Number(r.kind)) continue;
+      if (weight + sb.actionWeight > SHIELDED_MAX_ACTION_WEIGHT) continue;
+      const policy = checkShieldedPolicy(sb);
+      if (!policy.ok) continue;
+      const txidHex = toHex(toBytes(r.txid));
+      let ok = true;
+      for (const a of sb.actions) {
+        if (!isValidAnchor(this.sql, toHex(a.anchor))) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      for (const nf of policy.spendNullifiers) {
+        const hex = toHex(nf);
+        if (chosenNf.has(hex)) {
+          ok = false;
+          break;
+        }
+        const spent = queryOne(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+        if (spent) {
+          ok = false;
+          break;
+        }
+        const reservation = queryOne(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf)
+        );
+        if (!reservation || Number(reservation.expires_at) <= now || toHex(toBytes(reservation.txid)) !== txidHex) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      for (const nf of policy.spendNullifiers) chosenNf.add(toHex(nf));
+      weight += sb.actionWeight;
+      out.push(toHex(toBytes(r.raw)));
+    }
+    return out;
+  }
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
   markBundleVerified(txidHex) {
     if (!isHexOfLength(txidHex, 32)) throw new LecError("E-1103", "txid must be 32-byte hex");
+    const now = this.nowSec();
     return this.ctx.storage.transactionSync(() => {
       const row = queryOne(
         this.sql,
         `UPDATE pending_txs SET verified = 1 WHERE txid = ?1 AND verified = 0 RETURNING txid`,
         toBlob(fromHex(txidHex))
       );
-      if (row) this.dataWrites++;
-      return row !== null;
+      if (!row) return false;
+      const payloadRow = queryOne(
+        this.sql,
+        `SELECT payload FROM pending_txs WHERE txid = ?1`,
+        toBlob(fromHex(txidHex))
+      );
+      if (payloadRow) {
+        try {
+          const b = parseBundle(toBytes(payloadRow.payload));
+          for (const nf of b.nullifiers) {
+            this.sql.exec(
+              `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              toBlob(nf),
+              toBlob(fromHex(txidHex)),
+              now + 3600
+            );
+          }
+        } catch {
+        }
+      }
+      this.dataWrites++;
+      return true;
     });
   }
   // ─────────── Block admission (P0-04) ───────────
@@ -5246,9 +7672,51 @@ var ChainDO = class {
     if (parsed.length > MAX_BUNDLES_PER_BLOCK) {
       throw new LecError("E-1112", `block carries ${parsed.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
     }
+    const shieldedInputs = candidate.shieldedBundles ?? [];
+    if (shieldedInputs.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+      throw new LecError(
+        "E-1112",
+        `block carries ${shieldedInputs.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+      );
+    }
+    const parsedShielded = [];
+    let shieldedWeight = 0;
+    for (let i = 0; i < shieldedInputs.length; i++) {
+      if (!shieldedInputs[i].proofVerified) {
+        throw new LecError("E-1103", `PROOF_NOT_VERIFIED: shielded bundle ${i} has no edge Groth16 attestation`);
+      }
+      const sb = parseShieldedBundle(shieldedInputs[i].bytes);
+      const policy = checkShieldedPolicy(sb);
+      if (!policy.ok) throw new LecError("E-1103", policy.message);
+      parsedShielded.push(sb);
+      shieldedWeight += sb.actionWeight;
+    }
+    if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+      throw new LecError(
+        "E-1112",
+        `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`
+      );
+    }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError("E-1103", "block hash/prevHash must be 32-byte hex");
     }
+    const computedBodyRoot = computeBodyRootHex(
+      candidate.bundles.map((b) => b.bytes),
+      (candidate.publicTxs ?? []).map((p) => p.bytes),
+      (candidate.shieldedBundles ?? []).map((s) => s.bytes)
+    );
+    if (candidate.bodyRoot !== void 0) {
+      if (typeof candidate.bodyRoot !== "string" || !/^[0-9a-f]{64}$/i.test(candidate.bodyRoot)) {
+        throw new LecError("E-1103", "BODY_ROOT_INVALID: body_root must be 32-byte hex");
+      }
+      if (candidate.bodyRoot.toLowerCase() !== computedBodyRoot) {
+        throw new LecError(
+          "E-1103",
+          `BODY_ROOT_MISMATCH: declared body_root ${candidate.bodyRoot.toLowerCase().slice(0, 16)}\u2026 != computed ${computedBodyRoot.slice(0, 16)}\u2026`
+        );
+      }
+    }
+    const computedBlockId = computeBlockIdHex(candidate.hash.toLowerCase(), computedBodyRoot);
     const meta = this.readMeta();
     for (const b of parsed) {
       if (b.circuitVersion !== meta.circuit_version) {
@@ -5256,6 +7724,43 @@ var ChainDO = class {
           "E-1109",
           `CIRCUIT_VERSION_MISMATCH: bundle circuit_version ${b.circuitVersion} != active ${meta.circuit_version}`
         );
+      }
+    }
+    const publicInputs = candidate.publicTxs ?? [];
+    if (publicInputs.length > PUBLIC_BLOCK_MAX_TXS) {
+      throw new LecError("E-1112", `block carries ${publicInputs.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+    }
+    const parsedPublic = [];
+    {
+      const seenBlockOutpoints = /* @__PURE__ */ new Set();
+      const seenTxids = /* @__PURE__ */ new Set();
+      for (let i = 0; i < publicInputs.length; i++) {
+        const pi = publicInputs[i];
+        if (!pi.sigVerified) {
+          throw new LecError("E-1103", `PUBLIC_TX_NOT_VERIFIED: public tx ${i} has no edge Ed25519 attestation`);
+        }
+        const tx = parseLect1Tx(pi.bytes);
+        if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+          throw new LecError("E-1103", `GENESIS_MISMATCH: public tx ${i} genesis_hash does not match this chain`);
+        }
+        const txid = lect1Txid(tx);
+        const txidHex = toHex(txid);
+        if (seenTxids.has(txidHex)) {
+          throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} appears twice in one block`, { httpStatus: 409 });
+        }
+        seenTxids.add(txidHex);
+        for (const inp of tx.inputs) {
+          const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+          if (seenBlockOutpoints.has(key)) {
+            throw new LecError(
+              "E-1104",
+              `NULLIFIER_SPENT: duplicate outpoint ${key} across two public txs in one block`,
+              { httpStatus: 409 }
+            );
+          }
+          seenBlockOutpoints.add(key);
+        }
+        parsedPublic.push({ tx, raw: pi.bytes, txid, txidHex });
       }
     }
     if (candidate.height !== meta.tip_height + 1) {
@@ -5307,7 +7812,7 @@ var ChainDO = class {
       if (h.circuitVersion !== meta.circuit_version) {
         throw new LecError("E-1109", "CIRCUIT_VERSION_MISMATCH: header circuit_version mismatch");
       }
-      const rootMatches = toHex(h.noteRoot) === meta.note_root.toLowerCase() && toHex(h.nullifierRoot) === meta.nullifier_root.toLowerCase() && toHex(h.valuePoolsRoot) === meta.value_pools_root.toLowerCase() && toHex(h.turnstileRoot) === meta.turnstile_root.toLowerCase() && toHex(h.validatorSetRoot) === meta.validator_set_root.toLowerCase() && h.noteTreeSize === BigInt(meta.note_tree_size) && h.nullifierTreeSize === BigInt(meta.nullifier_tree_size) && h.feeStep === BigInt(meta.fee_step);
+      const rootMatches = noteRootMatchesHeader(meta.note_tree_size, meta.note_root, toHex(h.noteRoot)) && toHex(h.nullifierRoot) === meta.nullifier_root.toLowerCase() && toHex(h.valuePoolsRoot) === meta.value_pools_root.toLowerCase() && toHex(h.turnstileRoot) === meta.turnstile_root.toLowerCase() && toHex(h.validatorSetRoot) === meta.validator_set_root.toLowerCase() && h.noteTreeSize === BigInt(meta.note_tree_size) && h.nullifierTreeSize === BigInt(meta.nullifier_tree_size) && h.feeStep === BigInt(meta.fee_step);
       if (!rootMatches) {
         throw new LecError("E-1105", "BAD_PARENT: header state commitment does not match the tip state");
       }
@@ -5328,7 +7833,7 @@ var ChainDO = class {
         throw new LecError("E-1110", "POW_INVALID: candidate hash != canonical BLAKE3 header hash");
       }
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length,
+        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending
       });
@@ -5370,6 +7875,48 @@ var ChainDO = class {
         if (spent) throw new LecError("E-1104", "NULLIFIER_SPENT: nullifier already spent");
       }
     }
+    const shieldedSeenNf = /* @__PURE__ */ new Set();
+    for (const sb of parsedShielded) {
+      for (const a of sb.actions) {
+        const anchorHex = toHex(a.anchor);
+        if (!isValidAnchor(this.sql, anchorHex)) {
+          throw new LecError(
+            "E-1105",
+            `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+            { httpStatus: 422 }
+          );
+        }
+        if (a.isDummy) continue;
+        const hex = toHex(a.nf);
+        if (shieldedSeenNf.has(hex)) {
+          throw new LecError("E-1104", "NULLIFIER_SPENT: duplicate shielded nullifier inside block");
+        }
+        shieldedSeenNf.add(hex);
+        const spent = queryOne(
+          this.sql,
+          `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`,
+          toBlob(a.nf)
+        );
+        if (spent) throw new LecError("E-1104", "NULLIFIER_SPENT: shielded nullifier already spent on chain");
+      }
+    }
+    const shieldedSeenTxid = /* @__PURE__ */ new Set();
+    for (const sb of parsedShielded) {
+      const sbTxid = computeShieldedTxid(sb.raw);
+      const sbTxidHex = toHex(sbTxid);
+      if (shieldedSeenTxid.has(sbTxidHex)) {
+        throw new LecError("E-1104", "DUPLICATE_TXID: shielded bundle appears twice in one block", { httpStatus: 409 });
+      }
+      shieldedSeenTxid.add(sbTxidHex);
+      const mined = queryOne(
+        this.sql,
+        `SELECT txid FROM shielded_txs WHERE txid = ?1`,
+        toBlob(sbTxid)
+      );
+      if (mined) {
+        throw new LecError("E-1104", "DUPLICATE_TXID: shielded bundle already mined", { httpStatus: 409 });
+      }
+    }
     return this.ctx.storage.transactionSync(() => {
       const prevCumWork = BigInt(meta.cumulative_work || "0");
       const target = BigInt(candidate.target);
@@ -5382,19 +7929,186 @@ var ChainDO = class {
       const finality = finalized ? "FINALIZED_QC" : "POW_UNFINALIZED";
       const blockQcPhase = nextMeta.qc_phase;
       this.sql.exec(
-        `INSERT INTO blocks (height, hash, prev_hash, header, ts, epoch, tx_count, action_count, cumulative_work, finality, qc_phase)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+        `INSERT INTO blocks (height, hash, prev_hash, header, ts, epoch, tx_count, action_count, cumulative_work, finality, qc_phase, body_root, block_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
         candidate.height,
         toBlob(blockHashBytes),
         toBlob(prevHashBytes),
         toBlob(header),
         candidate.timestamp,
         epoch,
-        parsed.length,
-        actionWeight,
+        // Phase 8B Wave 3: a shielded bundle counts as one tx and its action weight
+        // (`kind`) is added to `action_count` so the empty-block streak resets on a
+        // shielded-only block; legacy blocks keep the exact pre-Wave-3 numbers.
+        parsed.length + parsedPublic.length + parsedShielded.length,
+        actionWeight + shieldedWeight,
         toBlob(cumBytes),
         finality,
-        blockQcPhase
+        blockQcPhase,
+        computedBodyRoot,
+        toBlob(fromHex(computedBlockId))
+      );
+      if (parsedPublic.length > 0) {
+        const faucetEnabledHere = isFaucetEnabled({
+          TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+          CHAIN_ID: this.env.CHAIN_ID,
+          NETWORK_ID: this.env.NETWORK_ID
+        });
+        const expectedFaucet = candidate.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+        const spentOutpoints = [];
+        for (const pt of parsedPublic) {
+          const existing = queryOne(
+            this.sql,
+            `SELECT txid FROM public_txs WHERE txid = ?1`,
+            toBlob(pt.txid)
+          );
+          if (existing) {
+            throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${pt.txidHex} already mined`, { httpStatus: 409 });
+          }
+          const tx = pt.tx;
+          if (tx.expiryHeight !== 0n && BigInt(candidate.height) > tx.expiryHeight) {
+            throw new LecError(
+              "E-1103",
+              `LECT1_EXPIRED: public tx ${pt.txidHex} expired at height ${tx.expiryHeight.toString()}`
+            );
+          }
+          if (tx.kind === LECT1_KIND_MINT) {
+            if (!faucetEnabledHere) {
+              throw new LecError("E-1103", "FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled");
+            }
+            if (!expectedFaucet) {
+              throw new LecError(
+                "E-1103",
+                "FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot validate a mint without the pinned faucet operator pubkey"
+              );
+            }
+            if (toHex(tx.faucetPk) !== expectedFaucet.toLowerCase()) {
+              throw new LecError("E-1103", "MINT_OPERATOR_MISMATCH: faucet_pk does not match the pinned operator key");
+            }
+            const nonceKey = (tx.mintNonce ?? 0n).toString();
+            const burned = queryOne(
+              this.sql,
+              `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+              nonceKey
+            );
+            if (burned && toHex(toBytes(burned.txid)) !== pt.txidHex) {
+              throw new LecError(
+                "E-1104",
+                `DUPLICATE_MINT: mint_nonce ${nonceKey} already bound to another mint tx`,
+                { httpStatus: 409 }
+              );
+            }
+            this.sql.exec(
+              `INSERT INTO public_mints (mint_nonce, txid, height, created_at) VALUES (?1, ?2, ?3, ?4)
+               ON CONFLICT(mint_nonce) DO NOTHING`,
+              nonceKey,
+              toBlob(pt.txid),
+              candidate.height,
+              now
+            );
+            for (let vout = 0; vout < tx.outputs.length; vout++) {
+              const o = tx.outputs[vout];
+              if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+                throw new LecError("E-1106", "VALUE_OVERFLOW: output exceeds safe integer");
+              }
+              this.sql.exec(
+                `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)`,
+                toBlob(pt.txid),
+                vout,
+                toBlob(o.accountId),
+                Number(o.valueLem),
+                candidate.height
+              );
+            }
+          } else {
+            let inSum = 0n;
+            let outSum = 0n;
+            for (const inp of tx.inputs) {
+              const prevHex = toHex(inp.prevTxid);
+              const key = outpointKey(prevHex, inp.prevVout);
+              const utxo = queryOne(
+                this.sql,
+                `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+                toBlob(inp.prevTxid),
+                inp.prevVout
+              );
+              if (!utxo) {
+                throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+              }
+              if (utxo.spent_at !== null) {
+                throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} already spent`, { httpStatus: 409 });
+              }
+              if (toHex(toBytes(utxo.account_id)).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+                throw new LecError(
+                  "E-1103",
+                  `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+                  { httpStatus: 422 }
+                );
+              }
+              this.sql.exec(
+                `UPDATE public_utxos SET spent_at = ?1, spent_txid = ?2 WHERE txid = ?3 AND vout = ?4 AND spent_at IS NULL`,
+                now,
+                toBlob(pt.txid),
+                toBlob(inp.prevTxid),
+                inp.prevVout
+              );
+              spentOutpoints.push(key);
+              inSum += BigInt(Number(utxo.value_lem));
+            }
+            for (const o of tx.outputs) outSum += o.valueLem;
+            if (inSum !== outSum) {
+              throw new LecError(
+                "E-1103",
+                `VALUE_CONSERVATION: \u03A3in ${inSum.toString()} != \u03A3out ${outSum.toString()} (fee must be 0 in testnet v1)`
+              );
+            }
+            if (inSum > MAX_SUPPLY_LEM) {
+              throw new LecError("E-1106", "VALUE_OVERFLOW: amount exceeds MAX_SUPPLY");
+            }
+            for (let vout = 0; vout < tx.outputs.length; vout++) {
+              const o = tx.outputs[vout];
+              if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+                throw new LecError("E-1106", "VALUE_OVERFLOW: output exceeds safe integer");
+              }
+              this.sql.exec(
+                `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)`,
+                toBlob(pt.txid),
+                vout,
+                toBlob(o.accountId),
+                Number(o.valueLem),
+                candidate.height
+              );
+            }
+          }
+          this.sql.exec(
+            `INSERT INTO public_txs (txid, kind, height, raw, fee_lem, received_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)`,
+            toBlob(pt.txid),
+            tx.kind,
+            candidate.height,
+            toBlob(pt.raw),
+            now
+          );
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(pt.txid));
+          this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(pt.txid));
+        }
+        for (const key of spentOutpoints) {
+          const conflicts = queryAll(
+            this.sql,
+            `SELECT DISTINCT txid FROM pending_public_inputs WHERE outpoint = ?1`,
+            key
+          );
+          for (const c of conflicts) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(toBytes(c.txid)));
+            this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(toBytes(c.txid)));
+          }
+        }
+      }
+      this.sql.exec(`DELETE FROM pending_public_txs WHERE expiry_height > 0 AND expiry_height < ?1`, candidate.height);
+      this.sql.exec(
+        `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
+        now
       );
       let leafIndex = nextMeta.nullifier_tree_size;
       const txids = [];
@@ -5423,6 +8137,88 @@ var ChainDO = class {
           b.raw.length
         );
       }
+      let shieldedLeafCount = 0;
+      let shieldedRootHex = null;
+      const shieldedNfHex = [];
+      if (parsedShielded.length > 0) {
+        const stored = loadNctState(this.sql);
+        const prevState = { treeSize: stored.treeSize, frontier: stored.frontier.slice() };
+        const snap = snapshotNctState(prevState);
+        const leaves = [];
+        for (const sb of parsedShielded) for (const a of sb.actions) leaves.push(a.cmOutFr);
+        const appended = appendNctLeaves(prevState, leaves);
+        shieldedLeafCount = leaves.length;
+        shieldedRootHex = writeNctState(this.sql, appended.state, candidate.height);
+        for (const sub of appended.completedSubtrees) {
+          recordNctSubtree(this.sql, sub, candidate.height, candidate.hash.toLowerCase());
+        }
+        const addedNfBytes = [];
+        for (const sb of parsedShielded) {
+          for (const a of sb.actions) {
+            if (a.isDummy) continue;
+            addedNfBytes.push(a.nf);
+            shieldedNfHex.push(toHex(a.nf));
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO nct_undo (height, prev_tree_size, prev_frontier_blob, prev_note_root, prev_nullifier_root, added_nfs_blob)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+           ON CONFLICT(height) DO UPDATE SET prev_tree_size = excluded.prev_tree_size,
+             prev_frontier_blob = excluded.prev_frontier_blob, prev_note_root = excluded.prev_note_root,
+             prev_nullifier_root = excluded.prev_nullifier_root, added_nfs_blob = excluded.added_nfs_blob`,
+          candidate.height,
+          snap.prevTreeSize,
+          toBlob(snap.prevFrontierBlob),
+          meta.note_root.toLowerCase(),
+          meta.nullifier_root.toLowerCase(),
+          addedNfBytes.length === 0 ? null : toBlob(encodeAddedNullifiers(addedNfBytes))
+        );
+        for (const sb of parsedShielded) {
+          const sbTxid = computeShieldedTxid(sb.raw);
+          const sbTxidHex = toHex(sbTxid);
+          for (const a of sb.actions) {
+            if (a.isDummy) continue;
+            this.sql.exec(
+              `INSERT INTO shielded_nullifiers (nf, height, block_hash, leaf_index) VALUES (?1, ?2, ?3, ?4)`,
+              toBlob(a.nf),
+              candidate.height,
+              toBlob(blockHashBytes),
+              leafIndex++
+            );
+            const holder = queryOne(
+              this.sql,
+              `SELECT txid FROM pending_shielded_nullifiers WHERE nf = ?1`,
+              toBlob(a.nf)
+            );
+            if (holder) {
+              const holderTxid = toBytes(holder.txid);
+              if (toHex(holderTxid) !== sbTxidHex) {
+                this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(holderTxid));
+              }
+            }
+            this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(a.nf));
+          }
+          this.sql.exec(
+            `INSERT INTO shielded_txs (txid, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+            toBlob(sbTxid),
+            sb.kind,
+            candidate.height,
+            toBlob(sb.raw),
+            now
+          );
+          this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(sbTxid));
+          this.sql.exec(
+            `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+            `shielded:${candidate.height}:${sb.kind}`,
+            String(candidate.height),
+            toBlob(sb.raw),
+            toBlob(sha256(sb.raw)),
+            sb.raw.length
+          );
+        }
+        recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
+      }
       if (finalized && candidate.qc) {
         this.sql.exec(
           `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
@@ -5430,7 +8226,13 @@ var ChainDO = class {
           epoch,
           candidate.height,
           toBlob(blockHashBytes),
-          toBlob(sha256(utf8Encode(`${nextMeta.note_root}:${nextMeta.nullifier_root}`))),
+          toBlob(
+            sha256(
+              utf8Encode(
+                `${canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root)}:${nextMeta.nullifier_root}`
+              )
+            )
+          ),
           toBlob(fromHex(candidate.qc.signer_bitmap)),
           toBlob(fromHex(candidate.qc.aggregate_sig || "00")),
           candidate.qc.phase,
@@ -5446,22 +8248,43 @@ var ChainDO = class {
       nextMeta.tip_timestamp = candidate.timestamp;
       nextMeta.epoch = epoch;
       nextMeta.note_tree_size = nextMeta.note_tree_size + actionWeight;
+      nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = leafIndex;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
+      if (parsedShielded.length > 0 && shieldedRootHex !== null) {
+        nextMeta.note_tree_size = nextMeta.note_tree_size + shieldedLeafCount;
+        nextMeta.note_root = shieldedRootHex;
+        if (shieldedNfHex.length > 0) {
+          nextMeta.nullifier_root = toHex(
+            sha256(utf8Encode(`${nextMeta.nullifier_root}:shield:${shieldedNfHex.join(",")}`))
+          );
+        }
+      }
       nextMeta.cumulative_work = cumulative;
       nextMeta.quota_day = utcDay(now);
+      if (parsedPublic.length > 0 || meta.value_pools_root.toLowerCase() !== ZERO_NOTE_ROOT_HEX) {
+        nextMeta.value_pools_root = this.publicUtxoRootHex();
+      }
+      nextMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
+      nextMeta.faucet_minted_lem = this.faucetMintedLem().toString();
+      this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
-      this.dataWrites += 6 + actionWeight;
+      this.dataWrites += 6 + actionWeight + parsedPublic.length + (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0);
       return {
         ok: true,
         height: candidate.height,
         hash: candidate.hash.toLowerCase(),
         actionWeight,
         bundleCount: parsed.length,
+        publicTxCount: parsedPublic.length,
+        shieldedBundleCount: parsedShielded.length,
+        shieldedLeafCount,
         qcPhase: nextMeta.qc_phase,
         finalized,
         finalizedEpoch: finalized ? epoch : null,
-        cumulativeWork: cumulative
+        cumulativeWork: cumulative,
+        bodyRoot: computedBodyRoot,
+        blockId: computedBlockId
       };
     });
   }
@@ -5518,7 +8341,7 @@ var ChainDO = class {
         hash: m.tip_hash,
         prev_hash: m.tip_prev_hash,
         timestamp: m.tip_timestamp,
-        note_root: m.note_root,
+        note_root: canonicalNoteRoot(m.note_tree_size, m.note_root),
         nullifier_root: m.nullifier_root,
         value_pools_root: m.value_pools_root,
         turnstile_root: m.turnstile_root,
@@ -5538,7 +8361,7 @@ var ChainDO = class {
       },
       window,
       mempool: {
-        verified_pending: Number(pending?.c ?? 0),
+        verified_pending: Number(pending?.c ?? 0) + this.verifiedPublicPendingCount(m.tip_height) + this.getPendingShieldedHex(this.nowSec()).length,
         oldest_received_at: pending?.oldest !== null && pending?.oldest !== void 0 ? Number(pending.oldest) : null
       },
       consecutive_empty_blocks: consecutiveEmpty
@@ -5579,7 +8402,7 @@ var ChainDO = class {
         hash: meta.tip_hash,
         prevHash: meta.tip_prev_hash,
         timestamp: meta.tip_timestamp,
-        note_root: meta.note_root,
+        note_root: canonicalNoteRoot(meta.note_tree_size, meta.note_root),
         nullifier_root: meta.nullifier_root,
         value_pools_root: meta.value_pools_root,
         turnstile_root: meta.turnstile_root,
@@ -5599,7 +8422,7 @@ var ChainDO = class {
         hash: meta.genesis_hash,
         prevHash: "00".repeat(32),
         timestamp: 0,
-        note_root: toHex(pre.noteRoot),
+        note_root: canonicalNoteRoot(Number(pre.noteTreeSize), toHex(pre.noteRoot)),
         nullifier_root: toHex(pre.nullifierRoot),
         value_pools_root: toHex(pre.valuePoolsRoot),
         turnstile_root: toHex(pre.turnstileRoot),
@@ -5617,7 +8440,7 @@ var ChainDO = class {
       hash: toHex(row.hash),
       prevHash: toHex(row.prev_hash),
       timestamp: row.ts,
-      note_root: toHex(pre.noteRoot),
+      note_root: canonicalNoteRoot(Number(pre.noteTreeSize), toHex(pre.noteRoot)),
       nullifier_root: toHex(pre.nullifierRoot),
       value_pools_root: toHex(pre.valuePoolsRoot),
       turnstile_root: toHex(pre.turnstileRoot),
@@ -5643,14 +8466,30 @@ var ChainDO = class {
         `SELECT payload FROM archive_outbox WHERE kind LIKE 'block:%' AND ref_id = ?1 ORDER BY kind ASC`,
         String(height)
       );
+      const publicTxs = queryAll(
+        this.sql,
+        `SELECT raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height
+      );
+      const shielded = queryAll(
+        this.sql,
+        `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height
+      );
+      const hashHex = toHex(toBytes(r.hash));
+      const bodyRoot = this.blockBodyRootHex(height);
       out.push({
         height,
-        hash: toHex(toBytes(r.hash)),
+        hash: hashHex,
         prev_hash: toHex(toBytes(r.prev_hash)),
         timestamp: Number(r.ts),
         cumulative_work: cumulativeFromBytes(r.cumulative_work),
         header_hex: toHex(toBytes(r.header)),
-        bundles: bundles.map((b) => ({ bytes_hex: toHex(toBytes(b.payload)) }))
+        bundles: bundles.map((b) => ({ bytes_hex: toHex(toBytes(b.payload)) })),
+        ...publicTxs.length > 0 ? { public_txs: publicTxs.map((p) => ({ bytes_hex: toHex(toBytes(p.raw)) })) } : {},
+        ...shielded.length > 0 ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) } : {},
+        body_root: bodyRoot,
+        block_id: this.blockIdHexFor(hashHex, bodyRoot)
       });
     }
     return out;
@@ -5684,10 +8523,25 @@ var ChainDO = class {
    *  4. on a winning branch: local blocks above the fork go to `orphan_blocks` (never silently
    *     deleted), their bundles are returned to `pending_txs` + `pending_nullifiers`, their
    *     nullifiers are freed, then the branch suffix is admitted through `admitBlock`.
+   *
+   * Phase 8B Wave 4 (consensus hardening):
+   *  - **body commitment**: the common-ancestor scan compares the PoW hash AND the canonical
+   *    `body_root` of every height (`body_root` over bundles + public txs + shielded
+   *    bundles). Two blocks with identical headers but different bodies (empty vs shielded)
+   *    are NEVER treated as a common ancestor; the fork starts below them.
+   *  - **fail-closed `LECS1`**: a peer-synced shielded bundle must carry `proof_verified: true`
+   *    (set only by the Worker layer after a real `ShieldedVerifier.verifyBundle` Groth16
+   *    check through `lec-groth16-gate.wasm`) or already be locally verified in
+   *    `shielded_pending`/`shielded_txs`; otherwise `E-1103 SHIELDED_NOT_VERIFIED` with
+   *    zero state mutation.
+   *  - **`LECT1` public txs**: carried in the branch, Ed25519-verified by the DO fetch handler
+   *    (`publicSigsVerified`), dry-run against a virtual UTXO overlay and applied atomically.
    */
-  syncBranch(branch, nowSec) {
+  syncBranch(branch, nowSec, opts = {}) {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
+    const tipBodyRoot = this.blockBodyRootHex(meta.tip_height);
+    const tipBlockId = this.blockIdHexFor(meta.tip_hash.toLowerCase(), tipBodyRoot);
     const mkNoop = (forkHeight2, chosen2, reason) => ({
       ok: true,
       action: "noop",
@@ -5702,7 +8556,9 @@ var ChainDO = class {
       orphanedBlocks: 0,
       orphanedTipHashes: [],
       requeuedTxs: 0,
-      reason
+      reason,
+      bodyRoot: tipBodyRoot,
+      blockId: tipBlockId
     });
     if (!Array.isArray(branch) || branch.length === 0) return mkNoop(meta.tip_height, "local", "empty branch");
     if (branch.length > MAX_SYNC_BRANCH_BLOCKS) {
@@ -5715,7 +8571,20 @@ var ChainDO = class {
     const branchHeaders = [];
     const branchBytes = [];
     const branchHashes = [];
+    const branchBundleBytes = [];
+    const branchPublicBytes = [];
+    const branchShieldedBytes = [];
+    const branchBodyRoots = [];
     let totalBundleHexChars = 0;
+    const addHexBudget = (hexLen) => {
+      totalBundleHexChars += hexLen;
+      if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+        throw new LecError(
+          "E-1106",
+          `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`
+        );
+      }
+    };
     for (let i = 0; i < branch.length; i++) {
       const item = branch[i];
       const rawBundles = item.bundles ?? [];
@@ -5725,15 +8594,86 @@ var ChainDO = class {
           `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawBundles) ? rawBundles.length : "invalid"} bundles > ${MAX_BUNDLES_PER_BLOCK}`
         );
       }
+      const bundleBytes = [];
       for (const b of rawBundles) {
         if (typeof b?.bytes_hex !== "string") {
           throw new LecError("E-1103", `SYNC_BRANCH: branch block ${i + 1} bundle without bytes_hex`);
         }
-        totalBundleHexChars += b.bytes_hex.length;
-        if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+        addHexBudget(b.bytes_hex.length);
+        bundleBytes.push(fromHex(b.bytes_hex));
+      }
+      const rawPublicIn = item.public_txs ?? [];
+      if (!Array.isArray(rawPublicIn) || rawPublicIn.length > PUBLIC_BLOCK_MAX_TXS) {
+        throw new LecError(
+          "E-1112",
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawPublicIn) ? rawPublicIn.length : "invalid"} public txs > ${PUBLIC_BLOCK_MAX_TXS}`
+        );
+      }
+      const publicBytes = [];
+      for (let pi = 0; pi < rawPublicIn.length; pi++) {
+        const p = rawPublicIn[pi];
+        if (typeof p?.bytes_hex !== "string") {
+          throw new LecError("E-1103", `SYNC_BRANCH: branch block ${i + 1} public tx ${pi} without bytes_hex`);
+        }
+        if (p.bytes_hex.length > LECT1_MAX_TX_BYTES * 2) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: branch block ${i + 1} public tx ${pi} exceeds ${LECT1_MAX_TX_BYTES} B`);
+        }
+        addHexBudget(p.bytes_hex.length);
+        publicBytes.push(fromHex(p.bytes_hex));
+      }
+      if (publicBytes.length > 0 && opts.publicSigsVerified !== true) {
+        throw new LecError(
+          "E-1103",
+          `PUBLIC_TX_NOT_VERIFIED: branch block ${i + 1} carries public txs whose Ed25519 signatures were not verified by the DO sync handler`
+        );
+      }
+      const rawShieldedIn = item.shielded_bundles ?? [];
+      if (!Array.isArray(rawShieldedIn) || rawShieldedIn.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError(
+          "E-1112",
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawShieldedIn) ? rawShieldedIn.length : "invalid"} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+        );
+      }
+      const shieldedBytes = [];
+      for (let si = 0; si < rawShieldedIn.length; si++) {
+        const s = rawShieldedIn[si];
+        if (typeof s?.bytes_hex !== "string") {
+          throw new LecError("E-1103", `SYNC_BRANCH: branch block ${i + 1} shielded bundle without bytes_hex`);
+        }
+        addHexBudget(s.bytes_hex.length);
+        const rawSb = fromHex(s.bytes_hex);
+        if (s.proof_verified !== true) {
+          let txidBlob = null;
+          try {
+            parseShieldedBundle(rawSb);
+            txidBlob = toBlob(computeShieldedTxid(rawSb));
+          } catch {
+            txidBlob = null;
+          }
+          const pendingOk = txidBlob ? queryOne(
+            this.sql,
+            `SELECT txid FROM shielded_pending WHERE txid = ?1 AND verified = 1`,
+            txidBlob
+          ) : null;
+          const minedOk = pendingOk ? null : txidBlob ? queryOne(this.sql, `SELECT txid FROM shielded_txs WHERE txid = ?1`, txidBlob) : null;
+          if (!pendingOk && !minedOk) {
+            throw new LecError(
+              "E-1103",
+              `SHIELDED_NOT_VERIFIED: branch block ${i + 1} shielded bundle ${si} has no Worker Groth16 attestation (proof_verified) and is not locally verified`
+            );
+          }
+        }
+        shieldedBytes.push(rawSb);
+      }
+      const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes);
+      if (item.body_root !== void 0) {
+        if (typeof item.body_root !== "string" || !/^[0-9a-f]{64}$/i.test(item.body_root)) {
+          throw new LecError("E-1103", `BODY_ROOT_INVALID: branch block ${i + 1} body_root must be 32-byte hex`);
+        }
+        if (item.body_root.toLowerCase() !== bodyRoot) {
           throw new LecError(
-            "E-1106",
-            `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`
+            "E-1103",
+            `BODY_ROOT_MISMATCH: branch block ${i + 1} declared body_root ${item.body_root.toLowerCase().slice(0, 16)}\u2026 != computed ${bodyRoot.slice(0, 16)}\u2026`
           );
         }
       }
@@ -5756,6 +8696,10 @@ var ChainDO = class {
       branchHeaders.push(h);
       branchBytes.push(raw);
       branchHashes.push(pow.powHashHex);
+      branchBundleBytes.push(bundleBytes);
+      branchPublicBytes.push(publicBytes);
+      branchShieldedBytes.push(shieldedBytes);
+      branchBodyRoots.push(bodyRoot);
     }
     const localRows = queryAll(
       this.sql,
@@ -5765,9 +8709,17 @@ var ChainDO = class {
     for (const r of localRows) localHashes.set(Number(r.height), toHex(toBytes(r.hash)));
     let forkHeight = 0;
     const maxCommon = Math.min(meta.tip_height, branch.length);
+    const localBodyRoots = /* @__PURE__ */ new Map();
     for (let h = 1; h <= maxCommon; h++) {
-      if (localHashes.get(h) === branchHashes[h - 1]) forkHeight = h;
-      else break;
+      const localHash = localHashes.get(h);
+      if (localHash !== branchHashes[h - 1]) break;
+      let localBodyRoot = localBodyRoots.get(h);
+      if (localBodyRoot === void 0) {
+        localBodyRoot = this.blockBodyRootHex(h);
+        localBodyRoots.set(h, localBodyRoot);
+      }
+      if (localBodyRoot !== branchBodyRoots[h - 1]) break;
+      forkHeight = h;
     }
     const finalizedH = meta.finalized_height;
     if (finalizedH > 0) {
@@ -5854,6 +8806,80 @@ var ChainDO = class {
       }
     }
     const spentSuffix = /* @__PURE__ */ new Set();
+    const storedNctFork = loadNctState(this.sql);
+    let simNct = { treeSize: storedNctFork.treeSize, frontier: storedNctFork.frontier.slice() };
+    if (forkHeight < meta.tip_height) {
+      const undoRow = queryOne(
+        this.sql,
+        `SELECT prev_tree_size, prev_frontier_blob FROM nct_undo WHERE height > ?1 ORDER BY height ASC LIMIT 1`,
+        forkHeight
+      );
+      if (undoRow) {
+        simNct = {
+          treeSize: Number(undoRow.prev_tree_size),
+          frontier: decodeNctFrontier(toBytes(undoRow.prev_frontier_blob))
+        };
+      }
+    }
+    const simAnchors = /* @__PURE__ */ new Set([EMPTY_NCT_ROOT_HEX]);
+    for (const r of queryAll(
+      this.sql,
+      `SELECT anchor FROM valid_anchors WHERE height <= ?1`,
+      forkHeight
+    )) {
+      simAnchors.add(String(r.anchor).toLowerCase());
+    }
+    const simShieldedNf = /* @__PURE__ */ new Set();
+    for (const r of queryAll(
+      this.sql,
+      `SELECT nf FROM shielded_nullifiers WHERE height <= ?1`,
+      forkHeight
+    )) {
+      simShieldedNf.add(toHex(toBytes(r.nf)));
+    }
+    const orphanPublicTxids = /* @__PURE__ */ new Set();
+    for (const r of queryAll(this.sql, `SELECT txid FROM public_txs WHERE height > ?1`, forkHeight)) {
+      orphanPublicTxids.add(toHex(toBytes(r.txid)));
+    }
+    const simPublicUtxos = /* @__PURE__ */ new Map();
+    const simSpentPublicKeys = /* @__PURE__ */ new Set();
+    for (const r of queryAll(
+      this.sql,
+      `SELECT txid, vout, value_lem, account_id, spent_txid FROM public_utxos WHERE height <= ?1`,
+      forkHeight
+    )) {
+      const txid = toBytes(r.txid);
+      const vout = Number(r.vout);
+      const key = outpointKey(toHex(txid), vout);
+      const spentTxid = r.spent_txid === null || r.spent_txid === void 0 ? null : toHex(toBytes(r.spent_txid));
+      if (spentTxid !== null && !orphanPublicTxids.has(spentTxid)) {
+        simSpentPublicKeys.add(key);
+        continue;
+      }
+      simPublicUtxos.set(key, {
+        txid,
+        vout,
+        valueLem: BigInt(Number(r.value_lem)),
+        accountId: toBytes(r.account_id)
+      });
+    }
+    const simMinedPublicTxids = /* @__PURE__ */ new Set();
+    for (const r of queryAll(this.sql, `SELECT txid FROM public_txs WHERE height <= ?1`, forkHeight)) {
+      simMinedPublicTxids.add(toHex(toBytes(r.txid)));
+    }
+    const simMintNonces = /* @__PURE__ */ new Map();
+    for (const r of queryAll(
+      this.sql,
+      `SELECT mint_nonce, txid FROM public_mints`
+    )) {
+      simMintNonces.set(String(r.mint_nonce), toHex(toBytes(r.txid)));
+    }
+    const faucetEnabledHere = isFaucetEnabled({
+      TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+      CHAIN_ID: this.env.CHAIN_ID,
+      NETWORK_ID: this.env.NETWORK_ID
+    });
+    const expectedFaucet = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
     const plan = [];
     const lastNonEmptyRow = queryOne(
       this.sql,
@@ -5876,7 +8902,7 @@ var ChainDO = class {
       if (h.circuitVersion !== simMeta.circuit_version) {
         throw new LecError("E-1109", `CIRCUIT_VERSION_MISMATCH: branch block ${i} circuit_version != active ${simMeta.circuit_version}`);
       }
-      const rootsMatch = toHex(h.noteRoot) === simMeta.note_root.toLowerCase() && toHex(h.nullifierRoot) === simMeta.nullifier_root.toLowerCase() && toHex(h.valuePoolsRoot) === simMeta.value_pools_root.toLowerCase() && toHex(h.turnstileRoot) === simMeta.turnstile_root.toLowerCase() && toHex(h.validatorSetRoot) === simMeta.validator_set_root.toLowerCase() && h.noteTreeSize === BigInt(simMeta.note_tree_size) && h.nullifierTreeSize === BigInt(simMeta.nullifier_tree_size) && h.feeStep === BigInt(simMeta.fee_step);
+      const rootsMatch = noteRootMatchesHeader(simMeta.note_tree_size, simMeta.note_root, toHex(h.noteRoot)) && toHex(h.nullifierRoot) === simMeta.nullifier_root.toLowerCase() && toHex(h.valuePoolsRoot) === simMeta.value_pools_root.toLowerCase() && toHex(h.turnstileRoot) === simMeta.turnstile_root.toLowerCase() && toHex(h.validatorSetRoot) === simMeta.validator_set_root.toLowerCase() && h.noteTreeSize === BigInt(simMeta.note_tree_size) && h.nullifierTreeSize === BigInt(simMeta.nullifier_tree_size) && h.feeStep === BigInt(simMeta.fee_step);
       if (!rootsMatch) {
         throw new LecError("E-1105", `BAD_PARENT: branch block ${i} header state commitment does not match the simulated parent state`);
       }
@@ -5893,10 +8919,7 @@ var ChainDO = class {
         recentTimestampsAsc: simTimestamps,
         nowSec: now
       });
-      const bundles = (item.bundles ?? []).map((b) => {
-        if (typeof b.bytes_hex !== "string") throw new LecError("E-1103", `SYNC_BRANCH: branch block ${i} bundle without bytes_hex`);
-        return fromHex(b.bytes_hex);
-      });
+      const bundles = branchBundleBytes[i - 1];
       if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
         throw new LecError("E-1112", `branch block ${i} carries ${bundles.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
       }
@@ -5907,6 +8930,164 @@ var ChainDO = class {
         }
       }
       const actionWeight = assertBlockShape(parsed);
+      const shieldedBytes = branchShieldedBytes[i - 1];
+      const parsedShielded = shieldedBytes.map((b) => parseShieldedBundle(b));
+      let shieldWeight = 0;
+      for (const sb of parsedShielded) {
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError("E-1103", policy.message);
+        for (const a of sb.actions) {
+          const anchorHex = toHex(a.anchor);
+          if (!simAnchors.has(anchorHex)) {
+            throw new LecError(
+              "E-1105",
+              `BAD_ANCHOR: branch block ${i} anchor ${anchorHex.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+              { httpStatus: 422 }
+            );
+          }
+          if (a.isDummy) continue;
+          const hex = toHex(a.nf);
+          if (simShieldedNf.has(hex)) {
+            throw new LecError("E-1104", `NULLIFIER_SPENT: branch block ${i} re-spends a shielded nullifier`);
+          }
+        }
+        shieldWeight += sb.actionWeight;
+      }
+      if (shieldWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          "E-1112",
+          `shielded action weight ${shieldWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`
+        );
+      }
+      const publicBytes = branchPublicBytes[i - 1];
+      const parsedPublic = [];
+      for (let pi = 0; pi < publicBytes.length; pi++) {
+        const rawPt = publicBytes[pi];
+        const tx = parseLect1Tx(rawPt);
+        if (toHex(tx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
+          throw new LecError("E-1103", `GENESIS_MISMATCH: branch block ${i} public tx ${pi} genesis_hash does not match this chain`);
+        }
+        const txid = lect1Txid(tx);
+        const txidHex = toHex(txid);
+        if (parsedPublic.some((p) => p.txidHex === txidHex)) {
+          throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} appears twice in branch block ${i}`, { httpStatus: 409 });
+        }
+        if (simMinedPublicTxids.has(txidHex)) {
+          throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} already mined on the surviving chain`, { httpStatus: 409 });
+        }
+        if (tx.expiryHeight !== 0n && BigInt(i) > tx.expiryHeight) {
+          throw new LecError(
+            "E-1103",
+            `LECT1_EXPIRED: branch block ${i} public tx ${txidHex} expired at height ${tx.expiryHeight.toString()}`
+          );
+        }
+        if (tx.kind === LECT1_KIND_MINT) {
+          if (!faucetEnabledHere) {
+            throw new LecError("E-1103", `FAUCET_DISABLED: branch block ${i} carries a mint tx but the testnet faucet is disabled`);
+          }
+          if (!expectedFaucet) {
+            throw new LecError(
+              "E-1103",
+              `FAUCET_OPERATOR_KEY_UNCONFIGURED: branch block ${i} mint cannot be validated without the pinned faucet operator pubkey`
+            );
+          }
+          if (toHex(tx.faucetPk) !== expectedFaucet.toLowerCase()) {
+            throw new LecError("E-1103", `MINT_OPERATOR_MISMATCH: branch block ${i} faucet_pk does not match the pinned operator key`);
+          }
+          const nonceKey = (tx.mintNonce ?? 0n).toString();
+          const burned = simMintNonces.get(nonceKey);
+          if (burned !== void 0 && burned !== txidHex) {
+            throw new LecError(
+              "E-1104",
+              `DUPLICATE_MINT: mint_nonce ${nonceKey} already bound to another mint tx`,
+              { httpStatus: 409 }
+            );
+          }
+          simMintNonces.set(nonceKey, txidHex);
+          for (let vout = 0; vout < tx.outputs.length; vout++) {
+            const o = tx.outputs[vout];
+            if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError("E-1106", "VALUE_OVERFLOW: output exceeds safe integer");
+            }
+            simPublicUtxos.set(outpointKey(txidHex, vout), { txid, vout, valueLem: o.valueLem, accountId: o.accountId });
+          }
+        } else {
+          let inSum = 0n;
+          let outSum = 0n;
+          const spendKeys = [];
+          for (const inp of tx.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const utxo = simPublicUtxos.get(key);
+            if (!utxo) {
+              if (simSpentPublicKeys.has(key)) {
+                throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} already spent`, { httpStatus: 409 });
+              }
+              throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+            }
+            if (toHex(utxo.accountId).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+              throw new LecError(
+                "E-1103",
+                `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+                { httpStatus: 422 }
+              );
+            }
+            if (spendKeys.includes(key)) {
+              throw new LecError("E-1104", `NULLIFIER_SPENT: duplicate outpoint ${key} inside one public tx`, { httpStatus: 409 });
+            }
+            spendKeys.push(key);
+            inSum += utxo.valueLem;
+          }
+          for (const o of tx.outputs) outSum += o.valueLem;
+          if (inSum !== outSum) {
+            throw new LecError(
+              "E-1103",
+              `VALUE_CONSERVATION: \u03A3in ${inSum.toString()} != \u03A3out ${outSum.toString()} (fee must be 0 in testnet v1)`
+            );
+          }
+          if (inSum > MAX_SUPPLY_LEM) {
+            throw new LecError("E-1106", "VALUE_OVERFLOW: amount exceeds MAX_SUPPLY");
+          }
+          for (const key of spendKeys) {
+            simPublicUtxos.delete(key);
+            simSpentPublicKeys.add(key);
+          }
+          for (let vout = 0; vout < tx.outputs.length; vout++) {
+            const o = tx.outputs[vout];
+            if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError("E-1106", "VALUE_OVERFLOW: output exceeds safe integer");
+            }
+            simPublicUtxos.set(outpointKey(txidHex, vout), { txid, vout, valueLem: o.valueLem, accountId: o.accountId });
+          }
+        }
+        parsedPublic.push({ tx, raw: rawPt, txid, txidHex });
+      }
+      for (const p of parsedPublic) simMinedPublicTxids.add(p.txidHex);
+      let simShieldLeafCount = 0;
+      let simShieldRootHex = null;
+      const simShieldNfHex = [];
+      if (parsedShielded.length > 0) {
+        const simLeaves = [];
+        const simAddedNf = /* @__PURE__ */ new Set();
+        for (const sb of parsedShielded) {
+          for (const a of sb.actions) {
+            simLeaves.push(a.cmOutFr);
+            if (!a.isDummy) {
+              const hex = toHex(a.nf);
+              if (simAddedNf.has(hex)) {
+                throw new LecError("E-1104", `NULLIFIER_SPENT: duplicate shielded nullifier inside branch block ${i}`);
+              }
+              simAddedNf.add(hex);
+              simShieldedNf.add(hex);
+              simShieldNfHex.push(hex);
+            }
+          }
+        }
+        const simOut = appendNctLeaves(simNct, simLeaves);
+        simNct = simOut.state;
+        simShieldLeafCount = simLeaves.length;
+        simShieldRootHex = nctRootHex(simNct);
+        simAnchors.add(simShieldRootHex);
+      }
       const seenNf = /* @__PURE__ */ new Set();
       for (const p of parsed) {
         for (const nf of p.nullifiers) {
@@ -5918,9 +9099,9 @@ var ChainDO = class {
           seenNf.add(hex);
         }
       }
-      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length;
+      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length + this.verifiedPublicPendingCount(forkHeight) + this.getPendingShieldedHex(now).length;
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length,
+        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length,
         consecutiveEmptyBlocks: streak,
         verifiedPendingTxs: verifiedPending
       });
@@ -5961,8 +9142,21 @@ var ChainDO = class {
       nextMeta.tip_timestamp = Number(h.timestamp);
       nextMeta.epoch = epoch;
       nextMeta.note_tree_size = simMeta.note_tree_size + actionWeight;
+      nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
+      if (parsedShielded.length > 0 && simShieldRootHex !== null) {
+        nextMeta.note_tree_size = nextMeta.note_tree_size + simShieldLeafCount;
+        nextMeta.note_root = simShieldRootHex;
+        if (simShieldNfHex.length > 0) {
+          nextMeta.nullifier_root = toHex(
+            sha256(utf8Encode(`${nextMeta.nullifier_root}:shield:${simShieldNfHex.join(",")}`))
+          );
+        }
+      }
+      if (parsedPublic.length > 0 || simMeta.value_pools_root.toLowerCase() !== ZERO_NOTE_ROOT_HEX) {
+        nextMeta.value_pools_root = publicUtxoRoot([...simPublicUtxos.values()]);
+      }
       nextMeta.cumulative_work = cumulative;
       if (finalized && qc) {
         nextMeta.finalized_height = i;
@@ -5970,12 +9164,23 @@ var ChainDO = class {
         nextMeta.finalized_epoch = epoch;
       }
       for (const nf of seenNf) spentSuffix.add(nf);
-      if (parsed.length > 0) streak = 0;
+      if (parsed.length > 0 || parsedPublic.length > 0 || parsedShielded.length > 0) streak = 0;
       else streak += 1;
       simMeta = nextMeta;
       simTarget = h.target;
       simTimestamps.push(h.timestamp);
-      plan.push({ height: i, header: h, bytes: raw, hashHex, bundles, qc, transition });
+      plan.push({
+        height: i,
+        header: h,
+        bytes: raw,
+        hashHex,
+        bundles,
+        publicTxs: publicBytes,
+        shieldedBundles: shieldedBytes,
+        bodyRoot: branchBodyRoots[i - 1],
+        qc,
+        transition
+      });
     }
     const localTip = {
       hash: meta.tip_hash.toLowerCase(),
@@ -6004,6 +9209,7 @@ var ChainDO = class {
     const previousHash = meta.tip_hash;
     const orphanedTipHashes = [];
     let requeuedTxs = 0;
+    let requeuedShielded = 0;
     this.ctx.storage.transactionSync(() => {
       for (const h of orphanedAsc) {
         const row = this.blockRow(h);
@@ -6062,7 +9268,205 @@ var ChainDO = class {
         this.sql.exec(`DELETE FROM blocks WHERE height = ?1`, h);
         this.dataWrites += 4;
       }
+      const orphanPublicRows = queryAll(
+        this.sql,
+        `SELECT txid, kind, raw FROM public_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        forkHeight
+      );
+      this.sql.exec(
+        `UPDATE public_utxos SET spent_at = NULL, spent_txid = NULL WHERE spent_txid IN (SELECT txid FROM public_txs WHERE height > ?1)`,
+        forkHeight
+      );
+      this.sql.exec(`DELETE FROM public_utxos WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM public_txs WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM finality_checkpoints WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM note_roots_seen WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM pending_public_inputs`);
+      const survivingPending = queryAll(
+        this.sql,
+        `SELECT txid, payload, received_at, expiry_height, kind, mint_nonce FROM pending_public_txs ORDER BY received_at ASC`
+      );
+      for (const row of survivingPending) {
+        const txidBlob = toBlob(toBytes(row.txid));
+        let t;
+        try {
+          t = parseLect1Tx(toBytes(row.payload));
+        } catch {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        let valid = true;
+        const keys = [];
+        for (const inp of t.inputs) {
+          const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+          const u = queryOne(
+            this.sql,
+            `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+            toBlob(inp.prevTxid),
+            inp.prevVout
+          );
+          if (!u || u.spent_at !== null) {
+            valid = false;
+            break;
+          }
+          keys.push(key);
+        }
+        if (!valid) {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        for (const key of keys) {
+          this.sql.exec(
+            `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            key,
+            txidBlob,
+            now + 3600
+          );
+        }
+      }
+      for (const row of orphanPublicRows) {
+        let t;
+        try {
+          t = parseLect1Tx(toBytes(row.raw));
+        } catch {
+          continue;
+        }
+        const txidBytes = toBytes(row.txid);
+        const txidHex = toHex(txidBytes);
+        if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
+        if (queryOne(this.sql, `SELECT txid FROM pending_public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
+        if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) continue;
+        if (t.kind === LECT1_KIND_MINT) {
+          const nonceKey = (t.mintNonce ?? 0n).toString();
+          const burned = queryOne(
+            this.sql,
+            `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+            nonceKey
+          );
+          if (burned && toHex(toBytes(burned.txid)) !== txidHex) continue;
+          const pendNonce = queryOne(
+            this.sql,
+            `SELECT txid FROM pending_public_txs WHERE mint_nonce = ?1`,
+            nonceKey
+          );
+          if (pendNonce && toHex(toBytes(pendNonce.txid)) !== txidHex) continue;
+          this.sql.exec(
+            `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+             VALUES (?1, 2, ?2, ?3, ?4, 1, ?5)`,
+            toBlob(txidBytes),
+            now,
+            Number(t.expiryHeight),
+            toBlob(toBytes(row.raw)),
+            nonceKey
+          );
+          requeuedTxs += 1;
+        } else {
+          let ok = true;
+          const keys = [];
+          for (const inp of t.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const u = queryOne(
+              this.sql,
+              `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+              toBlob(inp.prevTxid),
+              inp.prevVout
+            );
+            if (!u || u.spent_at !== null) {
+              ok = false;
+              break;
+            }
+            const res = queryOne(
+              this.sql,
+              `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+              key
+            );
+            if (res && Number(res.expires_at) > now && toHex(toBytes(res.txid)) !== txidHex) {
+              ok = false;
+              break;
+            }
+            keys.push(key);
+          }
+          if (!ok) continue;
+          this.sql.exec(
+            `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+             VALUES (?1, 1, ?2, ?3, ?4, 1, NULL)`,
+            toBlob(txidBytes),
+            now,
+            Number(t.expiryHeight),
+            toBlob(toBytes(row.raw))
+          );
+          for (const key of keys) {
+            this.sql.exec(
+              `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              key,
+              toBlob(txidBytes),
+              now + 3600
+            );
+          }
+          requeuedTxs += 1;
+        }
+      }
       this.sql.exec(`DELETE FROM epoch_finality WHERE checkpoint_height > ?1`, forkHeight);
+      const orphanShieldedRows = queryAll(
+        this.sql,
+        `SELECT txid, raw FROM shielded_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        forkHeight
+      );
+      for (const r of orphanShieldedRows) {
+        let sb;
+        try {
+          sb = parseShieldedBundle(toBytes(r.raw));
+        } catch {
+          continue;
+        }
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) continue;
+        if (sb.actions.some((a) => !simAnchors.has(toHex(a.anchor)))) continue;
+        if (policy.spendNullifiers.some((nf) => simShieldedNf.has(toHex(nf)))) continue;
+        const txidBlob = toBlob(toBytes(r.txid));
+        const txidHex = toHex(toBytes(r.txid));
+        const alreadyPending = queryOne(
+          this.sql,
+          `SELECT txid FROM shielded_pending WHERE txid = ?1`,
+          txidBlob
+        );
+        if (!alreadyPending) {
+          this.sql.exec(
+            `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)`,
+            txidBlob,
+            sb.kind,
+            sb.feeLem.toString(10),
+            toBlob(toBytes(r.raw)),
+            now
+          );
+          requeuedShielded += 1;
+        }
+        for (const nf of policy.spendNullifiers) {
+          const res = queryOne(
+            this.sql,
+            `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+            toBlob(nf)
+          );
+          if (res && Number(res.expires_at) > now && toHex(toBytes(res.txid)) !== txidHex) continue;
+          this.sql.exec(
+            `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            toBlob(nf),
+            txidBlob,
+            now + 3600
+          );
+        }
+        this.dataWrites += 1 + policy.spendNullifiers.length;
+      }
+      rollbackShieldedState(this.sql, forkHeight);
+      forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
+      forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       this.replaceMeta(forkMeta);
     });
     let appliedBlocks = 0;
@@ -6076,6 +9480,10 @@ var ChainDO = class {
         nonce: p.header.nonce.toString(),
         header: p.bytes,
         bundles: p.bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        publicTxs: p.publicTxs.map((bytes) => ({ bytes, sigVerified: true })),
+        shieldedBundles: p.shieldedBundles.map((bytes) => ({ bytes, proofVerified: true })),
+        bodyRoot: p.bodyRoot,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey ?? null,
         qc: p.qc,
         transition: p.transition
       };
@@ -6092,7 +9500,20 @@ var ChainDO = class {
       this.sql.exec(`DELETE FROM pending_nullifiers WHERE txid = ?1`, txidBlob);
     }
     this.sql.exec(`DELETE FROM pending_nullifiers WHERE nf IN (SELECT nf FROM nullifiers)`);
+    const spentShieldedPending = queryAll(
+      this.sql,
+      `SELECT DISTINCT txid FROM pending_shielded_nullifiers WHERE nf IN (SELECT nf FROM shielded_nullifiers)`
+    );
+    for (const r of spentShieldedPending) {
+      const txidBlob = toBlob(toBytes(r.txid));
+      this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, txidBlob);
+      this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, txidBlob);
+    }
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf IN (SELECT nf FROM shielded_nullifiers)`);
+    this.sql.exec(`DELETE FROM shielded_pending WHERE txid IN (SELECT txid FROM shielded_txs)`);
+    requeuedTxs += requeuedShielded;
     const after = this.readMeta();
+    const afterBodyRoot = this.blockBodyRootHex(after.tip_height);
     return {
       ok: true,
       action: orphanedAsc.length > 0 ? "reorged" : "extended",
@@ -6107,7 +9528,9 @@ var ChainDO = class {
       orphanedBlocks: orphanedAsc.length,
       orphanedTipHashes,
       requeuedTxs,
-      reason: null
+      reason: null,
+      bodyRoot: afterBodyRoot,
+      blockId: this.blockIdHexFor(after.tip_hash.toLowerCase(), afterBodyRoot)
     };
   }
   // ─────────── Read views for the explorer: compact / header / value-pools ───────────
@@ -6116,6 +9539,19 @@ var ChainDO = class {
     const from = Math.max(0, Math.floor(start));
     const lim = Math.min(Math.max(1, Math.floor(count)), 64);
     const end = Math.min(m.tip_height, from + lim - 1);
+    const shieldedByHeight = /* @__PURE__ */ new Map();
+    if (end >= 1) {
+      const sRows = queryAll(
+        this.sql,
+        `SELECT height, COUNT(*) AS c, COALESCE(SUM(kind), 0) AS s FROM shielded_txs
+         WHERE height >= ?1 AND height <= ?2 GROUP BY height`,
+        Math.max(1, from),
+        end
+      );
+      for (const r of sRows) {
+        shieldedByHeight.set(Number(r.height), { bundles: Number(r.c), leaves: Number(r.s) });
+      }
+    }
     const blocks = [];
     for (let h = from; h <= end; h++) {
       if (h === 0) {
@@ -6127,6 +9563,10 @@ var ChainDO = class {
           timestamp: 0,
           finality: "FINALIZED_QC",
           finality_state: "FINALIZED_QC",
+          shielded_bundle_count: 0,
+          shielded_leaf_count: 0,
+          body_root: EMPTY_BODY_ROOT_HEX,
+          block_id: this.blockIdHexFor(m.genesis_hash.toLowerCase(), EMPTY_BODY_ROOT_HEX),
           metadata: {
             note_tree_size: st.note_tree_size,
             nullifier_tree_size: st.nullifier_tree_size,
@@ -6168,6 +9608,35 @@ var ChainDO = class {
         } catch {
         }
       }
+      const publicRows = queryAll(
+        this.sql,
+        `SELECT txid, kind, raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        h
+      );
+      for (const pr of publicRows) {
+        try {
+          const raw = toBytes(pr.raw);
+          const pt = parseLect1Tx(raw);
+          txs.push({
+            txid: toHex(toBytes(pr.txid)),
+            wtxid: toHex(sha256(raw)),
+            fee_lem: 0,
+            action_slots: 0,
+            actions: [],
+            nullifiers: [],
+            kind: "public",
+            transparent: { vin_count: pt.inputs.length, vout_count: pt.outputs.length },
+            public: {
+              type: lect1KindName(pt.kind),
+              in_count: pt.inputs.length,
+              out_count: pt.outputs.length,
+              inputs: pt.inputs.map((i) => ({ txid: toHex(i.prevTxid), vout: i.prevVout })),
+              outputs: pt.outputs.map((o) => ({ value_lem: Number(o.valueLem), account_id: toHex(o.accountId) }))
+            }
+          });
+        } catch {
+        }
+      }
       blocks.push({
         height: h,
         hash: toHex(row.hash),
@@ -6175,6 +9644,13 @@ var ChainDO = class {
         timestamp: row.ts,
         finality,
         finality_state: finality,
+        shielded_bundle_count: shieldedByHeight.get(h)?.bundles ?? 0,
+        shielded_leaf_count: shieldedByHeight.get(h)?.leaves ?? 0,
+        // Phase 8B Wave 4 — body commitment + body-committed block identifier.
+        ...(() => {
+          const bodyRoot = this.blockBodyRootHex(h);
+          return { body_root: bodyRoot, block_id: this.blockIdHexFor(toHex(row.hash), bodyRoot) };
+        })(),
         metadata: {
           note_tree_size: post.note_tree_size,
           nullifier_tree_size: post.nullifier_tree_size,
@@ -6219,6 +9695,10 @@ var ChainDO = class {
         validator_set_root: st.validator_set_root,
         note_tree_size: st.note_tree_size,
         nullifier_tree_size: st.nullifier_tree_size,
+        shielded_bundle_count: 0,
+        shielded_leaf_count: 0,
+        body_root: EMPTY_BODY_ROOT_HEX,
+        block_id: this.blockIdHexFor(m.genesis_hash.toLowerCase(), EMPTY_BODY_ROOT_HEX),
         finalized_epoch: m.finalized_epoch,
         finalized_hash: m.finalized_hash,
         finality_state: "FINALIZED_QC",
@@ -6231,6 +9711,11 @@ var ChainDO = class {
     const h = decodeLightPowHeader(row.header);
     const post = this.stateAt(height, m);
     const finality = height <= m.finalized_height ? "FINALIZED_QC" : "POW_UNFINALIZED";
+    const shieldedRow = queryOne(
+      this.sql,
+      `SELECT COUNT(*) AS c, COALESCE(SUM(kind), 0) AS s FROM shielded_txs WHERE height = ?1`,
+      height
+    );
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: "state" },
       height,
@@ -6245,6 +9730,12 @@ var ChainDO = class {
       validator_set_root: post.validator_set_root,
       note_tree_size: post.note_tree_size,
       nullifier_tree_size: post.nullifier_tree_size,
+      shielded_bundle_count: Number(shieldedRow?.c ?? 0),
+      shielded_leaf_count: Number(shieldedRow?.s ?? 0),
+      ...(() => {
+        const bodyRoot = this.blockBodyRootHex(height);
+        return { body_root: bodyRoot, block_id: this.blockIdHexFor(toHex(row.hash), bodyRoot) };
+      })(),
       finalized_epoch: m.finalized_epoch,
       finalized_hash: m.finalized_hash,
       finality_state: finality,
@@ -6257,6 +9748,7 @@ var ChainDO = class {
   getValuePoolsView() {
     const m = this.readMeta();
     const vp = deriveValuePools(m.tip_height, m.bootstrap_epoch_end * EPOCH_BLOCKS);
+    const publicTxCount = Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0);
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: "state" },
       transparent_supply: vp.transparent_supply,
@@ -6265,6 +9757,11 @@ var ChainDO = class {
       total_supply: vp.total_supply,
       cumulative_issuance: vp.cumulative_issuance,
       cumulative_fees: vp.cumulative_fees,
+      // Phase 8 Wave 2A — real on-chain sums (the fields above stay the schedule projection).
+      public_utxo_supply_lem: Number(this.publicUtxoSupplyLem()),
+      testnet_faucet_minted_lem: Number(m.faucet_minted_lem ?? "0"),
+      public_tx_count: publicTxCount,
+      public_utxo_count: this.publicUtxoEntries().length,
       turnstile_root: m.turnstile_root,
       value_pools_root: m.value_pools_root,
       height: m.tip_height,
@@ -6329,13 +9826,28 @@ var ChainDO = class {
     return sorted[Math.floor((sorted.length - 1) / 2)] ?? 0;
   }
   // ─────────── Epoch finality ───────────
+  /**
+   * Phase 8 Wave 2A — per-height finality (fixes Jack #678 J-3).
+   *
+   *  - structural QC checks (phase, 5/7 bitmap, validator-set root) +
+   *    `qc.height === checkpoint.height` and `qc.epoch === floor(height / EPOCH_BLOCKS)`;
+   *  - real Ed25519 signature verification happens asynchronously BEFORE this call
+   *    (DO `/internal/finalize` handler → `verifyFinalityQc`);
+   *  - sticky finalized: a conflicting hash at any height `≤ finalized_height` throws
+   *    `FINALITY_EQUIVOCATION`; a height below `finalized_height` throws `FINALITY_REGRESSION`;
+   *  - the checkpoint must exist on the canonical chain (hash match at that height);
+   *  - per-height `finality_checkpoints` row is inserted and `epoch_finality` is upserted
+   *    to the highest checkpoint in that epoch, so finality advances inside an epoch;
+   *  - `roots` are computed from `stateAt(checkpoint.height)`, never the current meta,
+   *    and a supplied `qc.roots` must match them exactly.
+   */
   finalizeEpoch(epoch, qc, checkpoint, nowSec) {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
     const check = validateQcForMeta(qc, meta);
     if (!check.ok) throw new LecError("E-1103", `QC_INVALID: ${check.reason} (${check.count}/${check.required})`);
-    if (qc.epoch !== epoch) throw new LecError("E-1103", "QC_INVALID: qc.epoch mismatch");
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new LecError("E-1103", "epoch must be a non-negative integer");
+    if (qc.epoch !== epoch) throw new LecError("E-1103", "QC_INVALID: qc.epoch mismatch");
     if (!Number.isSafeInteger(checkpoint.height) || checkpoint.height < 0) {
       throw new LecError("E-1103", "QC_INVALID: checkpoint.height must be a non-negative integer");
     }
@@ -6344,26 +9856,62 @@ var ChainDO = class {
     if (qc.checkpoint_hash.toLowerCase() !== checkpointHash) {
       throw new LecError("E-1103", "QC_INVALID: qc checkpoint_hash mismatch");
     }
+    if (qc.height !== checkpoint.height) {
+      throw new LecError("E-1103", `QC_INVALID: qc.height ${qc.height} != checkpoint.height ${checkpoint.height}`);
+    }
+    if (epoch !== Math.floor(checkpoint.height / EPOCH_BLOCKS)) {
+      throw new LecError(
+        "E-1103",
+        `QC_INVALID: epoch ${epoch} != floor(${checkpoint.height}/${EPOCH_BLOCKS})`
+      );
+    }
+    if (qc.roots !== void 0 && qc.roots !== null && (typeof qc.roots !== "string" || !isHexOfLength(qc.roots, 32))) {
+      throw new LecError("E-1103", "QC_INVALID: qc.roots must be 32-byte hex");
+    }
+    if (checkpoint.height > meta.tip_height) {
+      throw new LecError(
+        "E-1105",
+        `STALE_ANCHOR_OR_BAD_PARENT: checkpoint height ${checkpoint.height} is above local tip ${meta.tip_height}`
+      );
+    }
+    const st = this.stateAt(checkpoint.height, meta);
+    const rootsHex = toHex(sha256(utf8Encode(`${st.note_root}:${st.nullifier_root}`)));
+    if (qc.roots !== void 0 && qc.roots !== null && qc.roots.toLowerCase() !== rootsHex) {
+      throw new LecError(
+        "E-1103",
+        `QC_ROOTS_MISMATCH: qc.roots ${String(qc.roots).slice(0, 16)}\u2026 != stateAt(${checkpoint.height}) roots ${rootsHex.slice(0, 16)}\u2026`
+      );
+    }
     return this.ctx.storage.transactionSync(() => {
+      if (meta.finalized_height > 0 && checkpoint.height < meta.finalized_height) {
+        const conflicting = checkpointHash !== meta.finalized_hash.toLowerCase();
+        throw new LecError(
+          "E-1105",
+          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}${conflicting ? " (conflicting hash rejected)" : ""}`
+        );
+      }
       if (meta.finalized_height > 0 && checkpoint.height === meta.finalized_height && checkpointHash !== meta.finalized_hash.toLowerCase()) {
         throw new LecError(
           "E-1103",
           `FINALITY_EQUIVOCATION: height ${checkpoint.height} is already finalized as ${meta.finalized_hash.slice(0, 16)}\u2026 \u2014 conflicting hash ${checkpointHash.slice(0, 16)}\u2026 rejected`
         );
       }
-      const existingEpoch = queryOne(
+      const cpSame = queryOne(
         this.sql,
-        `SELECT checkpoint_height, checkpoint_hash FROM epoch_finality WHERE epoch = ?1`,
-        epoch
+        `SELECT hash FROM finality_checkpoints WHERE height = ?1`,
+        checkpoint.height
       );
-      if (existingEpoch) {
-        const existingHash = toHex(toBytes(existingEpoch.checkpoint_hash));
-        if (existingHash !== checkpointHash || Number(existingEpoch.checkpoint_height) !== checkpoint.height) {
-          throw new LecError(
-            "E-1103",
-            `FINALITY_EQUIVOCATION: epoch ${epoch} already finalized at ${existingEpoch.checkpoint_height} ${existingHash.slice(0, 16)}\u2026 \u2014 conflicting checkpoint ${checkpoint.height} ${checkpointHash.slice(0, 16)}\u2026 rejected`
-          );
-        }
+      if (cpSame && toHex(toBytes(cpSame.hash)) !== checkpointHash) {
+        throw new LecError(
+          "E-1103",
+          `FINALITY_EQUIVOCATION: checkpoint height ${checkpoint.height} already recorded with a different hash`
+        );
+      }
+      if (checkpoint.height < meta.finalized_height) {
+        throw new LecError(
+          "E-1105",
+          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}`
+        );
       }
       if (checkpoint.height > meta.tip_height) {
         throw new LecError(
@@ -6384,33 +9932,84 @@ var ChainDO = class {
           );
         }
       }
-      if (checkpoint.height < meta.finalized_height) {
-        throw new LecError(
-          "E-1105",
-          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}`
-        );
-      }
       this.sql.exec(
-        `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(epoch) DO NOTHING`,
-        epoch,
+        `INSERT INTO finality_checkpoints (height, hash, epoch, qc_bitmap, qc_sig, qc_phase, roots, finalized_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(height) DO NOTHING`,
         checkpoint.height,
         toBlob(fromHex(checkpointHash)),
-        toBlob(sha256(utf8Encode(`${meta.note_root}:${meta.nullifier_root}`))),
+        epoch,
         toBlob(fromHex(qc.signer_bitmap)),
         toBlob(fromHex(qc.aggregate_sig || "00")),
         qc.phase,
+        toBlob(fromHex(rootsHex)),
         now
       );
+      const existingEpoch = queryOne(
+        this.sql,
+        `SELECT checkpoint_height, checkpoint_hash FROM epoch_finality WHERE epoch = ?1`,
+        epoch
+      );
+      if (existingEpoch) {
+        const eh = Number(existingEpoch.checkpoint_height);
+        const ehash = toHex(toBytes(existingEpoch.checkpoint_hash));
+        if (eh === checkpoint.height && ehash !== checkpointHash) {
+          throw new LecError(
+            "E-1103",
+            `FINALITY_EQUIVOCATION: epoch ${epoch} checkpoint ${checkpoint.height} hash conflict`
+          );
+        }
+        if (eh > checkpoint.height) {
+          throw new LecError(
+            "E-1103",
+            `FINALITY_EQUIVOCATION: epoch ${epoch} already finalized at higher checkpoint ${eh} > ${checkpoint.height}`
+          );
+        }
+        if (eh < checkpoint.height) {
+          this.sql.exec(
+            `UPDATE epoch_finality SET checkpoint_height = ?2, checkpoint_hash = ?3, roots = ?4, qc_bitmap = ?5, qc_sig = ?6, qc_phase = ?7, finalized_at = ?8 WHERE epoch = ?1`,
+            epoch,
+            checkpoint.height,
+            toBlob(fromHex(checkpointHash)),
+            toBlob(fromHex(rootsHex)),
+            toBlob(fromHex(qc.signer_bitmap)),
+            toBlob(fromHex(qc.aggregate_sig || "00")),
+            qc.phase,
+            now
+          );
+        }
+      } else {
+        this.sql.exec(
+          `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          epoch,
+          checkpoint.height,
+          toBlob(fromHex(checkpointHash)),
+          toBlob(fromHex(rootsHex)),
+          toBlob(fromHex(qc.signer_bitmap)),
+          toBlob(fromHex(qc.aggregate_sig || "00")),
+          qc.phase,
+          now
+        );
+      }
       const next = { ...meta };
-      if (checkpoint.height >= meta.finalized_height) {
+      if (checkpoint.height > meta.finalized_height) {
         next.finalized_height = checkpoint.height;
         next.finalized_hash = checkpointHash;
         next.finalized_epoch = epoch;
         this.writeMeta(next);
+      } else if (checkpoint.height === meta.finalized_height) {
+        next.finalized_hash = checkpointHash;
+        next.finalized_epoch = epoch;
       }
       this.dataWrites += 2;
-      return { ok: true, epoch, phase: qc.phase };
+      return {
+        ok: true,
+        epoch,
+        phase: qc.phase,
+        height: checkpoint.height,
+        finalized_height: Math.max(meta.finalized_height, checkpoint.height),
+        roots: rootsHex
+      };
     });
   }
   // ─────────── Note bundles + archive outbox (P0-03) ───────────
@@ -6496,7 +10095,8 @@ var ChainDO = class {
    *  - match ⇒ `synced = 1` and `last_ok_seq` advances (idempotent on repeat).
    */
   applyArchiveReadBack(kind, refId, readBack, inserted, rpcStatus) {
-    return this.ctx.storage.transactionSync(() => {
+    let conflict = null;
+    const out = this.ctx.storage.transactionSync(() => {
       const row = queryOne(
         this.sql,
         `SELECT seq, sha256, byte_len, synced FROM archive_outbox WHERE kind = ?1 AND ref_id = ?2`,
@@ -6544,10 +10144,14 @@ var ChainDO = class {
         if (err instanceof ArchiveConflictError) {
           this.haltSync(`ARCHIVE_CONFLICT ${expected.key}: ${err.message}`);
           this.dataWrites += 1;
+          conflict = err;
+          return null;
         }
         throw err;
       }
     });
+    if (conflict) throw conflict;
+    return out;
   }
   /**
    * Prune `note_bundles` that are older than `hi_height < minKeepHeight`
@@ -6805,6 +10409,28 @@ var ChainDO = class {
         const now = url.searchParams.get("now");
         return jsonResponse(this.getStatus(now ? Number(now) : void 0));
       }
+      if (request.method === "GET" && path === "/internal/shielded/params") {
+        return jsonResponse({ ...shieldedParamsStatic(), ...this.getShieldedStateView() });
+      }
+      if (request.method === "GET" && path === "/internal/shielded/status") {
+        return jsonResponse(this.getShieldedStatusView());
+      }
+      if (request.method === "POST" && path === "/internal/shielded/anchor-check") {
+        const body = await request.json();
+        const anchors = Array.isArray(body.anchors) ? body.anchors.map((a) => String(a)) : [];
+        return jsonResponse(this.checkShieldedAnchors(anchors));
+      }
+      if (request.method === "POST" && path === "/internal/submit-shielded") {
+        const body = await request.json();
+        if (typeof body.bytes_hex !== "string") {
+          throw new LecError("E-1103", "bytes_hex required");
+        }
+        const res = this.submitShieldedBundle(fromHex(body.bytes_hex), {
+          verified: body.verified === true,
+          nowSec: body.nowSec
+        });
+        return jsonResponse(res, 202);
+      }
       if (request.method === "POST" && path === "/internal/submit") {
         const body = await request.json();
         if (typeof body.bundle_hex !== "string") {
@@ -6882,6 +10508,90 @@ var ChainDO = class {
       if (request.method === "POST" && path === "/internal/block") {
         const body = await request.json();
         const c = body.candidate;
+        if (typeof c.body_root !== "string" || !/^[0-9a-f]{64}$/i.test(c.body_root)) {
+          throw new LecError("E-1103", "BODY_ROOT_REQUIRED: candidate.body_root must be 32-byte hex");
+        }
+        const rawPublic = c.public_txs ?? [];
+        if (!Array.isArray(rawPublic) || rawPublic.length > PUBLIC_BLOCK_MAX_TXS) {
+          throw new LecError("E-1112", `block carries ${Array.isArray(rawPublic) ? rawPublic.length : "invalid"} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+        }
+        const publicTxs = [];
+        for (let i = 0; i < rawPublic.length; i++) {
+          const pi = rawPublic[i];
+          if (typeof pi.bytes_hex !== "string") throw new LecError("E-1103", `LECT1_INVALID: public_txs[${i}].bytes_hex required`);
+          let rawTx;
+          try {
+            rawTx = fromHex(pi.bytes_hex);
+          } catch {
+            throw new LecError("E-1103", `LECT1_INVALID: public_txs[${i}].bytes_hex is not valid hex`);
+          }
+          const tx = parseLect1Tx(rawTx);
+          const sig = await verifyLect1Signatures(tx);
+          if (!sig.ok) {
+            throw new LecError("E-1103", `PROOF_INVALID: public tx ${i} ${sig.reason ?? "Ed25519 signature invalid"}`);
+          }
+          publicTxs.push({ bytes: rawTx, sigVerified: true });
+        }
+        let faucetOperatorPubkey = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const rawShieldedIn = c.shielded_bundles ?? [];
+        if (!Array.isArray(rawShieldedIn) || rawShieldedIn.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+          throw new LecError(
+            "E-1112",
+            `block carries ${Array.isArray(rawShieldedIn) ? rawShieldedIn.length : "invalid"} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+          );
+        }
+        const shieldedBundles = rawShieldedIn.map((s, i) => {
+          if (typeof s?.bytes_hex !== "string") {
+            throw new LecError("E-1103", `SHIELDED_INVALID: shielded_bundles[${i}].bytes_hex required`);
+          }
+          let rawSb;
+          try {
+            rawSb = fromHex(s.bytes_hex);
+          } catch {
+            throw new LecError("E-1103", `SHIELDED_INVALID: shielded_bundles[${i}].bytes_hex is not valid hex`);
+          }
+          parseShieldedBundle(rawSb);
+          const sbTxidBlob = toBlob(computeShieldedTxid(rawSb));
+          const verifiedAtEdge = queryOne(
+            this.sql,
+            `SELECT txid FROM shielded_pending WHERE txid = ?1 AND verified = 1`,
+            sbTxidBlob
+          );
+          const alreadyMined = verifiedAtEdge ? null : queryOne(this.sql, `SELECT txid FROM shielded_txs WHERE txid = ?1`, sbTxidBlob);
+          if (!verifiedAtEdge && !alreadyMined) {
+            throw new LecError(
+              "E-1103",
+              `SHIELDED_NOT_VERIFIED: shielded bundle ${i} never passed the edge Groth16 gate (not in shielded_pending)`
+            );
+          }
+          return { bytes: rawSb, proofVerified: true };
+        });
+        if (c.qc && !c.transition) {
+          const metaNow = this.readMeta();
+          let pks;
+          try {
+            pks = await resolveValidatorPubkeys(this.env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError("E-1103", `QC_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          const verifiedQc = await verifyFinalityQc(c.qc, {
+            chainId: metaNow.chain_id,
+            networkId: metaNow.network_id,
+            genesisHash: metaNow.genesis_hash,
+            validatorSetRoot: metaNow.validator_set_root,
+            validatorPubkeys: pks
+          });
+          if (!verifiedQc.ok) {
+            throw new LecError("E-1103", `QC_INVALID: ${verifiedQc.reason ?? "quorum not met"} (${verifiedQc.count}/${verifiedQc.required})`);
+          }
+        }
         const result = this.admitBlock(
           {
             height: c.height,
@@ -6892,6 +10602,10 @@ var ChainDO = class {
             nonce: c.nonce,
             ...c.header_hex ? { header: fromHex(c.header_hex) } : {},
             bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
+            publicTxs,
+            shieldedBundles,
+            bodyRoot: c.body_root,
+            faucetOperatorPubkey,
             qc: c.qc ?? null,
             transition: c.transition ?? null
           },
@@ -6901,7 +10615,32 @@ var ChainDO = class {
       }
       if (request.method === "POST" && path === "/internal/finalize") {
         const body = await request.json();
-        return jsonResponse(this.finalizeEpoch(body.epoch, body.qc, body.checkpoint, body.nowSec));
+        if (body.side_blocks !== void 0 && body.side_blocks !== null && (!Array.isArray(body.side_blocks) || body.side_blocks.length > 0)) {
+          throw new LecError("E-1103", "SIDE_BLOCKS_NOT_ALLOWED: side_blocks are not part of a finality QC");
+        }
+        if (!body.qc || typeof body.qc !== "object") throw new LecError("E-1103", "QC_INVALID: qc required");
+        const qc = body.qc;
+        const checkpoint = body.checkpoint ?? { height: qc.height, hash: qc.checkpoint_hash };
+        const meta = this.readMeta();
+        let pubkeys;
+        try {
+          pubkeys = await resolveValidatorPubkeys(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError("E-1103", `QC_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const verified = await verifyFinalityQc(qc, {
+          chainId: meta.chain_id,
+          networkId: meta.network_id,
+          genesisHash: meta.genesis_hash,
+          validatorSetRoot: meta.validator_set_root,
+          validatorPubkeys: pubkeys
+        });
+        if (!verified.ok) {
+          throw new LecError("E-1103", `QC_INVALID: ${verified.reason ?? "quorum not met"} (${verified.count}/${verified.required})`);
+        }
+        const epoch = body.epoch ?? qc.epoch;
+        return jsonResponse(this.finalizeEpoch(epoch, qc, checkpoint, body.nowSec));
       }
       if (request.method === "POST" && path === "/internal/note-bundle") {
         const body = await request.json();
@@ -6910,7 +10649,47 @@ var ChainDO = class {
       if (request.method === "POST" && path === "/internal/sync") {
         const body = await request.json();
         if (!Array.isArray(body.branch)) throw new LecError("E-1103", "branch required");
-        return jsonResponse(this.syncBranch(body.branch, body.nowSec), 202);
+        for (let bi = 0; bi < body.branch.length; bi++) {
+          const item = body.branch[bi];
+          const pts = item?.public_txs ?? [];
+          if (!Array.isArray(pts) || pts.length > PUBLIC_BLOCK_MAX_TXS) {
+            throw new LecError(
+              "E-1112",
+              `SYNC_BRANCH: branch block ${bi + 1} carries ${Array.isArray(pts) ? pts.length : "invalid"} public txs > ${PUBLIC_BLOCK_MAX_TXS}`
+            );
+          }
+          for (let i = 0; i < pts.length; i++) {
+            const pi = pts[i];
+            if (typeof pi?.bytes_hex !== "string") {
+              throw new LecError("E-1103", `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex required`);
+            }
+            let rawTx;
+            try {
+              rawTx = fromHex(pi.bytes_hex);
+            } catch {
+              throw new LecError("E-1103", `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex is not valid hex`);
+            }
+            const tx = parseLect1Tx(rawTx);
+            const sig = await verifyLect1Signatures(tx);
+            if (!sig.ok) {
+              throw new LecError(
+                "E-1103",
+                `PROOF_INVALID: branch block ${bi + 1} public tx ${i} ${sig.reason ?? "Ed25519 signature invalid"}`
+              );
+            }
+          }
+        }
+        let faucetOperatorPubkey = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return jsonResponse(
+          this.syncBranch(body.branch, body.nowSec, { publicSigsVerified: true, faucetOperatorPubkey }),
+          202
+        );
       }
       if (request.method === "GET" && path === "/internal/sync/blocks") {
         return jsonResponse({ blocks: this.getSyncBlocks() });
@@ -6949,6 +10728,61 @@ var ChainDO = class {
         const address = url.searchParams.get("address") ?? "";
         const nowParam = url.searchParams.get("now");
         return jsonResponse(this.getFaucetBalance(address, nowParam !== null ? Number(nowParam) : void 0));
+      }
+      if (request.method === "POST" && path === "/internal/submit-public") {
+        const body = await request.json();
+        if (typeof body.bytes_hex !== "string") throw new LecError("E-1103", "bytes_hex required");
+        let raw;
+        try {
+          raw = fromHex(body.bytes_hex);
+        } catch {
+          throw new LecError("E-1103", "LECT1_INVALID: bytes_hex is not valid hex");
+        }
+        if (raw.length > 8192) throw new LecError("E-1106", "PAYLOAD_TOO_LARGE: LECT1 tx exceeds 8192 B");
+        const tx = parseLect1Tx(raw);
+        const source = body.source === "faucet" ? "faucet" : "public";
+        if (tx.kind === LECT1_KIND_MINT && source !== "faucet") {
+          throw new LecError("E-1103", "MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)", {
+            httpStatus: 403
+          });
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: ${sig.reason ?? "LECT1 Ed25519 signature invalid"}`);
+        let faucetOperatorPubkey = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const res = this.submitPublicTx(raw, {
+          nowSec: body.nowSec,
+          verified: body.verified === true,
+          allowMint: source === "faucet",
+          faucetOperatorPubkey
+        });
+        return jsonResponse(res, 202);
+      }
+      if (request.method === "GET" && path === "/internal/public-account") {
+        const acctParam = url.searchParams.get("account_id");
+        const addrParam = url.searchParams.get("address");
+        const nowParam = url.searchParams.get("now");
+        let accountId = null;
+        let address = null;
+        if (acctParam !== null && acctParam !== "") {
+          accountId = acctParam.toLowerCase();
+        } else if (addrParam !== null && addrParam !== "") {
+          const dec = decodeTransparentAccountId(addrParam);
+          if (!dec.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${dec.reason}`);
+          accountId = toHex(dec.accountId);
+          address = dec.address;
+        }
+        if (accountId === null) throw new LecError("E-1103", "address or account_id query parameter required");
+        const view = this.getPublicAccount(accountId, nowParam !== null ? Number(nowParam) : void 0);
+        return jsonResponse({ ...view, ...address ? { address } : {} });
+      }
+      if (request.method === "GET" && path === "/internal/finality-state") {
+        return jsonResponse(this.getFinalityState());
       }
       if (request.method === "GET" && path === "/internal/fee-schedule") {
         return jsonResponse(this.getFeeScheduleView());
@@ -7010,7 +10844,7 @@ function defaultGenesisMeta(env, nowSec) {
     finalized_epoch: 0,
     epoch: 0,
     note_tree_size: 0,
-    note_root: zero,
+    note_root: EMPTY_NOTE_TREE_ROOT_HEX,
     nullifier_tree_size: 0,
     nullifier_root: zero,
     value_pools_root: zero,
@@ -7027,11 +10861,22 @@ function defaultGenesisMeta(env, nowSec) {
     bootstrap_vote_authorized: true,
     bonded_validators: 0,
     validator_transition: null,
-    quota_day: utcDay(nowSec)
+    quota_day: utcDay(nowSec),
+    public_utxo_supply_lem: "0",
+    faucet_minted_lem: "0"
   };
 }
 
 // src/worker.ts
+var SUBMIT_ALLOWED_CONTENT_TYPES = [
+  "application/lecs1",
+  "application/lect1",
+  "application/lecb1",
+  "application/lec-action-bundle",
+  "application/octet-stream"
+];
+var MAX_SYNC_REQUEST_BYTES = 40 * 1024 * 1024;
+var MAX_SYNC_BRANCH_BLOCKS2 = 1e4;
 var pqProbePromise = null;
 function probePqCapability() {
   if (!pqProbePromise) {
@@ -7312,6 +11157,36 @@ function resolveVerifier(env) {
   }
   return cached;
 }
+var shieldedVerifierCache = /* @__PURE__ */ new Map();
+function shieldedVerifierCacheKey(env) {
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return null;
+  return `${isolateKeyOf(env)}|mod=${wasmModuleId(mod)}|shielded-v1`;
+}
+function resolveShieldedVerifier(env) {
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return Promise.resolve({ kind: "none" });
+  const key = shieldedVerifierCacheKey(env);
+  let cached = shieldedVerifierCache.get(key);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const verifier = await ShieldedVerifier.create(mod);
+        return { kind: "wasm", verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: "shielded_verifier_unavailable", message }));
+        return { kind: "failed", message };
+      }
+    })();
+    if (shieldedVerifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = shieldedVerifierCache.keys().next().value;
+      if (oldest !== void 0) shieldedVerifierCache.delete(oldest);
+    }
+    shieldedVerifierCache.set(key, cached);
+  }
+  return cached;
+}
 function buildHeaderContext(env, quota, genesisHash) {
   const now = nowOf(env);
   const ledger = quota.ledgerView();
@@ -7458,6 +11333,10 @@ function fromCache(hit, ctx, request) {
   }
   return new Response(hit.body, { status: hit.status, headers: h });
 }
+var PUBLIC_CORS_GET_PATHS = ["/health", "/v1/tip", "/v1/status", "/v1/peers"];
+function isPublicCorsGet(method, path) {
+  return method.toUpperCase() === "GET" && PUBLIC_CORS_GET_PATHS.includes(path);
+}
 function findSensitiveQueryParam(url) {
   const sensitive = new Set(SENSITIVE_QUERY_PARAMS);
   for (const key of url.searchParams.keys()) {
@@ -7527,6 +11406,50 @@ async function readBodyCapped(request, maxBytes) {
   }
   return out;
 }
+async function finalizeTip(env, nowSec) {
+  let seeds;
+  try {
+    seeds = deriveValidatorSeeds(env);
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  if (!seeds) return { ok: false, reason: "no_validator_keys" };
+  const fs = await doRpc(env, "/internal/finality-state");
+  if (fs.status !== 200) return { ok: false, reason: "finality_state_unavailable" };
+  const st = fs.body ?? {};
+  if (st.height <= st.finalized_height || st.height === 0) {
+    return { ok: true, reason: "already_finalized", height: st.height, finalized_height: st.finalized_height };
+  }
+  let qc;
+  try {
+    qc = await buildFinalityQc({
+      chainId: st.chain_id,
+      networkId: st.network_id,
+      genesisHash: st.genesis_hash,
+      validatorSetRoot: st.validator_set_root,
+      height: st.height,
+      hash: st.hash,
+      seeds
+    });
+  } catch (err) {
+    return { ok: false, reason: `qc_build_failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const r = await doRpc(env, "/internal/finalize", {
+    method: "POST",
+    body: {
+      epoch: qc.epoch,
+      qc,
+      checkpoint: { height: st.height, hash: st.hash },
+      nowSec: nowSec ?? nowOf(env)
+    }
+  });
+  if (r.status !== 200) {
+    const b = r.body ?? {};
+    return { ok: false, reason: b.error?.message ?? `finalize_http_${r.status}` };
+  }
+  const out = r.body ?? {};
+  return { ok: true, reason: "finalized", height: st.height, finalized_height: out.finalized_height ?? st.height };
+}
 async function handleRequest(request, env, ctx = {}) {
   const t0 = Date.now();
   const url = new URL(request.url);
@@ -7541,11 +11464,21 @@ async function handleRequest(request, env, ctx = {}) {
     nodeId: (env.NODE_ID ?? "local-node").slice(0, 8),
     genesisHash: env.GENESIS_HASH ?? "00".repeat(32)
   };
+  let corsReadable = false;
   const finalize = (res, ctx2) => {
+    if (corsReadable) {
+      try {
+        res.headers.set("Access-Control-Allow-Origin", "*");
+        res.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+      } catch {
+      }
+    }
     response = res;
     return res;
   };
   try {
+    const hasCredentials = Boolean(request.headers.get("authorization") || request.headers.get("cookie"));
+    corsReadable = isPublicCorsGet(method, path) && !hasCredentials;
     const sensitive = findSensitiveQueryParam(url);
     if (sensitive !== null) {
       const err = new LecError(
@@ -7560,12 +11493,12 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(res, headerCtx);
     }
     const origin = request.headers.get("origin");
-    if (origin && origin !== url.origin) {
+    if (origin && origin !== url.origin && !corsReadable) {
       const err = new LecError("E-1103", "cross-origin request rejected (same-origin only)");
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/status" || path === "/v1/public/account" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/checkpoint" || path === "/v1/sync");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
@@ -7612,6 +11545,7 @@ async function handleRequest(request, env, ctx = {}) {
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
         qc_phase: s.qc_phase,
+        finality_model: FINALITY_MODEL,
         quota_state: String(s.load ?? "unknown"),
         pq_capability: pq,
         ts: nowOf(env)
@@ -7674,6 +11608,7 @@ async function handleRequest(request, env, ctx = {}) {
         return finalize(errorResponse(err, baseCtx()), baseCtx());
       }
       headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
+      const validatorPubkeys = await tryResolveValidatorPubkeys(env) ?? [];
       const payload = {
         ok: true,
         chain_id: s.chain_id,
@@ -7683,6 +11618,14 @@ async function handleRequest(request, env, ctx = {}) {
         finalized_height: s.finalized_height,
         epoch: s.epoch,
         qc_phase: s.qc_phase,
+        // Honest testnet finality label (never "decentralized").
+        finality_model: FINALITY_MODEL,
+        finality_quorum: "5/7",
+        validator_count: BOOTSTRAP_VALIDATORS,
+        validators: validatorPubkeys.map((pubkey, index) => ({ index, pubkey })),
+        public_utxo_supply_lem: s.public_utxo_supply_lem ?? "0",
+        faucet_minted_lem: s.faucet_minted_lem ?? "0",
+        public_tx_count: s.public_tx_count ?? 0,
         load: s.load,
         quota: s.quota,
         solo: s.solo,
@@ -7693,6 +11636,16 @@ async function handleRequest(request, env, ctx = {}) {
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
+        shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+        shielded_domain_id: SHIELDED_DOMAIN_ID,
+        shielded_setup_label: SHIELDED_SETUP_LABEL,
+        vk2_shielded_sha256: SHIELDED_VK2_PIN,
+        vk8_shielded_sha256: SHIELDED_VK8_PIN,
+        empty_root_bn254: EMPTY_ROOT_BN254_HEX,
+        shielded_note_tree_size: s.shielded_note_tree_size ?? 0,
+        shielded_note_root: s.shielded_note_root ?? EMPTY_ROOT_BN254_HEX,
+        shielded_nullifier_count: s.shielded_nullifier_count ?? 0,
+        shielded_valid_anchor_count: s.shielded_valid_anchor_count ?? 0,
         faucet_drip_total_lem: s.faucet_drip_total_lem ?? 0,
         faucet: faucetStatusSummary(
           env,
@@ -7702,6 +11655,32 @@ async function handleRequest(request, env, ctx = {}) {
         ts: nowOf(env)
       };
       const body = JSON.stringify(payload);
+      const headers = { "Cache-Control": "no-store" };
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/shielded/params") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, "/internal/shielded/params");
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/shielded/status") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 4);
+      const r = await doRpc(env, "/internal/shielded/status");
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ...r.body, ok: true });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       const headers = { "Cache-Control": "no-store" };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
@@ -7750,6 +11729,95 @@ async function handleRequest(request, env, ctx = {}) {
         body: { address: body.address, nowSec: nowOf(env) }
       });
       if (r.status !== 200) throw mapDoError(r);
+      let claimPayload = r.body;
+      let mintTxid = null;
+      let mintState = "unsupported_address";
+      let mintError;
+      const claim = claimPayload;
+      const acct = decodeTransparentAccountId(claim.address ?? body.address);
+      if (acct.ok) {
+        let faucetSeed = null;
+        try {
+          faucetSeed = resolveFaucetSeed(env);
+        } catch (err) {
+          faucetSeed = null;
+          mintError = err instanceof Error ? err.message : String(err);
+        }
+        if (!faucetSeed) {
+          mintState = "unconfigured";
+        } else {
+          mintState = "rejected";
+          try {
+            const stateRes = await doRpc(env, "/internal/finality-state");
+            if (stateRes.status !== 200) throw new Error("finality state unavailable");
+            const chainState = stateRes.body;
+            const { key, publicKeyHex } = await getCachedSigningKey(faucetSeed);
+            const tx = {
+              version: LECT1_VERSION,
+              kind: LECT1_KIND_MINT,
+              genesisHash: fromHex(chainState.genesis_hash),
+              networkId: LECT1_NETWORK_ID,
+              expiryHeight: 0n,
+              inputs: [],
+              outputs: [{ valueLem: BigInt(FAUCET_DRIP_LEM), accountId: acct.accountId }],
+              mintNonce: BigInt(claim.claim_id ?? 0),
+              faucetPk: fromHex(publicKeyHex),
+              faucetSig: new Uint8Array(64)
+            };
+            const digest = lect1SigHash(tx);
+            const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, digest));
+            tx.faucetSig = sig;
+            const wire = encodeLect1Tx(tx);
+            const txid = lect1TxidHex(tx);
+            const sub = await doRpc(env, "/internal/submit-public", {
+              method: "POST",
+              body: { bytes_hex: toHex(wire), verified: true, source: "faucet", nowSec: nowOf(env) }
+            });
+            if (sub.status === 202 || sub.status === 200) {
+              mintTxid = txid;
+              mintState = "pending";
+            } else {
+              const errBody = sub.body ?? {};
+              mintError = errBody.error?.message ?? `http_${sub.status}`;
+            }
+          } catch (err) {
+            mintError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+      claimPayload = {
+        ...claimPayload,
+        mint_txid: mintTxid,
+        mint_state: mintState,
+        ...mintError ? { mint_error: mintError } : {}
+      };
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, claimPayload, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/public/account") {
+      const address = url.searchParams.get("address");
+      const accountId = url.searchParams.get("account_id");
+      let query = "";
+      if (accountId !== null && accountId !== "") {
+        if (!/^[0-9a-fA-F]{40}$/.test(accountId)) {
+          throw new LecError("E-1103", "INVALID_ACCOUNT_ID: account_id must be 40 hex chars (20 bytes)");
+        }
+        query = `account_id=${accountId.toLowerCase()}`;
+      } else if (address !== null && address !== "") {
+        const dec = decodeTransparentAccountId(address);
+        if (!dec.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${dec.reason}`);
+        query = `address=${encodeURIComponent(dec.address)}`;
+      } else {
+        throw new LecError("E-1103", "address or account_id query parameter required");
+      }
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(readLease, headerCtx), headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/public-account?${query}&now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
@@ -7771,6 +11839,14 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
     if (method === "POST" && path === "/v1/submit") {
+      const submitCt = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      if (!SUBMIT_ALLOWED_CONTENT_TYPES.includes(submitCt)) {
+        throw new LecError(
+          "E-1103",
+          `UNSUPPORTED_MEDIA_TYPE: /v1/submit requires Content-Type one of ${SUBMIT_ALLOWED_CONTENT_TYPES.join(", ")} (got ${submitCt === "" ? "none" : submitCt})`,
+          { httpStatus: 415 }
+        );
+      }
       const declared = request.headers.get("content-length");
       if (declared !== null) {
         const n = Number(declared);
@@ -7779,6 +11855,68 @@ async function handleRequest(request, env, ctx = {}) {
         }
       }
       const buf = await readBodyCapped(request, MAX_TX_BODY_BYTES);
+      if (hasShieldedMagic(buf)) {
+        if (buf.length > SHIELDED_MAX_BUNDLE_BYTES) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: shielded bundle ${buf.length} B exceeds ${SHIELDED_MAX_BUNDLE_BYTES} B`);
+        }
+        const sb = parseShieldedBundle(buf);
+        const anchorRes = await doRpc(env, "/internal/shielded/anchor-check", {
+          method: "POST",
+          body: { anchors: sb.actions.map((a) => toHex(a.anchor)) }
+        });
+        if (anchorRes.status !== 200) throw mapDoError(anchorRes);
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === "failed") {
+          throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === "none") {
+          throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no shielded proof verifier configured");
+        }
+        const gateResult = srv.verifier.verifyBundle(sb);
+        if (!gateResult.ok) throw shieldedGateError(gateResult);
+        const writeLease2 = await quota.acquire("rows_written");
+        if (!writeLease2.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease2, headerCtx), headerCtx);
+        }
+        quota.consume("rows_written", 2);
+        const r2 = await doRpc(env, "/internal/submit-shielded", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf), verified: true, nowSec: nowOf(env) }
+        });
+        if (r2.status !== 202 && r2.status !== 200) throw mapDoError(r2);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse2(202, r2.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+      }
+      if (hasLect1Magic(buf)) {
+        if (buf.length > LECT1_MAX_TX_BYTES) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECT1 tx ${buf.length} B exceeds ${LECT1_MAX_TX_BYTES} B`);
+        }
+        const tx = parseLect1Tx(buf);
+        if (tx.kind === LECT1_KIND_MINT) {
+          throw new LecError("E-1103", "MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)", {
+            httpStatus: 403
+          });
+        }
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError("E-1103", "GENESIS_MISMATCH: tx genesis_hash does not match this chain");
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: ${sig.reason ?? "LECT1 Ed25519 signature invalid"}`);
+        const writeLease2 = await quota.acquire("rows_written");
+        if (!writeLease2.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease2, headerCtx), headerCtx);
+        }
+        quota.consume("rows_written", 2);
+        const r2 = await doRpc(env, "/internal/submit-public", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf), verified: true, source: "public", nowSec: nowOf(env) }
+        });
+        if (r2.status !== 202 && r2.status !== 200) throw mapDoError(r2);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse2(202, r2.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+      }
       const bundle = parseBundle(buf);
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
       if (bundle.circuitVersion !== activeVersion) {
@@ -7882,6 +12020,13 @@ async function handleRequest(request, env, ctx = {}) {
         fee_step: wt.tip.fee_step,
         tip_target: wt.tip.tip_target,
         expected_target: expectedTarget.toString(),
+        // Phase 8 Wave 2A: verified pending LECT1 txs to pack into a LECBLK2 block.
+        // Phase 8B Wave 3: verified pending LECS1 shielded bundles (≤ 2, weight ≤ 8)
+        // to pack into a LECBLK3 block.
+        pending: {
+          public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
+          shielded_hex: Array.isArray(wt.pending?.shielded_hex) ? wt.pending.shielded_hex : []
+        },
         ts: now
       };
       const body = JSON.stringify(payload);
@@ -7963,6 +12108,43 @@ async function handleRequest(request, env, ctx = {}) {
       const block = parseBlockWire(raw);
       const parsedBundles = block.bundles.map((b) => parseBundle(b));
       assertBlockShape(parsedBundles);
+      const publicTxsRaw = block.publicTxs ?? [];
+      if (publicTxsRaw.length > PUBLIC_BLOCK_MAX_TXS) {
+        throw new LecError("E-1112", `block carries ${publicTxsRaw.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+      }
+      for (let i = 0; i < publicTxsRaw.length; i++) {
+        const tx = parseLect1Tx(publicTxsRaw[i]);
+        if (tx.kind === LECT1_KIND_MINT && !isFaucetEnabled(env)) {
+          throw new LecError("E-1103", "FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled");
+        }
+        if (tx.expiryHeight !== 0n && block.header.height > tx.expiryHeight) {
+          throw new LecError("E-1103", `LECT1_EXPIRED: public tx ${i} expired at height ${tx.expiryHeight.toString()}`);
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: public tx ${i} ${sig.reason ?? "Ed25519 signature invalid"}`);
+      }
+      const shieldedRaw = block.shieldedBundles ?? [];
+      if (shieldedRaw.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError(
+          "E-1112",
+          `block carries ${shieldedRaw.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+        );
+      }
+      const parsedShielded = [];
+      let shieldedWeight = 0;
+      for (let i = 0; i < shieldedRaw.length; i++) {
+        const sb = parseShieldedBundle(shieldedRaw[i]);
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError("E-1103", policy.message);
+        parsedShielded.push(sb);
+        shieldedWeight += sb.actionWeight;
+      }
+      if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          "E-1112",
+          `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`
+        );
+      }
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
       for (const b of parsedBundles) {
         if (b.circuitVersion !== activeVersion) {
@@ -8001,7 +12183,7 @@ async function handleRequest(request, env, ctx = {}) {
         nowSec: nowOf(env)
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShielded.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending
       });
@@ -8020,12 +12202,31 @@ async function handleRequest(request, env, ctx = {}) {
           if (!ok) throw new LecError("E-1103", `PROOF_INVALID: Groth16 gate rejected bundle ${i} of the block`);
         }
       }
+      if (parsedShielded.length > 0) {
+        const anchorRes = await doRpc(env, "/internal/shielded/anchor-check", {
+          method: "POST",
+          body: { anchors: parsedShielded.flatMap((sb) => sb.actions.map((a) => toHex(a.anchor))) }
+        });
+        if (anchorRes.status !== 200) throw mapDoError(anchorRes);
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === "failed") {
+          throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === "none") {
+          throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no shielded proof verifier configured");
+        }
+        for (let i = 0; i < parsedShielded.length; i++) {
+          const gateResult = srv.verifier.verifyBundle(parsedShielded[i]);
+          if (!gateResult.ok) throw shieldedGateError(gateResult);
+        }
+      }
       const writeLease = await quota.acquire("rows_written");
       if (!writeLease.ok) {
         headerCtx = baseCtx();
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume("rows_written", 4);
+      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw);
       const r = await doRpc(env, "/internal/block", {
         method: "POST",
         body: {
@@ -8038,6 +12239,9 @@ async function handleRequest(request, env, ctx = {}) {
             nonce: block.header.nonce.toString(),
             header_hex: toHex(block.headerBytes),
             bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
+            public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
+            shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
+            body_root: blockBodyRoot,
             qc: null,
             transition: null
           },
@@ -8046,6 +12250,9 @@ async function handleRequest(request, env, ctx = {}) {
       });
       if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
       const admitted = r.body ?? {};
+      const finP = finalizeTip(env, nowOf(env)).catch(() => void 0);
+      if (ctx.waitUntil) ctx.waitUntil(finP);
+      else await finP;
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(
         jsonResponse2(
@@ -8056,6 +12263,146 @@ async function handleRequest(request, env, ctx = {}) {
         ),
         headerCtx
       );
+    }
+    if (method === "POST" && path === "/v1/checkpoint") {
+      const declared = request.headers.get("content-length");
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > 65536) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: checkpoint body ${declared} exceeds 65536 B`);
+        }
+      }
+      const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+      if (!ct.startsWith("application/json")) {
+        throw new LecError("E-1103", "INVALID_BODY: content-type must be application/json");
+      }
+      const raw = await readBodyCapped(request, 65536);
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        throw new LecError("E-1103", "INVALID_BODY: checkpoint body must be valid JSON");
+      }
+      if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+        throw new LecError("E-1103", "INVALID_BODY: checkpoint body must be a JSON object");
+      }
+      const writeLease = await quota.acquire("rows_written");
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume("rows_written", 2);
+      const r = await doRpc(env, "/internal/finalize", {
+        method: "POST",
+        body: { ...parsedBody, nowSec: nowOf(env) }
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "POST" && path === "/v1/sync") {
+      const ct = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      if (ct !== "application/json") {
+        throw new LecError("E-1103", "INVALID_BODY: content-type must be application/json", { httpStatus: 415 });
+      }
+      const declared = request.headers.get("content-length");
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_SYNC_REQUEST_BYTES) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: sync body ${declared} exceeds ${MAX_SYNC_REQUEST_BYTES} B`);
+        }
+      }
+      const raw = await readBodyCapped(request, MAX_SYNC_REQUEST_BYTES);
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        throw new LecError("E-1103", "INVALID_BODY: sync body must be valid JSON");
+      }
+      if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+        throw new LecError("E-1103", "INVALID_BODY: sync body must be a JSON object");
+      }
+      const branchIn = parsedBody.branch;
+      if (!Array.isArray(branchIn)) throw new LecError("E-1103", "INVALID_BODY: branch array required");
+      if (branchIn.length > MAX_SYNC_BRANCH_BLOCKS2) {
+        throw new LecError(
+          "E-1106",
+          `SYNC_BRANCH: branch too large (${branchIn.length} blocks > ${MAX_SYNC_BRANCH_BLOCKS2})`
+        );
+      }
+      const parsedShieldedAll = [];
+      const sanitizedBranch = [];
+      for (let bi = 0; bi < branchIn.length; bi++) {
+        const item = branchIn[bi];
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw new LecError("E-1103", `INVALID_BODY: branch[${bi}] must be an object`);
+        }
+        const itemObj = item;
+        const rawShielded = itemObj.shielded_bundles ?? [];
+        if (!Array.isArray(rawShielded)) {
+          throw new LecError("E-1103", `SYNC_BRANCH: branch block ${bi + 1} shielded_bundles must be an array`);
+        }
+        if (rawShielded.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+          throw new LecError(
+            "E-1112",
+            `SYNC_BRANCH: branch block ${bi + 1} carries ${rawShielded.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
+          );
+        }
+        const sanitizedShielded = [];
+        for (let si = 0; si < rawShielded.length; si++) {
+          const s = rawShielded[si];
+          if (!s || typeof s.bytes_hex !== "string") {
+            throw new LecError("E-1103", `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} without bytes_hex`);
+          }
+          let bundleBytes;
+          try {
+            bundleBytes = fromHex(s.bytes_hex);
+          } catch {
+            throw new LecError("E-1103", `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} bytes_hex is not valid hex`);
+          }
+          const parsed = parseShieldedBundle(bundleBytes);
+          parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
+          sanitizedShielded.push({ bytes_hex: toHex(bundleBytes), proof_verified: true });
+        }
+        const rest = { ...itemObj };
+        delete rest.shielded_bundles;
+        delete rest.proof_verified;
+        if (sanitizedShielded.length > 0) rest.shielded_bundles = sanitizedShielded;
+        sanitizedBranch.push(rest);
+      }
+      if (parsedShieldedAll.length > 0) {
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === "failed") {
+          throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === "none") {
+          throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no shielded proof verifier configured");
+        }
+        for (const entry of parsedShieldedAll) {
+          const gateResult = srv.verifier.verifyBundle(entry.parsed);
+          if (!gateResult.ok) {
+            const gateErr = shieldedGateError(gateResult);
+            throw new LecError(
+              gateErr.lecCode,
+              `branch block ${entry.blockIndex + 1} shielded bundle ${entry.bundleIndex}: ${gateErr.message}`,
+              { httpStatus: gateErr.httpStatus }
+            );
+          }
+        }
+      }
+      const writeLease = await quota.acquire("rows_written");
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume("rows_written", 8);
+      const r = await doRpc(env, "/internal/sync", {
+        method: "POST",
+        body: { branch: sanitizedBranch, nowSec: nowOf(env) }
+      });
+      if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(202, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
     const bundleMatch = /^\/v1\/bundles\/(\d+)$/.exec(path);
     if (method === "GET" && bundleMatch) {
@@ -8404,7 +12751,11 @@ function mapDoError(r) {
   const code = b.error?.lec_code ?? "E-1102";
   const known = code in ERROR_HTTP_STATUS ? code : "E-1102";
   const retry = typeof b.retry_after_s === "number" && Number.isFinite(b.retry_after_s) && b.retry_after_s > 0 ? { retryAfterSeconds: b.retry_after_s } : {};
-  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, retry);
+  const statusOverride = r.status >= 400 && r.status <= 599 ? r.status : void 0;
+  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, {
+    ...retry,
+    ...statusOverride !== void 0 && statusOverride !== ERROR_HTTP_STATUS[known] ? { httpStatus: statusOverride } : {}
+  });
 }
 function commonHeaderObject(ctx) {
   const h = new Headers();
@@ -8433,7 +12784,7 @@ var worker_default = {
   },
   async scheduled(controller, env, ctx) {
     void controller;
-    const p = runWatchdogCron(env);
+    const p = runWatchdogCron(env).then(() => finalizeTip(env)).catch(() => void 0);
     if (ctx?.waitUntil) ctx.waitUntil(p);
     else await p;
   }

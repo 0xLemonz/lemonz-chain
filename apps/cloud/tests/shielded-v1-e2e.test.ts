@@ -555,10 +555,15 @@ function req(pathname: string, init: RequestInit = {}): Request {
   return new Request(`${ORIGIN}${pathname}`, init);
 }
 function postBytes(pathname: string, body: Uint8Array, headers: Record<string, string> = {}): Request {
+  const hdrs: Record<string, string> = { ...headers };
+  // Phase 8B Wave 4: POST /v1/submit requires an allowed binary media type (415 otherwise).
+  if (pathname === '/v1/submit' && hdrs['content-type'] === undefined && hdrs['Content-Type'] === undefined) {
+    hdrs['content-type'] = 'application/lecs1';
+  }
   return new Request(`${ORIGIN}${pathname}`, {
     method: 'POST',
     body: body as unknown as BodyInit,
-    headers,
+    headers: hdrs,
   });
 }
 
@@ -1059,9 +1064,17 @@ describe('ChainDO shielded admission — NCT state, nct_undo, double-spend, dumm
     expect(count(E.sql, 'nct_undo')).toBe(1);
 
     // Node F starts at genesis (anchors seeded) and syncs E's 3-block branch.
+    // Phase 8B Wave 4: a peer-synced `LECS1` bundle must carry the Worker-layer Groth16
+    // attestation (`proof_verified: true`), which the Worker `/v1/sync` route sets after
+    // a real `ShieldedVerifier.verifyBundle` check; mimic that attestation here.
     const F = await makeTestDo({}, NOW);
     seedFixtureAnchors(F.sql);
-    const sync = F.doObj.syncBranch(E.doObj.getSyncBlocks(), NOW + 100);
+    const branchE = E.doObj.getSyncBlocks().map((b) =>
+      b.shielded_bundles
+        ? { ...b, shielded_bundles: b.shielded_bundles.map((s) => ({ ...s, proof_verified: true })) }
+        : b,
+    );
+    const sync = F.doObj.syncBranch(branchE, NOW + 100);
     expect(sync.ok).toBe(true);
     expect(sync.action).toBe('extended');
     expect(sync.appliedBlocks).toBe(3);

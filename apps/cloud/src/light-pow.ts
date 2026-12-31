@@ -483,6 +483,96 @@ export function chooseForkTip(candidates: readonly ForkCandidate[]): ForkCandida
   return best;
 }
 
+// ───────────────────────────── Block body commitment (Phase 8B Wave 4) ─────────────────────────────
+
+/**
+ * Domain-separated canonical block-body commitment (`body_root`).
+ *
+ * The 316-byte canonical PoW header is full and pinned by the Rust `lec-core`
+ * `LightPowHeader` codec (and by the live chain), so `body_root` is NOT spliced
+ * into the header bytes and the PoW hash preimage is unchanged. Instead the block's
+ * body commitment is a standalone canonical digest + derived block identifier:
+ *
+ *   body_root = BLAKE3_256(
+ *     "LEC_BODY_ROOT_V1" ||
+ *     u32le(len(bundles))         || (u32le(len(b)) || b)*
+ *     u32le(len(public_txs))      || (u32le(len(p)) || p)*
+ *     u32le(len(shielded_bundles))|| (u32le(len(s)) || s)*
+ *   )
+ *
+ *   block_id  = BLAKE3_256("LEC_BLOCK_ID_V1" || pow_hash[32] || body_root[32])
+ *
+ * Every section is length-prefixed (counts and per-item byte lengths are u32 LE),
+ * domain-separated (a section boundary can never be re-parsed as another section's
+ * items) and order-preserving (wire order is canonical). The empty body root is the
+ * digest of three zero counts; legacy empty blocks therefore have a well-defined,
+ * deterministic `body_root` even though they were mined before this commitment
+ * existed.
+ *
+ * The PoW `hash` (header hash) stays the chain-linkage value (`prev_hash`), so the
+ * live chain's historical blocks, `GENESIS_HASH`, the 316-byte wire header, the Rust
+ * crates and every miner remain byte-compatible. `block_id` is the body-committed
+ * block identity: two blocks with identical headers but different bodies always have
+ * distinct `body_root` and `block_id`, and `syncBranch` never treats them as a common
+ * ancestor.
+ */
+export const BODY_ROOT_DOMAIN = 'LEC_BODY_ROOT_V1';
+export const BLOCK_ID_DOMAIN = 'LEC_BLOCK_ID_V1';
+
+function u32le(n: number): Uint8Array {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new Error(`u32le: out of range ${n}`);
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, n, true);
+  return out;
+}
+
+/** Deterministic canonical `body_root` (32 B) over the full block body. */
+export function computeBodyRoot(
+  bundles: readonly Uint8Array[],
+  publicTxs: readonly Uint8Array[] = [],
+  shieldedBundles: readonly Uint8Array[] = [],
+): Uint8Array {
+  const h = new Blake3Hasher().update(utf8Encode(BODY_ROOT_DOMAIN));
+  const writeSection = (items: readonly Uint8Array[]): void => {
+    h.update(u32le(items.length));
+    for (const item of items) {
+      if (!(item instanceof Uint8Array)) throw new Error('body_root: body item must be bytes');
+      h.update(u32le(item.length));
+      h.update(item);
+    }
+  };
+  writeSection(bundles);
+  writeSection(publicTxs);
+  writeSection(shieldedBundles);
+  return h.finalize(32);
+}
+
+/** Hex (lowercase) `body_root` over the full block body. */
+export function computeBodyRootHex(
+  bundles: readonly Uint8Array[],
+  publicTxs: readonly Uint8Array[] = [],
+  shieldedBundles: readonly Uint8Array[] = [],
+): string {
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles));
+}
+
+/** `body_root` of a block with no bundles, no public txs and no shielded bundles. */
+export const EMPTY_BODY_ROOT_HEX = computeBodyRootHex([], [], []);
+
+/** Body-committed block identifier `BLAKE3_256("LEC_BLOCK_ID_V1" || pow_hash || body_root)`. */
+export function computeBlockIdHex(powHashHex: string, bodyRootHex: string): string {
+  const pow = fromHex(powHashHex.toLowerCase());
+  const body = fromHex(bodyRootHex.toLowerCase());
+  if (pow.length !== 32) throw new Error('block_id: pow hash must be 32 bytes');
+  if (body.length !== 32) throw new Error('block_id: body_root must be 32 bytes');
+  const domain = utf8Encode(BLOCK_ID_DOMAIN);
+  const out = new Uint8Array(domain.length + 64);
+  out.set(domain, 0);
+  out.set(pow, domain.length);
+  out.set(body, domain.length + 32);
+  return toHex(blake3(out));
+}
+
 // ───────────────────────────── Timestamp rules ─────────────────────────────
 
 /** MTP(11): median of the last ≤11 block timestamps (ascending input). Empty ⇒ 0. */

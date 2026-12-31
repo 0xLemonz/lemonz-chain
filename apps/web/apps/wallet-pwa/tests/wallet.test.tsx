@@ -16,11 +16,12 @@ import {
 } from '@lec/core';
 import {
   HomeScreen,
+  LegacyHalo2SyncDetails,
   OnboardingScreen,
   ReceiveScreen,
   SendScreen,
   VaultScreen,
-  type BalanceView,
+  buildHomeBalanceTiles,
 } from '../src/screens';
 import { initialOnboarding, onboardingReducer } from '@lec/core';
 
@@ -43,24 +44,6 @@ beforeAll(async () => {
   m[70] = m[70]! ^ 0x01;
   lookalike = bech32mEncode('zu', m);
 });
-
-const unknownAll: BalanceView = {
-  spendable: { unknown: 'E-0404' },
-  pending: { unknown: 'E-0404' },
-  incomplete: { unknown: 'E-0404' },
-  restricted: { unknown: 'E-0404' },
-  scanComplete: false,
-  noteCount: 0,
-};
-
-const knownBalance: BalanceView = {
-  spendable: { known: 125_000_000 },
-  pending: { known: 0 },
-  incomplete: { unknown: 'E-0403' },
-  restricted: { known: 5_000 },
-  scanComplete: true,
-  noteCount: 3,
-};
 
 const noop = () => {};
 
@@ -108,15 +91,155 @@ describe('wallet onboarding (1-tap + deferred backup)', () => {
   });
 });
 
-describe('wallet home (4-state Observed balance, sync, grafting)', () => {
-  it('shows — with E-0404 (never 0) when blocked and scan incomplete', () => {
+type HomeShielded = { synced: boolean; confirmedLem: bigint; pendingLem: bigint; confirmedCount: number; pendingCount: number };
+type HomePublic = { loaded: boolean; confirmedLem: bigint | null; pendingInLem: bigint | null; error: string | null };
+
+const LEC = 100_000_000n;
+const syncedTen: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 0n, confirmedCount: 1, pendingCount: 0 };
+const notSynced: HomeShielded = { synced: false, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 };
+const publicWith = (confirmedLem: bigint | null, pendingInLem: bigint | null = 0n, loaded = true): HomePublic => ({
+  loaded,
+  confirmedLem,
+  pendingInLem,
+  error: null,
+});
+const publicMissing: HomePublic = { loaded: false, confirmedLem: null, pendingInLem: null, error: null };
+const emptyGrafting = { size: 0, completeSubtrees: 0, grafted: 0, verified: 0 };
+
+function tileValue(html: string, id: string): string {
+  const m = new RegExp(`data-testid="${id}-value"[^>]*>([^<]*)<`).exec(html);
+  return m ? (m[1] ?? '') : '';
+}
+function tileChip(html: string, id: string): string {
+  const m = new RegExp(`data-testid="${id}-chip"[^>]*>([^<]*)<`).exec(html);
+  return m ? (m[1] ?? '') : '';
+}
+function tileSubtitle(html: string, id: string): string {
+  const m = new RegExp(`data-testid="${id}-subtitle"[^>]*>([^<]*)<`).exec(html);
+  return m ? (m[1] ?? '') : '';
+}
+
+describe('wallet home — real Total / Private (Shielded BN254) / Public (tut…) / Pending tiles', () => {
+  it('renders real live numbers with BigInt sums: 10 LEC private + 2.5 LEC public = 12.5 LEC total', () => {
+    const shielded: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 0n, confirmedCount: 1, pendingCount: 0 };
     const html = renderToStaticMarkup(
       <HomeScreen
         lang="en"
-        balance={unknownAll}
+        shielded={shielded}
+        publicBalance={publicWith(25n * LEC / 10n, 0n)}
+      />,
+    );
+    expect(html).toContain('data-testid="home-screen"');
+    expect(tileValue(html, 'balance-total')).toBe('12.5');
+    expect(tileValue(html, 'balance-private')).toBe('10');
+    expect(tileValue(html, 'balance-public')).toBe('2.5');
+    expect(tileValue(html, 'balance-pending')).toBe('0');
+    expect(tileSubtitle(html, 'balance-total')).toBe('Private 10 · Public 2.5');
+    expect(tileSubtitle(html, 'balance-private')).toBe('1 confirmed note');
+    expect(tileSubtitle(html, 'balance-public')).toBe('confirmed · transparent (not private)');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('no pending txs');
+    // Real shielded state never shows legacy Halo2 error codes on the Home tiles.
+    expect(html).not.toContain('E-0404');
+    expect(html).not.toContain('E-0403');
+    expect(html).not.toContain('Scan not complete yet');
+  });
+
+  it('adds pending (private + public incoming) in BigInt with an exact breakdown subtitle', () => {
+    const shielded: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 10n * LEC, confirmedCount: 1, pendingCount: 1 };
+    const html = renderToStaticMarkup(
+      <HomeScreen lang="en" shielded={shielded} publicBalance={publicWith(2n * LEC + 5n, 1n * LEC + 3n)} />,
+    );
+    // Total = 10 + 2.00000005 = 12.00000005 (no float drift); pending = 10 + 1.00000003 = 11.00000003
+    expect(tileValue(html, 'balance-total')).toBe('12.00000005');
+    expect(tileChip(html, 'balance-total')).toBe('');
+    expect(tileSubtitle(html, 'balance-total')).toBe('+ 11.00000003 LEC pending');
+    expect(tileValue(html, 'balance-private')).toBe('10');
+    expect(tileChip(html, 'balance-private')).toBe('waiting for block');
+    expect(tileSubtitle(html, 'balance-private')).toBe('10 LEC pending · 1 note');
+    expect(tileValue(html, 'balance-public')).toBe('2.00000005');
+    expect(tileChip(html, 'balance-public')).toBe('pending in');
+    expect(tileSubtitle(html, 'balance-public')).toBe('+ 1.00000003 LEC pending incoming');
+    expect(tileValue(html, 'balance-pending')).toBe('11.00000003');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('Private 10 · Public 1.00000003');
+  });
+
+  it('shows “—” for genuinely unknown sides — never an invented zero, never E-0404', () => {
+    const html = renderToStaticMarkup(
+      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicMissing} />,
+    );
+    for (const id of ['balance-total', 'balance-private', 'balance-public', 'balance-pending']) {
+      expect(tileValue(html, id)).toBe('—');
+      expect(html).toContain(`data-testid="${id}" data-known="false"`);
+    }
+    expect(tileChip(html, 'balance-total')).toBe('Not synced yet');
+    expect(tileChip(html, 'balance-private')).toBe('Not synced yet');
+    expect(tileChip(html, 'balance-public')).toBe('Not loaded');
+    expect(tileChip(html, 'balance-pending')).toBe('Not synced yet');
+    expect(html).not.toContain('E-0404');
+    expect(html).not.toContain('0 LEC');
+    expect(tileSubtitle(html, 'balance-total')).toBe('Waiting for both balances to load');
+  });
+
+  it('shows a real 0 LEC when synced and empty, and partial when only one side is loaded', () => {
+    const zero = renderToStaticMarkup(
+      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicWith(0n, 0n)} />,
+    );
+    expect(tileValue(zero, 'balance-private')).toBe('—');
+    expect(tileValue(zero, 'balance-public')).toBe('0');
+    expect(tileValue(zero, 'balance-total')).toBe('—');
+    expect(tileChip(zero, 'balance-total')).toBe('Partial');
+    expect(tileSubtitle(zero, 'balance-total')).toBe('Public 0 LEC · Private not synced yet');
+
+    const emptySynced = renderToStaticMarkup(
+      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicMissing} />,
+    );
+    expect(tileValue(emptySynced, 'balance-private')).toBe('—');
+
+    const allZero = renderToStaticMarkup(
+      <HomeScreen lang="en" shielded={{ synced: true, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 }} publicBalance={publicWith(0n, 0n)} />,
+    );
+    expect(tileValue(allZero, 'balance-total')).toBe('0');
+    expect(tileValue(allZero, 'balance-private')).toBe('0');
+    expect(tileValue(allZero, 'balance-public')).toBe('0');
+    expect(tileValue(allZero, 'balance-pending')).toBe('0');
+    expect(tileSubtitle(allZero, 'balance-private')).toBe('No confirmed shielded notes');
+    expect(tileSubtitle(allZero, 'balance-pending')).toBe('no pending txs');
+  });
+
+  it('renders crisp Persian RTL labels for the four tiles', () => {
+    const html = renderToStaticMarkup(
+      <HomeScreen lang="fa" shielded={syncedTen} publicBalance={publicWith(25n * LEC / 10n, 0n)} />,
+    );
+    expect(html).toContain('جمع کل');
+    expect(html).toContain('پرایوت — Shielded');
+    expect(html).toContain('پابلیک — tut…');
+    expect(html).toContain('در انتظار');
+    expect(tileValue(html, 'balance-total')).toBe('12.5');
+    expect(tileSubtitle(html, 'balance-total')).toBe('پرایوت 10 · پابلیک 2.5');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('تراکنش در انتظاری نیست');
+  });
+
+  it('buildHomeBalanceTiles stays pure and honest when only shielded is synced', () => {
+    const tiles = buildHomeBalanceTiles('en', { synced: true, confirmedLem: 10n * LEC, pendingLem: 10n * LEC, confirmedCount: 1, pendingCount: 1 }, publicMissing);
+    expect(tiles.map((t) => t.testId)).toEqual(['balance-total', 'balance-private', 'balance-public', 'balance-pending']);
+    expect(tiles[0]!.value).toBe('—');
+    expect(tiles[0]!.chip).toBe('Partial');
+    expect(tiles[0]!.subtitle).toBe('Private 10 LEC · Public not loaded yet');
+    expect(tiles[1]!.value).toBe('10');
+    expect(tiles[2]!.value).toBe('—');
+    expect(tiles[3]!.value).toBe('—');
+    expect(tiles[3]!.subtitle).toBe('Private 10 LEC · Public not loaded yet');
+  });
+});
+
+describe('wallet home — collapsed legacy Halo2 sync inspector at the bottom', () => {
+  it('renders a collapsed-by-default <details> with the legacy sync card inside (EN)', () => {
+    const html = renderToStaticMarkup(
+      <LegacyHalo2SyncDetails
+        lang="en"
         progress={null}
-        grafting={{ size: 0, completeSubtrees: 0, grafted: 0, verified: 0 }}
-        trustState="blocked"
+        grafting={emptyGrafting}
+        trustState="ohttp"
         syncing={false}
         syncErrorCode={null}
         lastHeight={null}
@@ -125,53 +248,48 @@ describe('wallet home (4-state Observed balance, sync, grafting)', () => {
         onRetryTransport={noop}
       />,
     );
-    expect(html).toContain('data-testid="balance-spendable"');
-    expect(html).toContain('data-testid="balance-pending"');
-    expect(html).toContain('data-testid="balance-incomplete"');
-    expect(html).toContain('data-testid="balance-restricted"');
-    expect((html.match(/data-testid="observed-unknown"/g) ?? []).length).toBe(4);
-    expect(html).toContain('E-0404');
-    expect(html).toContain('Fail-Closed');
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="sync-button"/);
-    expect(html).toContain('never falls back to clearnet');
+    expect(html).toMatch(/^<details[^>]*data-testid="legacy-halo2-sync-details"/);
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/);
+    expect(html).toContain('Advanced — legacy Halo2 sync inspector');
+    expect(html).toContain('data-testid="sync-card"');
+    expect(html).toContain('data-testid="grafting-status"');
+    expect(html).toContain('VERIFY_EVERY = 16');
+    expect(html).toContain('data-testid="sync-button"');
+    expect(html).toContain('Sync has not started yet.');
   });
-  it('shows known balances, progress and grafting status when syncing over OHTTP', () => {
+
+  it('keeps the honest blocked state and real errors reachable inside the drawer', () => {
     const html = renderToStaticMarkup(
-      <HomeScreen
+      <LegacyHalo2SyncDetails
         lang="en"
-        balance={knownBalance}
         progress={{ height: 120, target_height: 1000, blocks_left: 880, pct: 12, eta_seconds: 52800, show_blocks_only: false }}
         grafting={{ size: 65536, completeSubtrees: 4, grafted: 4, verified: 1 }}
-        trustState="ohttp"
+        kickingIdle
+        trustState="blocked"
         syncing={false}
-        syncErrorCode={null}
+        syncErrorCode="E-0404"
         lastHeight={120}
         anchorNote="Spend-before-Sync anchor: block 119 · valid for 86400 s"
         onSync={noop}
         onRetryTransport={noop}
       />,
     );
-    expect(html).toContain('1.25');
-    expect(html).toContain('0.00005');
-    expect(html).toContain('E-0403');
     expect(html).toContain('data-testid="sync-progress"');
     expect(html).toContain('12%');
     expect(html).toContain('880 blocks left');
-    expect(html).toContain('ETA ≈ 880 min');
-    expect(html).toContain('data-testid="grafting-status"');
-    expect(html).toContain('VERIFY_EVERY = 16');
+    expect(html).toContain('data-code="E-0404"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="sync-button"/);
+    expect(html).toContain('never falls back to clearnet');
     expect(html).toContain('Spend-before-Sync anchor');
-    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="sync-button"/);
-    expect(html).toContain('Remote protected server (OHTTP)');
+    expect(html).toContain('Legacy Halo2 sync has not run yet');
   });
-  it('brand-new wallet before Sync now: honest idle grafting state, no false E-0402', () => {
+
+  it('renders the Persian drawer label', () => {
     const html = renderToStaticMarkup(
-      <HomeScreen
-        lang="en"
-        balance={unknownAll}
+      <LegacyHalo2SyncDetails
+        lang="fa"
         progress={null}
-        grafting={{ size: 0, completeSubtrees: 0, grafted: 0, verified: 0 }}
-        kickingIdle
+        grafting={emptyGrafting}
         trustState="local"
         syncing={false}
         syncErrorCode={null}
@@ -181,38 +299,19 @@ describe('wallet home (4-state Observed balance, sync, grafting)', () => {
         onRetryTransport={noop}
       />,
     );
-    expect(html).toContain('Sync has not started yet.');
-    expect(html).toContain('data-state="idle"');
-    expect(html).not.toContain('E-0402');
-    expect(html).not.toContain('0/0');
-  });
-  it('surfaces sync errors with an actionable code', () => {
-    const html = renderToStaticMarkup(
-      <HomeScreen
-        lang="en"
-        balance={unknownAll}
-        progress={null}
-        grafting={{ size: 0, completeSubtrees: 0, grafted: 0, verified: 0 }}
-        trustState="local"
-        syncing={false}
-        syncErrorCode="E-0402"
-        lastHeight={null}
-        anchorNote={null}
-        onSync={noop}
-        onRetryTransport={noop}
-      />,
-    );
-    expect(html).toContain('data-code="E-0402"');
-    expect(html).toContain('Subtree grafting verification failed');
+    expect(html).toContain('پیشرفته — بازبینی سینک قدیمی Halo2');
   });
 });
 
-describe('wallet receive (zu address + ZIP-321 builder)', () => {
-  it('renders bdi address, fresh-address control and built URI', () => {
-    const html = renderToStaticMarkup(
+describe('wallet receive — real Shielded key first, real Public address second, legacy Halo2 collapsed', () => {
+  const OWNER_PK = 'ab'.repeat(32);
+  const renderReceive = (overrides: Partial<Parameters<typeof ReceiveScreen>[0]> = {}) =>
+    renderToStaticMarkup(
       <ReceiveScreen
         lang="en"
-        addresses={[zu, tu]}
+        shieldedOwnerPkHex={OWNER_PK}
+        publicAddress={tu}
+        addresses={[zu]}
         activeIndex={0}
         onActiveIndex={noop}
         onNewAddress={noop}
@@ -225,37 +324,73 @@ describe('wallet receive (zu address + ZIP-321 builder)', () => {
         builtUri={`lemonz:${zu}?amount=1.25`}
         onBuildUri={noop}
         uriError={null}
+        {...overrides}
       />,
     );
+
+  it('puts the real Shielded BN254 owner_pk (Copy Shielded Key) FIRST and the real Public tut… address SECOND', () => {
+    const html = renderReceive();
     expect(html).toContain('data-testid="receive-screen"');
-    expect(html).toContain('data-testid="receive-address"');
-    expect(html).toContain('<bdi dir="ltr"');
-    expect(html).toContain(zu);
-    expect(html).toContain('data-testid="new-address"');
-    expect(html).toContain('data-testid="built-uri"');
-    expect(html).toContain(`lemonz:${zu}?amount=1.25`);
-    expect(html).toContain('viewing key sees all of these addresses');
-  });
-  it('shows URI error code', () => {
-    const html = renderToStaticMarkup(
-      <ReceiveScreen
-        lang="fa"
-        addresses={[zu]}
-        activeIndex={0}
-        onActiveIndex={noop}
-        onNewAddress={noop}
-        amountText=""
-        onAmountText={noop}
-        memoText=""
-        onMemoText={noop}
-        messageText=""
-        onMessageText={noop}
-        builtUri={null}
-        onBuildUri={noop}
-        uriError="E-0106"
-      />,
+    // 1) Real shielded receiving key (owner_pk, 64 hex) + visible Copy Shielded Key button.
+    expect(html).toContain('data-testid="receive-shielded-card"');
+    expect(html).toContain('data-testid="receive-shielded-key"');
+    expect(html).toContain(OWNER_PK);
+    expect(html).toContain('data-testid="receive-shielded-key-copy"');
+    expect(html).toContain('data-testid="receive-shielded-copy-button"');
+    expect(html).toContain('Copy Shielded Key');
+    expect(html).toContain('Private — shielded');
+    expect(html).toContain(
+      'Share this 64-hex key with anyone sending you a private LECS1 payment on testnet — never share your seed phrase or nk.',
     );
+    // 2) Real public LEC receiving address (tut…) + Public — not private badge.
+    expect(html).toContain('data-testid="receive-public-card"');
+    expect(html).toContain('data-testid="receive-public-address"');
+    expect(html).toContain(tu);
+    expect(html).toContain('data-testid="receive-public-copy-button"');
+    expect(html).toContain('Copy Public Address');
+    expect(html).toContain('Public — not private');
+    expect(html).toContain('public-badge');
+    // Ordering: shielded key → public address → collapsed legacy Halo2 drawer.
+    const iShielded = html.indexOf('data-testid="receive-shielded-card"');
+    const iPublic = html.indexOf('data-testid="receive-public-card"');
+    const iLegacy = html.indexOf('data-testid="legacy-halo2-receive-details"');
+    expect(iShielded).toBeGreaterThan(-1);
+    expect(iPublic).toBeGreaterThan(iShielded);
+    expect(iLegacy).toBeGreaterThan(iPublic);
+  });
+
+  it('collapses the legacy 2,711-char Halo2 zut… address + ZIP-321 builder into a closed <details> drawer', () => {
+    const html = renderReceive();
+    const legacyStart = html.indexOf('data-testid="legacy-halo2-receive-details"');
+    const detailsTag = html.slice(html.lastIndexOf('<details', legacyStart), legacyStart + 1);
+    expect(detailsTag).not.toMatch(/\bopen\b/);
+    expect(html).toContain('Advanced — legacy Halo2 zut… address');
+    // Legacy content stays reachable inside the drawer (so nobody hits it by accident).
+    const legacyHtml = html.slice(legacyStart);
+    expect(legacyHtml).toContain('data-testid="receive-address"');
+    expect(legacyHtml).toContain(zu);
+    expect(legacyHtml).toContain('data-testid="new-address"');
+    expect(legacyHtml).toContain('data-testid="built-uri"');
+    expect(legacyHtml).toContain(`lemonz:${zu}?amount=1.25`);
+    expect(legacyHtml).toContain('viewing key sees all of these addresses');
+  });
+
+  it('shows honest “deriving…” placeholders while the keys are not derived yet', () => {
+    const html = renderReceive({ shieldedOwnerPkHex: null, publicAddress: '' });
+    expect(html).toContain('data-testid="receive-shielded-key-missing"');
+    expect(html).toContain('data-testid="receive-public-address-missing"');
+    expect(html).not.toContain('data-testid="receive-shielded-key"');
+    expect(html).not.toContain('data-testid="receive-public-address"');
+  });
+
+  it('renders Persian RTL labels and keeps the legacy URI error code inside the drawer', () => {
+    const html = renderReceive({ lang: 'fa', uriError: 'E-0106', builtUri: null });
+    expect(html).toContain('دریافت محرمانه — Shielded BN254 (LECS1)');
+    expect(html).toContain('دریافت عمومی — LEC پابلیک (tut…)');
+    expect(html).toContain('پیشرفته — آدرس قدیمی Halo2 (zut…)');
     expect(html).toContain('data-code="E-0106"');
+    expect(html).toContain('محرمانه — پرایوت');
+    expect(html).toContain('کپی کلید محرمانه');
   });
 });
 

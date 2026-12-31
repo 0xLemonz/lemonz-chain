@@ -11,11 +11,11 @@ import {
 } from '@lec/core';
 import {
   HomeScreen,
+  LegacyHalo2SyncDetails,
   OnboardingScreen,
   SendScreen,
   UnlockWalletScreen,
   VaultScreen,
-  type BalanceView,
 } from '../src/screens';
 import WalletApp from '../src/App';
 
@@ -60,47 +60,31 @@ function setTextareaValue(el: HTMLTextAreaElement, value: string): void {
   });
 }
 
-const unknownAll: BalanceView = {
-  spendable: { unknown: 'E-0404' },
-  pending: { unknown: 'E-0404' },
-  incomplete: { unknown: 'E-0404' },
-  restricted: { unknown: 'E-0404' },
-  scanComplete: false,
-  noteCount: 0,
-};
-
 const emptyGrafting = { size: 0, completeSubtrees: 0, grafted: 0, verified: 0 };
+const unSyncedShielded = { synced: false, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 };
+const unLoadedPublic = { loaded: false, confirmedLem: null, pendingInLem: null, error: null };
 
-describe('Wave 6 — P1-2 idle balance before first sync', () => {
+describe('Wave 6 — Home shows neutral idle shielded/public tiles before the first sync', () => {
   it('shows a neutral idle state (— Not synced yet) instead of red E-0404 before any network error', () => {
     const html = renderToStaticMarkup(
-      <HomeScreen
-        lang="en"
-        balance={unknownAll}
-        progress={null}
-        grafting={emptyGrafting}
-        kickingIdle
-        trustState="live"
-        syncing={false}
-        syncErrorCode={null}
-        lastHeight={null}
-        anchorNote={null}
-        onSync={noop}
-        onRetryTransport={noop}
-      />,
+      <HomeScreen lang="en" shielded={unSyncedShielded} publicBalance={unLoadedPublic} />,
     );
-    expect(html).toContain('data-testid="observed-idle"');
+    expect(html).toContain('data-testid="home-screen"');
     expect(html).toContain('Not synced yet');
+    expect(html).toContain('data-testid="balance-total" data-known="false"');
+    expect(html).toContain('data-testid="balance-private" data-known="false"');
+    expect(html).toContain('data-testid="balance-public" data-known="false"');
+    expect(html).toContain('data-testid="balance-pending" data-known="false"');
     expect(html).not.toContain('E-0404');
-    expect(html).toContain('Not synced yet — press Sync now');
-    expect(html).toContain('data-testid="grafting-status"');
+    expect(html).not.toContain('E-0403');
+    expect(html).not.toContain('Private sync');
+    expect(html).not.toContain('grafting-status');
   });
 
-  it('still shows E-0404 when a real sync/network error occurred', () => {
+  it('keeps a real E-0404 only inside the collapsed legacy Halo2 drawer (never on the top tiles)', () => {
     const html = renderToStaticMarkup(
-      <HomeScreen
+      <LegacyHalo2SyncDetails
         lang="en"
-        balance={unknownAll}
         progress={null}
         grafting={emptyGrafting}
         kickingIdle={false}
@@ -114,7 +98,8 @@ describe('Wave 6 — P1-2 idle balance before first sync', () => {
       />,
     );
     expect(html).toContain('E-0404');
-    expect(html).not.toContain('data-testid="observed-idle"');
+    expect(html).toMatch(/^<details[^>]*data-testid="legacy-halo2-sync-details"/);
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/);
   });
 });
 

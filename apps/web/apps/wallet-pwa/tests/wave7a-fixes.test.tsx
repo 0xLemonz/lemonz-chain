@@ -241,12 +241,27 @@ describe('Phase 8B Wave 7A — gentle one-shot auto-sync on wallet open', () => 
   it('runs exactly one /v1/compact sync after the wallet is unlocked, never loops, and keeps manual Sync now working', async () => {
     let compactCalls = 0;
     let subtreeCalls = 0;
+    let leavesCalls = 0;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith('/v1/status')) return jsonResponse(statusBody(7));
       if (url.startsWith('/v1/shielded/status')) return jsonResponse(shieldedStatusBody);
       if (url.startsWith('/v1/shielded/params')) return jsonResponse(shieldedParamsBody);
+      if (url.startsWith('/v1/shielded/leaves')) {
+        leavesCalls += 1;
+        return jsonResponse({
+          ok: true,
+          leaf_index_start: 0,
+          leaf_index_end: -1,
+          count: 0,
+          total: 0,
+          note_tree_size: 0,
+          note_root: ROOT,
+          empty_roots_bn254: [],
+          leaves: [],
+        });
+      }
       if (url.startsWith('/v1/compact')) {
         compactCalls += 1;
         return jsonResponse({ ok: true, blocks: [] });
@@ -303,6 +318,11 @@ describe('Phase 8B Wave 7A — gentle one-shot auto-sync on wallet open', () => 
     await flush(120);
     expect(compactCalls).toBe(1);
     expect(subtreeCalls).toBe(1);
+    // Gentle one-shot Shielded BN254 leaf sync also fired once on wallet create (no manual click).
+    expect(leavesCalls).toBe(1);
+    await waitFor(() => c.querySelector('[data-testid="balance-private"]')?.getAttribute('data-known') === 'true');
+    expect(c.querySelector('[data-testid="balance-private-value"]')?.textContent).toBe('0');
+    expect(c.querySelector('[data-testid="legacy-halo2-sync-details"]')?.hasAttribute('open')).toBe(false);
 
     // The manual Sync now button still syncs exactly one more time (and only once).
     const btn = () => c.querySelector('[data-testid="sync-button"]') as HTMLButtonElement | null;
@@ -310,6 +330,7 @@ describe('Phase 8B Wave 7A — gentle one-shot auto-sync on wallet open', () => 
     click(btn());
     await waitFor(() => compactCalls >= 2);
     await flush(120);
+    expect(leavesCalls).toBe(1);
     expect(compactCalls).toBe(2);
   });
 });

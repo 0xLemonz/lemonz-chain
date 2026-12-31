@@ -310,12 +310,45 @@ export function shieldedSpendableLem(notes: readonly ShieldedNoteRecord[]): bigi
   for (const n of notes) {
     if (n.status !== 'confirmed') continue;
     try {
-      sum += BigInt(n.value_lem);
+      const v = BigInt(n.value_lem);
+      if (v > 0n) sum += v;
     } catch {
       /* malformed notes are never counted */
     }
   }
   return sum;
+}
+
+/** Pending shielded notes (minted / change, not yet seen in the canonical NCT leaves). */
+export function shieldedPendingLem(notes: readonly ShieldedNoteRecord[]): bigint {
+  let sum = 0n;
+  for (const n of notes) {
+    if (n.status !== 'pending') continue;
+    try {
+      const v = BigInt(n.value_lem);
+      if (v > 0n) sum += v;
+    } catch {
+      /* malformed notes are never counted */
+    }
+  }
+  return sum;
+}
+
+/** Count shielded notes by status (confirmed / pending / spent). */
+export function shieldedNoteCounts(notes: readonly ShieldedNoteRecord[]): {
+  confirmed: number;
+  pending: number;
+  spent: number;
+} {
+  let confirmed = 0;
+  let pending = 0;
+  let spent = 0;
+  for (const n of notes) {
+    if (n.status === 'confirmed') confirmed += 1;
+    else if (n.status === 'pending') pending += 1;
+    else if (n.status === 'spent') spent += 1;
+  }
+  return { confirmed, pending, spent };
 }
 
 /**

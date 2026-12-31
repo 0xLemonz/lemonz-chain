@@ -383,3 +383,62 @@ describe('Phase 8B Wave 7C-4 — App: Client-Blind shielded faucet saves the not
     expect(c.querySelectorAll('[data-testid="shielded-note-row"]').length).toBe(0);
   });
 });
+
+describe('Cleanup — Receive & Send tabs lead with the real BN254 / LECT1 flows and collapse legacy Halo2', () => {
+  it('Home keeps the legacy Halo2 sync inspector collapsed, Receive shows owner_pk then tut…, Send shows LECS1 then LECT1 then legacy zu…', async () => {
+    hoisted.store = new MemoryVaultRecordStore();
+    hoisted.loadWasm = async () => realWasm;
+    const leaves = { leaves: [], note_root: ROOT_EMPTY, note_tree_size: 0, total: 0 };
+    const env: TestEnv = {
+      leavesProvider: () => leaves,
+      faucetCalls: [],
+      faucetResponse: async () => jsonResponse({ ok: true }, 202),
+    };
+    installFetch(env);
+    const c = mount(<WalletApp />);
+    await waitFor(() => (c.querySelector('[data-testid="create-wallet"]') as HTMLButtonElement | null)?.disabled === false);
+    click(c.querySelector('[data-testid="create-wallet"]'));
+    await waitFor(() => c.querySelector('[data-testid="shielded-owner-pk"]') !== null);
+
+    // ---- Home: real tiles on top, legacy Halo2 sync inspector collapsed below Public LEC ----
+    expect(c.querySelector('[data-testid="balance-total"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-private"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-public"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-pending"]')).not.toBeNull();
+    const legacySync = c.querySelector('[data-testid="legacy-halo2-sync-details"]') as HTMLDetailsElement | null;
+    expect(legacySync).not.toBeNull();
+    expect(legacySync!.open).toBe(false);
+    const publicCard = c.querySelector('[data-testid="public-lec-card"]')!;
+    expect(publicCard.compareDocumentPosition(legacySync!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // ---- Receive: real Shielded owner_pk first, real Public tut… second, legacy Halo2 drawer last ----
+    click(navItem(c, 'Receive'));
+    await waitFor(() => c.querySelector('[data-testid="receive-shielded-key"]') !== null);
+    const rShielded = c.querySelector('[data-testid="receive-shielded-card"]')!;
+    const rPublic = c.querySelector('[data-testid="receive-public-card"]')!;
+    const rLegacy = c.querySelector('[data-testid="legacy-halo2-receive-details"]') as HTMLDetailsElement;
+    expect(rShielded.compareDocumentPosition(rPublic) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rPublic.compareDocumentPosition(rLegacy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rLegacy.open).toBe(false);
+    expect(c.querySelector('[data-testid="receive-shielded-key"]')?.textContent ?? '').toMatch(/^[0-9a-f]{64}$/);
+    expect(c.querySelector('[data-testid="receive-public-address"]')?.textContent ?? '').toMatch(/^tut1/);
+    expect(rShielded.textContent).toContain('Copy Shielded Key');
+    expect(rPublic.textContent).toContain('Public — not private');
+
+    // ---- Send: real Shielded LECS1 form first, real Public LECT1 second, legacy Halo2 drawer last ----
+    click(navItem(c, 'Send'));
+    await waitFor(() => c.querySelector('[data-testid="send-tab"]') !== null);
+    const sShielded = c.querySelector('[data-testid="shielded-send-section"]')!;
+    const sPublic = c.querySelector('[data-testid="public-send-card"]')!;
+    const sLegacy = c.querySelector('[data-testid="legacy-halo2-send-details"]') as HTMLDetailsElement;
+    expect(sShielded).not.toBeNull();
+    expect(sPublic).not.toBeNull();
+    expect(sLegacy).not.toBeNull();
+    expect(sShielded.compareDocumentPosition(sPublic) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sPublic.compareDocumentPosition(sLegacy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sLegacy.open).toBe(false);
+    expect(sShielded.textContent).toContain('Send Shielded (LECS1) — BN254 Groth16');
+    expect(sPublic.textContent).toContain('Public — not private');
+    expect(sLegacy.textContent).toContain('Advanced — legacy Halo2 zu… preview');
+  });
+});

@@ -92,13 +92,15 @@ import {
   ByocNodeSwitcher,
   FaucetCard,
   HomeScreen,
+  LegacyHalo2SendDetails,
+  LegacyHalo2SyncDetails,
   LiveNodeCard,
   OnboardingScreen,
   PublicLecCard,
   PublicSendCard,
   ReceiveScreen,
-  SendScreen,
   ShieldedPoolCard,
+  ShieldedSendCard,
   UnlockWalletScreen,
   VaultScreen,
   isShieldedSendBusyPhase,
@@ -106,8 +108,11 @@ import {
   type BalanceView,
   type FaucetUiState,
   type GraftingInfo,
+  type HomePublicSummary,
+  type HomeShieldedSummary,
   type PublicSendStatus,
   type ShieldedFaucetUiState,
+  type ShieldedFlowProps,
   type ShieldedSendUiState,
   type ShieldedSubmitUiState,
 } from './screens';
@@ -125,6 +130,8 @@ import {
   ShieldedWitnessError,
   buildShieldedSpendWitness,
   createShieldedMintNote,
+  shieldedNoteCounts,
+  shieldedPendingLem,
   shieldedSpendableLem,
   syncShieldedNotesWithLeaves,
 } from './shielded-witness';
@@ -253,6 +260,8 @@ export default function App() {
   const shieldedNotesRef = useRef<ShieldedNoteRecord[]>([]);
   shieldedNotesRef.current = shieldedNotes;
   const [shieldedLeafSyncBusy, setShieldedLeafSyncBusy] = useState(false);
+  /** True once /v1/shielded/leaves was fetched successfully for this wallet (0 notes is a real 0). */
+  const [shieldedNotesSynced, setShieldedNotesSynced] = useState(false);
   const [shieldedFaucetState, setShieldedFaucetState] = useState<ShieldedFaucetUiState>({ phase: 'idle' });
   const [shieldedFaucetBusy, setShieldedFaucetBusy] = useState(false);
   const [shieldedSendRecipient, setShieldedSendRecipient] = useState('');
@@ -593,6 +602,7 @@ export default function App() {
       const { leaves, noteRoot } = await fetchAllShieldedLeaves();
       const sync = syncShieldedNotesWithLeaves(shieldedNotesRef.current, leaves, noteRoot);
       if (sync.changed) await applyShieldedNotes(sync.notes);
+      setShieldedNotesSynced(true);
       return { ok: true, matched: sync.matched };
     } catch (e) {
       if (isAbortError(e)) return { ok: false, code: 'E-0404' };
@@ -1118,6 +1128,7 @@ export default function App() {
       wasmVaultRef.current = vaultHandle;
       setShieldedNotes([]);
       shieldedNotesRef.current = [];
+      setShieldedNotesSynced(false);
       setAddresses([zu0]);
       setActiveIndex(0);
       setNewRecoveryPhrase(phrase);
@@ -1159,6 +1170,7 @@ export default function App() {
       wasmVaultRef.current = vaultHandle;
       setShieldedNotes([]);
       shieldedNotesRef.current = [];
+      setShieldedNotesSynced(false);
       setAddresses([zu0]);
       setActiveIndex(0);
       setNewRecoveryPhrase(phrase);
@@ -1289,6 +1301,24 @@ export default function App() {
     autoSyncedWalletRef.current = wallet;
     void handleSync();
     // Only re-evaluated when the wallet unlocks, WASM arrives, or the transport changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboarding.step, wasm, transport, trustState]);
+
+  // Phase 8B — gentle one-shot leaf sync on wallet create / unlock / restore. Fetches the
+  // canonical NCT leaves ONCE per unlocked wallet (non-blocking, errors swallowed silently)
+  // so confirmed Shielded BN254 notes flip pending → confirmed without a manual click.
+  const autoLeafSyncedWalletRef = useRef<WasmLecWallet | null>(null);
+  useEffect(() => {
+    if (!walletReady(onboarding)) return;
+    const wallet = walletRef.current;
+    if (!wallet || !wasm) return;
+    if (transport.trustState === 'blocked') return;
+    if (autoLeafSyncedWalletRef.current === wallet) return;
+    autoLeafSyncedWalletRef.current = wallet;
+    void syncShieldedLeaves().then((res) => {
+      // A transient failure does not burn the one-shot guard: a later transport refresh can retry.
+      if (!res.ok && autoLeafSyncedWalletRef.current === wallet) autoLeafSyncedWalletRef.current = null;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onboarding.step, wasm, transport, trustState]);
 
@@ -1495,6 +1525,7 @@ export default function App() {
       const loadedNotes = body.shieldedNotes ?? [];
       setShieldedNotes(loadedNotes);
       shieldedNotesRef.current = loadedNotes;
+      setShieldedNotesSynced(false);
       const addrs: string[] = [];
       for (let i = 0; i < count; i++) {
         try {
@@ -1564,6 +1595,7 @@ export default function App() {
     setShieldedIdentity(null);
     setShieldedNotes([]);
     shieldedNotesRef.current = [];
+    setShieldedNotesSynced(false);
     setShieldedFaucetState({ phase: 'idle' });
     setShieldedFaucetBusy(false);
     setShieldedSendRecipient('');
@@ -1784,6 +1816,58 @@ export default function App() {
   // Before the first sync ever runs there is no scan error to report — neutral idle state.
   const notSyncedYet = progress === null && lastHeight === null && syncErrorCode === null;
 
+  // Phase 8B — one real shielded flow shared by Home's shielded wallet card and the Send tab.
+  const shieldedFlow: ShieldedFlowProps = {
+    ownerPkHex: shieldedIdentity?.ownerPkHex ?? null,
+    notes: shieldedNotes,
+    spendableLem: shieldedSpendableLem(shieldedNotes),
+    syncing: shieldedLeafSyncBusy,
+    onSync: () => void syncShieldedLeaves(),
+    faucetState: shieldedFaucetState,
+    faucetBusy: shieldedFaucetBusy,
+    onRequestFaucet: () => void handleRequestShieldedFaucet(),
+    recipient: shieldedSendRecipient,
+    onRecipient: (v) => {
+      setShieldedSendRecipient(v);
+      if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
+        setShieldedSendState({ phase: 'idle' });
+      }
+    },
+    amountText: shieldedSendAmount,
+    onAmountText: (v) => {
+      setShieldedSendAmount(v);
+      if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
+        setShieldedSendState({ phase: 'idle' });
+      }
+    },
+    sendState: shieldedSendState,
+    sendBusy: shieldedSendBusy,
+    onSend: () => void handleSendShielded(),
+    onCancelSend: handleCancelShieldedSend,
+    onDismissSend: () => setShieldedSendState({ phase: 'idle' }),
+    importText: shieldedImportText,
+    onImportText: setShieldedImportText,
+    onImportNote: handleImportShieldedNote,
+    importMessage: shieldedImportMessage,
+  };
+
+  // Real Home summary — Shielded BN254 notes (confirmed / pending) + Public LEC (tut…).
+  // All sums are BigInt lemoni; an un-synced side stays null and renders as "—", never 0.
+  const shieldedCounts = shieldedNoteCounts(shieldedNotes);
+  const homeShielded: HomeShieldedSummary = {
+    synced: shieldedNotesSynced,
+    confirmedLem: shieldedSpendableLem(shieldedNotes),
+    pendingLem: shieldedPendingLem(shieldedNotes),
+    confirmedCount: shieldedCounts.confirmed,
+    pendingCount: shieldedCounts.pending,
+  };
+  const homePublic: HomePublicSummary = {
+    loaded: publicAccount !== null,
+    confirmedLem: publicAccount ? lemViewToBigInt(publicAccount.confirmed_lem) : null,
+    pendingInLem: publicAccount ? lemViewToBigInt(publicAccount.pending_in_lem) : null,
+    error: publicAccountError,
+  };
+
   const sidebar = (
     <div className="flex h-full flex-col">
       <div className="p-3">
@@ -1948,23 +2032,7 @@ export default function App() {
 
       {walletReady(onboarding) && tab === 'home' ? (
         <div className="space-y-4">
-          <HomeScreen
-            lang={lang}
-            balance={balance}
-            progress={progress}
-            grafting={grafting}
-            kickingIdle={notSyncedYet}
-            trustState={trustState}
-            syncing={syncing}
-            syncErrorCode={syncErrorCode}
-            lastHeight={lastHeight}
-            anchorNote={anchorNote}
-            onSync={handleSync}
-            onRetryTransport={() => {
-              transport.retry();
-              setTrustTick((t) => t + 1);
-            }}
-          />
+          <HomeScreen lang={lang} shielded={homeShielded} publicBalance={homePublic} />
           <LiveNodeCard
             lang={lang}
             trustState={trustState}
@@ -1987,39 +2055,7 @@ export default function App() {
             submitBusy={shieldedSubmitBusy}
             submitState={shieldedSubmitState}
             onClearSubmitState={() => setShieldedSubmitState({ phase: 'idle' })}
-            flow={{
-              ownerPkHex: shieldedIdentity?.ownerPkHex ?? null,
-              notes: shieldedNotes,
-              spendableLem: shieldedSpendableLem(shieldedNotes),
-              syncing: shieldedLeafSyncBusy,
-              onSync: () => void syncShieldedLeaves(),
-              faucetState: shieldedFaucetState,
-              faucetBusy: shieldedFaucetBusy,
-              onRequestFaucet: () => void handleRequestShieldedFaucet(),
-              recipient: shieldedSendRecipient,
-              onRecipient: (v) => {
-                setShieldedSendRecipient(v);
-                if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
-                  setShieldedSendState({ phase: 'idle' });
-                }
-              },
-              amountText: shieldedSendAmount,
-              onAmountText: (v) => {
-                setShieldedSendAmount(v);
-                if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
-                  setShieldedSendState({ phase: 'idle' });
-                }
-              },
-              sendState: shieldedSendState,
-              sendBusy: shieldedSendBusy,
-              onSend: () => void handleSendShielded(),
-              onCancelSend: handleCancelShieldedSend,
-              onDismissSend: () => setShieldedSendState({ phase: 'idle' }),
-              importText: shieldedImportText,
-              onImportText: setShieldedImportText,
-              onImportNote: handleImportShieldedNote,
-              importMessage: shieldedImportMessage,
-            }}
+            flow={shieldedFlow}
           />
           <PublicLecCard
             lang={lang}
@@ -2031,6 +2067,22 @@ export default function App() {
             blocked={trustState === 'blocked'}
             networkId={networkId}
             onRefresh={() => void refreshPublicAccount()}
+          />
+          <LegacyHalo2SyncDetails
+            lang={lang}
+            progress={progress}
+            grafting={grafting}
+            kickingIdle={notSyncedYet}
+            trustState={trustState}
+            syncing={syncing}
+            syncErrorCode={syncErrorCode}
+            lastHeight={lastHeight}
+            anchorNote={anchorNote}
+            onSync={handleSync}
+            onRetryTransport={() => {
+              transport.retry();
+              setTrustTick((t) => t + 1);
+            }}
           />
           <FaucetCard
             lang={lang}
@@ -2075,6 +2127,8 @@ export default function App() {
       {walletReady(onboarding) && tab === 'receive' ? (
         <ReceiveScreen
           lang={lang}
+          shieldedOwnerPkHex={shieldedIdentity?.ownerPkHex ?? null}
+          publicAddress={publicAddress}
           addresses={addresses}
           activeIndex={activeIndex}
           onActiveIndex={setActiveIndex}
@@ -2092,30 +2146,58 @@ export default function App() {
       ) : null}
 
       {walletReady(onboarding) && tab === 'send' ? (
-        <SendScreen
-          lang={lang}
-          address={sendAddress}
-          onAddress={setSendAddress}
-          amountText={sendAmount}
-          onAmountText={setSendAmount}
-          memoText={sendMemo}
-          onMemoText={(v) => setSendMemo(sanitizeMemoText(v))}
-          evaluation={evaluation}
-          history={history}
-          onReview={handleReview}
-          privacyOpen={privacyOpen}
-          accepted={accepted}
-          onToggleConsent={(id, checked) =>
-            setAccepted((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
-          }
-          onClosePrivacy={() => setPrivacyOpen(false)}
-          onProceed={handleProceed}
-          sendErrorCode={sendErrorCode}
-          sendResult={sendResult}
-          transportState={trustState}
-          onClearResult={() => setSendResult(null)}
-          noSpendableNotes={balance.scanComplete && balance.noteCount === 0}
-        />
+        <div className="space-y-4" data-testid="send-tab">
+          <ShieldedSendCard lang={lang} flow={shieldedFlow} blocked={trustState === 'blocked'} />
+          <PublicSendCard
+            lang={lang}
+            recipient={pubRecipient}
+            onRecipient={(v) => {
+              setPubRecipient(v);
+              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
+            }}
+            amountText={pubAmount}
+            onAmountText={(v) => {
+              setPubAmount(v);
+              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
+            }}
+            recipientCheck={pubRecipientCheck}
+            amountCheck={pubAmountCheck}
+            plan={pubPlan}
+            spendableCount={spendableUtxos.length}
+            spendableLem={spendableLem}
+            onSend={() => void handlePublicSend()}
+            busy={pubSendBusy}
+            status={pubSendStatusView}
+            blocked={trustState === 'blocked'}
+            explorerBase={WALLET_EXPLORER_URL}
+            networkId={networkId}
+            onClearStatus={() => setPubSendStatus({ phase: 'idle' })}
+          />
+          <LegacyHalo2SendDetails
+            lang={lang}
+            address={sendAddress}
+            onAddress={setSendAddress}
+            amountText={sendAmount}
+            onAmountText={setSendAmount}
+            memoText={sendMemo}
+            onMemoText={(v) => setSendMemo(sanitizeMemoText(v))}
+            evaluation={evaluation}
+            history={history}
+            onReview={handleReview}
+            privacyOpen={privacyOpen}
+            accepted={accepted}
+            onToggleConsent={(id, checked) =>
+              setAccepted((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
+            }
+            onClosePrivacy={() => setPrivacyOpen(false)}
+            onProceed={handleProceed}
+            sendErrorCode={sendErrorCode}
+            sendResult={sendResult}
+            transportState={trustState}
+            onClearResult={() => setSendResult(null)}
+            noSpendableNotes={balance.scanComplete && balance.noteCount === 0}
+          />
+        </div>
       ) : null}
 
       {walletReady(onboarding) && tab === 'vault' ? (

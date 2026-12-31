@@ -3,6 +3,7 @@ import {
   MinerError,
   buildCandidateHeader,
   deriveNonceBase,
+  loadPeerCards,
   parseWorkBody,
   postBlock,
   runMinerTick,
@@ -131,6 +132,32 @@ describe('cloud-miner — work body & header', () => {
     expect(bad({ circuit_version: 0 })).toThrow(/circuit_version/);
     expect(bad({ timestamp: NOW + 1000 })).toThrow(MinerError);
     expect(() => parseWorkBody(null, NOW)).toThrow(MinerError);
+  });
+
+  it('parseWorkBody never defaults network_id silently: missing requires a pin; invalid/out-of-range/mismatch throw BAD_WORK (#603)', () => {
+    const withoutNetwork = workBody(NOW, { network_id: undefined });
+    expect(() => parseWorkBody(withoutNetwork, NOW)).toThrow(MinerError);
+    try {
+      parseWorkBody(withoutNetwork, NOW);
+      throw new Error('expected parseWorkBody to throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(MinerError);
+      expect((err as MinerError).code).toBe('BAD_WORK');
+    }
+    // Omitted network_id is accepted ONLY when a pinned networkId is supplied, and the pin is used.
+    const pinned = parseWorkBody(withoutNetwork, NOW, { networkId: 7 });
+    expect(pinned.network_id).toBe(7);
+    expect(buildCandidateHeader(pinned, { address: ADDRESS, nowSec: NOW }).networkId).toBe(7);
+    // Invalid network_id values fail closed.
+    const bad = (over: Record<string, unknown>) => () => parseWorkBody(workBody(NOW, over), NOW, { networkId: 1 });
+    expect(bad({ network_id: '1' })).toThrow(/network_id/);
+    expect(bad({ network_id: -1 })).toThrow(/network_id/);
+    expect(bad({ network_id: 256 })).toThrow(/network_id/);
+    expect(bad({ network_id: 1.5 })).toThrow(/network_id/);
+    expect(bad({ network_id: null })).toThrow(/network_id/);
+    expect(bad({ network_id: 2 })).toThrow(/network_id/);
+    // Missing network_id with an invalid pinned network id also fails closed.
+    expect(() => parseWorkBody(withoutNetwork, NOW, { networkId: Number.NaN })).toThrow(/network_id/);
   });
 
   it('buildCandidateHeader mirrors the byoc-miner header rules (timestamp = max(now, parent+1), ≤ now+90)', () => {
@@ -502,5 +529,63 @@ describe('cloud-miner — runMinerTick orchestration', () => {
       fetchImpl: async () => new Response(null, { status: 302 }),
     });
     expect(r302.status).toBe(302);
+  });
+});
+
+describe('cloud-miner — loadPeerCards registry SSRF guard (#604)', () => {
+  it('rejects unsafe PEERS_REGISTRY_URL values before any fetch and falls back to PEERS_JSON', async () => {
+    const envCards = [{ marker: 'env-card' }];
+    for (const bad of [
+      'http://peers.example.org/peers.json',
+      'https://127.0.0.1/peers.json',
+      'https://169.254.169.254/latest/meta-data',
+      'https://localhost/peers.json',
+      'https://registry.internal/peers.json',
+      'https://peers.example.org/peers.js',
+      'not a url',
+    ]) {
+      const calls: string[] = [];
+      const out = await loadPeerCards(
+        { PEERS_JSON: JSON.stringify(envCards), PEERS_REGISTRY_URL: bad },
+        {
+          refresh: true,
+          fetchImpl: async (url) => {
+            calls.push(url);
+            return jsonRes([{ marker: 'remote' }]);
+          },
+        },
+      );
+      expect(calls, bad).toHaveLength(0);
+      expect(out, bad).toEqual(envCards);
+    }
+  });
+
+  it('fetches a valid https registry URL (including a data path) only when refresh=true', async () => {
+    const calls: string[] = [];
+    const out = await loadPeerCards(
+      { PEERS_JSON: '[]', PEERS_REGISTRY_URL: 'https://peers.example.org/peers.json' },
+      {
+        refresh: true,
+        fetchImpl: async (url) => {
+          calls.push(url);
+          return jsonRes([{ marker: 'remote' }]);
+        },
+      },
+    );
+    expect(calls).toEqual(['https://peers.example.org/peers.json']);
+    expect(out).toEqual([{ marker: 'remote' }]);
+
+    const calls2: string[] = [];
+    await loadPeerCards(
+      { PEERS_JSON: '[]', PEERS_REGISTRY_URL: 'https://peers.example.org/peers.json' },
+      {
+        refresh: false,
+        fetchImpl: async (url) => {
+          calls2.push(url);
+          return jsonRes([{ marker: 'remote' }]);
+        },
+      },
+    );
+    expect(calls2).toHaveLength(0);
   });
 });

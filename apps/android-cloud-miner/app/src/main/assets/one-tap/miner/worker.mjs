@@ -1064,11 +1064,7 @@ function isHttpsOrigin(value) {
     return false;
   }
 }
-function assertAllowedPeerOrigin(urlStr) {
-  if (!isHttpsOrigin(urlStr)) {
-    throw new Error("peer url must be a bare https origin (no path/query/credentials)");
-  }
-  const url = validatePeerUrl(urlStr);
+function assertSsrfSafeHost(url) {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (isIpLiteralHost(host) || host.includes(":")) {
     if (isForbiddenAddress(host)) {
@@ -1076,6 +1072,18 @@ function assertAllowedPeerOrigin(urlStr) {
     }
     throw new Error(`SSRF guard: IP literal host not allowed (${host})`);
   }
+}
+function assertAllowedPeerOrigin(urlStr) {
+  if (!isHttpsOrigin(urlStr)) {
+    throw new Error("peer url must be a bare https origin (no path/query/credentials)");
+  }
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
+  return url;
+}
+function assertAllowedRegistryUrl(urlStr) {
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
   return url;
 }
 function parseQuotaHeader(value) {
@@ -1131,7 +1139,7 @@ function validateWorkBody(body, pins, nowSec) {
   if (b.circuit_version !== expectedCircuit) {
     return { ok: false, reason: "circuit_version_mismatch", pinMismatch: true };
   }
-  if (pins.networkId !== void 0 && b.network_id !== void 0 && b.network_id !== pins.networkId) {
+  if (pins.networkId !== void 0 && b.network_id !== pins.networkId) {
     return { ok: false, reason: "network_mismatch", pinMismatch: true };
   }
   if (typeof b.height !== "number" || !Number.isSafeInteger(b.height) || b.height < 0) {
@@ -1157,7 +1165,7 @@ function validateWorkBody(body, pins, nowSec) {
   if (typeof b.timestamp !== "number" || !Number.isSafeInteger(b.timestamp) || b.timestamp < 0) {
     return { ok: false, reason: "bad_timestamp" };
   }
-  if (b.timestamp > nowSec + 90) {
+  if (b.timestamp > nowSec + MAX_FUTURE_DRIFT_SECONDS) {
     return { ok: false, reason: "timestamp_too_far_future" };
   }
   return { ok: true };
@@ -1279,11 +1287,11 @@ async function readCappedText(res, maxBytes) {
 }
 function makeTimeoutSignal(ms) {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    return AbortSignal.timeout(ms);
+    return { signal: AbortSignal.timeout(ms), clear: () => void 0 };
   }
   const ctrl = new AbortController();
-  setTimeout(() => ctrl.abort(new Error("probe timeout")), ms);
-  return ctrl.signal;
+  const timer = setTimeout(() => ctrl.abort(new Error("probe timeout")), ms);
+  return { signal: ctrl.signal, clear: () => clearTimeout(timer) };
 }
 async function probeWork(card, pins, minerId, nowSec, opts = {}) {
   const t0 = opts.nowMs ? opts.nowMs() : Date.now();
@@ -1304,6 +1312,7 @@ async function probeWork(card, pins, minerId, nowSec, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
   const timeoutMs = Math.min(Math.max(1, opts.timeoutMs ?? PROBE_TIMEOUT_MS), PROBE_TIMEOUT_MS);
   const workUrl = `${origin.origin}/v1/work`;
+  const timeout = makeTimeoutSignal(timeoutMs);
   let res;
   try {
     res = await fetchImpl(workUrl, {
@@ -1311,7 +1320,7 @@ async function probeWork(card, pins, minerId, nowSec, opts = {}) {
       redirect: "error",
       credentials: "omit",
       headers: { accept: "application/json", "X-LEC-Miner-Id": minerId },
-      signal: makeTimeoutSignal(timeoutMs)
+      signal: timeout.signal
     });
   } catch (err) {
     const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -1325,6 +1334,8 @@ async function probeWork(card, pins, minerId, nowSec, opts = {}) {
       reason: isRedirect ? "redirect_forbidden" : isAbort ? "timeout" : "network_error",
       rttMs: rtt()
     };
+  } finally {
+    timeout.clear();
   }
   const rttMs = rtt();
   if (res.status >= 300 && res.status < 400) {
@@ -1456,14 +1467,28 @@ function intField(b, name, min = 0) {
   }
   return v;
 }
-function parseWorkBody(body, nowSec) {
+function parseWorkBody(body, nowSec, pins) {
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
     throw new MinerError("BAD_WORK", "work body must be a JSON object");
   }
   const b = body;
   const chain_id = typeof b.chain_id === "string" && b.chain_id.length > 0 ? b.chain_id : null;
   if (!chain_id) throw new MinerError("BAD_WORK", "chain_id missing");
-  const network_id = typeof b.network_id === "number" && Number.isSafeInteger(b.network_id) ? b.network_id : 1;
+  const pinnedNetworkId = pins?.networkId;
+  let network_id;
+  if (b.network_id !== void 0) {
+    if (typeof b.network_id !== "number" || !Number.isSafeInteger(b.network_id) || b.network_id < 0 || b.network_id > 255) {
+      throw new MinerError("BAD_WORK", "network_id must be a u8 safe integer (0..255)");
+    }
+    if (pinnedNetworkId !== void 0 && b.network_id !== pinnedNetworkId) {
+      throw new MinerError("BAD_WORK", `network_id ${b.network_id} does not match pinned network ${pinnedNetworkId}`);
+    }
+    network_id = b.network_id;
+  } else if (pinnedNetworkId !== void 0 && Number.isSafeInteger(pinnedNetworkId) && pinnedNetworkId >= 0 && pinnedNetworkId <= 255) {
+    network_id = pinnedNetworkId;
+  } else {
+    throw new MinerError("BAD_WORK", "network_id missing");
+  }
   const genesis_hash = hexField(b, "genesis_hash");
   const pvk_sha256 = hexField(b, "pvk_sha256");
   const circuit_version = intField(b, "circuit_version", 1);
@@ -1731,7 +1756,7 @@ async function runMinerTick(deps) {
     const nodeId = node.card.node_id;
     let work;
     try {
-      work = parseWorkBody(node.body, deps.nowSec);
+      work = parseWorkBody(node.body, deps.nowSec, deps.pins);
     } catch (err) {
       log(JSON.stringify({ event: "miner_invalid_work", node_id: nodeId.slice(0, 8), reason: err instanceof Error ? err.message : String(err) }));
       excluded.add(nodeId);
@@ -1919,7 +1944,8 @@ async function loadPeerCards(env, opts = {}) {
   if (!opts.refresh || !env.PEERS_REGISTRY_URL) return envCards;
   const fetchImpl = opts.fetchImpl ?? env.FETCH ?? ((input, init) => fetch(input, init));
   try {
-    const res = await fetchImpl(env.PEERS_REGISTRY_URL, {
+    const registryUrl = assertAllowedRegistryUrl(env.PEERS_REGISTRY_URL);
+    const res = await fetchImpl(registryUrl.toString(), {
       method: "GET",
       redirect: "error",
       credentials: "omit",
@@ -2244,7 +2270,7 @@ function nowSecOf(env) {
 }
 function nowMsOf(env) {
   if (env.NOW_MS) return env.NOW_MS();
-  if (env.NOW) return env.NOW();
+  if (env.NOW) return env.NOW() * 1e3;
   return Date.now();
 }
 function buildMinerStatus(env) {

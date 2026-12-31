@@ -143,8 +143,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "6ed6e4861ce032ede03d7a4b1ba8dd0e6e42ffed7fb6af9ffcf70dbd4130ec14",
-        "size": 83793
+        "sha256": "77542f4a7cfc639345e88b1af026ad55ff3329a53c4edec58105ed891d4921dd",
+        "size": 84912
       }
     ],
     "bindings": [

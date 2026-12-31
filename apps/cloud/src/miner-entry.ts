@@ -85,7 +85,8 @@ function nowSecOf(env: MinerEntryEnv): number {
 
 function nowMsOf(env: MinerEntryEnv): number {
   if (env.NOW_MS) return env.NOW_MS();
-  if (env.NOW) return env.NOW();
+  // `NOW()` is seconds (see `nowSecOf`); the tick/CPU-guard clock is milliseconds.
+  if (env.NOW) return env.NOW() * 1000;
   return Date.now();
 }
 

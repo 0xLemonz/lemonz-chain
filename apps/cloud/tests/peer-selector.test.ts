@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assertAllowedPeerOrigin,
+  assertAllowedRegistryUrl,
   computeRankScore,
   ewmaPenalty,
   isHttpsOrigin,
@@ -14,6 +15,7 @@ import {
   type SelectorPins,
 } from '../src/peer-selector';
 import { toHex, utf8Encode } from '../src/crypto';
+import { MAX_FUTURE_DRIFT_SECONDS } from '../src/light-pow';
 import type { PeerCard } from '../src/peer-card';
 import {
   TEST_CHAIN,
@@ -81,6 +83,23 @@ describe('peer-selector — header parsing & SSRF/origin guards', () => {
     expect(() => assertAllowedPeerOrigin('https://localhost')).toThrow();
     expect(() => assertAllowedPeerOrigin('https://node.example.org:8443')).toThrow();
     expect(() => assertAllowedPeerOrigin('https://node.example.org/.wasm')).toThrow();
+  });
+
+  it('assertAllowedRegistryUrl allows an https data path but blocks http, credentials, ports, IP literals, internal hosts and script paths', () => {
+    expect(assertAllowedRegistryUrl('https://peers.example.org/peers.json').toString()).toBe(
+      'https://peers.example.org/peers.json',
+    );
+    expect(assertAllowedRegistryUrl('https://peers.example.org').toString()).toBe('https://peers.example.org/');
+    expect(() => assertAllowedRegistryUrl('http://peers.example.org/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://user:pass@peers.example.org/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://peers.example.org:8443/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://93.184.216.34/peers.json')).toThrow(/SSRF|IP literal/);
+    expect(() => assertAllowedRegistryUrl('https://127.0.0.1/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://[::1]/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://169.254.169.254/latest/meta-data')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://localhost/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://registry.internal/peers.json')).toThrow();
+    expect(() => assertAllowedRegistryUrl('https://peers.example.org/peers.js')).toThrow();
   });
 });
 
@@ -340,6 +359,58 @@ describe('peer-selector — probe contract (redirect/timeout/cap/pins)', () => {
       pinMismatch: true,
       reason: 'circuit_version_mismatch',
     });
+  });
+
+  it('validateWorkBody fails closed when pinned networkId is set and the body omits or mismatches network_id (regression #603)', () => {
+    const omitted = workBody(NOW, { network_id: undefined });
+    expect(validateWorkBody(omitted, PINS, NOW)).toMatchObject({
+      ok: false,
+      reason: 'network_mismatch',
+      pinMismatch: true,
+    });
+    expect(validateWorkBody(workBody(NOW, { network_id: 2 }), PINS, NOW)).toMatchObject({
+      ok: false,
+      reason: 'network_mismatch',
+      pinMismatch: true,
+    });
+    expect(validateWorkBody(workBody(NOW, { network_id: '1' }), PINS, NOW)).toMatchObject({
+      ok: false,
+      reason: 'network_mismatch',
+    });
+    expect(validateWorkBody(workBody(NOW), PINS, NOW).ok).toBe(true);
+    // Without a network pin the omitted field is not rejected by the selector.
+    const { networkId: _drop, ...unpinned } = PINS;
+    void _drop;
+    expect(validateWorkBody(omitted, unpinned, NOW).ok).toBe(true);
+  });
+
+  it('validateWorkBody uses the shared MAX_FUTURE_DRIFT_SECONDS constant for the timestamp drift bound (#603)', () => {
+    expect(MAX_FUTURE_DRIFT_SECONDS).toBe(90);
+    expect(validateWorkBody(workBody(NOW, { timestamp: NOW + MAX_FUTURE_DRIFT_SECONDS }), PINS, NOW).ok).toBe(true);
+    expect(validateWorkBody(workBody(NOW, { timestamp: NOW + MAX_FUTURE_DRIFT_SECONDS + 1 }), PINS, NOW).reason).toBe(
+      'timestamp_too_far_future',
+    );
+  });
+
+  it('fallback timeout signal (no AbortSignal.timeout) clears its setTimeout handle after a fast probe (#604)', async () => {
+    const card = (await signCard({ now: NOW })) as unknown as PeerCard;
+    const original = AbortSignal.timeout;
+    Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true, writable: true });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const { fetchImpl } = helloFetch();
+      const res = await probeWork(card, PINS, MINER_ID, NOW, { fetchImpl });
+      expect(res.healthy).toBe(true);
+      // A timeout timer was armed by the fallback path...
+      expect(setTimeoutSpy).toHaveBeenCalled();
+      // ...and cleared once the fast fetch settled: zero live timers remain.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+      Object.defineProperty(AbortSignal, 'timeout', { value: original, configurable: true, writable: true });
+    }
   });
 
   it('caps probes at MAX_PROBES=3 and never fetches a 4th unhealthy node (idle tick)', async () => {

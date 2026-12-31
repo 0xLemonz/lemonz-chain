@@ -41,6 +41,7 @@ import {
   type LoadState,
 } from './types';
 import {
+  assertAllowedRegistryUrl,
   selectWorkNode,
   shouldFailover,
   type NodeHealth,
@@ -109,15 +110,45 @@ function intField(b: Record<string, unknown>, name: string, min = 0): number {
  * Parse and fully validate a `GET /v1/work` body before any hash is computed
  * (blueprint §5.2 #594): `expected_target != 0 && ≤ 2^52`, `next_height == height+1`,
  * `hash`/`prev_hash` 64-hex, roots/tree sizes/fee present, timestamp plausible.
+ * `network_id` is never defaulted silently: the body must carry a valid u8, or it
+ * must be omitted only when the pinned `pins.networkId` is supplied (and then used).
  */
-export function parseWorkBody(body: unknown, nowSec?: number): WorkInfo {
+export function parseWorkBody(
+  body: unknown,
+  nowSec?: number,
+  pins?: Pick<SelectorPins, 'networkId'>,
+): WorkInfo {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new MinerError('BAD_WORK', 'work body must be a JSON object');
   }
   const b = body as Record<string, unknown>;
   const chain_id = typeof b.chain_id === 'string' && b.chain_id.length > 0 ? b.chain_id : null;
   if (!chain_id) throw new MinerError('BAD_WORK', 'chain_id missing');
-  const network_id = typeof b.network_id === 'number' && Number.isSafeInteger(b.network_id) ? b.network_id : 1;
+  const pinnedNetworkId = pins?.networkId;
+  let network_id: number;
+  if (b.network_id !== undefined) {
+    if (
+      typeof b.network_id !== 'number' ||
+      !Number.isSafeInteger(b.network_id) ||
+      b.network_id < 0 ||
+      b.network_id > 255
+    ) {
+      throw new MinerError('BAD_WORK', 'network_id must be a u8 safe integer (0..255)');
+    }
+    if (pinnedNetworkId !== undefined && b.network_id !== pinnedNetworkId) {
+      throw new MinerError('BAD_WORK', `network_id ${b.network_id} does not match pinned network ${pinnedNetworkId}`);
+    }
+    network_id = b.network_id;
+  } else if (
+    pinnedNetworkId !== undefined &&
+    Number.isSafeInteger(pinnedNetworkId) &&
+    pinnedNetworkId >= 0 &&
+    pinnedNetworkId <= 255
+  ) {
+    network_id = pinnedNetworkId;
+  } else {
+    throw new MinerError('BAD_WORK', 'network_id missing');
+  }
   const genesis_hash = hexField(b, 'genesis_hash');
   const pvk_sha256 = hexField(b, 'pvk_sha256');
   const circuit_version = intField(b, 'circuit_version', 1);
@@ -523,7 +554,7 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
     const nodeId = node.card.node_id;
     let work: WorkInfo;
     try {
-      work = parseWorkBody(node.body, deps.nowSec);
+      work = parseWorkBody(node.body, deps.nowSec, deps.pins);
     } catch (err) {
       log(JSON.stringify({ event: 'miner_invalid_work', node_id: nodeId.slice(0, 8), reason: err instanceof Error ? err.message : String(err) }));
       excluded.add(nodeId);
@@ -736,7 +767,8 @@ export async function loadPeerCards(
   if (!opts.refresh || !env.PEERS_REGISTRY_URL) return envCards;
   const fetchImpl = opts.fetchImpl ?? env.FETCH ?? ((input: string, init?: RequestInit) => fetch(input, init));
   try {
-    const res = await fetchImpl(env.PEERS_REGISTRY_URL, {
+    const registryUrl = assertAllowedRegistryUrl(env.PEERS_REGISTRY_URL);
+    const res = await fetchImpl(registryUrl.toString(), {
       method: 'GET',
       redirect: 'error',
       credentials: 'omit',

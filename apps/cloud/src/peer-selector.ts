@@ -34,7 +34,7 @@ import {
   validatePeerUrl,
   type PeerCard,
 } from './peer-card';
-import { MAX_TARGET_U64 } from './light-pow';
+import { MAX_FUTURE_DRIFT_SECONDS, MAX_TARGET_U64 } from './light-pow';
 import {
   LOAD_WARN_RATIO,
   MAX_PROBES,
@@ -158,19 +158,34 @@ export function isHttpsOrigin(value: string): boolean {
  * private/loopback/link-local/CGNAT/`::ffff:`/`6to4`/`Teredo` address check for
  * any IPv4/IPv6 literal form.
  */
-export function assertAllowedPeerOrigin(urlStr: string): URL {
-  if (!isHttpsOrigin(urlStr)) {
-    throw new Error('peer url must be a bare https origin (no path/query/credentials)');
-  }
-  const url = validatePeerUrl(urlStr);
+function assertSsrfSafeHost(url: URL): void {
   const host = url.hostname.replace(/^\[|\]$/g, '');
   if (isIpLiteralHost(host) || host.includes(':')) {
     if (isForbiddenAddress(host)) {
       throw new Error(`SSRF guard: forbidden address ${host}`);
     }
-    // Even a "public" IP literal is rejected for PeerCards: nodes are DNS origins only.
+    // Even a "public" IP literal is rejected: nodes/registries are DNS hosts only.
     throw new Error(`SSRF guard: IP literal host not allowed (${host})`);
   }
+}
+
+export function assertAllowedPeerOrigin(urlStr: string): URL {
+  if (!isHttpsOrigin(urlStr)) {
+    throw new Error('peer url must be a bare https origin (no path/query/credentials)');
+  }
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
+  return url;
+}
+
+/**
+ * SSRF guard for the static peer-registry URL (`PEERS_REGISTRY_URL`): https only, port
+ * 443, no credentials, DNS host (no IP literals / loopback / internal suffixes), and no
+ * script/wasm path. Unlike PeerCard origins a data path (e.g. `/peers.json`) is allowed.
+ */
+export function assertAllowedRegistryUrl(urlStr: string): URL {
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
   return url;
 }
 
@@ -250,7 +265,7 @@ export function validateWorkBody(body: unknown, pins: SelectorPins, nowSec: numb
   if (b.circuit_version !== expectedCircuit) {
     return { ok: false, reason: 'circuit_version_mismatch', pinMismatch: true };
   }
-  if (pins.networkId !== undefined && b.network_id !== undefined && b.network_id !== pins.networkId) {
+  if (pins.networkId !== undefined && b.network_id !== pins.networkId) {
     return { ok: false, reason: 'network_mismatch', pinMismatch: true };
   }
   if (typeof b.height !== 'number' || !Number.isSafeInteger(b.height) || b.height < 0) {
@@ -276,7 +291,7 @@ export function validateWorkBody(body: unknown, pins: SelectorPins, nowSec: numb
   if (typeof b.timestamp !== 'number' || !Number.isSafeInteger(b.timestamp) || b.timestamp < 0) {
     return { ok: false, reason: 'bad_timestamp' };
   }
-  if (b.timestamp > nowSec + 90) {
+  if (b.timestamp > nowSec + MAX_FUTURE_DRIFT_SECONDS) {
     return { ok: false, reason: 'timestamp_too_far_future' };
   }
   return { ok: true };
@@ -444,14 +459,20 @@ async function readCappedText(res: Response, maxBytes: number): Promise<{ ok: tr
 
 // ───────────────────────────── Probe ─────────────────────────────
 
-function makeTimeoutSignal(ms: number): AbortSignal {
+interface TimeoutSignal {
+  signal: AbortSignal;
+  /** Releases the fallback timer handle (no-op when `AbortSignal.timeout` is used). */
+  clear: () => void;
+}
+
+function makeTimeoutSignal(ms: number): TimeoutSignal {
   // Always a bounded AbortSignal (3,000 ms by default); zero retries on the same node.
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(ms);
+    return { signal: AbortSignal.timeout(ms), clear: () => undefined };
   }
   const ctrl = new AbortController();
-  setTimeout(() => ctrl.abort(new Error('probe timeout')), ms);
-  return ctrl.signal;
+  const timer = setTimeout(() => ctrl.abort(new Error('probe timeout')), ms);
+  return { signal: ctrl.signal, clear: () => clearTimeout(timer) };
 }
 
 /**
@@ -484,6 +505,7 @@ export async function probeWork(
   const fetchImpl = opts.fetchImpl ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timeoutMs = Math.min(Math.max(1, opts.timeoutMs ?? PROBE_TIMEOUT_MS), PROBE_TIMEOUT_MS);
   const workUrl = `${origin.origin}/v1/work`;
+  const timeout = makeTimeoutSignal(timeoutMs);
   let res: Response;
   try {
     res = await fetchImpl(workUrl, {
@@ -491,7 +513,7 @@ export async function probeWork(
       redirect: 'error',
       credentials: 'omit',
       headers: { accept: 'application/json', 'X-LEC-Miner-Id': minerId },
-      signal: makeTimeoutSignal(timeoutMs),
+      signal: timeout.signal,
     });
   } catch (err) {
     const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -505,6 +527,8 @@ export async function probeWork(
       reason: isRedirect ? 'redirect_forbidden' : isAbort ? 'timeout' : 'network_error',
       rttMs: rtt(),
     };
+  } finally {
+    timeout.clear();
   }
   const rttMs = rtt();
   // Defensive: even if the fetch implementation ignored `redirect: 'error'`, 3xx is permanent reject.

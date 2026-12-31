@@ -138,6 +138,38 @@ describe('miner-entry — scheduled() Cron-only tick', () => {
     expect(summary.error).toMatch(/EXPECTED_GENESIS_HASH/);
   });
 
+  it('nowMsOf converts env.NOW() seconds to milliseconds: a 1 s clock advance reports elapsed_ms=1000, not 1 (#604)', async () => {
+    const card = await signCard({ now: NOW });
+    const clock = { sec: NOW };
+    const logs: string[] = [];
+    const env: MinerEntryEnv = {
+      EXPECTED_GENESIS_HASH: TEST_GENESIS,
+      EXPECTED_PVK_SHA256: TEST_PVK,
+      CHAIN_ID: TEST_CHAIN,
+      NETWORK_ID: String(TEST_NETWORK),
+      CIRCUIT_VERSION: '3',
+      MINER_PAYOUT_ADDRESS: 'zu-miner',
+      MINER_SECRET_SEED: SEED_HEX,
+      PEERS_JSON: JSON.stringify([card]),
+      NOW: () => clock.sec,
+      LOGGER: { log: (l) => logs.push(l) },
+      FETCH: async (url) => {
+        if (url.endsWith('/v1/work')) {
+          clock.sec += 1;
+          return jsonRes(workBody(clock.sec), { headers: okWorkHeaders() });
+        }
+        throw new Error(`unexpected ${url}`);
+      },
+    };
+    const summary = await handleMinerScheduled(env);
+    expect(summary.outcome).toBe('not_found');
+    const line = JSON.parse(logs[0]!) as { event: string; elapsed_ms: number; hashes: number };
+    expect(line.event).toBe('miner_tick');
+    expect(line.elapsed_ms).toBe(1000);
+    // 1000 ms > CPU_GUARD_MS ⇒ the bounded solver hashes zero times.
+    expect(line.hashes).toBe(0);
+  });
+
   it('Alarm-Boost: scheduled() only arms MinerDO via /arm (no direct tick)', async () => {
     const fetched: string[] = [];
     const fakeNs: MinerDoNamespaceLike = {

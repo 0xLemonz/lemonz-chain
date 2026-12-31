@@ -1,0 +1,30 @@
+[package]
+name = "lec-groth16-shielded"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Phase 8B Wave 1: real private shielded BN254 Groth16 circuit (ShieldedActionCircuit + Poseidon1-BN254, depth-32 Poseidon Merkle membership, strict 64-bit range checks, value conservation) with a deterministic dev/testnet setup, prover, verifier and fixture export (mainnet requires a multi-party trusted-setup ceremony)"
+
+[lib]
+name = "lec_groth16_shielded"
+path = "src/lib.rs"
+
+[dependencies]
+ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5.0", default-features = false }
+ark-ff = { version = "0.5.0", default-features = false }
+ark-groth16 = { version = "0.5.0", default-features = false, features = ["std"] }
+ark-relations = { version = "0.5.0", default-features = false, features = ["std"] }
+ark-r1cs-std = { version = "0.5.0", default-features = false, features = ["std"] }
+ark-serialize = { version = "0.5.0", default-features = false, features = ["derive", "std"] }
+ark-snark = { version = "0.5.1", default-features = false }
+ark-std = { version = "0.5.0", default-features = false, features = ["std"] }
+rand = { version = "0.8", default-features = false, features = ["std_rng", "std"] }
+sha3 = { version = "0.10.9", default-features = false, features = ["std"] }
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = "0.4"
+
+[[example]]
+name = "export_shielded_vk"
+path = "examples/export_shielded_vk.rs"

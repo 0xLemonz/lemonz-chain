@@ -113,13 +113,48 @@ export class FakeDoStorage implements DurableObjectStorageLike {
   alarmAt: number | null = null;
   readonly alarmCalls: number[] = [];
   setAlarmCalls = 0;
+  private txDepth = 0;
 
   constructor(sql: NodeSqlStorage = new NodeSqlStorage()) {
     this.sql = sql;
   }
 
+  /**
+   * Real transactional semantics on node:sqlite (BEGIN/COMMIT/ROLLBACK with
+   * SAVEPOINT for nested calls) so a throw inside `admitBlock`'s transactionSync
+   * really rolls back a partially-applied LECBLK2 block, like workerd does.
+   */
   transactionSync<T>(fn: () => T): T {
-    return fn();
+    const db = this.sql.db;
+    const depth = this.txDepth;
+    const sp = `lec_sp_${depth}`;
+    try {
+      if (depth === 0) db.exec('BEGIN');
+      else db.exec(`SAVEPOINT ${sp}`);
+    } catch {
+      /* fall through: run without a transaction shell */
+      return fn();
+    }
+    this.txDepth = depth + 1;
+    try {
+      const out = fn();
+      this.txDepth = depth;
+      if (depth === 0) db.exec('COMMIT');
+      else db.exec(`RELEASE ${sp}`);
+      return out;
+    } catch (err) {
+      this.txDepth = depth;
+      try {
+        if (depth === 0) db.exec('ROLLBACK');
+        else {
+          db.exec(`ROLLBACK TO ${sp}`);
+          db.exec(`RELEASE ${sp}`);
+        }
+      } catch {
+        /* rollback best-effort */
+      }
+      throw err;
+    }
   }
 
   async setAlarm(when: number | Date): Promise<void> {

@@ -38,9 +38,11 @@ import {
   MAX_WORK_RESPONSE_BYTES,
   CPU_GUARD_MS,
   HASHES_PER_INVOCATION,
+  LECT1_MAX_TX_BYTES,
   MINER_NONCE_DOMAIN,
   PEER_CARD_MAX_FUTURE_SKEW_SECONDS,
   PROBE_TIMEOUT_MS,
+  PUBLIC_BLOCK_MAX_TXS,
   type LoadState,
 } from './types';
 import {
@@ -88,6 +90,8 @@ export interface WorkInfo {
   fee_step: number;
   expected_target: string;
   tip_target?: string;
+  /** Phase 8 Wave 2A: decoded pending LECT1 txs to pack into a LECBLK2 block. */
+  pendingPublic?: Uint8Array[];
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -186,6 +190,25 @@ export function parseWorkBody(
   }
   const tip_target =
     typeof b.tip_target === 'string' && DECIMAL.test(b.tip_target) ? b.tip_target : undefined;
+  // Phase 8 Wave 2A: optional `pending.public_hex` (sanitized, ≤ 8 txs, ≤ 8192 B each).
+  let pendingPublic: Uint8Array[] | undefined;
+  const pend = b.pending;
+  if (pend !== null && typeof pend === 'object' && !Array.isArray(pend)) {
+    const arr = (pend as Record<string, unknown>).public_hex;
+    if (Array.isArray(arr)) {
+      const out: Uint8Array[] = [];
+      for (const item of arr.slice(0, PUBLIC_BLOCK_MAX_TXS)) {
+        if (typeof item !== 'string' || item.length < 2 || item.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        if (item.length / 2 > LECT1_MAX_TX_BYTES) continue;
+        try {
+          out.push(fromHex(item));
+        } catch {
+          /* skip malformed hex entry */
+        }
+      }
+      if (out.length > 0) pendingPublic = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -207,6 +230,7 @@ export function parseWorkBody(
     fee_step,
     expected_target: b.expected_target,
     ...(tip_target !== undefined ? { tip_target } : {}),
+    ...(pendingPublic ? { pendingPublic } : {}),
   };
 }
 
@@ -625,7 +649,7 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
       };
     }
     const minedHeader: LightPowHeader = { ...header, nonce: solve.nonce };
-    const wire = encodeBlockWire(minedHeader, []);
+    const wire = encodeBlockWire(minedHeader, [], work.pendingPublic ?? []);
     const post = await postBlock(new URL(node.card.url).origin, wire, deps.minerId, {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     });

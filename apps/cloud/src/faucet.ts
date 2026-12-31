@@ -240,6 +240,37 @@ export function validateFaucetAddress(input: unknown): FaucetAddressCheck {
   return { ok: true, address: s, kind: 'shielded-zu' };
 }
 
+/** Decode the bech32m payload of an already-validated Lemonz address (`version||network||data`). */
+export function decodeFaucetAddressPayload(
+  input: unknown,
+): { ok: true; hrp: string; kind: 'shielded-zu' | 'transparent-tu'; payload: Uint8Array } | { ok: false; reason: string } {
+  const checked = validateFaucetAddress(input);
+  if (!checked.ok) return checked;
+  const s = checked.address;
+  const sep = s.lastIndexOf('1');
+  const hrp = s.slice(0, sep);
+  const data: number[] = [];
+  for (const ch of s.slice(sep + 1)) data.push(CHARSET.indexOf(ch));
+  const bytes = convertBits(data.slice(0, -6), 5, 8, false);
+  if (!bytes) return { ok: false, reason: 'address payload is malformed' };
+  return { ok: true, hrp, kind: checked.kind, payload: Uint8Array.from(bytes) };
+}
+
+/** Extract the 20-byte Ed25519 `account_id` from a testnet transparent `tut…` address (Wave 2A LECT1). */
+export function decodeTransparentAccountId(
+  input: unknown,
+): { ok: true; accountId: Uint8Array; address: string } | { ok: false; reason: string } {
+  const checked = validateFaucetAddress(input);
+  if (!checked.ok) return checked;
+  if (checked.kind !== 'transparent-tu') {
+    return { ok: false, reason: 'LECT1 public path requires a transparent tut… address (shielded zut… has no public account_id)' };
+  }
+  const dec = decodeFaucetAddressPayload(checked.address);
+  if (!dec.ok) return dec;
+  if (dec.payload.length !== 22) return { ok: false, reason: 'transparent address payload has the wrong length' };
+  return { ok: true, accountId: dec.payload.slice(2, 22), address: checked.address };
+}
+
 /** Parse the strict faucet claim body: exactly `{"address":"<valid address>"}`. */
 export function parseFaucetClaimBody(raw: unknown): { ok: true; address: string } {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {

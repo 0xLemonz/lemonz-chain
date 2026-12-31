@@ -35,11 +35,19 @@ import {
   ACTIVE_CIRCUIT_VERSION,
   BLOCK_CLIENT_BURST,
   BLOCK_CLIENT_REFILL_S,
+  BOOTSTRAP_VALIDATORS,
+  EPOCH_BLOCKS,
   ERROR_HTTP_STATUS,
+  FINALITY_MODEL,
+  LECT1_KIND_MINT,
+  LECT1_MAX_TX_BYTES,
+  LECT1_NETWORK_ID,
+  LECT1_VERSION,
   MAX_ACTION_WEIGHT,
   MAX_BLOCK_BYTES,
   MAX_BUNDLES_PER_BLOCK,
   MAX_TX_BODY_BYTES,
+  PUBLIC_BLOCK_MAX_TXS,
   SENSITIVE_QUERY_PARAMS,
   SOLO_REQ_CAP,
   WORK_CACHE_TTL_SECONDS,
@@ -54,6 +62,20 @@ import {
 } from './types';
 import { sha256, toHex, fromHex, utf8Encode } from './crypto';
 import { assertBlockShape, parseBundle, type ParsedBundle } from './bundle';
+import {
+  encodeLect1Tx,
+  hasLect1Magic,
+  lect1SigHash,
+  lect1TxidHex,
+  parseLect1Tx,
+  verifyLect1Signatures,
+} from './lect1';
+import {
+  buildFinalityQc,
+  deriveValidatorSeeds,
+  resolveFaucetSeed,
+  tryResolveValidatorPubkeys,
+} from './finality';
 import {
   CLOUD_HEADER_BYTES,
   LWMA1_N,
@@ -81,7 +103,7 @@ import {
   secondsToUtcMidnight,
 } from './quota-lease';
 import { validatePeerUrl, validateCapabilities, type PeerCard } from './peer-card';
-import { buildSelfCard, deriveEd25519PublicKey, parseNodeSigningKey, resetSigningKeyCache } from './peer-card-signer';
+import { buildSelfCard, deriveEd25519PublicKey, getCachedSigningKey, parseNodeSigningKey, resetSigningKeyCache } from './peer-card-signer';
 import type { QuotaResource } from './types';
 import {
   PEER_CARD_MAX_TTL_SECONDS,
@@ -94,7 +116,9 @@ import {
   FAUCET_BALANCE_READ_COST,
   FAUCET_CLAIMS_WRITE_COST,
   FAUCET_DISABLED_MESSAGE,
+  FAUCET_DRIP_LEM,
   MAX_FAUCET_BODY_BYTES,
+  decodeTransparentAccountId,
   faucetStatusSummary,
   isFaucetEnabled,
   parseFaucetClaimBody,
@@ -168,6 +192,13 @@ export interface WorkerEnv {
   EXPECTED_PVK_SHA256?: string;
   /** Testnet-only faucet opt-in (`"1"`; default OFF — absent ⇒ 404 FAUCET_DISABLED). */
   TESTNET_FAUCET_ENABLED?: string;
+  /** Phase 8 Wave 2A: faucet mint key secret / pubkey pin (never hardcoded). */
+  FAUCET_SIGNING_KEY?: string;
+  FAUCET_OPERATOR_PUBKEY?: string;
+  /** Phase 8 Wave 2A: finality QC validator keys (pubkeys var or seed secrets). */
+  BOOTSTRAP_VALIDATORS?: string;
+  VALIDATOR_SEED_KEYS?: string;
+  BOOTSTRAP_VALIDATOR_MASTER_SEED?: string;
   /**
    * Wave 2: pinned Groth16 verifier wiring. `GATE_WASM_MODULE` is the compiled
    * `lec-groth16-gate` wasm module; pinned keys come from `PINNED_VERIFIER_KEYS`
@@ -933,6 +964,7 @@ interface PowWindowBody {
   window: Array<{ height: number; timestamp: number; target: string }>;
   mempool: { verified_pending: number; oldest_received_at: number | null };
   consecutive_empty_blocks: number;
+  pending?: { public_hex: string[]; public_count: number };
 }
 
 /**
@@ -983,6 +1015,74 @@ async function readBodyCapped(request: Request, maxBytes: number): Promise<Uint8
     off += c.byteLength;
   }
   return out;
+}
+
+// ───────────────────────────── Phase 8 Wave 2A: finality + faucet mint helpers ─────────────────────────────
+
+export interface FinalizeTipResult {
+  ok: boolean;
+  reason: string;
+  height?: number;
+  finalized_height?: number;
+}
+
+/**
+ * Real 5/7 Ed25519 QC finalizer (honest single-operator testnet bootstrap set).
+ * Reads the tip from the DO, signs a QC over the validator seed secret(s) and
+ * submits it to `/internal/finalize`, where every signature is verified again.
+ * No keys configured ⇒ no-op (`no_validator_keys`) — never a fake QC.
+ */
+export async function finalizeTip(env: WorkerEnv, nowSec?: number): Promise<FinalizeTipResult> {
+  let seeds: Uint8Array[] | null;
+  try {
+    seeds = deriveValidatorSeeds(env);
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  if (!seeds) return { ok: false, reason: 'no_validator_keys' };
+  const fs = await doRpc(env, '/internal/finality-state');
+  if (fs.status !== 200) return { ok: false, reason: 'finality_state_unavailable' };
+  const st = (fs.body ?? {}) as {
+    chain_id: string;
+    network_id: number;
+    genesis_hash: string;
+    validator_set_root: string;
+    height: number;
+    hash: string;
+    finalized_height: number;
+  };
+  if (st.height <= st.finalized_height || st.height === 0) {
+    return { ok: true, reason: 'already_finalized', height: st.height, finalized_height: st.finalized_height };
+  }
+  let qc: Awaited<ReturnType<typeof buildFinalityQc>>;
+  try {
+    qc = await buildFinalityQc({
+      chainId: st.chain_id,
+      networkId: st.network_id,
+      genesisHash: st.genesis_hash,
+      validatorSetRoot: st.validator_set_root,
+      height: st.height,
+      hash: st.hash,
+      seeds,
+    });
+  } catch (err) {
+    return { ok: false, reason: `qc_build_failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const r = await doRpc(env, '/internal/finalize', {
+    method: 'POST',
+    body: {
+      epoch: qc.epoch,
+      qc,
+      checkpoint: { height: st.height, hash: st.hash },
+      nowSec: nowSec ?? nowOf(env),
+    },
+  });
+  if (r.status !== 200) {
+    const b = (r.body ?? {}) as { error?: { message?: string } };
+    return { ok: false, reason: b.error?.message ?? `finalize_http_${r.status}` };
+  }
+  const out = (r.body ?? {}) as { finalized_height?: number };
+  return { ok: true, reason: 'finalized', height: st.height, finalized_height: out.finalized_height ?? st.height };
 }
 
 // ───────────────────────────── Main handler ─────────────────────────────
@@ -1065,11 +1165,12 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/value-pools' ||
           path === '/v1/turnstile' ||
           path === '/v1/fee-schedule' ||
+          path === '/v1/public/account' ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
           /^\/v1\/headers\/\d+$/.test(path) ||
           path === '/v1/faucet/balance')) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet'));
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/checkpoint'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -1124,6 +1225,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
         qc_phase: s.qc_phase,
+        finality_model: FINALITY_MODEL,
         quota_state: String(s.load ?? 'unknown'),
         pq_capability: pq,
         ts: nowOf(env),
@@ -1196,6 +1298,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         return finalize(errorResponse(err, baseCtx()), baseCtx());
       }
       headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
+      const validatorPubkeys = (await tryResolveValidatorPubkeys(env)) ?? [];
       const payload = {
         ok: true,
         chain_id: s.chain_id,
@@ -1205,6 +1308,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         finalized_height: s.finalized_height,
         epoch: s.epoch,
         qc_phase: s.qc_phase,
+        // Honest testnet finality label (never "decentralized").
+        finality_model: FINALITY_MODEL,
+        finality_quorum: '5/7',
+        validator_count: BOOTSTRAP_VALIDATORS,
+        validators: validatorPubkeys.map((pubkey, index) => ({ index, pubkey })),
+        public_utxo_supply_lem: s.public_utxo_supply_lem ?? '0',
+        faucet_minted_lem: s.faucet_minted_lem ?? '0',
+        public_tx_count: s.public_tx_count ?? 0,
         load: s.load,
         quota: s.quota,
         solo: s.solo,
@@ -1277,11 +1388,103 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         body: { address: body.address, nowSec: nowOf(env) },
       });
       if (r.status !== 200) throw mapDoError(r);
+      let claimPayload = r.body as Record<string, unknown>;
+      // Phase 8 Wave 2A — real on-chain LECT1 mint for a transparent tut… address when
+      // the faucet operator key secret is configured. The claim ledger itself is
+      // untouched; failure to enqueue the mint is reported honestly (never faked).
+      let mintTxid: string | null = null;
+      let mintState = 'unsupported_address';
+      let mintError: string | undefined;
+      const claim = claimPayload as { claim_id?: number; address?: string };
+      const acct = decodeTransparentAccountId(claim.address ?? body.address);
+      if (acct.ok) {
+        let faucetSeed: Uint8Array | null = null;
+        try {
+          faucetSeed = resolveFaucetSeed(env);
+        } catch (err) {
+          faucetSeed = null;
+          mintError = err instanceof Error ? err.message : String(err);
+        }
+        if (!faucetSeed) {
+          mintState = 'unconfigured';
+        } else {
+          mintState = 'rejected';
+          try {
+            const stateRes = await doRpc(env, '/internal/finality-state');
+            if (stateRes.status !== 200) throw new Error('finality state unavailable');
+            const chainState = stateRes.body as { genesis_hash: string };
+            const { key, publicKeyHex } = await getCachedSigningKey(faucetSeed);
+            const tx = {
+              version: LECT1_VERSION,
+              kind: LECT1_KIND_MINT as 2,
+              genesisHash: fromHex(chainState.genesis_hash),
+              networkId: LECT1_NETWORK_ID,
+              expiryHeight: 0n,
+              inputs: [],
+              outputs: [{ valueLem: BigInt(FAUCET_DRIP_LEM), accountId: acct.accountId }],
+              mintNonce: BigInt(claim.claim_id ?? 0),
+              faucetPk: fromHex(publicKeyHex),
+              faucetSig: new Uint8Array(64),
+            };
+            const digest = lect1SigHash(tx);
+            const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, digest));
+            tx.faucetSig = sig;
+            const wire = encodeLect1Tx(tx);
+            const txid = lect1TxidHex(tx);
+            const sub = await doRpc(env, '/internal/submit-public', {
+              method: 'POST',
+              body: { bytes_hex: toHex(wire), verified: true, source: 'faucet', nowSec: nowOf(env) },
+            });
+            if (sub.status === 202 || sub.status === 200) {
+              mintTxid = txid;
+              mintState = 'pending';
+            } else {
+              const errBody = (sub.body ?? {}) as { error?: { message?: string } };
+              mintError = errBody.error?.message ?? `http_${sub.status}`;
+            }
+          } catch (err) {
+            mintError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+      claimPayload = {
+        ...claimPayload,
+        mint_txid: mintTxid,
+        mint_state: mintState,
+        ...(mintError ? { mint_error: mintError } : {}),
+      };
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, claimPayload, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- GET /v1/public/account?address=tut…|account_id=40hex — public LECT1 balance ----
+    if (method === 'GET' && path === '/v1/public/account') {
+      const address = url.searchParams.get('address');
+      const accountId = url.searchParams.get('account_id');
+      let query = '';
+      if (accountId !== null && accountId !== '') {
+        if (!/^[0-9a-fA-F]{40}$/.test(accountId)) {
+          throw new LecError('E-1103', 'INVALID_ACCOUNT_ID: account_id must be 40 hex chars (20 bytes)');
+        }
+        query = `account_id=${accountId.toLowerCase()}`;
+      } else if (address !== null && address !== '') {
+        const dec = decodeTransparentAccountId(address);
+        if (!dec.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${dec.reason}`);
+        query = `address=${encodeURIComponent(dec.address)}`;
+      } else {
+        throw new LecError('E-1103', 'address or account_id query parameter required');
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(readLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/public-account?${query}&now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
-
-    // ---- GET /v1/faucet/balance?address=… — read-only testnet faucet balance ----
     if (method === 'GET' && path === '/v1/faucet/balance') {
       const checked = validateFaucetAddress(url.searchParams.get('address'));
       if (!checked.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${checked.reason}`);
@@ -1310,6 +1513,37 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         }
       }
       const buf = await readBodyCapped(request, MAX_TX_BODY_BYTES);
+      // Phase 8 Wave 2A — magic dispatch: LECT1 public txs (magic "LECT1") take the
+      // Ed25519 path; everything else stays on the untouched LECB1 Groth16 path.
+      if (hasLect1Magic(buf)) {
+        if (buf.length > LECT1_MAX_TX_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: LECT1 tx ${buf.length} B exceeds ${LECT1_MAX_TX_BYTES} B`);
+        }
+        const tx = parseLect1Tx(buf);
+        if (tx.kind === LECT1_KIND_MINT) {
+          throw new LecError('E-1103', 'MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)', {
+            httpStatus: 403,
+          });
+        }
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError('E-1103', 'GENESIS_MISMATCH: tx genesis_hash does not match this chain');
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: ${sig.reason ?? 'LECT1 Ed25519 signature invalid'}`);
+        const writeLease = await quota.acquire('rows_written');
+        if (!writeLease.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r = await doRpc(env, '/internal/submit-public', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, source: 'public', nowSec: nowOf(env) },
+        });
+        if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
       // P0-04: parseBundle rejects weight > 8 / invalid shapes BEFORE any proof verification.
       const bundle = parseBundle(buf);
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
@@ -1422,6 +1656,10 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         fee_step: wt.tip.fee_step,
         tip_target: wt.tip.tip_target,
         expected_target: expectedTarget.toString(),
+        // Phase 8 Wave 2A: verified pending LECT1 txs to pack into a LECBLK2 block.
+        pending: {
+          public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
+        },
         ts: now,
       };
       const body = JSON.stringify(payload);
@@ -1510,6 +1748,23 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // P0-04 shape gate BEFORE any proof verification or DO write: [2,8]/[8,8] ⇒ 413 E-1112.
       const parsedBundles = block.bundles.map((b) => parseBundle(b));
       assertBlockShape(parsedBundles);
+      // Phase 8 Wave 2A — LECBLK2 public txs: shape + real Ed25519 verification
+      // + genesis/expiry/faucet gates BEFORE any DO write.
+      const publicTxsRaw = block.publicTxs ?? [];
+      if (publicTxsRaw.length > PUBLIC_BLOCK_MAX_TXS) {
+        throw new LecError('E-1112', `block carries ${publicTxsRaw.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+      }
+      for (let i = 0; i < publicTxsRaw.length; i++) {
+        const tx = parseLect1Tx(publicTxsRaw[i]!);
+        if (tx.kind === LECT1_KIND_MINT && !isFaucetEnabled(env)) {
+          throw new LecError('E-1103', 'FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled');
+        }
+        if (tx.expiryHeight !== 0n && block.header.height > tx.expiryHeight) {
+          throw new LecError('E-1103', `LECT1_EXPIRED: public tx ${i} expired at height ${tx.expiryHeight.toString()}`);
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: public tx ${i} ${sig.reason ?? 'Ed25519 signature invalid'}`);
+      }
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
       for (const b of parsedBundles) {
         if (b.circuitVersion !== activeVersion) {
@@ -1549,7 +1804,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         nowSec: nowOf(env),
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -1586,6 +1841,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             nonce: block.header.nonce.toString(),
             header_hex: toHex(block.headerBytes),
             bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
+            public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
             qc: null,
             transition: null,
           },
@@ -1594,6 +1850,11 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       });
       if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
       const admitted = (r.body ?? {}) as Record<string, unknown>;
+      // Primary finality trigger: sign + submit a real 5/7 Ed25519 QC right after block admit.
+      // No validator key configured ⇒ finalizeTip is a silent no-op.
+      const finP = finalizeTip(env, nowOf(env)).catch(() => undefined);
+      if (ctx.waitUntil) ctx.waitUntil(finP);
+      else await finP;
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(
         jsonResponse(
@@ -1604,6 +1865,46 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         ),
         headerCtx,
       );
+    }
+
+    // ---- POST /v1/checkpoint — submit a real 5/7 Ed25519-signed finality QC ----
+    if (method === 'POST' && path === '/v1/checkpoint') {
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > 65536) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: checkpoint body ${declared} exceeds 65536 B`);
+        }
+      }
+      const ct = (request.headers.get('content-type') ?? '').toLowerCase();
+      if (!ct.startsWith('application/json')) {
+        throw new LecError('E-1103', 'INVALID_BODY: content-type must be application/json');
+      }
+      const raw = await readBodyCapped(request, 65536);
+      let parsedBody: Record<string, unknown>;
+      try {
+        parsedBody = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+      } catch {
+        throw new LecError('E-1103', 'INVALID_BODY: checkpoint body must be valid JSON');
+      }
+      if (parsedBody === null || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        throw new LecError('E-1103', 'INVALID_BODY: checkpoint body must be a JSON object');
+      }
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_written', 2);
+      // The DO `/internal/finalize` handler verifies all ≥5 Ed25519 signatures,
+      // the (height, hash) canonical existence and the stateAt(height) roots.
+      const r = await doRpc(env, '/internal/finalize', {
+        method: 'POST',
+        body: { ...parsedBody, nowSec: nowOf(env) },
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
 
     // ---- GET /v1/bundles/:height ----
@@ -1993,7 +2294,12 @@ function mapDoError(r: { status: number; body: unknown }): LecError {
     typeof b.retry_after_s === 'number' && Number.isFinite(b.retry_after_s) && b.retry_after_s > 0
       ? { retryAfterSeconds: b.retry_after_s }
       : {};
-  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, retry);
+  // Preserve an explicit DO HTTP status (e.g. 422 INPUT_OWNER_MISMATCH / 403 MINT_NOT_ALLOWED).
+  const statusOverride = r.status >= 400 && r.status <= 599 ? r.status : undefined;
+  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, {
+    ...retry,
+    ...(statusOverride !== undefined && statusOverride !== ERROR_HTTP_STATUS[known] ? { httpStatus: statusOverride } : {}),
+  });
 }
 
 function commonHeaderObject(ctx: HeaderContext): Record<string, string> {
@@ -2033,7 +2339,7 @@ export default {
   },
   async scheduled(controller: unknown, env: WorkerEnv, ctx?: WorkerContextLike): Promise<void> {
     void controller;
-    const p = runWatchdogCron(env);
+    const p = runWatchdogCron(env).then(() => finalizeTip(env)).catch(() => undefined);
     if (ctx?.waitUntil) ctx.waitUntil(p);
     else await p;
   },

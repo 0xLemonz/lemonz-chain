@@ -91,6 +91,49 @@ export const LIVE_QUORUM_CAP = 43;
 export type QcPhase = 'bootstrap_5_7' | 'bft_43_64';
 export type FinalityState = 'FINALIZED_QC' | 'POW_UNFINALIZED';
 
+// ───────────────────────────── Phase 8 Wave 2A — LECT1 public (transparent) UTXO path ─────────────────────────────
+
+/** `LECT1` transaction magic (5 ASCII bytes). */
+export const LECT1_MAGIC = 'LECT1';
+export const LECT1_MAGIC_BYTES = 5;
+export const LECT1_VERSION = 1;
+/** kind=1: transfer (1..8 inputs, 1..16 outputs, Ed25519 per-input signatures). */
+export const LECT1_KIND_TRANSFER = 1;
+/** kind=2: faucet mint (signed by the operator faucet Ed25519 key, `mint_nonce = claim_id`). */
+export const LECT1_KIND_MINT = 2;
+/** Testnet transparent address network byte (`tut…` payload byte 1). Bound into every signature. */
+export const LECT1_NETWORK_ID = 0x54;
+export const LECT1_MAX_TX_BYTES = 8192;
+export const LECT1_MAX_INPUTS = 8;
+export const LECT1_MAX_OUTPUTS = 16;
+/** magic(5) + version(1) + kind(1) + reserved(1) + genesis(32) + network(1) + expiry(8) + in(1) + out(1) */
+export const LECT1_BASE_BYTES = 51;
+export const LECT1_INPUT_BYTES = 130;
+export const LECT1_OUTPUT_BYTES = 28;
+/** mint_nonce(8) + faucet_pk(32) + signature(64) */
+export const LECT1_MINT_TAIL_BYTES = 104;
+export const LECT1_TRAILER_BYTES = 4;
+export const LECT1_ACCOUNT_ID_BYTES = 20;
+export const LECT1_PUBKEY_BYTES = 32;
+export const LECT1_SIG_BYTES = 64;
+/** Hard per-output cap (10^16 lem); individual values are also kept within JS safe integers. */
+export const LECT1_MAX_VALUE_LEM = 10n ** 16n;
+export const PUBLIC_MEMPOOL_CAP = 256;
+export const PUBLIC_BLOCK_MAX_TXS = 8;
+/** Second-generation block wire magic carrying `LECT1` public txs after the bundles. */
+export const LECBLK2_MAGIC = 'LECBLK2';
+export const PUBLIC_UTXO_ROOT_DOMAIN = 'LEC_PUBLIC_UTXO_ROOT_V1\0';
+/** Binary domain tag for the LECT1 signing digest (NUL-terminated, never JSON). */
+export const LECT1_SIGHASH_DOMAIN = 'LECT1_SIGN_V1\0';
+/** Separate binary domain tag for the txid preimage (`LECT1_TXID_V1\0 || canonical_signed_bytes`). */
+export const LECT1_TXID_DOMAIN = 'LECT1_TXID_V1\0';
+export const LECT1_ACCOUNT_DOMAIN = 'LEC_TU_ED25519_V1';
+export const QC_SIGNING_DOMAIN = 'LEC_QC_V1\0';
+/** Maximum LEC supply (21M LEC in lemoni) — conservation overflow ceiling. */
+export const MAX_SUPPLY_LEM = 21_000_000n * 100_000_000n;
+/** Honest finality label exposed on `/v1/status` (never "decentralized"). */
+export const FINALITY_MODEL = 'single-operator testnet bootstrap set (7 keys, 5/7)';
+
 // ───────────────────────────── Free-tier quotas (P0-01) ─────────────────────────────
 
 export const REQUESTS_LIMIT = 100_000;
@@ -375,12 +418,12 @@ export class LecError extends Error {
   constructor(
     lecCode: LecErrorCode,
     message: string,
-    opts: { retryAfterSeconds?: number; headers?: Record<string, string>; cause?: unknown } = {},
+    opts: { retryAfterSeconds?: number; headers?: Record<string, string>; cause?: unknown; httpStatus?: number } = {},
   ) {
     super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'LecError';
     this.lecCode = lecCode;
-    this.httpStatus = ERROR_HTTP_STATUS[lecCode];
+    this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[lecCode];
     this.retryAfterSeconds = opts.retryAfterSeconds;
     this.extraHeaders = opts.headers ?? {};
   }

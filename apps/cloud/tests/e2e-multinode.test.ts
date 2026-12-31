@@ -271,13 +271,13 @@ function assertChainIntegrity(node: Node): {
   };
 }
 
-function bootstrapQc(meta: ChainMeta, epoch: number, checkpointHash: string, signers = 5): QuorumCertificate {
+function bootstrapQc(meta: ChainMeta, epoch: number, checkpointHash: string, signers = 5, height = 0): QuorumCertificate {
   const bytes = new Uint8Array(1);
   for (let i = 0; i < signers; i++) bytes[0]! |= 1 << i;
   return {
     phase: 'bootstrap_5_7',
     epoch,
-    height: 0,
+    height,
     checkpoint_hash: checkpointHash,
     validator_set_root: meta.validator_set_root,
     signer_bitmap: toHex(bytes),
@@ -759,7 +759,7 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
     const metaBefore = N.doObj.readMeta();
 
     // Finalize epoch 0 at checkpoint height 2 with a real 5/7 bootstrap QC.
-    const qc2 = bootstrapQc(metaBefore, 0, hashAt(2));
+    const qc2 = bootstrapQc(metaBefore, 0, hashAt(2), 5, 2);
     const fin = N.doObj.finalizeEpoch(0, qc2, { height: 2, hash: hashAt(2) }, N.now.value);
     expect(fin).toMatchObject({ ok: true, epoch: 0, phase: 'bootstrap_5_7' });
     const metaFin = N.doObj.readMeta();
@@ -769,10 +769,10 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
     // Suçuk #575 P1-1: a second conflicting QC for the SAME height 2 must throw FINALITY_EQUIVOCATION
     // and must NOT rewrite finalized_hash.
     const fakeHash = toHex(sha256(utf8Encode('conflicting-block-at-height-2')));
-    const conflictQc = bootstrapQc(metaFin, 1, fakeHash);
+    const conflictQc = bootstrapQc(metaFin, 0, fakeHash, 5, 2);
     let eqErr: unknown;
     try {
-      N.doObj.finalizeEpoch(1, conflictQc, { height: 2, hash: fakeHash }, N.now.value);
+      N.doObj.finalizeEpoch(0, conflictQc, { height: 2, hash: fakeHash }, N.now.value);
     } catch (e) {
       eqErr = e;
     }
@@ -780,45 +780,52 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
     expect(N.doObj.readMeta().finalized_hash).toBe(hashAt(2));
 
     // Suçuk #575 P1-2: checkpoint above the local tip ⇒ rejected (STALE_ANCHOR).
-    const aboveQc = bootstrapQc(metaFin, 2, fakeHash);
+    const aboveQc = bootstrapQc(metaFin, 1, fakeHash, 5, 99);
     let aboveErr: unknown;
     try {
-      N.doObj.finalizeEpoch(2, aboveQc, { height: 99, hash: fakeHash }, N.now.value);
+      N.doObj.finalizeEpoch(1, aboveQc, { height: 99, hash: fakeHash }, N.now.value);
     } catch (e) {
       aboveErr = e;
     }
     expect(isLecError(aboveErr, 'E-1105', /STALE_ANCHOR_OR_BAD_PARENT/)).toBe(true);
 
     // Suçuk #575 P1-2: checkpoint hash not on the canonical chain at that height ⇒ rejected.
-    const notOnChainQc = bootstrapQc(metaFin, 2, fakeHash);
+    const notOnChainQc = bootstrapQc(metaFin, 0, fakeHash, 5, 3);
     let offChainErr: unknown;
     try {
-      N.doObj.finalizeEpoch(2, notOnChainQc, { height: 3, hash: fakeHash }, N.now.value);
+      N.doObj.finalizeEpoch(0, notOnChainQc, { height: 3, hash: fakeHash }, N.now.value);
     } catch (e) {
       offChainErr = e;
     }
     expect(isLecError(offChainErr, 'E-1105', /STALE_ANCHOR_OR_BAD_PARENT/)).toBe(true);
 
-    // Finality regression: a valid earlier checkpoint (height 1) on a fresh epoch is rejected.
+    // Finality regression: a valid earlier checkpoint (height 1) is rejected.
     let regressionErr: unknown;
     try {
-      N.doObj.finalizeEpoch(2, bootstrapQc(metaFin, 2, hashAt(1)), { height: 1, hash: hashAt(1) }, N.now.value);
+      N.doObj.finalizeEpoch(0, bootstrapQc(metaFin, 0, hashAt(1), 5, 1), { height: 1, hash: hashAt(1) }, N.now.value);
     } catch (e) {
       regressionErr = e;
     }
     expect(isLecError(regressionErr, 'E-1105', /FINALITY_REGRESSION/)).toBe(true);
 
-    // Suçuk #575 P1-3: conflicting checkpoint for an already-finalized epoch ⇒ FINALITY_EQUIVOCATION.
-    const epochConflictQc = bootstrapQc(metaFin, 0, hashAt(3));
+    // Phase 8 Wave 2A per-height finality: a HIGHER checkpoint in the SAME epoch is accepted
+    // (the old epoch-keyed conflict that allowed only one checkpoint per 60 blocks is gone).
+    const sameEpochNextQc = bootstrapQc(metaFin, 0, hashAt(3), 5, 3);
+    const fin3 = N.doObj.finalizeEpoch(0, sameEpochNextQc, { height: 3, hash: hashAt(3) }, N.now.value);
+    expect(fin3.ok).toBe(true);
+    expect(N.doObj.readMeta().finalized_height).toBe(3);
+    expect(N.doObj.readMeta().finalized_hash).toBe(hashAt(3));
+    // ...while a conflicting hash at an already-finalized height (2 < 3) is still FINALITY_EQUIVOCATION.
+    const epochConflictQc = bootstrapQc(N.doObj.readMeta(), 0, fakeHash, 5, 2);
     let epochErr: unknown;
     try {
-      N.doObj.finalizeEpoch(0, epochConflictQc, { height: 3, hash: hashAt(3) }, N.now.value);
+      N.doObj.finalizeEpoch(0, epochConflictQc, { height: 2, hash: fakeHash }, N.now.value);
     } catch (e) {
       epochErr = e;
     }
-    expect(isLecError(epochErr, 'E-1103', /FINALITY_EQUIVOCATION/)).toBe(true);
-    expect(N.doObj.readMeta().finalized_height).toBe(2);
-    expect(N.doObj.readMeta().finalized_hash).toBe(hashAt(2));
+    expect(isLecError(epochErr, 'E-1105', /FINALITY_REGRESSION/)).toBe(true);
+    expect(N.doObj.readMeta().finalized_height).toBe(3);
+    expect(N.doObj.readMeta().finalized_hash).toBe(hashAt(3));
 
     // Attacker builds a HEAVIER fork branching BEFORE the finalized height (fork at height 1, 5 blocks > 4).
     const attacker = await makeNode('attacker');
@@ -842,8 +849,8 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
     const after = N.doObj.readMeta();
     expect(after.tip_height).toBe(4);
     expect(after.tip_hash).toBe(metaFin.tip_hash);
-    expect(after.finalized_height).toBe(2);
-    expect(after.finalized_hash).toBe(hashAt(2));
+    expect(after.finalized_height).toBe(3);
+    expect(after.finalized_hash).toBe(hashAt(3));
     expect(after.cumulative_work).toBe(metaFin.cumulative_work);
     // chooseForkTip itself is sticky on finalized candidates.
     const stickyChosen = chooseForkTip([
@@ -852,8 +859,8 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
     ]);
     expect(stickyChosen?.height).toBe(2);
 
-    // Advancing finality on the canonical chain still works (height 4).
-    const fin4 = N.doObj.finalizeEpoch(1, bootstrapQc(N.doObj.readMeta(), 1, hashAt(4)), { height: 4, hash: hashAt(4) }, N.now.value);
+    // Advancing finality on the canonical chain still works (height 4, same epoch 0).
+    const fin4 = N.doObj.finalizeEpoch(0, bootstrapQc(N.doObj.readMeta(), 0, hashAt(4), 5, 4), { height: 4, hash: hashAt(4) }, N.now.value);
     expect(fin4.ok).toBe(true);
     expect(N.doObj.readMeta().finalized_height).toBe(4);
 
@@ -861,7 +868,8 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
       finalized_at: 2,
       finalized_hash: hashAt(2),
       conflicting_same_height: 'E-1103 FINALITY_EQUIVOCATION (finalized_hash unchanged)',
-      conflicting_epoch: 'E-1103 FINALITY_EQUIVOCATION',
+      same_epoch_higher_checkpoint: 'accepted (per-height finality)',
+      conflicting_below_finalized: 'E-1103 FINALITY_EQUIVOCATION',
       checkpoint_above_tip: 'E-1105 STALE_ANCHOR_OR_BAD_PARENT',
       checkpoint_not_on_chain: 'E-1105 STALE_ANCHOR_OR_BAD_PARENT',
       finality_regression: 'E-1105 FINALITY_REGRESSION',
@@ -873,7 +881,7 @@ describe('Phase 4 · 3 independent ChainDO nodes: partition, orphan, reorg, conv
       attacker_sync_error: attack.body.error.lec_code,
       attacker_sync_message: attack.body.error.message,
       honest_tip_unchanged: after.tip_hash === metaFin.tip_hash,
-      honest_finalized_unchanged: after.finalized_hash === hashAt(2),
+      honest_finalized_unchanged: after.finalized_hash === hashAt(3),
       advanced_finality_to: 4,
     };
   });

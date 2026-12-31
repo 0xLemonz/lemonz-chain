@@ -27,14 +27,21 @@ import {
   BUNDLE_KIND_8,
   EPOCH_BLOCKS,
   HANDOFF_MIN_BONDED_VALIDATORS,
+  LECT1_KIND_MINT,
+  LECT1_KIND_TRANSFER,
+  LECBLK2_MAGIC,
   LIVE_QUORUM_CAP,
   LIVE_VALIDATORS,
   MAX_BUNDLES_PER_BLOCK,
   MAX_EPOCH_BLOCKS,
+  MAX_SUPPLY_LEM,
   MAX_NOTE_BUNDLE_BYTES,
   MAX_OUTBOX_BYTES_PENDING,
   MAX_OUTBOX_ROWS_PENDING,
   PEERS_MAX,
+  PUBLIC_BLOCK_MAX_TXS,
+  PUBLIC_MEMPOOL_CAP,
+  PUBLIC_UTXO_ROOT_DOMAIN,
   SOLO_MAX_CLIENTS,
   SOLO_MIN_INTERVAL_S,
   SOLO_REQ_CAP,
@@ -58,6 +65,7 @@ import {
   MAX_FAUCET_CLAIMS_PER_DAY,
   MAX_FAUCET_ROWS,
   canonicalAddressText,
+  decodeTransparentAccountId,
   isFaucetEnabled,
   validateFaucetAddress,
   type FaucetBalanceResponse,
@@ -83,6 +91,19 @@ import {
   type LightPowHeader,
 } from './light-pow';
 import { deriveValuePools } from './tokenomics';
+import {
+  hasLect1Magic,
+  lect1KindName,
+  lect1Txid,
+  outpointKey,
+  parseLect1Tx,
+  publicAccountId,
+  publicUtxoRoot,
+  verifyLect1Signatures,
+  type Lect1Tx,
+  type PublicUtxoRootEntry,
+} from './lect1';
+import { resolveFaucetOperatorPubkey, resolveValidatorPubkeys, verifyFinalityQc, type FinalityQcLike } from './finality';
 import { parseBundle, assertBlockShape, computeTxid, type ParsedBundle } from './bundle';
 import { ArchiveConflictError, verifyArchiveReadBack, type ReadBackRow } from './archive-receipt';
 import { validatePeerCard, validatePeerCardWithSignature, type PeerCard } from './peer-card';
@@ -191,6 +212,15 @@ export interface ChainDoEnv {
   LEASE_CEILING_RATIO?: string;
   /** Testnet-only faucet opt-in (`"1"` enables it; absent ⇒ disabled). */
   TESTNET_FAUCET_ENABLED?: string;
+  /** Phase 8 Wave 2A: pinned Ed25519 pubkey (hex) of the faucet operator mint key. */
+  FAUCET_OPERATOR_PUBKEY?: string;
+  /** Phase 8 Wave 2A: faucet Ed25519 signing seed (secret; fallback derives from NODE_SIGNING_KEY). */
+  FAUCET_SIGNING_KEY?: string;
+  NODE_SIGNING_KEY?: string;
+  /** Phase 8 Wave 2A: expected finality QC validator pubkeys / master seed (secrets). */
+  BOOTSTRAP_VALIDATORS?: string;
+  VALIDATOR_SEED_KEYS?: string;
+  BOOTSTRAP_VALIDATOR_MASTER_SEED?: string;
   /** Test-only clock override (production uses Date.now()). */
   NOW?: () => number;
 }
@@ -342,6 +372,68 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     claim_seq INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  // ── Phase 8 Wave 2A — public (transparent) LECT1 UTXO set, mempool and per-height finality ──
+  // `public_utxos` is the real transparent UTXO set: the output of every admitted
+  // LECT1 tx, spent atomically inside `admitBlock`'s transaction. `value_pools_root`
+  // in chain_meta commits to this set (SHA-256 over the sorted unspent entries).
+  `CREATE TABLE IF NOT EXISTS public_utxos (
+    txid BLOB NOT NULL,
+    vout INTEGER NOT NULL,
+    account_id BLOB NOT NULL,
+    value_lem INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    spent_at INTEGER,
+    spent_txid BLOB,
+    PRIMARY KEY (txid, vout)
+  )`,
+  `CREATE INDEX IF NOT EXISTS public_utxos_acct ON public_utxos(account_id, spent_at)`,
+  `CREATE TABLE IF NOT EXISTS public_txs (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 8192),
+    fee_lem INTEGER NOT NULL DEFAULT 0,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS public_txs_height ON public_txs(height)`,
+  `CREATE TABLE IF NOT EXISTS pending_public_txs (
+    txid BLOB PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    expiry_height INTEGER NOT NULL,
+    payload BLOB NOT NULL CHECK(length(payload) <= 8192),
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1)),
+    mint_nonce TEXT
+  ) WITHOUT ROWID`,
+  // Burned faucet mint nonces: one row per mint_nonce, forever bound to its txid.
+  // A replay of the SAME mint tx is idempotent; any other tx with the same nonce
+  // is rejected `409 DUPLICATE_MINT` (never a double mint, even across a reorg).
+  `CREATE TABLE IF NOT EXISTS public_mints (
+    mint_nonce TEXT PRIMARY KEY,
+    txid BLOB NOT NULL UNIQUE,
+    height INTEGER,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS pending_public_inputs (
+    outpoint TEXT PRIMARY KEY,
+    txid BLOB NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS finality_checkpoints (
+    height INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL,
+    epoch INTEGER NOT NULL,
+    qc_bitmap BLOB NOT NULL,
+    qc_sig BLOB NOT NULL,
+    qc_phase TEXT NOT NULL,
+    roots BLOB NOT NULL,
+    finalized_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Canonical note-root history for the LECB1 bundle anchor check (#679 / B-3).
+  `CREATE TABLE IF NOT EXISTS note_roots_seen (
+    note_root TEXT PRIMARY KEY,
+    height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
 ];
 
 // ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
@@ -388,6 +480,10 @@ export interface ChainMeta {
   bonded_validators: number;
   validator_transition: ValidatorTransitionRecord | null;
   quota_day: string;
+  /** Phase 8 Wave 2A (additive, string decimal): live unspent public UTXO supply. */
+  public_utxo_supply_lem?: string;
+  /** Phase 8 Wave 2A (additive, string decimal): cumulative faucet LECT1 mints. */
+  faucet_minted_lem?: string;
 }
 
 function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
@@ -433,7 +529,14 @@ function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
         }
       : null,
     quota_day: m.quota_day,
+    public_utxo_supply_lem: m.public_utxo_supply_lem ?? '0',
+    faucet_minted_lem: m.faucet_minted_lem ?? '0',
   };
+}
+
+function cborStrOpt(o: Record<string, CborValue>, k: string, dflt: string): string {
+  const v = o[k];
+  return typeof v === 'string' ? v : dflt;
 }
 
 export function encodeChainMeta(m: ChainMeta): Uint8Array {
@@ -513,6 +616,8 @@ export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
     bonded_validators: cborNum(o, 'bonded_validators'),
     validator_transition: transition,
     quota_day: cborStr(o, 'quota_day'),
+    public_utxo_supply_lem: cborStrOpt(o, 'public_utxo_supply_lem', '0'),
+    faucet_minted_lem: cborStrOpt(o, 'faucet_minted_lem', '0'),
   };
 }
 
@@ -528,6 +633,8 @@ export interface QuorumCertificate {
   signer_bitmap: string;
   total_validators: number;
   aggregate_sig: string;
+  /** Optional roots commitment; when present it must equal stateAt(height) roots. */
+  roots?: string;
   round?: number;
 }
 
@@ -726,6 +833,12 @@ export interface BlockBundleInput {
   proofVerified: boolean;
 }
 
+export interface BlockPublicTxInput {
+  bytes: Uint8Array;
+  /** Attested by the edge / DO fetch handler after real Ed25519 verification. */
+  sigVerified: boolean;
+}
+
 export interface BlockCandidateInput {
   height: number;
   hash: string;
@@ -737,6 +850,10 @@ export interface BlockCandidateInput {
   minerPk?: string;
   payoutAddrHash?: string;
   bundles: BlockBundleInput[];
+  /** Phase 8 Wave 2A: LECT1 public txs carried by a LECBLK2 block. */
+  publicTxs?: BlockPublicTxInput[];
+  /** Pinned faucet operator pubkey (hex) resolved by the DO fetch handler from env/secrets. */
+  faucetOperatorPubkey?: string | null;
   qc?: QuorumCertificate | null;
   transition?: ValidatorSetTransition | null;
 }
@@ -747,11 +864,20 @@ export interface AdmitBlockResult {
   hash: string;
   actionWeight: number;
   bundleCount: number;
+  publicTxCount: number;
   qcPhase: QcPhase;
   finalized: boolean;
   finalizedEpoch: number | null;
   /** `Σ floor(2^256 / (target256 + 1))` after this block (decimal string). */
   cumulativeWork: string;
+}
+
+export interface SubmitPublicTxResult {
+  ok: true;
+  txid: string;
+  state: 'accepted';
+  kind: 'public' | 'mint';
+  duplicate?: boolean;
 }
 
 export interface SubmitBundleResult {
@@ -888,6 +1014,383 @@ export class ChainDO {
     this.writeMeta(meta);
   }
 
+  // ─────────── Phase 8 Wave 2A — public UTXO set helpers ───────────
+
+  private publicUtxoEntries(): PublicUtxoRootEntry[] {
+    const rows = queryAll<{ txid: unknown; vout: number; value_lem: number; account_id: unknown }>(
+      this.sql,
+      `SELECT txid, vout, value_lem, account_id FROM public_utxos WHERE spent_at IS NULL`,
+    );
+    return rows.map((r) => ({
+      txid: toBytes(r.txid),
+      vout: Number(r.vout),
+      valueLem: BigInt(Number(r.value_lem)),
+      accountId: toBytes(r.account_id),
+    }));
+  }
+
+  /** Deterministic canonical commitment over the live unspent public UTXO set. */
+  publicUtxoRootHex(): string {
+    return publicUtxoRoot(this.publicUtxoEntries());
+  }
+
+  private publicUtxoSupplyLem(): bigint {
+    let sum = 0n;
+    for (const e of this.publicUtxoEntries()) sum += e.valueLem;
+    return sum;
+  }
+
+  private faucetMintedLem(): bigint {
+    const row = queryOne<{ total: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(u.value_lem), 0) AS total FROM public_utxos u JOIN public_txs t ON t.txid = u.txid WHERE t.kind = 2`,
+    );
+    return BigInt(Number(row?.total ?? 0));
+  }
+
+  private recordNoteRootSeen(root: string, height: number): void {
+    this.sql.exec(
+      `INSERT INTO note_roots_seen (note_root, height) VALUES (?1, ?2) ON CONFLICT(note_root) DO NOTHING`,
+      root.toLowerCase(),
+      height,
+    );
+  }
+
+  /**
+   * LECB1 bundle anchor check against canonical note-root history (Suçuk #679 / B-3).
+   * While the chain's Poseidon note tree is empty (`note_tree_size === 0`) the
+   * dev-fixture Groth16 gate is the only bundle source and the anchor carries no
+   * note commitment; once any note exists the anchor must equal the current
+   * canonical note_root or a root previously committed on the canonical chain.
+   */
+  private assertBundleAnchorCanonical(anchorHex: string, meta: ChainMeta): void {
+    // While the Poseidon note tree has no real state (empty / unchanged empty root)
+    // the dev-fixture Groth16 gate is the only bundle source and its anchor is a
+    // fixture constant; the check activates as soon as the canonical note_root
+    // leaves the empty-tree root (real NCT state).
+    if (meta.note_tree_size <= 0) return;
+    const current = canonicalNoteRoot(meta.note_tree_size, meta.note_root).toLowerCase();
+    if (current === EMPTY_NOTE_TREE_ROOT_HEX.toLowerCase()) return;
+    const anchor = anchorHex.toLowerCase();
+    if (anchor === current) {
+      this.recordNoteRootSeen(current, meta.tip_height);
+      return;
+    }
+    const seen = queryOne<{ note_root: string }>(
+      this.sql,
+      `SELECT note_root FROM note_roots_seen WHERE note_root = ?1`,
+      anchor,
+    );
+    if (seen) return;
+    throw new LecError(
+      'E-1105',
+      `STALE_ANCHOR_OR_BAD_PARENT: bundle anchor ${anchor.slice(0, 16)}… is not a canonical note_root in chain history`,
+    );
+  }
+
+  /** Drop expired pending public txs and stale outpoint reservations. */
+  private purgeExpiredPublicPending(tipHeight: number, now: number): void {
+    this.sql.exec(
+      `DELETE FROM pending_public_txs WHERE expiry_height > 0 AND expiry_height < ?1`,
+      tipHeight,
+    );
+    this.sql.exec(
+      `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
+      now,
+    );
+  }
+
+  private verifiedPublicPendingCount(tipHeight: number): number {
+    const row = queryOne<{ c: number }>(
+      this.sql,
+      `SELECT COUNT(*) AS c FROM pending_public_txs WHERE verified = 1 AND (expiry_height = 0 OR expiry_height >= ?1)`,
+      tipHeight,
+    );
+    return Number(row?.c ?? 0);
+  }
+
+  /** Oldest-first hex payloads of verified, non-expired pending public txs (for /v1/work). */
+  getPendingPublicHex(limit = 8): string[] {
+    const m = this.readMeta();
+    const rows = queryAll<{ payload: unknown }>(
+      this.sql,
+      `SELECT payload FROM pending_public_txs
+       WHERE verified = 1 AND (expiry_height = 0 OR expiry_height >= ?1)
+       ORDER BY received_at ASC, txid ASC LIMIT ?2`,
+      m.tip_height,
+      Math.max(1, Math.min(limit, 8)),
+    );
+    return rows.map((r) => toHex(toBytes(r.payload)));
+  }
+
+  /**
+   * Real confirmed + pending public balance for one 20-byte account id.
+   * Transparent coins are public data; no key or address is stored here.
+   */
+  getPublicAccount(accountIdHex: string, nowSec?: number) {
+    const acct = accountIdHex.toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(acct)) {
+      throw new LecError('E-1103', 'INVALID_ACCOUNT_ID: account_id must be 20-byte (40 hex)');
+    }
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    this.purgeExpiredPublicPending(meta.tip_height, now);
+    const rows = queryAll<{ txid: unknown; vout: number; value_lem: number; height: number }>(
+      this.sql,
+      `SELECT txid, vout, value_lem, height FROM public_utxos
+       WHERE account_id = ?1 AND spent_at IS NULL ORDER BY height ASC, txid ASC, vout ASC`,
+      toBlob(fromHex(acct)),
+    );
+    let confirmed = 0n;
+    let pendingOut = 0n;
+    const utxos = rows.map((r) => {
+      const txidHex = toHex(toBytes(r.txid));
+      const reservation = queryOne<{ txid: unknown; expires_at: number }>(
+        this.sql,
+        `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+        outpointKey(txidHex, Number(r.vout)),
+      );
+      const reservedBy =
+        reservation && Number(reservation.expires_at) > now ? toHex(toBytes(reservation.txid)) : null;
+      const value = BigInt(Number(r.value_lem));
+      confirmed += value;
+      if (reservedBy !== null) pendingOut += value;
+      const finalized = Number(r.height) <= meta.finalized_height;
+      return {
+        txid: txidHex,
+        vout: Number(r.vout),
+        value_lem: Number(r.value_lem),
+        height: Number(r.height),
+        finalized,
+        spendable: finalized && reservedBy === null,
+        reserved_by: reservedBy,
+      };
+    });
+    let pendingIn = 0n;
+    const incoming: Array<{ txid: string; value_lem: number; vout: number }> = [];
+    const pendingRows = queryAll<{ txid: unknown; payload: unknown }>(
+      this.sql,
+      `SELECT txid, payload FROM pending_public_txs WHERE verified = 1`,
+    );
+    for (const pr of pendingRows) {
+      try {
+        const pt = parseLect1Tx(toBytes(pr.payload));
+        for (let vout = 0; vout < pt.outputs.length; vout++) {
+          const o = pt.outputs[vout]!;
+          if (toHex(o.accountId) === acct) {
+            pendingIn += o.valueLem;
+            incoming.push({ txid: toHex(toBytes(pr.txid)), value_lem: Number(o.valueLem), vout });
+          }
+        }
+      } catch {
+        /* malformed pending payload is ignored */
+      }
+    }
+    return {
+      ok: true as const,
+      account_id: acct,
+      confirmed_lem: Number(confirmed),
+      pending_in_lem: Number(pendingIn),
+      pending_out_lem: Number(pendingOut),
+      finalized_height: meta.finalized_height,
+      height: meta.tip_height,
+      utxo_count: utxos.length,
+      utxos,
+      incoming_pending: incoming,
+    };
+  }
+
+  /**
+   * Validate and enqueue one `LECT1` public tx. Signature verification is the
+   * caller's job (edge verifier / DO fetch handler sets `verified: true`).
+   * All lem conservation math is bigint; value conservation needs the spent UTXOs.
+   */
+  submitPublicTx(
+    bytes: Uint8Array,
+    opts: {
+      nowSec?: number;
+      verified?: boolean;
+      allowMint?: boolean;
+      faucetOperatorPubkey?: string | null;
+    } = {},
+  ): SubmitPublicTxResult {
+    const now = opts.nowSec ?? this.nowSec();
+    const tx = parseLect1Tx(bytes);
+    const meta = this.readMeta();
+    if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+      throw new LecError('E-1103', 'GENESIS_MISMATCH: tx genesis_hash does not match this chain');
+    }
+    if (opts.verified !== true) {
+      throw new LecError('E-1103', 'PROOF_NOT_VERIFIED: LECT1 tx requires edge Ed25519 verification');
+    }
+    const txidBytes = lect1Txid(tx);
+    const txidHex = toHex(txidBytes);
+    const kindName: 'public' | 'mint' = tx.kind === LECT1_KIND_MINT ? 'mint' : 'public';
+    return this.ctx.storage.transactionSync(() => {
+      const mined = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM public_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (mined) return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName, duplicate: true };
+      const pendingSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM pending_public_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (pendingSame) return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName, duplicate: true };
+      if (tx.expiryHeight !== 0n && BigInt(meta.tip_height) > tx.expiryHeight) {
+        throw new LecError('E-1103', `LECT1_EXPIRED: tx expiry_height ${tx.expiryHeight.toString()} < tip ${meta.tip_height}`);
+      }
+      this.purgeExpiredPublicPending(meta.tip_height, now);
+      if (this.verifiedPublicPendingCount(meta.tip_height) >= PUBLIC_MEMPOOL_CAP) {
+        throw new LecError('E-1107', `NODE_PAUSED: public mempool full (${PUBLIC_MEMPOOL_CAP} pending txs)`);
+      }
+      if (tx.kind === LECT1_KIND_MINT) {
+        if (opts.allowMint !== true) {
+          throw new LecError('E-1103', 'MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)', {
+            httpStatus: 403,
+          });
+        }
+        if (
+          !isFaucetEnabled({
+            TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+            CHAIN_ID: this.env.CHAIN_ID,
+            NETWORK_ID: this.env.NETWORK_ID,
+          })
+        ) {
+          throw new LecError('E-1103', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node', { httpStatus: 403 });
+        }
+        const expectedOp = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+        if (!expectedOp) {
+          throw new LecError('E-1103', 'FAUCET_OPERATOR_KEY_UNCONFIGURED: set FAUCET_SIGNING_KEY or FAUCET_OPERATOR_PUBKEY');
+        }
+        if (toHex(tx.faucetPk!) !== expectedOp.toLowerCase()) {
+          throw new LecError('E-1103', 'MINT_OPERATOR_MISMATCH: faucet_pk does not match the pinned operator key');
+        }
+        const nonceKey = (tx.mintNonce ?? 0n).toString();
+        const burned = queryOne<{ txid: unknown }>(
+          this.sql,
+          `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+          nonceKey,
+        );
+        if (burned && toHex(toBytes(burned.txid)) !== txidHex) {
+          throw new LecError('E-1104', `DUPLICATE_MINT: mint_nonce ${nonceKey} is already bound to another mint tx`, {
+            httpStatus: 409,
+          });
+        }
+        const pendNonce = queryOne<{ txid: unknown }>(
+          this.sql,
+          `SELECT txid FROM pending_public_txs WHERE mint_nonce = ?1`,
+          nonceKey,
+        );
+        if (pendNonce && toHex(toBytes(pendNonce.txid)) !== txidHex) {
+          throw new LecError('E-1104', `DUPLICATE_MINT: mint_nonce ${nonceKey} already pending`, { httpStatus: 409 });
+        }
+        this.sql.exec(
+          `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+           VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)`,
+          toBlob(txidBytes),
+          tx.kind,
+          now,
+          Number(tx.expiryHeight),
+          toBlob(bytes),
+          nonceKey,
+        );
+        this.dataWrites += 1;
+        return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName };
+      }
+      // Transfer: ownership, spendability, outpoint reservation, bigint conservation.
+      const seenKeys = new Set<string>();
+      let inSum = 0n;
+      for (const inp of tx.inputs) {
+        const prevHex = toHex(inp.prevTxid);
+        const key = outpointKey(prevHex, inp.prevVout);
+        if (seenKeys.has(key)) {
+          throw new LecError('E-1103', `LECT1_INVALID: duplicate input outpoint ${key}`);
+        }
+        seenKeys.add(key);
+        const utxo = queryOne<{ account_id: unknown; value_lem: number; spent_at: number | null }>(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(inp.prevTxid),
+          inp.prevVout,
+        );
+        if (!utxo) throw new LecError('E-1104', `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+        if (utxo.spent_at !== null) {
+          throw new LecError('E-1104', `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+        }
+        if (toHex(toBytes(utxo.account_id)).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+          throw new LecError(
+            'E-1103',
+            `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+            { httpStatus: 422 },
+          );
+        }
+        const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+          key,
+        );
+        if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+          throw new LecError('E-1104', `OUTPOINT_RESERVED: ${key} is reserved by another pending tx`, {
+            httpStatus: 409,
+          });
+        }
+        inSum += BigInt(Number(utxo.value_lem));
+      }
+      let outSum = 0n;
+      for (const o of tx.outputs) outSum += o.valueLem;
+      if (inSum !== outSum) {
+        throw new LecError(
+          'E-1103',
+          `VALUE_CONSERVATION: Σin ${inSum.toString()} != Σout ${outSum.toString()} (fee must be 0 in testnet v1)`,
+        );
+      }
+      if (inSum > MAX_SUPPLY_LEM) {
+        throw new LecError('E-1106', 'VALUE_OVERFLOW: amount exceeds MAX_SUPPLY');
+      }
+      this.sql.exec(
+        `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+        toBlob(txidBytes),
+        tx.kind,
+        now,
+        Number(tx.expiryHeight),
+        toBlob(bytes),
+      );
+      for (const inp of tx.inputs) {
+        const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+        this.sql.exec(
+          `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          key,
+          toBlob(txidBytes),
+          now + 3600,
+        );
+      }
+      this.dataWrites += 2 + tx.inputs.length;
+      return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName };
+    });
+  }
+
+  /** Chain state needed by the worker finalizer to build a real 5/7 QC. */
+  getFinalityState() {
+    const m = this.readMeta();
+    return {
+      chain_id: m.chain_id,
+      network_id: m.network_id,
+      genesis_hash: m.genesis_hash,
+      validator_set_root: m.validator_set_root,
+      height: m.tip_height,
+      hash: m.tip_hash,
+      finalized_height: m.finalized_height,
+      finalized_hash: m.finalized_hash,
+      epoch: m.epoch,
+      qc_phase: m.qc_phase,
+    };
+  }
+
   // ─────────── Quota ledger (P0-01) ───────────
 
   grantLease(resource: QuotaResource, quantum: number, nowSec: number) {
@@ -994,6 +1497,9 @@ export class ChainDO {
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
       faucet_drip_total_lem: Number(faucet?.total ?? 0),
       faucet_claims_today: faucetClaimsToday,
+      public_utxo_supply_lem: m.public_utxo_supply_lem ?? '0',
+      faucet_minted_lem: m.faucet_minted_lem ?? '0',
+      public_tx_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0),
       ts: now,
     };
   }
@@ -1287,6 +1793,8 @@ export class ChainDO {
       fee_step: m.fee_step,
       note_tree_size: m.note_tree_size,
       nullifier_tree_size: m.nullifier_tree_size,
+      // Phase 8 Wave 2A: verified pending LECT1 txs the next block should pack.
+      pending: { public_hex: this.getPendingPublicHex(8), public_count: this.verifiedPublicPendingCount(m.tip_height) },
     };
   }
 
@@ -1314,6 +1822,21 @@ export class ChainDO {
     const txidBytes = computeTxid(bundle);
     const txidHex = toHex(txidBytes);
     const verified = opts.verified === true;
+    // Suçuk #679: intra-bundle duplicate nullifier must be rejected at intake (parity with admitBlock).
+    {
+      const seenNf: string[] = [];
+      const set = new Set<string>();
+      for (const nf of bundle.nullifiers) {
+        const hex = toHex(nf);
+        if (set.has(hex)) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside bundle');
+        }
+        set.add(hex);
+      }
+      void seenNf;
+    }
+    // Suçuk #679 / B-3: the bundle anchor must exist in canonical note-root history.
+    this.assertBundleAnchorCanonical(toHex(bundle.anchor), meta);
 
     return this.ctx.storage.transactionSync(() => {
       if (opts.idempotencyKey) {
@@ -1327,13 +1850,25 @@ export class ChainDO {
           if (prevHash !== txidHex) {
             throw new LecError('E-1108', 'IDEMPOTENCY_CONFLICT: idempotency key reused with a different bundle');
           }
+          // Suçuk #679: replay returns the STORED verification state, never the caller's param.
+          const storedRow = queryOne<{ verified: number }>(
+            this.sql,
+            `SELECT verified FROM pending_txs WHERE txid = ?1`,
+            toBlob(txidBytes),
+          );
+          let storedVerified = storedRow ? Number(storedRow.verified) === 1 : false;
+          if (!storedRow && bundle.nullifiers.length > 0) {
+            storedVerified = bundle.nullifiers.every(
+              (nf) => queryOne(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf)) !== null,
+            );
+          }
           return {
             ok: true as const,
             txid: prev.txid ? toHex(toBytes(prev.txid)) : txidHex,
-            state: verified ? ('accepted' as const) : ('pending_verification' as const),
+            state: storedVerified ? ('accepted' as const) : ('pending_verification' as const),
             bundleKind: bundle.kind,
             actionWeight: bundle.actionWeight,
-            verified,
+            verified: storedVerified,
           };
         }
       }
@@ -1357,9 +1892,25 @@ export class ChainDO {
           if (staleHex !== txidHex) expiredReservationTxids.push(staleHex);
         }
       }
-      const pendingCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM pending_txs`)?.c ?? 0;
-      if (pendingCount >= 1024) {
-        throw new LecError('E-1107', 'NODE_PAUSED: mempool full (1024 pending txs)');
+      // Suçuk #679: only VERIFIED rows count against the cap so unverified uploads can
+      // never starve valid bundles; unverified rows get their own bounded FIFO slot.
+      if (verified) {
+        const pendingCount =
+          queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM pending_txs WHERE verified = 1`)?.c ?? 0;
+        if (pendingCount >= 1024) {
+          throw new LecError('E-1107', 'NODE_PAUSED: mempool full (1024 verified pending txs)');
+        }
+      } else {
+        const unverifiedCount =
+          queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM pending_txs WHERE verified = 0`)?.c ?? 0;
+        if (unverifiedCount >= 1024) {
+          this.sql.exec(
+            `DELETE FROM pending_txs WHERE txid IN (
+               SELECT txid FROM pending_txs WHERE verified = 0 ORDER BY received_at ASC, txid ASC LIMIT ?1
+             )`,
+            unverifiedCount - 1023,
+          );
+        }
       }
       this.sql.exec(
         `INSERT INTO pending_txs (txid, wtxid, received_at, fee_lem, payload, verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1371,14 +1922,17 @@ export class ChainDO {
         toBlob(bytes),
         verified ? 1 : 0,
       );
-      for (const nf of bundle.nullifiers) {
-        this.sql.exec(
-          `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
-           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
-          toBlob(nf),
-          toBlob(txidBytes),
-          now + 3600,
-        );
+      // Suçuk #679: unverified rows never lock pending_nullifiers for 3,600 s.
+      if (verified) {
+        for (const nf of bundle.nullifiers) {
+          this.sql.exec(
+            `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            toBlob(nf),
+            toBlob(txidBytes),
+            now + 3600,
+          );
+        }
       }
       // Suçuk #575 P2: remove stale pending_txs rows whose expired nullifier reservations
       // were just replaced (their remaining pending_nullifiers go too).
@@ -1406,7 +1960,7 @@ export class ChainDO {
           );
         }
       }
-      this.dataWrites += 1 + bundle.nullifiers.length;
+      this.dataWrites += 1 + (verified ? bundle.nullifiers.length : 0);
       return {
         ok: true as const,
         txid: txidHex,
@@ -1421,14 +1975,38 @@ export class ChainDO {
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
   markBundleVerified(txidHex: string): boolean {
     if (!isHexOfLength(txidHex, 32)) throw new LecError('E-1103', 'txid must be 32-byte hex');
+    const now = this.nowSec();
     return this.ctx.storage.transactionSync(() => {
       const row = queryOne<{ txid: unknown }>(
         this.sql,
         `UPDATE pending_txs SET verified = 1 WHERE txid = ?1 AND verified = 0 RETURNING txid`,
         toBlob(fromHex(txidHex)),
       );
-      if (row) this.dataWrites++;
-      return row !== null;
+      if (!row) return false;
+      // A newly verified bundle now reserves its nullifiers (unverified rows never do).
+      const payloadRow = queryOne<{ payload: unknown }>(
+        this.sql,
+        `SELECT payload FROM pending_txs WHERE txid = ?1`,
+        toBlob(fromHex(txidHex)),
+      );
+      if (payloadRow) {
+        try {
+          const b = parseBundle(toBytes(payloadRow.payload));
+          for (const nf of b.nullifiers) {
+            this.sql.exec(
+              `INSERT INTO pending_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              toBlob(nf),
+              toBlob(fromHex(txidHex)),
+              now + 3600,
+            );
+          }
+        } catch {
+          /* malformed payload cannot be verified later */
+        }
+      }
+      this.dataWrites++;
+      return true;
     });
   }
 
@@ -1463,6 +2041,44 @@ export class ChainDO {
           'E-1109',
           `CIRCUIT_VERSION_MISMATCH: bundle circuit_version ${b.circuitVersion} != active ${meta.circuit_version}`,
         );
+      }
+    }
+    // Phase 8 Wave 2A: parse + shape-check LECT1 public txs (LECBLK2).
+    const publicInputs = candidate.publicTxs ?? [];
+    if (publicInputs.length > PUBLIC_BLOCK_MAX_TXS) {
+      throw new LecError('E-1112', `block carries ${publicInputs.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+    }
+    const parsedPublic: Array<{ tx: Lect1Tx; raw: Uint8Array; txid: Uint8Array; txidHex: string }> = [];
+    {
+      const seenBlockOutpoints = new Set<string>();
+      const seenTxids = new Set<string>();
+      for (let i = 0; i < publicInputs.length; i++) {
+        const pi = publicInputs[i]!;
+        if (!pi.sigVerified) {
+          throw new LecError('E-1103', `PUBLIC_TX_NOT_VERIFIED: public tx ${i} has no edge Ed25519 attestation`);
+        }
+        const tx = parseLect1Tx(pi.bytes);
+        if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+          throw new LecError('E-1103', `GENESIS_MISMATCH: public tx ${i} genesis_hash does not match this chain`);
+        }
+        const txid = lect1Txid(tx);
+        const txidHex = toHex(txid);
+        if (seenTxids.has(txidHex)) {
+          throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} appears twice in one block`, { httpStatus: 409 });
+        }
+        seenTxids.add(txidHex);
+        for (const inp of tx.inputs) {
+          const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+          if (seenBlockOutpoints.has(key)) {
+            throw new LecError(
+              'E-1104',
+              `NULLIFIER_SPENT: duplicate outpoint ${key} across two public txs in one block`,
+              { httpStatus: 409 },
+            );
+          }
+          seenBlockOutpoints.add(key);
+        }
+        parsedPublic.push({ tx, raw: pi.bytes, txid, txidHex });
       }
     }
     // 2) Chain linkage + timestamp rules.
@@ -1550,7 +2166,7 @@ export class ChainDO {
         throw new LecError('E-1110', 'POW_INVALID: candidate hash != canonical BLAKE3 header hash');
       }
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length,
+        bundleCount: parsed.length + parsedPublic.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -1623,11 +2239,178 @@ export class ChainDO {
         toBlob(header),
         candidate.timestamp,
         epoch,
-        parsed.length,
+        parsed.length + parsedPublic.length,
         actionWeight,
         toBlob(cumBytes),
         finality,
         blockQcPhase,
+      );
+
+      // Phase 8 Wave 2A — apply LECT1 public txs atomically inside this transaction.
+      // Any invalid tx throws and rolls back the whole block admission (atomic LECBLK2).
+      if (parsedPublic.length > 0) {
+        const faucetEnabledHere = isFaucetEnabled({
+          TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+          CHAIN_ID: this.env.CHAIN_ID,
+          NETWORK_ID: this.env.NETWORK_ID,
+        });
+        const expectedFaucet = candidate.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+        const spentOutpoints: string[] = [];
+        for (const pt of parsedPublic) {
+          const existing = queryOne<{ txid: unknown }>(
+            this.sql,
+            `SELECT txid FROM public_txs WHERE txid = ?1`,
+            toBlob(pt.txid),
+          );
+          if (existing) {
+            throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${pt.txidHex} already mined`, { httpStatus: 409 });
+          }
+          const tx = pt.tx;
+          if (tx.expiryHeight !== 0n && BigInt(candidate.height) > tx.expiryHeight) {
+            throw new LecError(
+              'E-1103',
+              `LECT1_EXPIRED: public tx ${pt.txidHex} expired at height ${tx.expiryHeight.toString()}`,
+            );
+          }
+          if (tx.kind === LECT1_KIND_MINT) {
+            if (!faucetEnabledHere) {
+              throw new LecError('E-1103', 'FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled');
+            }
+            if (!expectedFaucet) {
+              throw new LecError(
+                'E-1103',
+                'FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot validate a mint without the pinned faucet operator pubkey',
+              );
+            }
+            if (toHex(tx.faucetPk!) !== expectedFaucet.toLowerCase()) {
+              throw new LecError('E-1103', 'MINT_OPERATOR_MISMATCH: faucet_pk does not match the pinned operator key');
+            }
+            const nonceKey = (tx.mintNonce ?? 0n).toString();
+            const burned = queryOne<{ txid: unknown }>(
+              this.sql,
+              `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+              nonceKey,
+            );
+            if (burned && toHex(toBytes(burned.txid)) !== pt.txidHex) {
+              throw new LecError(
+                'E-1104',
+                `DUPLICATE_MINT: mint_nonce ${nonceKey} already bound to another mint tx`,
+                { httpStatus: 409 },
+              );
+            }
+            this.sql.exec(
+              `INSERT INTO public_mints (mint_nonce, txid, height, created_at) VALUES (?1, ?2, ?3, ?4)
+               ON CONFLICT(mint_nonce) DO NOTHING`,
+              nonceKey,
+              toBlob(pt.txid),
+              candidate.height,
+              now,
+            );
+            for (let vout = 0; vout < tx.outputs.length; vout++) {
+              const o = tx.outputs[vout]!;
+              if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+                throw new LecError('E-1106', 'VALUE_OVERFLOW: output exceeds safe integer');
+              }
+              this.sql.exec(
+                `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)`,
+                toBlob(pt.txid),
+                vout,
+                toBlob(o.accountId),
+                Number(o.valueLem),
+                candidate.height,
+              );
+            }
+          } else {
+            let inSum = 0n;
+            let outSum = 0n;
+            for (const inp of tx.inputs) {
+              const prevHex = toHex(inp.prevTxid);
+              const key = outpointKey(prevHex, inp.prevVout);
+              const utxo = queryOne<{ account_id: unknown; value_lem: number; spent_at: number | null }>(
+                this.sql,
+                `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+                toBlob(inp.prevTxid),
+                inp.prevVout,
+              );
+              if (!utxo) {
+                throw new LecError('E-1104', `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+              }
+              if (utxo.spent_at !== null) {
+                throw new LecError('E-1104', `NULLIFIER_SPENT: outpoint ${key} already spent`, { httpStatus: 409 });
+              }
+              if (toHex(toBytes(utxo.account_id)).toLowerCase() !== toHex(publicAccountId(inp.spenderPk))) {
+                throw new LecError(
+                  'E-1103',
+                  `INPUT_OWNER_MISMATCH: spender_pk of input ${key} does not own that UTXO`,
+                  { httpStatus: 422 },
+                );
+              }
+              this.sql.exec(
+                `UPDATE public_utxos SET spent_at = ?1, spent_txid = ?2 WHERE txid = ?3 AND vout = ?4 AND spent_at IS NULL`,
+                now,
+                toBlob(pt.txid),
+                toBlob(inp.prevTxid),
+                inp.prevVout,
+              );
+              spentOutpoints.push(key);
+              inSum += BigInt(Number(utxo.value_lem));
+            }
+            for (const o of tx.outputs) outSum += o.valueLem;
+            if (inSum !== outSum) {
+              throw new LecError(
+                'E-1103',
+                `VALUE_CONSERVATION: Σin ${inSum.toString()} != Σout ${outSum.toString()} (fee must be 0 in testnet v1)`,
+              );
+            }
+            if (inSum > MAX_SUPPLY_LEM) {
+              throw new LecError('E-1106', 'VALUE_OVERFLOW: amount exceeds MAX_SUPPLY');
+            }
+            for (let vout = 0; vout < tx.outputs.length; vout++) {
+              const o = tx.outputs[vout]!;
+              if (o.valueLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+                throw new LecError('E-1106', 'VALUE_OVERFLOW: output exceeds safe integer');
+              }
+              this.sql.exec(
+                `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)`,
+                toBlob(pt.txid),
+                vout,
+                toBlob(o.accountId),
+                Number(o.valueLem),
+                candidate.height,
+              );
+            }
+          }
+          this.sql.exec(
+            `INSERT INTO public_txs (txid, kind, height, raw, fee_lem, received_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)`,
+            toBlob(pt.txid),
+            tx.kind,
+            candidate.height,
+            toBlob(pt.raw),
+            now,
+          );
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(pt.txid));
+          this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(pt.txid));
+        }
+        // Evict pending public txs that conflict with the now-spent outpoints.
+        for (const key of spentOutpoints) {
+          const conflicts = queryAll<{ txid: unknown }>(
+            this.sql,
+            `SELECT DISTINCT txid FROM pending_public_inputs WHERE outpoint = ?1`,
+            key,
+          );
+          for (const c of conflicts) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(toBytes(c.txid)));
+            this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(toBytes(c.txid)));
+          }
+        }
+      }
+      // Purge expired pending public txs and stale outpoint reservations.
+      this.sql.exec(`DELETE FROM pending_public_txs WHERE expiry_height > 0 AND expiry_height < ?1`, candidate.height);
+      this.sql.exec(
+        `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
+        now,
       );
 
       // Nullifiers + mempool cleanup.
@@ -1696,15 +2479,25 @@ export class ChainDO {
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
       nextMeta.cumulative_work = cumulative;
       nextMeta.quota_day = utcDay(now);
+      // Real public-UTXO commitment: value_pools_root becomes the canonical sorted
+      // root of the live public UTXO set from the first public tx onward (legacy
+      // zero genesis root is kept while the chain has never had a public tx).
+      if (parsedPublic.length > 0 || meta.value_pools_root.toLowerCase() !== ZERO_NOTE_ROOT_HEX) {
+        nextMeta.value_pools_root = this.publicUtxoRootHex();
+      }
+      nextMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
+      nextMeta.faucet_minted_lem = this.faucetMintedLem().toString();
+      this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
 
-      this.dataWrites += 6 + actionWeight;
+      this.dataWrites += 6 + actionWeight + parsedPublic.length;
       return {
         ok: true as const,
         height: candidate.height,
         hash: candidate.hash.toLowerCase(),
         actionWeight,
         bundleCount: parsed.length,
+        publicTxCount: parsedPublic.length,
         qcPhase: nextMeta.qc_phase,
         finalized,
         finalizedEpoch: finalized ? epoch : null,
@@ -1786,7 +2579,7 @@ export class ChainDO {
       },
       window,
       mempool: {
-        verified_pending: Number(pending?.c ?? 0),
+        verified_pending: Number(pending?.c ?? 0) + this.verifiedPublicPendingCount(m.tip_height),
         oldest_received_at:
           pending?.oldest !== null && pending?.oldest !== undefined ? Number(pending.oldest) : null,
       },
@@ -2276,7 +3069,9 @@ export class ChainDO {
           seenNf.add(hex);
         }
       }
-      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length;
+      const verifiedPending =
+        pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length +
+        this.verifiedPublicPendingCount(forkHeight);
       assertEmptyBlockAllowed({
         bundleCount: parsed.length,
         consecutiveEmptyBlocks: streak,
@@ -2428,7 +3223,159 @@ export class ChainDO {
         this.sql.exec(`DELETE FROM blocks WHERE height = ?1`, h);
         this.dataWrites += 4;
       }
+      // Phase 8 Wave 2A — unwind public UTXOs created/spent above the fork and requeue
+      // valid LECT1 txs (Jack #683). A mint nonce stays bound to its txid in `public_mints`
+      // so a requeued mint can be re-mined but no other tx can reuse the nonce.
+      const orphanPublicRows = queryAll<{ txid: unknown; kind: number; raw: unknown }>(
+        this.sql,
+        `SELECT txid, kind, raw FROM public_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        forkHeight,
+      );
+      this.sql.exec(
+        `UPDATE public_utxos SET spent_at = NULL, spent_txid = NULL WHERE spent_txid IN (SELECT txid FROM public_txs WHERE height > ?1)`,
+        forkHeight,
+      );
+      this.sql.exec(`DELETE FROM public_utxos WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM public_txs WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM finality_checkpoints WHERE height > ?1`, forkHeight);
+      this.sql.exec(`DELETE FROM note_roots_seen WHERE height > ?1`, forkHeight);
+      // Rebuild mempool reservations from surviving pending public txs.
+      this.sql.exec(`DELETE FROM pending_public_inputs`);
+      const survivingPending = queryAll<{ txid: unknown; payload: unknown; received_at: number; expiry_height: number; kind: number; mint_nonce: string | null }>(
+        this.sql,
+        `SELECT txid, payload, received_at, expiry_height, kind, mint_nonce FROM pending_public_txs ORDER BY received_at ASC`,
+      );
+      for (const row of survivingPending) {
+        const txidBlob = toBlob(toBytes(row.txid));
+        let t: Lect1Tx;
+        try {
+          t = parseLect1Tx(toBytes(row.payload));
+        } catch {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        let valid = true;
+        const keys: string[] = [];
+        for (const inp of t.inputs) {
+          const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+          const u = queryOne<{ spent_at: number | null }>(
+            this.sql,
+            `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+            toBlob(inp.prevTxid),
+            inp.prevVout,
+          );
+          if (!u || u.spent_at !== null) {
+            valid = false;
+            break;
+          }
+          keys.push(key);
+        }
+        if (!valid) {
+          this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+          continue;
+        }
+        for (const key of keys) {
+          this.sql.exec(
+            `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            key,
+            txidBlob,
+            now + 3600,
+          );
+        }
+      }
+      // Requeue orphaned public txs that are valid on the surviving state.
+      for (const row of orphanPublicRows) {
+        let t: Lect1Tx;
+        try {
+          t = parseLect1Tx(toBytes(row.raw));
+        } catch {
+          continue;
+        }
+        const txidBytes = toBytes(row.txid);
+        const txidHex = toHex(txidBytes);
+        if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
+        if (queryOne(this.sql, `SELECT txid FROM pending_public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
+        if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) continue;
+        if (t.kind === LECT1_KIND_MINT) {
+          const nonceKey = (t.mintNonce ?? 0n).toString();
+          const burned = queryOne<{ txid: unknown }>(
+            this.sql,
+            `SELECT txid FROM public_mints WHERE mint_nonce = ?1`,
+            nonceKey,
+          );
+          if (burned && toHex(toBytes(burned.txid)) !== txidHex) continue;
+          const pendNonce = queryOne<{ txid: unknown }>(
+            this.sql,
+            `SELECT txid FROM pending_public_txs WHERE mint_nonce = ?1`,
+            nonceKey,
+          );
+          if (pendNonce && toHex(toBytes(pendNonce.txid)) !== txidHex) continue;
+          this.sql.exec(
+            `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+             VALUES (?1, 2, ?2, ?3, ?4, 1, ?5)`,
+            toBlob(txidBytes),
+            now,
+            Number(t.expiryHeight),
+            toBlob(toBytes(row.raw)),
+            nonceKey,
+          );
+          requeuedTxs += 1;
+        } else {
+          let ok = true;
+          const keys: string[] = [];
+          for (const inp of t.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const u = queryOne<{ spent_at: number | null }>(
+              this.sql,
+              `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+              toBlob(inp.prevTxid),
+              inp.prevVout,
+            );
+            if (!u || u.spent_at !== null) {
+              ok = false;
+              break;
+            }
+            const res = queryOne<{ txid: unknown; expires_at: number }>(
+              this.sql,
+              `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+              key,
+            );
+            if (res && Number(res.expires_at) > now && toHex(toBytes(res.txid)) !== txidHex) {
+              ok = false;
+              break;
+            }
+            keys.push(key);
+          }
+          if (!ok) continue;
+          this.sql.exec(
+            `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+             VALUES (?1, 1, ?2, ?3, ?4, 1, NULL)`,
+            toBlob(txidBytes),
+            now,
+            Number(t.expiryHeight),
+            toBlob(toBytes(row.raw)),
+          );
+          for (const key of keys) {
+            this.sql.exec(
+              `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              key,
+              toBlob(txidBytes),
+              now + 3600,
+            );
+          }
+          requeuedTxs += 1;
+        }
+      }
       this.sql.exec(`DELETE FROM epoch_finality WHERE checkpoint_height > ?1`, forkHeight);
+      // Recompute the real public supply fields on the unwound state.
+      forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
+      forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       this.replaceMeta(forkMeta);
     });
 
@@ -2541,6 +3488,38 @@ export class ChainDO {
           /* malformed archive payload is omitted from the feed */
         }
       }
+      // Phase 8 Wave 2A — public LECT1 txs in a wallet/explorer-compatible shape:
+      // `action_slots: 0, actions: []` keeps wallet WASM `scan_compact_page` green.
+      const publicRows = queryAll<{ txid: unknown; kind: number; raw: unknown }>(
+        this.sql,
+        `SELECT txid, kind, raw FROM public_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        h,
+      );
+      for (const pr of publicRows) {
+        try {
+          const raw = toBytes(pr.raw);
+          const pt = parseLect1Tx(raw);
+          txs.push({
+            txid: toHex(toBytes(pr.txid)),
+            wtxid: toHex(sha256(raw)),
+            fee_lem: 0,
+            action_slots: 0,
+            actions: [],
+            nullifiers: [],
+            kind: 'public',
+            transparent: { vin_count: pt.inputs.length, vout_count: pt.outputs.length },
+            public: {
+              type: lect1KindName(pt.kind),
+              in_count: pt.inputs.length,
+              out_count: pt.outputs.length,
+              inputs: pt.inputs.map((i) => ({ txid: toHex(i.prevTxid), vout: i.prevVout })),
+              outputs: pt.outputs.map((o) => ({ value_lem: Number(o.valueLem), account_id: toHex(o.accountId) })),
+            },
+          });
+        } catch {
+          /* malformed public tx payload is omitted from the feed */
+        }
+      }
       blocks.push({
         height: h,
         hash: toHex(row.hash),
@@ -2635,6 +3614,7 @@ export class ChainDO {
   getValuePoolsView() {
     const m = this.readMeta();
     const vp = deriveValuePools(m.tip_height, m.bootstrap_epoch_end * EPOCH_BLOCKS);
+    const publicTxCount = Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0);
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
       transparent_supply: vp.transparent_supply,
@@ -2643,6 +3623,11 @@ export class ChainDO {
       total_supply: vp.total_supply,
       cumulative_issuance: vp.cumulative_issuance,
       cumulative_fees: vp.cumulative_fees,
+      // Phase 8 Wave 2A — real on-chain sums (the fields above stay the schedule projection).
+      public_utxo_supply_lem: Number(this.publicUtxoSupplyLem()),
+      testnet_faucet_minted_lem: Number(m.faucet_minted_lem ?? '0'),
+      public_tx_count: publicTxCount,
+      public_utxo_count: this.publicUtxoEntries().length,
       turnstile_root: m.turnstile_root,
       value_pools_root: m.value_pools_root,
       height: m.tip_height,
@@ -2720,18 +3705,33 @@ export class ChainDO {
 
   // ─────────── Epoch finality ───────────
 
+  /**
+   * Phase 8 Wave 2A — per-height finality (fixes Jack #678 J-3).
+   *
+   *  - structural QC checks (phase, 5/7 bitmap, validator-set root) +
+   *    `qc.height === checkpoint.height` and `qc.epoch === floor(height / EPOCH_BLOCKS)`;
+   *  - real Ed25519 signature verification happens asynchronously BEFORE this call
+   *    (DO `/internal/finalize` handler → `verifyFinalityQc`);
+   *  - sticky finalized: a conflicting hash at any height `≤ finalized_height` throws
+   *    `FINALITY_EQUIVOCATION`; a height below `finalized_height` throws `FINALITY_REGRESSION`;
+   *  - the checkpoint must exist on the canonical chain (hash match at that height);
+   *  - per-height `finality_checkpoints` row is inserted and `epoch_finality` is upserted
+   *    to the highest checkpoint in that epoch, so finality advances inside an epoch;
+   *  - `roots` are computed from `stateAt(checkpoint.height)`, never the current meta,
+   *    and a supplied `qc.roots` must match them exactly.
+   */
   finalizeEpoch(
     epoch: number,
     qc: QuorumCertificate,
     checkpoint: { height: number; hash: string },
     nowSec?: number,
-  ): { ok: true; epoch: number; phase: QcPhase } {
+  ): { ok: true; epoch: number; phase: QcPhase; height: number; finalized_height: number; roots: string } {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
     const check = validateQcForMeta(qc, meta);
     if (!check.ok) throw new LecError('E-1103', `QC_INVALID: ${check.reason} (${check.count}/${check.required})`);
-    if (qc.epoch !== epoch) throw new LecError('E-1103', 'QC_INVALID: qc.epoch mismatch');
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new LecError('E-1103', 'epoch must be a non-negative integer');
+    if (qc.epoch !== epoch) throw new LecError('E-1103', 'QC_INVALID: qc.epoch mismatch');
     if (!Number.isSafeInteger(checkpoint.height) || checkpoint.height < 0) {
       throw new LecError('E-1103', 'QC_INVALID: checkpoint.height must be a non-negative integer');
     }
@@ -2740,9 +3740,45 @@ export class ChainDO {
     if (qc.checkpoint_hash.toLowerCase() !== checkpointHash) {
       throw new LecError('E-1103', 'QC_INVALID: qc checkpoint_hash mismatch');
     }
+    if (qc.height !== checkpoint.height) {
+      throw new LecError('E-1103', `QC_INVALID: qc.height ${qc.height} != checkpoint.height ${checkpoint.height}`);
+    }
+    if (epoch !== Math.floor(checkpoint.height / EPOCH_BLOCKS)) {
+      throw new LecError(
+        'E-1103',
+        `QC_INVALID: epoch ${epoch} != floor(${checkpoint.height}/${EPOCH_BLOCKS})`,
+      );
+    }
+    // Roots must come from the state AT the checkpoint height (not the current meta).
+    // Computed after the canonical-existence checks so an above-tip height reports
+    // STALE_ANCHOR rather than a state-lookup failure.
+    if (qc.roots !== undefined && qc.roots !== null && (typeof qc.roots !== 'string' || !isHexOfLength(qc.roots, 32))) {
+      throw new LecError('E-1103', 'QC_INVALID: qc.roots must be 32-byte hex');
+    }
+    if (checkpoint.height > meta.tip_height) {
+      throw new LecError(
+        'E-1105',
+        `STALE_ANCHOR_OR_BAD_PARENT: checkpoint height ${checkpoint.height} is above local tip ${meta.tip_height}`,
+      );
+    }
+    const st = this.stateAt(checkpoint.height, meta);
+    const rootsHex = toHex(sha256(utf8Encode(`${st.note_root}:${st.nullifier_root}`)));
+    if (qc.roots !== undefined && qc.roots !== null && (qc.roots as string).toLowerCase() !== rootsHex) {
+      throw new LecError(
+        'E-1103',
+        `QC_ROOTS_MISMATCH: qc.roots ${String(qc.roots).slice(0, 16)}… != stateAt(${checkpoint.height}) roots ${rootsHex.slice(0, 16)}…`,
+      );
+    }
     return this.ctx.storage.transactionSync(() => {
-      // Suçuk #575 P1-1: sticky finalized — a conflicting QC for an already-finalized
-      // height is FINALITY_EQUIVOCATION and can never rewrite finalized_hash.
+      // Sticky finalized — any checkpoint below finalized_height is FINALITY_REGRESSION;
+      // a conflicting hash at the finalized height itself is FINALITY_EQUIVOCATION.
+      if (meta.finalized_height > 0 && checkpoint.height < meta.finalized_height) {
+        const conflicting = checkpointHash !== meta.finalized_hash.toLowerCase();
+        throw new LecError(
+          'E-1105',
+          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}${conflicting ? ' (conflicting hash rejected)' : ''}`,
+        );
+      }
       if (
         meta.finalized_height > 0 &&
         checkpoint.height === meta.finalized_height &&
@@ -2753,22 +3789,25 @@ export class ChainDO {
           `FINALITY_EQUIVOCATION: height ${checkpoint.height} is already finalized as ${meta.finalized_hash.slice(0, 16)}… — conflicting hash ${checkpointHash.slice(0, 16)}… rejected`,
         );
       }
-      // Suçuk #575 P1-3: a conflicting checkpoint for an already-finalized epoch is rejected.
-      const existingEpoch = queryOne<{ checkpoint_height: number; checkpoint_hash: unknown }>(
+      // Same-height checkpoint history check.
+      const cpSame = queryOne<{ hash: unknown }>(
         this.sql,
-        `SELECT checkpoint_height, checkpoint_hash FROM epoch_finality WHERE epoch = ?1`,
-        epoch,
+        `SELECT hash FROM finality_checkpoints WHERE height = ?1`,
+        checkpoint.height,
       );
-      if (existingEpoch) {
-        const existingHash = toHex(toBytes(existingEpoch.checkpoint_hash));
-        if (existingHash !== checkpointHash || Number(existingEpoch.checkpoint_height) !== checkpoint.height) {
-          throw new LecError(
-            'E-1103',
-            `FINALITY_EQUIVOCATION: epoch ${epoch} already finalized at ${existingEpoch.checkpoint_height} ${existingHash.slice(0, 16)}… — conflicting checkpoint ${checkpoint.height} ${checkpointHash.slice(0, 16)}… rejected`,
-          );
-        }
+      if (cpSame && toHex(toBytes(cpSame.hash)) !== checkpointHash) {
+        throw new LecError(
+          'E-1103',
+          `FINALITY_EQUIVOCATION: checkpoint height ${checkpoint.height} already recorded with a different hash`,
+        );
       }
-      // Suçuk #575 P1-2: the checkpoint must exist on the canonical chain.
+      if (checkpoint.height < meta.finalized_height) {
+        throw new LecError(
+          'E-1105',
+          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}`,
+        );
+      }
+      // The checkpoint must exist on the canonical chain.
       if (checkpoint.height > meta.tip_height) {
         throw new LecError(
           'E-1105',
@@ -2788,39 +3827,86 @@ export class ChainDO {
           );
         }
       }
-      if (checkpoint.height < meta.finalized_height) {
-        throw new LecError(
-          'E-1105',
-          `FINALITY_REGRESSION: checkpoint ${checkpoint.height} is below finalized height ${meta.finalized_height}`,
-        );
-      }
+      // Per-height record (same height + same hash is idempotent).
       this.sql.exec(
-        `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(epoch) DO NOTHING`,
-        epoch,
+        `INSERT INTO finality_checkpoints (height, hash, epoch, qc_bitmap, qc_sig, qc_phase, roots, finalized_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(height) DO NOTHING`,
         checkpoint.height,
         toBlob(fromHex(checkpointHash)),
-        toBlob(
-          sha256(
-            utf8Encode(
-              `${canonicalNoteRoot(meta.note_tree_size, meta.note_root)}:${meta.nullifier_root}`,
-            ),
-          ),
-        ),
+        epoch,
         toBlob(fromHex(qc.signer_bitmap)),
         toBlob(fromHex(qc.aggregate_sig || '00')),
         qc.phase,
+        toBlob(fromHex(rootsHex)),
         now,
       );
+      // epoch_finality upserts to the HIGHEST checkpoint in the epoch (per-height finality).
+      const existingEpoch = queryOne<{ checkpoint_height: number; checkpoint_hash: unknown }>(
+        this.sql,
+        `SELECT checkpoint_height, checkpoint_hash FROM epoch_finality WHERE epoch = ?1`,
+        epoch,
+      );
+      if (existingEpoch) {
+        const eh = Number(existingEpoch.checkpoint_height);
+        const ehash = toHex(toBytes(existingEpoch.checkpoint_hash));
+        if (eh === checkpoint.height && ehash !== checkpointHash) {
+          throw new LecError(
+            'E-1103',
+            `FINALITY_EQUIVOCATION: epoch ${epoch} checkpoint ${checkpoint.height} hash conflict`,
+          );
+        }
+        if (eh > checkpoint.height) {
+          throw new LecError(
+            'E-1103',
+            `FINALITY_EQUIVOCATION: epoch ${epoch} already finalized at higher checkpoint ${eh} > ${checkpoint.height}`,
+          );
+        }
+        if (eh < checkpoint.height) {
+          this.sql.exec(
+            `UPDATE epoch_finality SET checkpoint_height = ?2, checkpoint_hash = ?3, roots = ?4, qc_bitmap = ?5, qc_sig = ?6, qc_phase = ?7, finalized_at = ?8 WHERE epoch = ?1`,
+            epoch,
+            checkpoint.height,
+            toBlob(fromHex(checkpointHash)),
+            toBlob(fromHex(rootsHex)),
+            toBlob(fromHex(qc.signer_bitmap)),
+            toBlob(fromHex(qc.aggregate_sig || '00')),
+            qc.phase,
+            now,
+          );
+        }
+      } else {
+        this.sql.exec(
+          `INSERT INTO epoch_finality (epoch, checkpoint_height, checkpoint_hash, roots, qc_bitmap, qc_sig, qc_phase, finalized_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          epoch,
+          checkpoint.height,
+          toBlob(fromHex(checkpointHash)),
+          toBlob(fromHex(rootsHex)),
+          toBlob(fromHex(qc.signer_bitmap)),
+          toBlob(fromHex(qc.aggregate_sig || '00')),
+          qc.phase,
+          now,
+        );
+      }
       const next: ChainMeta = { ...meta };
-      if (checkpoint.height >= meta.finalized_height) {
+      if (checkpoint.height > meta.finalized_height) {
         next.finalized_height = checkpoint.height;
         next.finalized_hash = checkpointHash;
         next.finalized_epoch = epoch;
         this.writeMeta(next);
+      } else if (checkpoint.height === meta.finalized_height) {
+        next.finalized_hash = checkpointHash;
+        next.finalized_epoch = epoch;
       }
       this.dataWrites += 2;
-      return { ok: true as const, epoch, phase: qc.phase };
+      return {
+        ok: true as const,
+        epoch,
+        phase: qc.phase,
+        height: checkpoint.height,
+        finalized_height: Math.max(meta.finalized_height, checkpoint.height),
+        roots: rootsHex,
+      };
     });
   }
 
@@ -2918,7 +4004,11 @@ export class ChainDO {
     inserted: boolean,
     rpcStatus?: string,
   ): { ok: true; synced: true; sha256: string; byte_len: number; inserted: boolean } {
-    return this.ctx.storage.transactionSync(() => {
+    // A throw inside transactionSync rolls the transaction back (real workerd
+    // semantics), so the persistent halt write must COMMIT before the conflict
+    // error is re-thrown to the caller.
+    let conflict: unknown = null;
+    const out = this.ctx.storage.transactionSync(() => {
       const row = queryOne<{ seq: number; sha256: unknown; byte_len: number; synced: number }>(
         this.sql,
         `SELECT seq, sha256, byte_len, synced FROM archive_outbox WHERE kind = ?1 AND ref_id = ?2`,
@@ -2967,10 +4057,14 @@ export class ChainDO {
         if (err instanceof ArchiveConflictError) {
           this.haltSync(`ARCHIVE_CONFLICT ${expected.key}: ${err.message}`);
           this.dataWrites += 1;
+          conflict = err;
+          return null;
         }
         throw err;
       }
     });
+    if (conflict) throw conflict;
+    return out!;
   }
 
   /**
@@ -3362,12 +4456,64 @@ export class ChainDO {
             nonce: string | number;
             header_hex?: string;
             bundles: Array<{ bytes_hex: string; proofVerified: boolean }>;
+            public_txs?: Array<{ bytes_hex: string }>;
             qc?: QuorumCertificate | null;
             transition?: ValidatorSetTransition | null;
           };
           nowSec?: number;
         };
         const c = body.candidate;
+        // Defense in depth: re-verify every LECT1 Ed25519 signature asynchronously here.
+        const rawPublic = c.public_txs ?? [];
+        if (!Array.isArray(rawPublic) || rawPublic.length > PUBLIC_BLOCK_MAX_TXS) {
+          throw new LecError('E-1112', `block carries ${Array.isArray(rawPublic) ? rawPublic.length : 'invalid'} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
+        }
+        const publicTxs: BlockPublicTxInput[] = [];
+        for (let i = 0; i < rawPublic.length; i++) {
+          const pi = rawPublic[i]!;
+          if (typeof pi.bytes_hex !== 'string') throw new LecError('E-1103', `LECT1_INVALID: public_txs[${i}].bytes_hex required`);
+          let rawTx: Uint8Array;
+          try {
+            rawTx = fromHex(pi.bytes_hex);
+          } catch {
+            throw new LecError('E-1103', `LECT1_INVALID: public_txs[${i}].bytes_hex is not valid hex`);
+          }
+          const tx = parseLect1Tx(rawTx);
+          const sig = await verifyLect1Signatures(tx);
+          if (!sig.ok) {
+            throw new LecError('E-1103', `PROOF_INVALID: public tx ${i} ${sig.reason ?? 'Ed25519 signature invalid'}`);
+          }
+          publicTxs.push({ bytes: rawTx, sigVerified: true });
+        }
+        let faucetOperatorPubkey: string | null = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        // Defense in depth: a non-transition QC attached to a block must carry real
+        // Ed25519 signatures (verified asynchronously here before admitBlock).
+        if (c.qc && !c.transition) {
+          const metaNow = this.readMeta();
+          let pks: string[] | null;
+          try {
+            pks = await resolveValidatorPubkeys(this.env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError('E-1103', `QC_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          const verifiedQc = await verifyFinalityQc(c.qc as QuorumCertificate & FinalityQcLike, {
+            chainId: metaNow.chain_id,
+            networkId: metaNow.network_id,
+            genesisHash: metaNow.genesis_hash,
+            validatorSetRoot: metaNow.validator_set_root,
+            validatorPubkeys: pks,
+          });
+          if (!verifiedQc.ok) {
+            throw new LecError('E-1103', `QC_INVALID: ${verifiedQc.reason ?? 'quorum not met'} (${verifiedQc.count}/${verifiedQc.required})`);
+          }
+        }
         const result = this.admitBlock(
           {
             height: c.height,
@@ -3378,6 +4524,8 @@ export class ChainDO {
             nonce: c.nonce,
             ...(c.header_hex ? { header: fromHex(c.header_hex) } : {}),
             bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
+            publicTxs,
+            faucetOperatorPubkey,
             qc: c.qc ?? null,
             transition: c.transition ?? null,
           },
@@ -3387,12 +4535,42 @@ export class ChainDO {
       }
       if (request.method === 'POST' && path === '/internal/finalize') {
         const body = (await request.json()) as {
-          epoch: number;
-          qc: QuorumCertificate;
-          checkpoint: { height: number; hash: string };
+          epoch?: number;
+          qc: QuorumCertificate & FinalityQcLike;
+          checkpoint?: { height: number; hash: string };
+          side_blocks?: unknown;
           nowSec?: number;
         };
-        return jsonResponse(this.finalizeEpoch(body.epoch, body.qc, body.checkpoint, body.nowSec));
+        if (
+          body.side_blocks !== undefined &&
+          body.side_blocks !== null &&
+          (!Array.isArray(body.side_blocks) || body.side_blocks.length > 0)
+        ) {
+          throw new LecError('E-1103', 'SIDE_BLOCKS_NOT_ALLOWED: side_blocks are not part of a finality QC');
+        }
+        if (!body.qc || typeof body.qc !== 'object') throw new LecError('E-1103', 'QC_INVALID: qc required');
+        const qc = body.qc;
+        const checkpoint = body.checkpoint ?? { height: qc.height, hash: qc.checkpoint_hash };
+        const meta = this.readMeta();
+        let pubkeys: string[] | null;
+        try {
+          pubkeys = await resolveValidatorPubkeys(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError('E-1103', `QC_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const verified = await verifyFinalityQc(qc, {
+          chainId: meta.chain_id,
+          networkId: meta.network_id,
+          genesisHash: meta.genesis_hash,
+          validatorSetRoot: meta.validator_set_root,
+          validatorPubkeys: pubkeys,
+        });
+        if (!verified.ok) {
+          throw new LecError('E-1103', `QC_INVALID: ${verified.reason ?? 'quorum not met'} (${verified.count}/${verified.required})`);
+        }
+        const epoch = body.epoch ?? qc.epoch;
+        return jsonResponse(this.finalizeEpoch(epoch, qc, checkpoint, body.nowSec));
       }
       if (request.method === 'POST' && path === '/internal/note-bundle') {
         const body = (await request.json()) as { epoch: number; data_hex: string };
@@ -3441,6 +4619,66 @@ export class ChainDO {
         const address = url.searchParams.get('address') ?? '';
         const nowParam = url.searchParams.get('now');
         return jsonResponse(this.getFaucetBalance(address, nowParam !== null ? Number(nowParam) : undefined));
+      }
+      if (request.method === 'POST' && path === '/internal/submit-public') {
+        const body = (await request.json()) as {
+          bytes_hex?: string;
+          verified?: boolean;
+          source?: string;
+          nowSec?: number;
+        };
+        if (typeof body.bytes_hex !== 'string') throw new LecError('E-1103', 'bytes_hex required');
+        let raw: Uint8Array;
+        try {
+          raw = fromHex(body.bytes_hex);
+        } catch {
+          throw new LecError('E-1103', 'LECT1_INVALID: bytes_hex is not valid hex');
+        }
+        if (raw.length > 8192) throw new LecError('E-1106', 'PAYLOAD_TOO_LARGE: LECT1 tx exceeds 8192 B');
+        const tx = parseLect1Tx(raw);
+        const source = body.source === 'faucet' ? 'faucet' : 'public';
+        if (tx.kind === LECT1_KIND_MINT && source !== 'faucet') {
+          throw new LecError('E-1103', 'MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)', {
+            httpStatus: 403,
+          });
+        }
+        const sig = await verifyLect1Signatures(tx);
+        if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: ${sig.reason ?? 'LECT1 Ed25519 signature invalid'}`);
+        let faucetOperatorPubkey: string | null = null;
+        try {
+          faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const res = this.submitPublicTx(raw, {
+          nowSec: body.nowSec,
+          verified: body.verified === true,
+          allowMint: source === 'faucet',
+          faucetOperatorPubkey,
+        });
+        return jsonResponse(res, 202);
+      }
+      if (request.method === 'GET' && path === '/internal/public-account') {
+        const acctParam = url.searchParams.get('account_id');
+        const addrParam = url.searchParams.get('address');
+        const nowParam = url.searchParams.get('now');
+        let accountId: string | null = null;
+        let address: string | null = null;
+        if (acctParam !== null && acctParam !== '') {
+          accountId = acctParam.toLowerCase();
+        } else if (addrParam !== null && addrParam !== '') {
+          const dec = decodeTransparentAccountId(addrParam);
+          if (!dec.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${dec.reason}`);
+          accountId = toHex(dec.accountId);
+          address = dec.address;
+        }
+        if (accountId === null) throw new LecError('E-1103', 'address or account_id query parameter required');
+        const view = this.getPublicAccount(accountId, nowParam !== null ? Number(nowParam) : undefined);
+        return jsonResponse({ ...view, ...(address ? { address } : {}) });
+      }
+      if (request.method === 'GET' && path === '/internal/finality-state') {
+        return jsonResponse(this.getFinalityState());
       }
       if (request.method === 'GET' && path === '/internal/fee-schedule') {
         return jsonResponse(this.getFeeScheduleView());
@@ -3527,6 +4765,8 @@ export function defaultGenesisMeta(env: ChainDoEnv, nowSec: number): ChainMeta {
     bonded_validators: 0,
     validator_transition: null,
     quota_day: utcDay(nowSec),
+    public_utxo_supply_lem: '0',
+    faucet_minted_lem: '0',
   };
 }
 

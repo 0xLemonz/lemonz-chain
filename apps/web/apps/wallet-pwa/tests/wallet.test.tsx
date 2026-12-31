@@ -10,6 +10,7 @@ import {
   initWasmFromBytes,
   loadWasm,
   parseVaultInfo,
+  validateDestination,
   type SendEvaluation,
   type VaultInfo,
 } from '@lec/core';
@@ -432,5 +433,19 @@ describe('wallet vault (WebAuthn PRF / password / recovery, viewing-key warning)
   it('address poisoning helper sanity (same lookalike)', () => {
     expect(checkAddressPoisoning(lookalike, [zu])).not.toBeNull();
     expect(checkAddressPoisoning(zu, [zu])).toBeNull();
+  });
+});
+
+describe('default network for newly created 1-tap wallets (Live Testnet → faucet out-of-the-box)', () => {
+  it('DEFAULT_WALLET_NETWORK_ID is testnet 0x54 and WASM-derived keys yield zut…/tut… addresses', async () => {
+    const { DEFAULT_WALLET_NETWORK_ID } = await import('../src/network');
+    expect(DEFAULT_WALLET_NETWORK_ID).toBe(0x54);
+    const d = JSON.parse(wasm.derive_keys_json('44'.repeat(32), 0, DEFAULT_WALLET_NETWORK_ID, 0)) as { zu: string; tu: string };
+    expect(d.zu.startsWith('zut1')).toBe(true);
+    expect(d.tu.startsWith('tut1')).toBe(true);
+    expect(d.tu.length).toBe(46);
+    expect(validateDestination(d.tu, DEFAULT_WALLET_NETWORK_ID).ok).toBe(true);
+    // Compact claim body stays far under the wallet proxy's 1 KiB actual-byte cap.
+    expect(new TextEncoder().encode(JSON.stringify({ address: d.tu })).length).toBeLessThan(1024);
   });
 });

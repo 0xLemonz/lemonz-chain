@@ -8,11 +8,14 @@
  * SQLite ledger and surfaced to the wallet as **Testnet Faucet balance** — never as
  * spendable shielded notes.
  *
- * Activation is fail-closed and requires BOTH:
+ * Activation is fail-closed and requires ALL THREE explicitly (no `??` fallback):
  *   1. `TESTNET_FAUCET_ENABLED === "1"` (default OFF in code; only set in
- *      `apps/cloud/wrangler.toml` for the live testnet chain `lec-cloud-1`), and
- *   2. `CHAIN_ID` is a recognised testnet chain id (`lec-cloud-1`, or any id that
- *      contains `testnet`). A mainnet chain id can never enable the faucet.
+ *      `apps/cloud/wrangler.toml` for the live testnet chain `lec-cloud-1`),
+ *   2. `CHAIN_ID === "lec-cloud-1"` (exact match; unset/empty rejects), and
+ *   3. `NETWORK_ID === "1"` (explicit testnet network id; unset/empty and the
+ *      mainnet id `0x4c`/76 both reject).
+ * Addresses with the mainnet network byte (`0x4c`, `zu…`/`tu…`) are also rejected
+ * by `validateFaucetAddress` — the faucet only accepts testnet-format addresses.
  *
  * Anti-abuse bounds (all enforced in `ChainDO` SQLite):
  *   - per-address cooldown `FAUCET_COOLDOWN_SECONDS` (600 s);
@@ -38,12 +41,13 @@ export const MAX_FAUCET_ROWS = 2048;
 /** Rows idle longer than this (24 h) are expired and pruned first when the table is full. */
 export const FAUCET_ROW_TTL_SECONDS = 86_400;
 /**
- * Server-side strict JSON body cap. A single unified shielded `zu…` address is 2,710
+ * Server-side strict JSON body cap. A single unified shielded `zut…` address is 2,711
  * chars in the wallet WASM (Orchard + PQ + recovery receivers) so its JSON envelope
- * is ~2,726 B — 2 KiB would reject every real wallet address. 4 KiB admits exactly
+ * is ~2,727 B — 2 KiB would reject every real wallet address. 4 KiB admits exactly
  * one address + envelope and rejects anything larger. (The browser-facing Pages
  * proxy enforces a tighter 1 KiB actual-byte cap for `POST /v1/faucet`; the wallet
- * sends its compact 45-char public `tu…` address, ~59 B of JSON.)
+ * sends its compact 45/46-char public receiving `tu…`/`tut…` address, ~59–60 B of
+ * JSON — the 1 KiB proxy cap intentionally rejects the 2.7 kB shielded form.)
  */
 export const MAX_FAUCET_BODY_BYTES = 4096;
 /** Absolute address length ceiling (mirrors the wallet's MAX_ADDRESS_CHARS). */
@@ -55,6 +59,8 @@ export const FAUCET_BALANCE_READ_COST = 2;
 
 /** The ONLY chain id the faucet can ever activate on (the live testnet chain). */
 export const FAUCET_TESTNET_CHAIN_ID = 'lec-cloud-1';
+/** The ONLY chain network id the faucet can activate on (`NETWORK_ID=1`, testnet). */
+export const FAUCET_TESTNET_NETWORK_ID = 1;
 /** Mainnet network id (`0x4c`, mirrors `NETWORKS[0x4c]` in the web wallet). */
 export const MAINNET_NETWORK_ID = 0x4c;
 
@@ -66,28 +72,29 @@ export interface FaucetGateEnv {
   NETWORK_ID?: string;
 }
 
-/** True ONLY for the exact testnet chain id `lec-cloud-1`. */
+/** True ONLY for the exact testnet chain id `lec-cloud-1` (no trim, no fallback). */
 export function isTestnetChainId(chainId: string | undefined): boolean {
-  return (chainId ?? '').trim() === FAUCET_TESTNET_CHAIN_ID;
+  return chainId === FAUCET_TESTNET_CHAIN_ID;
 }
 
 /**
- * Fail-closed double-lock faucet gate (steering Wave 3 #649–#651):
+ * Fail-closed triple-lock faucet gate (steering Wave 3 #649–#651 + Jack #653):
  *   1. `TESTNET_FAUCET_ENABLED === "1"` (default OFF in code),
- *   2. `CHAIN_ID === "lec-cloud-1"` (exact match — any other chain id, mainnet
- *      included, disables the faucet), and
- *   3. `NETWORK_ID` must not be the mainnet network id (`0x4c`).
+ *   2. `CHAIN_ID === "lec-cloud-1"` (exact match — unset/empty or any other chain
+ *      id, mainnet included, disables the faucet), and
+ *   3. `NETWORK_ID` is present, non-empty and strictly the testnet id `1` — unset,
+ *      empty, or mainnet `76` (`0x4c`) all disable the faucet.
  */
 export function isFaucetEnabled(env: FaucetGateEnv): boolean {
   if (env.TESTNET_FAUCET_ENABLED !== '1') return false;
-  if (!isTestnetChainId(env.CHAIN_ID ?? FAUCET_TESTNET_CHAIN_ID)) return false;
-  const networkId = Number(env.NETWORK_ID ?? '1');
-  if (!Number.isFinite(networkId) || networkId === MAINNET_NETWORK_ID) return false;
+  if (!isTestnetChainId(env.CHAIN_ID)) return false;
+  if (env.NETWORK_ID === undefined || env.NETWORK_ID === '') return false;
+  if (Number(env.NETWORK_ID) !== FAUCET_TESTNET_NETWORK_ID) return false;
   return true;
 }
 
 export const FAUCET_DISABLED_MESSAGE =
-  'FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and a non-mainnet NETWORK_ID)';
+  'FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and NETWORK_ID=1)';
 
 /** Zero-width / Bidi / format controls stripped before hashing an address (PII hygiene). */
 const BIDI_AND_FORMAT_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
@@ -192,6 +199,11 @@ export function validateFaucetAddress(input: unknown): FaucetAddressCheck {
   const p = Uint8Array.from(bytes);
   if (p[0] !== 1) return { ok: false, reason: 'unsupported address version' };
   if (p[1] !== info.networkId) return { ok: false, reason: 'address network byte does not match its prefix' };
+  // Jack #653: the testnet faucet must never accept a mainnet-network-id address
+  // (`0x4c` — `zu…`/`tu…`), so a user cannot claim testnet funds to a mainnet address.
+  if (info.networkId === MAINNET_NETWORK_ID) {
+    return { ok: false, reason: 'mainnet-network-id (0x4c) addresses are not accepted by the testnet faucet; use a testnet address (zut…/tut…)' };
+  }
 
   if (!info.shielded) {
     if (p.length !== 22) return { ok: false, reason: 'transparent address payload has the wrong length' };

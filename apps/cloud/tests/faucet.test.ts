@@ -69,18 +69,18 @@ function addressHash(address: string): string {
 }
 
 describe('faucet address validation (strict bech32m, mirrors wallet core)', () => {
-  it('accepts real-format unified shielded zu… (2710 chars) and transparent tu… addresses', () => {
-    const zu = makeShieldedAddress(7);
-    expect(zu.length).toBe(2710);
-    expect(zu.startsWith('zu1')).toBe(true);
-    expect(validateFaucetAddress(zu)).toEqual({ ok: true, address: zu, kind: 'shielded-zu' });
+  it('accepts real-format testnet unified shielded zut… (2711 chars) and transparent tut… addresses', () => {
+    const zut = makeShieldedAddress(7, 0x54);
+    expect(zut.length).toBe(2711);
+    expect(zut.startsWith('zut1')).toBe(true);
+    expect(validateFaucetAddress(zut)).toEqual({ ok: true, address: zut, kind: 'shielded-zu' });
 
-    const tu = makeTransparentAddress(3);
-    expect(tu.length).toBe(45);
-    expect(validateFaucetAddress(tu)).toEqual({ ok: true, address: tu, kind: 'transparent-tu' });
+    const tut = makeTransparentAddress(3, 0x54);
+    expect(tut.length).toBe(46);
+    expect(validateFaucetAddress(tut)).toEqual({ ok: true, address: tut, kind: 'transparent-tu' });
 
+    // Devnet (0x44) and regtest (0x52) prefixes remain valid non-mainnet formats.
     for (const [net, hrp] of [
-      [0x54, 'zut'],
       [0x44, 'zud'],
       [0x52, 'zur'],
     ] as const) {
@@ -90,8 +90,15 @@ describe('faucet address validation (strict bech32m, mirrors wallet core)', () =
     }
   });
 
+  it('rejects mainnet-network-id (0x4c) zu…/tu… addresses on the testnet faucet (Jack #653)', () => {
+    const zuMain = makeShieldedAddress(7, 0x4c);
+    const tuMain = makeTransparentAddress(3, 0x4c);
+    expect(validateFaucetAddress(zuMain)).toMatchObject({ ok: false, reason: expect.stringContaining('mainnet') });
+    expect(validateFaucetAddress(tuMain)).toMatchObject({ ok: false, reason: expect.stringContaining('mainnet') });
+  });
+
   it('rejects empty, non-string, too-long, whitespace, uppercase, bad prefix, bad checksum and malformed payloads', () => {
-    const zu = makeShieldedAddress(5);
+    const zu = makeShieldedAddress(5, 0x54);
     const badChecksum = zu.slice(0, -1) + (zu.at(-1) === 'q' ? 'p' : 'q');
     expect(validateFaucetAddress('')).toMatchObject({ ok: false });
     expect(validateFaucetAddress(null)).toMatchObject({ ok: false });
@@ -105,17 +112,17 @@ describe('faucet address validation (strict bech32m, mirrors wallet core)', () =
     // Zero-width / Bidi characters are not valid address characters.
     expect(validateFaucetAddress(zu.slice(0, 10) + '\u200B' + zu.slice(10))).toMatchObject({ ok: false });
 
-    // Wrong network byte for the HRP (payload network 0x4c under zut…).
-    const wrongNet = Uint8Array.from([1, 0x4c, 1, 43, 0, 0]);
+    // Wrong network byte for the HRP (payload network 0x44 under zut…, which expects 0x54).
+    const wrongNet = Uint8Array.from([1, 0x44, 1, 43, 0, 0]);
     expect(validateFaucetAddress(bech32mEncodeRaw('zut', wrongNet)).ok).toBe(false);
 
-    // Truncated unified payload (missing PQ + QK receivers).
+    // Truncated unified payload (missing PQ + QK receivers) with the testnet network byte.
     const short = new Uint8Array(2 + 3 + 43);
     short[0] = 1;
-    short[1] = 0x4c;
+    short[1] = 0x54;
     short[2] = 1;
     short[3] = 43;
-    expect(validateFaucetAddress(bech32mEncodeRaw('zu', short))).toMatchObject({
+    expect(validateFaucetAddress(bech32mEncodeRaw('zut', short))).toMatchObject({
       ok: false,
       reason: expect.stringContaining('receivers'),
     });
@@ -123,49 +130,82 @@ describe('faucet address validation (strict bech32m, mirrors wallet core)', () =
     // Transparent payload with the wrong length.
     const tuBad = new Uint8Array(23);
     tuBad[0] = 1;
-    tuBad[1] = 0x4c;
-    expect(validateFaucetAddress(bech32mEncodeRaw('tu', tuBad)).ok).toBe(false);
-    expect(validateFaucetAddress(makeTransparentAddress(1)).ok).toBe(true);
+    tuBad[1] = 0x54;
+    expect(validateFaucetAddress(bech32mEncodeRaw('tut', tuBad)).ok).toBe(false);
+    expect(validateFaucetAddress(makeTransparentAddress(1, 0x54)).ok).toBe(true);
   });
 });
 
 describe('testnet faucet opt-in gate (double lock, fail-closed default)', () => {
-  it('requires TESTNET_FAUCET_ENABLED=1 AND CHAIN_ID=lec-cloud-1 AND non-mainnet NETWORK_ID', () => {
+  it('requires TESTNET_FAUCET_ENABLED=1 AND CHAIN_ID=lec-cloud-1 AND NETWORK_ID=1 explicitly (no ?? fallbacks)', () => {
     expect(isFaucetEnabled({})).toBe(false);
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '0', CHAIN_ID: 'lec-cloud-1' })).toBe(false);
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: 'true', CHAIN_ID: 'lec-cloud-1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '0', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: 'true', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '1' })).toBe(false);
     expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '1' })).toBe(true);
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1' })).toBe(true);
+    // Missing CHAIN_ID or NETWORK_ID must NOT silently default to enabled.
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', NETWORK_ID: '1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: '', NETWORK_ID: '1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '' })).toBe(false);
     // Any other chain id is rejected — no matter how "testnet-looking".
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-mainnet-1' })).toBe(false);
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-2' })).toBe(false);
-    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-testnet-2' })).toBe(false);
-    // Mainnet network id (0x4c = 76) disables it even on the cloud chain id.
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-mainnet-1', NETWORK_ID: '1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-2', NETWORK_ID: '1' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-testnet-2', NETWORK_ID: '1' })).toBe(false);
+    // Exact match only — a whitespace-padded chain id is not the recognised testnet id.
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: ' lec-cloud-1 ', NETWORK_ID: '1' })).toBe(false);
+    // Mainnet network id (0x4c = 76) and any other network id disables it.
     expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '76' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '0x4c' })).toBe(false);
+    expect(isFaucetEnabled({ TESTNET_FAUCET_ENABLED: '1', CHAIN_ID: 'lec-cloud-1', NETWORK_ID: '0' })).toBe(false);
     expect(isTestnetChainId('lec-cloud-1')).toBe(true);
     expect(isTestnetChainId('lec-cloud-2')).toBe(false);
     expect(isTestnetChainId('')).toBe(false);
     expect(isTestnetChainId(undefined)).toBe(false);
   });
 
-  it('disabled by default: POST /v1/faucet and GET /v1/faucet/balance answer 404 FAUCET_DISABLED with ZERO DO calls', async () => {
-    const { env, namespace } = await makeFaucetWorker({ TESTNET_FAUCET_ENABLED: undefined });
-    const zu = makeShieldedAddress(1);
-    const post = await handleRequest(claimReq(zu), env);
-    expect(post.status).toBe(404);
-    const body = (await post.json()) as { ok: boolean; error: { lec_code: string; message: string } };
-    expect(body.ok).toBe(false);
-    expect(body.error.lec_code).toBe('E-0404');
-    expect(body.error.message).toContain('FAUCET_DISABLED');
-    expect(post.headers.get('x-lec-load')).toMatch(/^(ok|warn|limit|shed)$/);
-    expect(post.headers.get('x-content-type-options')).toBe('nosniff');
+  it('missing CHAIN_ID / missing or empty NETWORK_ID / mainnet NETWORK_ID=76 / flag=0 all answer 404 FAUCET_DISABLED with ZERO DO calls', async () => {
+    for (const overrides of [
+      { CHAIN_ID: undefined },
+      { NETWORK_ID: undefined },
+      { NETWORK_ID: '' },
+      { NETWORK_ID: '76' },
+      { TESTNET_FAUCET_ENABLED: '0' },
+    ] as Array<Partial<WorkerEnv>>) {
+      const { env, namespace } = await makeFaucetWorker(overrides);
+      const zu = makeShieldedAddress(1, 0x54);
+      const post = await handleRequest(claimReq(zu), env);
+      expect(post.status).toBe(404);
+      const body = (await post.json()) as { ok: boolean; error: { lec_code: string; message: string } };
+      expect(body.ok).toBe(false);
+      expect(body.error.lec_code).toBe('E-0404');
+      expect(body.error.message).toContain('FAUCET_DISABLED');
+      expect(post.headers.get('x-lec-load')).toMatch(/^(ok|warn|limit|shed)$/);
+      expect(post.headers.get('x-content-type-options')).toBe('nosniff');
 
-    const bal = await handleRequest(balanceReq(zu), env);
-    expect(bal.status).toBe(404);
-    expect(((await bal.json()) as { error: { message: string } }).error.message).toContain('FAUCET_DISABLED');
+      const bal = await handleRequest(balanceReq(zu), env);
+      expect(bal.status).toBe(404);
+      expect(((await bal.json()) as { error: { message: string } }).error.message).toContain('FAUCET_DISABLED');
+      expect(namespace.calls).toHaveLength(0);
+    }
+  });
 
-    // Gate runs before any quota lease / DO RPC — the route isn't even advertised.
-    expect(namespace.calls).toHaveLength(0);
+  it('rejects a mainnet-network-id (0x4c) address on POST /v1/faucet and GET /v1/faucet/balance with 400 INVALID_ADDRESS', async () => {
+    const { env, sql, namespace } = await makeFaucetWorker();
+    const tuMain = makeTransparentAddress(900, 0x4c);
+    const post = await handleRequest(claimReq(tuMain), env);
+    expect(post.status).toBe(400);
+    const body = (await post.json()) as { error: { lec_code: string; message: string } };
+    expect(body.error.lec_code).toBe('E-1103');
+    expect(body.error.message).toContain('INVALID_ADDRESS');
+    expect(body.error.message).toContain('mainnet');
+
+    const bal = await handleRequest(balanceReq(tuMain), env);
+    expect(bal.status).toBe(400);
+    expect(((await bal.json()) as { error: { message: string } }).error.message).toContain('INVALID_ADDRESS');
+
+    const cnt = sql.db.prepare('SELECT COUNT(*) AS c FROM faucet_claims').get() as { c: number };
+    expect(cnt.c).toBe(0);
+    expect(namespace.countPathPrefix('/internal/faucet')).toBe(0);
   });
 
   it('never activates on a mainnet chain id or mainnet NETWORK_ID even when the flag is "1"', async () => {
@@ -173,13 +213,13 @@ describe('testnet faucet opt-in gate (double lock, fail-closed default)', () => 
       { CHAIN_ID: 'lec-mainnet-1' },
       { ...TEST_DO_ENV, CHAIN_ID: 'lec-mainnet-1' },
     );
-    const r1 = await handleRequest(claimReq(makeShieldedAddress(2)), mainnetChain.env);
+    const r1 = await handleRequest(claimReq(makeShieldedAddress(2, 0x54)), mainnetChain.env);
     expect(r1.status).toBe(404);
     expect(((await r1.json()) as { error: { message: string } }).error.message).toContain('FAUCET_DISABLED');
     expect(mainnetChain.namespace.calls).toHaveLength(0);
 
     const mainnetNet = await makeFaucetWorker({ NETWORK_ID: '76' }, { ...TEST_DO_ENV, NETWORK_ID: '76' });
-    const r2 = await handleRequest(claimReq(makeShieldedAddress(3)), mainnetNet.env);
+    const r2 = await handleRequest(claimReq(makeShieldedAddress(3, 0x54)), mainnetNet.env);
     expect(r2.status).toBe(404);
     expect(mainnetNet.namespace.calls).toHaveLength(0);
   });
@@ -190,7 +230,7 @@ describe('testnet faucet opt-in gate (double lock, fail-closed default)', () => 
       new Request('https://chain-do.internal/internal/faucet/claim', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ address: makeShieldedAddress(3), nowSec: NOW }),
+        body: JSON.stringify({ address: makeShieldedAddress(3, 0x54), nowSec: NOW }),
       }),
     );
     expect(res.status).toBe(404);
@@ -204,7 +244,7 @@ describe('testnet faucet opt-in gate (double lock, fail-closed default)', () => 
 describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hashed address only)', () => {
   it('valid claim persists by SHA-256 address hash (never the raw address), returns exact contract, updates balance and /v1/status totals', async () => {
     const { env, sql, tdo } = await makeFaucetWorker();
-    const zu = makeShieldedAddress(21);
+    const zu = makeShieldedAddress(21, 0x54);
     const res = await handleRequest(claimReq(zu), env);
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
@@ -259,7 +299,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
     });
 
     // An unknown (valid) address reads zero — never invented.
-    const other = await handleRequest(balanceReq(makeShieldedAddress(22)), env);
+    const other = await handleRequest(balanceReq(makeShieldedAddress(22, 0x54)), env);
     expect((await other.json()) as Record<string, unknown>).toMatchObject({
       ok: true,
       balance_lem: 0,
@@ -287,7 +327,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
   it('per-address cooldown ⇒ 429 E-1101 with Retry-After; succeeds again after 600 s and balance accumulates', async () => {
     const { env, tdo } = await makeFaucetWorker();
-    const zu = makeShieldedAddress(31);
+    const zu = makeShieldedAddress(31, 0x54);
     const first = await handleRequest(claimReq(zu), env);
     expect(first.status).toBe(200);
 
@@ -319,7 +359,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
     expect(rows.c).toBe(1);
 
     // A different address is unaffected by the first address's cooldown.
-    const other = await handleRequest(claimReq(makeTransparentAddress(32)), env);
+    const other = await handleRequest(claimReq(makeTransparentAddress(32, 0x54)), env);
     expect(other.status).toBe(200);
     expect(((await other.json()) as Record<string, unknown>).balance_lem).toBe(FAUCET_DRIP_LEM);
   });
@@ -327,10 +367,10 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
   it('global daily cap: 50 claims/day then 429 E-1101 FAUCET_DAILY_CAP; next UTC day succeeds', async () => {
     const { env, tdo } = await makeFaucetWorker();
     for (let i = 0; i < MAX_FAUCET_CLAIMS_PER_DAY; i++) {
-      const res = await handleRequest(claimReq(makeTransparentAddress(1000 + i)), env);
+      const res = await handleRequest(claimReq(makeTransparentAddress(1000 + i, 0x54)), env);
       expect(res.status).toBe(200);
     }
-    const over = await handleRequest(claimReq(makeTransparentAddress(2000)), env);
+    const over = await handleRequest(claimReq(makeTransparentAddress(2000, 0x54)), env);
     expect(over.status).toBe(429);
     const retry = Number(over.headers.get('retry-after'));
     expect(retry).toBeGreaterThan(0);
@@ -340,12 +380,12 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
     expect(err.error.message).toContain('FAUCET_DAILY_CAP');
 
     // Balance lookup still works during the daily cap and reports 50 today.
-    const bal = await handleRequest(balanceReq(makeTransparentAddress(1000)), env);
+    const bal = await handleRequest(balanceReq(makeTransparentAddress(1000, 0x54)), env);
     expect((await bal.json()) as Record<string, unknown>).toMatchObject({ claims_today: 50, max_claims_per_day: 50 });
 
     // Move to the next UTC day (2027-01-16 00:00:01 UTC).
     tdo.now.value = 1_800_057_601;
-    const nextDay = await handleRequest(claimReq(makeTransparentAddress(2000)), env);
+    const nextDay = await handleRequest(claimReq(makeTransparentAddress(2000, 0x54)), env);
     expect(nextDay.status).toBe(200);
     expect(((await nextDay.json()) as Record<string, unknown>).day_utc).toBe('2027-01-16');
     expect(tdo.doObj.getStatus(tdo.now.value).faucet_claims_today).toBe(1);
@@ -354,12 +394,12 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
   it('clock rollback safety: a backwards clock NEVER resets the daily counter (strict `<` rollover only)', async () => {
     const { env, tdo } = await makeFaucetWorker();
     for (let i = 0; i < MAX_FAUCET_CLAIMS_PER_DAY; i++) {
-      expect((await handleRequest(claimReq(makeTransparentAddress(3000 + i)), env)).status).toBe(200);
+      expect((await handleRequest(claimReq(makeTransparentAddress(3000 + i, 0x54)), env)).status).toBe(200);
     }
     // Roll the clock back one full UTC day: state.day_utc (2027-01-15) > today (2027-01-14).
     tdo.now.value = NOW - 86_400;
     expect(utcDay(tdo.now.value)).toBe('2027-01-14');
-    const res = await handleRequest(claimReq(makeTransparentAddress(4000)), env);
+    const res = await handleRequest(claimReq(makeTransparentAddress(4000, 0x54)), env);
     expect(res.status).toBe(429);
     expect(((await res.json()) as { error: { message: string } }).error.message).toContain('FAUCET_DAILY_CAP');
     // The daily counter was NOT reset and the state day was not moved backwards.
@@ -372,7 +412,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
     // A per-address cooldown also fails closed under a backwards clock.
     const w2 = await makeFaucetWorker();
-    const c5000 = makeTransparentAddress(5000);
+    const c5000 = makeTransparentAddress(5000, 0x54);
     expect((await handleRequest(claimReq(c5000), w2.env)).status).toBe(200);
     w2.tdo.now.value = NOW - 30; // clock jumps backwards
     const back = await handleRequest(claimReq(c5000), w2.env);
@@ -382,7 +422,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
   it('rejects invalid bodies: wrong shape, extra fields, invalid address, non-JSON, wrong content-type, oversized (413)', async () => {
     const { env, sql } = await makeFaucetWorker();
-    const zu = makeShieldedAddress(41);
+    const zu = makeShieldedAddress(41, 0x54);
 
     const badShape = await handleRequest(claimReq(zu, { body: JSON.stringify({ address: zu, extra: 1 }) }), env);
     expect(badShape.status).toBe(400);
@@ -466,7 +506,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
     // Case 1: full table but all rows expired (> 24 h idle) ⇒ pruned, claim succeeds, row count stays <= cap.
     seed(MAX_FAUCET_ROWS, NOW - FAUCET_ROW_TTL_SECONDS - 10);
-    const fresh = makeShieldedAddress(51);
+    const fresh = makeShieldedAddress(51, 0x54);
     const view = tdo.doObj.claimFaucet(fresh, NOW);
     expect(view.ok).toBe(true);
     expect(view.balance_lem).toBe(FAUCET_DRIP_LEM);
@@ -480,7 +520,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
     // Case 2: full table with rows still active within 24 h ⇒ fail closed 429, table does not grow.
     seed(MAX_FAUCET_ROWS, NOW - 100);
-    const blocked = makeShieldedAddress(52);
+    const blocked = makeShieldedAddress(52, 0x54);
     let thrown: unknown;
     try {
       tdo.doObj.claimFaucet(blocked, NOW);
@@ -500,7 +540,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
     // they update in place and cannot grow the table.
     const activeSeed = [...Array(MAX_FAUCET_ROWS).keys()].map((i) => `legacy-${i}`);
     void activeSeed;
-    const existing = makeShieldedAddress(53);
+    const existing = makeShieldedAddress(53, 0x54);
     seed(MAX_FAUCET_ROWS, NOW - FAUCET_ROW_TTL_SECONDS - 5);
     tdo.doObj.claimFaucet(existing, NOW); // prunes expired + inserts → 1 row
     const again = tdo.doObj.claimFaucet(existing, NOW + FAUCET_COOLDOWN_SECONDS);
@@ -512,7 +552,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
     const { env } = await makeFaucetWorker();
     const before = (await (await handleRequest(get('/v1/value-pools'), env)).json()) as Record<string, string>;
     for (let i = 0; i < 3; i++) {
-      const res = await handleRequest(claimReq(makeTransparentAddress(600 + i)), env);
+      const res = await handleRequest(claimReq(makeTransparentAddress(600 + i, 0x54)), env);
       expect(res.status).toBe(200);
     }
     const after = (await (await handleRequest(get('/v1/value-pools'), env)).json()) as Record<string, string>;
@@ -546,7 +586,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
       NOW,
     );
     resetAllIsolateState();
-    const res = await handleRequest(claimReq(makeTransparentAddress(700)), env);
+    const res = await handleRequest(claimReq(makeTransparentAddress(700, 0x54)), env);
     expect(res.status).toBe(503);
     expect(res.headers.get('retry-after')).toMatch(/^\d+$/);
     const body = (await res.json()) as { ok: boolean; error: { lec_code: string; message: string } };
@@ -561,7 +601,7 @@ describe('POST /v1/faucet — real testnet drip persisted in faucet_claims (hash
 
   it('faucet claim consumes the rows_written lease (ledger reflects the write reservation)', async () => {
     const { env, tdo } = await makeFaucetWorker();
-    const res = await handleRequest(claimReq(makeTransparentAddress(800)), env);
+    const res = await handleRequest(claimReq(makeTransparentAddress(800, 0x54)), env);
     expect(res.status).toBe(200);
     const ledger = tdo.doObj.getLedger(tdo.now.value);
     expect(ledger.write_reserved).toBeGreaterThan(0);

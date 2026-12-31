@@ -30,7 +30,7 @@ export const LIVE_PROXY_HEADERS = {
   'cross-origin-resource-policy': 'same-origin',
 } as const;
 
-/** Actual streamed byte cap for `POST /v1/faucet` (wallet sends a 45-char `tu…` address, ~59 B JSON). */
+/** Actual streamed byte cap for `POST /v1/faucet` (wallet sends its compact 45/46-char testnet `tut…` public receiving address, ~60 B JSON; the 2.7 kB shielded `zut…` form is intentionally rejected here). */
 export const MAX_FAUCET_PROXY_BODY_BYTES = 1024;
 
 const FORWARDED_UPSTREAM_HEADERS = [

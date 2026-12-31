@@ -10,6 +10,10 @@ import {
 const makeRequest = (url: string, init?: RequestInit) => new Request(url, init);
 
 describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
+  it('defaults to the live Cloud-LEC edge (lec-edge), not the dead websson URL', () => {
+    expect(LIVE_INDEXER_BASE).toBe('https://lec-edge.lemonz-chain.workers.dev');
+  });
+
   it('forwards read-only GET /v1/tip to the live testnet base and normalizes headers', async () => {
     let seenUrl = '';
     let seenInit: RequestInit | undefined;

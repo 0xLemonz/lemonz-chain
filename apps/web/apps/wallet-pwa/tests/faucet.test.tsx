@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { FaucetCard, LiveNodeCard, faucetErrorText, type FaucetUiState } from '../src/screens';
 
 const noop = () => {};
-const TU = 'tu1q9x067a4lfsn8r3txc0pd5f0v02';
+const TU = 'tut1q9x067a4lfsn8r3txc0pd5f0v02';
 
 const claim = {
   ok: true as const,
@@ -59,9 +59,11 @@ describe('FaucetCard — honest Testnet-only faucet UI (EN + Persian RTL)', () =
     expect(html).toContain('TESTNET ONLY');
     expect(html).toContain('Request Testnet LEC (Faucet)');
     expect(html).toContain('not a shielded Groth16 note');
-    expect(html).toContain('never your seed phrase or viewing key');
+    expect(html).toContain('your seed phrase or viewing key');
     expect(html).toContain('data-testid="faucet-address"');
-    expect(html).toContain('tu1q9x067a4l…5f0v02'); // middle-truncated public address
+    expect(html).toContain('tut1q9x067a4…5f0v02'); // middle-truncated testnet public address
+    expect(html).toContain('tut…'); // compact testnet public receiving address is named explicitly
+    expect(html).toContain('never the 2,711-char shielded zut… address');
     expect(html).toContain('data-testid="faucet-balance"');
     expect(html).toContain('20 LEC'); // 2_000_000_000 lem = 20 LEC
     expect(html).toContain('data-testid="faucet-request"');

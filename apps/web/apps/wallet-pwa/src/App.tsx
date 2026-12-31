@@ -69,6 +69,7 @@ import {
   type FaucetUiState,
   type GraftingInfo,
 } from './screens';
+import { DEFAULT_WALLET_NETWORK_ID } from './network';
 
 export const WALLET_WALLET_URL = '/';
 export const WALLET_EXPLORER_URL = 'https://explorer.lemonz.example';
@@ -94,7 +95,7 @@ const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
   const [tab, setTab] = useState<Tab>('home');
-  const [networkId, setNetworkId] = useState<NetworkId>(0x4c);
+  const [networkId, setNetworkId] = useState<NetworkId>(DEFAULT_WALLET_NETWORK_ID);
   const [wasm, setWasm] = useState<LecWasm | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
   const [caps, setCaps] = useState(() => detectWasmCapabilities());

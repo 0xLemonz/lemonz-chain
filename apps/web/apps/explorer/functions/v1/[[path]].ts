@@ -13,7 +13,8 @@
  *   blocks and never puts txids in a URL).
  */
 
-export const LIVE_INDEXER_BASE = 'https://q76fzl76-rust-lemonz-testnet.apps-6.websson.cloud/app';
+/** Live Cloud-LEC edge (`lec-edge`); matches `wallet-pwa` and `portal` proxies. */
+export const LIVE_INDEXER_BASE = 'https://lec-edge.lemonz-chain.workers.dev';
 
 export const LIVE_PROXY_HEADERS = {
   'cache-control': 'no-store',

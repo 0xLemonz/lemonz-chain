@@ -1180,7 +1180,7 @@ export function FaucetCard({
   onRefresh,
 }: {
   lang: Lang;
-  /** Public receiving address (transparent tu… — never a seed phrase or viewing key). */
+  /** Compact public receiving address (testnet transparent `tut…` — never a seed phrase or viewing key). */
   address: string;
   balance: FaucetBalanceResponse | null;
   balanceError: string | null;
@@ -1219,12 +1219,12 @@ export function FaucetCard({
     >
       <p className="text-[11px] leading-5 text-fg3">
         {fa
-          ? 'این مبلغ ارزش واقعی ندارد و در دفتر جداگانهٔ سرور (با هش SHA-256 آدرس) نگه داشته می‌شود؛ با یادداشت‌های محرمانهٔ Groth16 یکی نیست. فقط آدرس عمومی دریافت را می‌فرستیم — هرگز عبارت بازیابی یا کلید مشاهده را نه!'
-          : 'Testnet play-money with no real value, kept in a separate server ledger (keyed by a SHA-256 hash of your address); it is not a shielded Groth16 note. Only your PUBLIC receiving address is sent — never your seed phrase or viewing key.'}
+          ? 'این مبلغ ارزش واقعی ندارد و در دفتر جداگانهٔ سرور (با هش SHA-256 آدرس) نگه داشته می‌شود؛ با یادداشت‌های محرمانهٔ Groth16 یکی نیست. فقط آدرس فشردهٔ عمومی دریافت تست‌نت (tut…) را می‌فرستیم — هرگز آدرس محرمانهٔ ۲٬۷۱۱ کاراکتری zut…، عبارت بازیابی یا کلید مشاهده را نه!'
+          : 'Testnet play-money with no real value, kept in a separate server ledger (keyed by a SHA-256 hash of your address); it is not a shielded Groth16 note. Only your compact PUBLIC receiving address on testnet (tut…, ~60 B JSON) is sent — never the 2,711-char shielded zut… address, your seed phrase or viewing key.'}
       </p>
       <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3">
         <div className="text-[10px] uppercase tracking-wide text-fg3">
-          {fa ? 'آدرس عمومی دریافت (tu…)' : 'Public receiving address (tu…)'}
+          {fa ? 'آدرس عمومی دریافت تست‌نت (tut…)' : 'Public receiving address — testnet (tut…)'}
         </div>
         {address ? (
           <bdi dir="ltr" className="mt-1 block break-all font-mono text-[11px] text-fg2" data-testid="faucet-address">

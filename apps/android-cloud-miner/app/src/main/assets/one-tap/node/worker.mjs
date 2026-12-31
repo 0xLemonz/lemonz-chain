@@ -2766,18 +2766,19 @@ var FAUCET_ADDRESS_MAX_CHARS = 4096;
 var FAUCET_CLAIMS_WRITE_COST = 4;
 var FAUCET_BALANCE_READ_COST = 2;
 var FAUCET_TESTNET_CHAIN_ID = "lec-cloud-1";
+var FAUCET_TESTNET_NETWORK_ID = 1;
 var MAINNET_NETWORK_ID = 76;
 function isTestnetChainId(chainId) {
-  return (chainId ?? "").trim() === FAUCET_TESTNET_CHAIN_ID;
+  return chainId === FAUCET_TESTNET_CHAIN_ID;
 }
 function isFaucetEnabled(env) {
   if (env.TESTNET_FAUCET_ENABLED !== "1") return false;
-  if (!isTestnetChainId(env.CHAIN_ID ?? FAUCET_TESTNET_CHAIN_ID)) return false;
-  const networkId = Number(env.NETWORK_ID ?? "1");
-  if (!Number.isFinite(networkId) || networkId === MAINNET_NETWORK_ID) return false;
+  if (!isTestnetChainId(env.CHAIN_ID)) return false;
+  if (env.NETWORK_ID === void 0 || env.NETWORK_ID === "") return false;
+  if (Number(env.NETWORK_ID) !== FAUCET_TESTNET_NETWORK_ID) return false;
   return true;
 }
-var FAUCET_DISABLED_MESSAGE = "FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and a non-mainnet NETWORK_ID)";
+var FAUCET_DISABLED_MESSAGE = "FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and NETWORK_ID=1)";
 var BIDI_AND_FORMAT_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
 function canonicalAddressText(address) {
   return address.replace(BIDI_AND_FORMAT_RE, "").trim();
@@ -2860,6 +2861,9 @@ function validateFaucetAddress(input) {
   const p = Uint8Array.from(bytes);
   if (p[0] !== 1) return { ok: false, reason: "unsupported address version" };
   if (p[1] !== info.networkId) return { ok: false, reason: "address network byte does not match its prefix" };
+  if (info.networkId === MAINNET_NETWORK_ID) {
+    return { ok: false, reason: "mainnet-network-id (0x4c) addresses are not accepted by the testnet faucet; use a testnet address (zut\u2026/tut\u2026)" };
+  }
   if (!info.shielded) {
     if (p.length !== 22) return { ok: false, reason: "transparent address payload has the wrong length" };
     return { ok: true, address: s, kind: "transparent-tu" };

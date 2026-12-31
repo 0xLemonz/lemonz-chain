@@ -20,8 +20,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "95aa80b68ca611c788eb95277d4cc4a3c9a7db3485006d5eeebc82077019377b",
-        "size": 315113
+        "sha256": "b997da09d226bf1d9e066c4ca8130d82f5b81e5d3c2be731fe68e3db240a2e03",
+        "size": 315312
       },
       {
         "name": "node/gate.wasm",

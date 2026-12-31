@@ -2,15 +2,14 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
-const LIVE_INDEXER_ORIGIN = 'https://q76fzl76-rust-lemonz-testnet.apps-6.websson.cloud';
+const LIVE_INDEXER_ORIGIN = 'https://lec-edge.lemonz-chain.workers.dev';
 
 // Same-origin `/v1/*` development/preview proxy — mirrors the Cloudflare Pages Function
-// in functions/v1/[[path]].ts so the browser CSP stays `connect-src 'self'` for live data.
+// in functions/v1/[[path]].ts (live testnet edge) so the browser CSP stays `connect-src 'self'`.
 const LIVE_PROXY = {
   '/v1': {
     target: LIVE_INDEXER_ORIGIN,
     changeOrigin: true,
-    rewrite: (path: string) => `/app${path}`,
   },
 };
 

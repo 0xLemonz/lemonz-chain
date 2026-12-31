@@ -284,6 +284,31 @@ export function normalizeCompactPageResponse(raw: CompactPageResponse): CompactP
   };
 }
 
+/**
+ * Phase 12B F-1 — True when a `/v1/compact` page can only belong to the live Cloud-LEC
+ * (BN254 Groth16) chain: at least one block reports `note_tree_size > 0`, while NO tx on
+ * the page carries legacy Halo2 `actions` (`cmx`). On Cloud-LEC the shielded note tree is
+ * filled by BN254 Groth16 mints / transfers (`LECSM1` / `LECS2`) and synced through
+ * `/v1/shielded/leaves`; the legacy Halo2 compact-frontier scan (`scan_compact_page`)
+ * never sees those leaves and would always fail with `E-0403` (`IncompleteData`:
+ * frontier size 0 vs `note_tree_size > 0`).
+ *
+ * Safety: a page carrying ANY legacy action stays on the legacy scan path — even a
+ * malformed / truncated legacy page (prefix-only ciphertext, wrong `note_tree_size`)
+ * still surfaces a real `E-0403`.
+ */
+export function isBn254LeafTreeCompactPage(blocks: readonly CompactBlockJson[]): boolean {
+  let sawNoteTreeGrowth = false;
+  for (const b of blocks) {
+    const size = b.note_tree_size ?? b.metadata?.note_tree_size;
+    if (typeof size === 'number' && Number.isFinite(size) && size > 0) sawNoteTreeGrowth = true;
+    for (const tx of b.txs ?? []) {
+      if (Array.isArray(tx.actions) && tx.actions.length > 0) return false;
+    }
+  }
+  return sawNoteTreeGrowth;
+}
+
 export interface SubtreeEntryJson {
   pool_id: number;
   subtree_index: number;

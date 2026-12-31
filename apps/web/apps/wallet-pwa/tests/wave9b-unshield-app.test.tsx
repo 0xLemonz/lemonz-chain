@@ -620,16 +620,24 @@ describe('Phase 9B Wave 2C — App: Receive one-time address (zuot1…), encrypt
     expect(rec0.owner_pk_hex).toBe(diversifiedPkHex(fx.identity.nkHex, rec0.d_hex));
     expect(body1!.otNextIndex).toBe(1);
 
-    // New one-time address → index 1, fresh, active; index 0 becomes non-active but still listed.
+    // New one-time address → index 1, fresh, active; index 0 is RETIRED (Phase 12B F-2) but still listed.
     click(c.querySelector('[data-testid="receive-onetime-new-button"]'));
     await waitFor(() => c.querySelector('[data-testid="receive-onetime-index"]')?.textContent?.includes('1') === true);
     await waitFor(() => (c.querySelector('[data-testid="receive-onetime-new-button"]') as HTMLButtonElement | null)?.disabled === false);
     await flush(40);
     const body2 = await readVaultBody();
     expect(body2!.otAddresses!.map((r) => r.index)).toEqual([0, 1]);
-    expect(body2!.otAddresses!.every((r) => r.status === 'fresh')).toBe(true);
+    expect(body2!.otAddresses!.map((r) => r.status)).toEqual(['retired', 'fresh']);
     expect(body2!.otNextIndex).toBe(2);
     expect(body2!.otAddresses![1]!.d_hex).not.toBe(rec0.d_hex);
+    // F-2 UI: the previous row now shows the calm Retired badge (not Active), the new row is Active.
+    const rows = Array.from(c.querySelectorAll('[data-testid="receive-onetime-row"]'));
+    expect(rows.map((el) => el.getAttribute('data-status'))).toEqual(['retired', 'fresh']);
+    expect(rows.map((el) => el.querySelector('[data-testid="receive-onetime-row-status"]')?.textContent)).toEqual([
+      'Retired',
+      'Active',
+    ]);
+    expect(c.querySelector('[data-testid="receive-onetime-active-badge"]')?.getAttribute('data-status')).toBe('fresh');
     await waitFor(() => c.querySelector('[data-testid="receive-onetime-index"]')?.textContent?.includes('1') === true);
     const secondAddr = c.querySelector('[data-testid="receive-onetime-address"]')?.textContent ?? '';
     expect(secondAddr.startsWith('zuot1')).toBe(true);
@@ -774,3 +782,80 @@ describe('Phase 9B Wave 2C — App: one-time address auto-rotate on note arrival
 });
 
 void hashNf;
+
+describe('Phase 12B F-2 — New one-time address retires previous fresh entries (used stays used)', () => {
+  it('retires only fresh records before rotating, keeps used unchanged, and renders Used/Retired/Active badges', async () => {
+    const phrase = realWasm.generate_recovery_phrase();
+    const identity = await deriveShieldedIdentityFromPhrase(phrase);
+    const usedD = '0a0b0c0d0e0f1011121314';
+    const freshD = '1a1b1c1d1e1f2021222324';
+    const usedRec: OneTimeAddressRecord = {
+      index: 0,
+      d_hex: usedD,
+      owner_pk_hex: diversifiedPkHex(identity.nkHex, usedD),
+      status: 'used',
+      created_at: 100,
+      used_at: 150,
+      use_count: 1,
+    };
+    const freshRec: OneTimeAddressRecord = {
+      index: 1,
+      d_hex: freshD,
+      owner_pk_hex: diversifiedPkHex(identity.nkHex, freshD),
+      status: 'fresh',
+      created_at: 200,
+    };
+    const bodyHex = encodeWalletVaultBodyHex({
+      v: 2,
+      network: 0x54,
+      history: [],
+      phrase: phrase.toLowerCase(),
+      addressCount: 1,
+      shieldedNotes: [],
+      otAddresses: [usedRec, freshRec],
+      otNextIndex: 2,
+    });
+    const vault = realWasm.LecVault.create(BigInt(1_800_000_000), PASSWORD, '', '', '', bodyHex);
+    const record = await encryptVaultRecord(vault.toBytesHex(), PASSWORD, 0x54);
+    hoisted.store = new MemoryVaultRecordStore();
+    await hoisted.store.save(record);
+    hoisted.loadWasm = async () => realWasm;
+    installFetch({ getLeaves: () => leavesFrom([]) });
+
+    const c = mount(<WalletApp />);
+    await unlockPreSeededVault(c);
+    click(navItem(c, 'Receive'));
+    await waitFor(() => c.querySelectorAll('[data-testid="receive-onetime-row"]').length === 2);
+    // Before rotation: #0 Used, #1 fresh Active (no auto-generation — book already non-empty).
+    const rowsBefore = Array.from(c.querySelectorAll('[data-testid="receive-onetime-row"]'));
+    expect(rowsBefore.map((el) => el.getAttribute('data-status'))).toEqual(['used', 'fresh']);
+    expect(c.querySelector('[data-testid="receive-onetime-active-badge"]')?.getAttribute('data-status')).toBe('fresh');
+
+    click(c.querySelector('[data-testid="receive-onetime-new-button"]'));
+    await waitFor(() => c.querySelector('[data-testid="receive-onetime-index"]')?.textContent?.includes('2') === true);
+    await waitFor(() => (c.querySelector('[data-testid="receive-onetime-new-button"]') as HTMLButtonElement | null)?.disabled === false);
+    await waitFor(async () => {
+      const b = await readVaultBody();
+      return b?.otAddresses?.length === 3 && b.otAddresses[1]?.status === 'retired' && b.otAddresses[2]?.status === 'fresh';
+    }, 15000);
+
+    const b = await readVaultBody();
+    expect(b!.otAddresses!.map((r) => r.index)).toEqual([0, 1, 2]);
+    expect(b!.otAddresses!.map((r) => r.status)).toEqual(['used', 'retired', 'fresh']);
+    // `used` is never overwritten with `retired`.
+    expect(b!.otAddresses![0]!.use_count).toBe(1);
+    expect(b!.otAddresses![0]!.used_at).toBe(150);
+    expect(b!.otNextIndex).toBe(3);
+    // Old addresses remain in the book (scannable / still receive funds).
+    expect(b!.otAddresses![1]!.owner_pk_hex).toBe(freshRec.owner_pk_hex);
+
+    const rowsAfter = Array.from(c.querySelectorAll('[data-testid="receive-onetime-row"]'));
+    expect(rowsAfter.map((el) => el.getAttribute('data-status'))).toEqual(['used', 'retired', 'fresh']);
+    expect(rowsAfter.map((el) => el.querySelector('[data-testid="receive-onetime-row-status"]')?.textContent)).toEqual([
+      'Used',
+      'Retired',
+      'Active',
+    ]);
+    expect(c.querySelector('[data-testid="receive-onetime-active-badge"]')?.getAttribute('data-status')).toBe('fresh');
+  });
+});

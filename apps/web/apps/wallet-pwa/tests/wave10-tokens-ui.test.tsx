@@ -264,6 +264,8 @@ describe('Wave 10 — TokensScreen tabs & notices (EN + FA RTL)', () => {
     for (const id of ['tokens-tab-gallery', 'tokens-tab-create', 'tokens-tab-owner', 'tokens-tab-swap']) {
       expect(html).toContain(`data-testid="${id}"`);
     }
+    // Phase 12B O-1 — <Banner data-testid> now forwards the attribute to the DOM.
+    expect(html).toContain('data-testid="tokens-public-notice"');
     expect(html).toContain('Public/Transparent');
     expect(html).toContain('not shielded');
   });
@@ -354,6 +356,7 @@ describe('Wave 10 — AMM Swap preview + card', () => {
     );
     expect(html).toContain('In v1, token &amp; AMM swaps are Public/Transparent');
     expect(html).toContain('not shielded');
+    expect(html).toContain('data-testid="swap-honest-notice"');
     expect(html).toContain('data-testid="swap-slippage-50"');
     expect(html).toContain('data-testid="swap-slippage-100"');
     expect(html).toContain('data-testid="swap-slippage-300"');

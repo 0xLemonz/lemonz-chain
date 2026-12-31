@@ -269,6 +269,24 @@ export function scanStateLabel(scanComplete: boolean, notSyncedYet: boolean, lan
   return fa ? 'ناتمام — E-0403' : 'incomplete — E-0403';
 }
 
+/**
+ * Phase 12B F-1 — calm honest scan state for the live Cloud-LEC (BN254 Groth16) chain.
+ * There the shielded note tree is synced through `/v1/shielded/leaves` (BN254 notes),
+ * so the legacy Halo2 compact-frontier scan does not apply and must NOT surface E-0403.
+ */
+export function bn254ScanStateLabel(tipHeight: number | null, leavesSynced: boolean, lang: Lang): string {
+  const fa = lang === 'fa';
+  const tip = tipHeight !== null ? String(tipHeight) : '—';
+  if (leavesSynced) {
+    return fa
+      ? `همگام با برگ‌های محرمانهٔ BN254 (ارتفاع نوک ${tip})`
+      : `Synced via BN254 shielded leaves (tip height ${tip})`;
+  }
+  return fa
+    ? `زنجیرهٔ درختی BN254 — در انتظار برگ‌های محرمانه (ارتفاع نوک ${tip})`
+    : `BN254 leaf-tree chain — awaiting shielded leaves (tip height ${tip})`;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Home — Total / Private (Shielded BN254) / Public (tut…) / Pending, all real & live
 // ---------------------------------------------------------------------------------------------
@@ -557,6 +575,7 @@ export function LegacyHalo2SyncDetails({
   progress,
   grafting,
   kickingIdle = false,
+  bn254Tip = null,
   trustState,
   syncing,
   syncErrorCode,
@@ -569,6 +588,8 @@ export function LegacyHalo2SyncDetails({
   progress: WalletProgressLike | null;
   grafting: GraftingInfo;
   kickingIdle?: boolean;
+  /** Phase 12B F-1 — live Cloud-LEC BN254 tip when the legacy Halo2 scan does not apply. */
+  bn254Tip?: number | null;
   trustState: TrustState;
   syncing: boolean;
   syncErrorCode: string | null;
@@ -596,7 +617,13 @@ export function LegacyHalo2SyncDetails({
         <span className="shrink-0 font-mono text-[10px] font-normal text-fg3">legacy</span>
       </summary>
       <div className="border-t border-borderSubtle p-3">
-        {kickingIdle ? (
+        {bn254Tip !== null ? (
+          <Banner tone="info" className="mb-3" data-testid="legacy-halo2-bn254-note">
+            {fa
+              ? `این زنجیرهٔ Cloud-LEC (BN254 Groth16) است: درخت یادداشت‌های محرمانه از /v1/shielded/leaves همگام می‌شود و اسکن قدیمی Halo2 روی compact اعمال نمی‌شود (ارتفاع نوک ${bn254Tip}).`
+              : `This is a live Cloud-LEC (BN254 Groth16) chain: the shielded note tree syncs via /v1/shielded/leaves, so the legacy Halo2 compact scan does not apply (tip height ${bn254Tip}).`}
+          </Banner>
+        ) : kickingIdle ? (
           <Banner tone="info" className="mb-3">
             {fa
               ? 'سینک قدیمی Halo2 هنوز اجرا نشده — «همگام‌سازی» را بزن تا وضعیت قدیمی بارگذاری شود.'

@@ -3,7 +3,7 @@
  * Uses semantic Tailwind tokens only; addresses/amounts are wrapped in
  * `<bdi dir="ltr">` with `tabular-nums`, unknown values render as `—` (never `0`).
  */
-import { useEffect, type ReactNode, type CSSProperties, type ButtonHTMLAttributes } from 'react';
+import { useEffect, type ReactNode, type CSSProperties, type ButtonHTMLAttributes, type HTMLAttributes } from 'react';
 import { describeError, type Lang } from './errors';
 import { formatLem, tokens } from './tokens';
 import { TRUST_STATES, type TrustState } from './trust';
@@ -740,11 +740,12 @@ export function Banner({
   tone = 'info',
   children,
   className,
+  ...rest
 }: {
   tone?: 'info' | 'warn' | 'danger' | 'success';
   children: ReactNode;
   className?: string;
-}) {
+} & Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'children'>) {
   const map: Record<string, string> = {
     info: 'border-info/50 bg-info/10 text-fg',
     warn: 'border-warning/50 bg-warning/10 text-fg',
@@ -752,7 +753,7 @@ export function Banner({
     success: 'border-success/50 bg-success/10 text-fg',
   };
   return (
-    <div role="note" className={cx('rounded-card border px-3 py-2 text-xs leading-5', map[tone], className)}>
+    <div role="note" {...rest} className={cx('rounded-card border px-3 py-2 text-xs leading-5', map[tone], className)}>
       {children}
     </div>
   );

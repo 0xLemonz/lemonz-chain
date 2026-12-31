@@ -28,6 +28,7 @@ import {
   formatLem,
   inputClass,
   isAbortError,
+  isBn254LeafTreeCompactPage,
   lemViewToBigInt,
   loadWasm,
   observedFrom,
@@ -77,6 +78,7 @@ import {
   probePrfSupport,
   recoveryWordCount,
   requestVaultPersistence,
+  retireOneTimeAddress,
   validateVaultRecord,
   type EncryptedVaultRecord,
   type VaultRecordStore,
@@ -108,6 +110,7 @@ import {
   UnlockWalletScreen,
   VaultScreen,
   isShieldedSendBusyPhase,
+  bn254ScanStateLabel,
   scanStateLabel,
   type BalanceView,
   type BridgeShieldUiState,
@@ -246,6 +249,10 @@ export default function App() {
   const [anchorNote, setAnchorNote] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncErrorCode, setSyncErrorCode] = useState<string | null>(null);
+  // Phase 12B F-1 — set when a live Cloud-LEC /v1/compact page is the BN254 Groth16 chain
+  // (note_tree_size > 0 with zero legacy Halo2 actions): shielded leaves sync via
+  // /v1/shielded/leaves and the legacy Halo2 frontier scan does not apply (no E-0403).
+  const [bn254ChainTip, setBn254ChainTip] = useState<number | null>(null);
 
   const [transportConfig, setTransportConfig] = useState<TransportConfig>(DEFAULT_TRANSPORT);
   const [draftTransport, setDraftTransport] = useState<TransportConfig>(DEFAULT_TRANSPORT);
@@ -709,10 +716,19 @@ export default function App() {
     const prevBook = otAddressesRef.current;
     const prevIndex = otNextIndexRef.current;
     try {
+      // Phase 12B F-2 — retire every previous `fresh` one-time address before rotating in a
+      // new one. `used` entries stay `used` (never overwritten); both `used` and `retired`
+      // stay in the book + local scan set so old addresses still receive/spend funds
+      // (retirement is local display policy only — it never blocks funds). The whole book
+      // is persisted in ONE encrypted vault save below.
+      let rotatedBook = prevBook;
+      for (const r of prevBook) {
+        if (r.status === 'fresh') rotatedBook = retireOneTimeAddress(rotatedBook, r.index);
+      }
       const gen = generateNewOneTimeAddress({
         nkHex: id.nkHex,
         networkId,
-        otAddresses: prevBook,
+        otAddresses: rotatedBook,
         otNextIndex: prevIndex,
         nowSec: Math.floor(Date.now() / 1000),
       });
@@ -1859,6 +1875,7 @@ export default function App() {
       setProgress(null);
       setGrafting(EMPTY_GRAFTING);
       setLastHeight(null);
+      setBn254ChainTip(null);
       refreshVaultInfo();
       dispatchOnboarding({ type: 'create-ready', recoveryPhrase: phrase, accountPath: account.account_path() });
     } catch (e) {
@@ -1911,6 +1928,7 @@ export default function App() {
       setLastHeight(null);
       setAnchorNote(null);
       setSyncErrorCode(null);
+      setBn254ChainTip(null);
       setHistory([]);
       refreshVaultInfo();
       dispatchOnboarding({ type: 'create-ready', recoveryPhrase: phrase, accountPath: account.account_path() });
@@ -1946,6 +1964,20 @@ export default function App() {
       }
       const maxBlock = page.blocks.length ? page.blocks[page.blocks.length - 1]!.height : start;
       const targetHeight = page.snapshot?.height ?? maxBlock;
+      // Phase 12B F-1 — on the live Cloud-LEC (BN254 Groth16) chain the shielded note tree is
+      // filled by BN254 mints/transfers (synced through /v1/shielded/leaves), so a compact page
+      // with note_tree_size > 0 and ZERO legacy Halo2 actions has nothing for the legacy Halo2
+      // frontier scan — scan_compact_page would always fail with E-0403 (IncompleteData).
+      // Detect that shape, skip the legacy scan and show a calm honest BN254 status instead.
+      // Any page carrying a legacy action (even a malformed/truncated one) still goes through
+      // scan_compact_page below, so a real E-0403 is preserved.
+      if (transport.getConfig().mode === 'live' && isBn254LeafTreeCompactPage(page.blocks)) {
+        setSyncErrorCode(null);
+        setBn254ChainTip(targetHeight);
+        setSyncing(false);
+        return;
+      }
+      setBn254ChainTip(null);
       const rep = parseJson<Record<string, unknown>>(wallet.scan_compact_page(JSON.stringify(page), BigInt(targetHeight)));
       if (rep.ok !== true) {
         setSyncErrorCode(typeof rep.code === 'string' ? rep.code : 'E-0404');
@@ -2293,6 +2325,7 @@ export default function App() {
       setLastHeight(null);
       setAnchorNote(null);
       setSyncErrorCode(null);
+      setBn254ChainTip(null);
       refreshVaultInfo();
       setVaultPersisted(true);
       setStoredRecord(null);
@@ -2337,6 +2370,7 @@ export default function App() {
     setLastHeight(null);
     setAnchorNote(null);
     setSyncErrorCode(null);
+    setBn254ChainTip(null);
     setHistory([]);
     setNewRecoveryPhrase('');
     setRecoveryInput('');
@@ -2757,7 +2791,7 @@ export default function App() {
             <dt className="text-fg3">{lang === 'fa' ? 'بلاک اسکن‌شده' : 'Scanned height'}</dt>
             <dd>
               <bdi dir="ltr" className="font-mono tabular-nums text-fg">
-                {lastHeight !== null ? lastHeight : '—'}
+                {lastHeight !== null ? lastHeight : bn254ChainTip !== null ? bn254ChainTip : '—'}
               </bdi>
             </dd>
           </div>
@@ -2779,8 +2813,14 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className="text-fg3">{lang === 'fa' ? 'وضعیت اسکن' : 'Scan state'}</dt>
-            <dd className="text-fg2" data-testid="scan-state">
-              {scanStateLabel(balance.scanComplete, notSyncedYet, lang)}
+            <dd
+              className="text-fg2"
+              data-testid="scan-state"
+              data-scan-source={bn254ChainTip !== null ? 'bn254-leaves' : 'legacy-halo2'}
+            >
+              {bn254ChainTip !== null
+                ? bn254ScanStateLabel(bn254ChainTip, shieldedNotesSynced, lang)
+                : scanStateLabel(balance.scanComplete, notSyncedYet, lang)}
             </dd>
           </div>
         </dl>
@@ -2906,7 +2946,8 @@ export default function App() {
             lang={lang}
             progress={progress}
             grafting={grafting}
-            kickingIdle={notSyncedYet}
+            kickingIdle={notSyncedYet && bn254ChainTip === null}
+            bn254Tip={bn254ChainTip}
             trustState={trustState}
             syncing={syncing}
             syncErrorCode={syncErrorCode}

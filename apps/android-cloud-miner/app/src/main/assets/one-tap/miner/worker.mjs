@@ -45,6 +45,7 @@ var LEASE_RATIO_BOTH_BOOST = 0.59;
 var REQUESTS_LEASE_CAP_BOTH_BOOST = Math.floor(REQUESTS_LIMIT * LEASE_RATIO_BOTH_BOOST);
 var ROWS_READ_LEASE_CAP_BOTH_BOOST = Math.floor(ROWS_READ_LIMIT * LEASE_RATIO_BOTH_BOOST);
 var ROWS_WRITTEN_LEASE_CAP_BOTH_BOOST = Math.floor(ROWS_WRITTEN_LIMIT * LEASE_RATIO_BOTH_BOOST);
+var MAX_DAILY_ROWS_WRITTEN_CEILING = Math.floor(ROWS_WRITTEN_LIMIT * 0.77);
 var LOAD_WARN_RATIO = 0.65;
 var MAX_EPOCH_NULLIFIERS = EPOCH_BLOCKS * MAX_ACTION_WEIGHT;
 var MAX_OUTBOX_BYTES_PENDING = 64 * 1024 * 1024;
@@ -1612,7 +1613,7 @@ function solveBounded(opts) {
   const maxHashes = Math.max(0, Math.min(Math.floor(opts.maxHashes), HASHES_PER_INVOCATION));
   const deadlineMs = Math.max(0, Math.min(opts.deadlineMs, CPU_GUARD_MS));
   const target256 = opts.targetU256;
-  const t0 = opts.tickStartMs;
+  const t0 = opts.solveStartMs;
   const base = powPrefixHasher(opts.headerBytes, opts.domain);
   const elapsed = () => Math.max(0, opts.nowMs() - t0);
   if (opts.nowMs() - t0 >= deadlineMs) {
@@ -1790,12 +1791,13 @@ async function runMinerTick(deps) {
       };
     }
     const headerBytes = encodeLightPowHeader(header);
+    const solveStartMs = deps.nowMs();
     const solve = solveBounded({
       maxHashes: deps.maxHashes ?? HASHES_PER_INVOCATION,
       deadlineMs: deps.cpuGuardMs ?? CPU_GUARD_MS,
       nonceBase,
       nowMs: deps.nowMs,
-      tickStartMs: t0,
+      solveStartMs,
       targetU256: header.target << 192n,
       headerBytes,
       domain
@@ -2037,7 +2039,7 @@ var MinerDO = class {
   }
   nowMs() {
     if (this.env.NOW_MS) return this.env.NOW_MS();
-    if (this.env.NOW) return this.env.NOW();
+    if (this.env.NOW) return this.env.NOW() * 1e3;
     return Date.now();
   }
   init() {

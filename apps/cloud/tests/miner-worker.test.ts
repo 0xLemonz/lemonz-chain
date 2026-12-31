@@ -138,7 +138,7 @@ describe('miner-entry — scheduled() Cron-only tick', () => {
     expect(summary.error).toMatch(/EXPECTED_GENESIS_HASH/);
   });
 
-  it('nowMsOf converts env.NOW() seconds to milliseconds: a 1 s clock advance reports elapsed_ms=1000, not 1 (#604)', async () => {
+  it('nowMsOf converts env.NOW() seconds to milliseconds: a 1 s clock advance reports elapsed_ms=1000, not 1, and the solve guard still allows hashing (#604 + solveBounded fix)', async () => {
     const card = await signCard({ now: NOW });
     const clock = { sec: NOW };
     const logs: string[] = [];
@@ -166,8 +166,10 @@ describe('miner-entry — scheduled() Cron-only tick', () => {
     const line = JSON.parse(logs[0]!) as { event: string; elapsed_ms: number; hashes: number };
     expect(line.event).toBe('miner_tick');
     expect(line.elapsed_ms).toBe(1000);
-    // 1000 ms > CPU_GUARD_MS ⇒ the bounded solver hashes zero times.
-    expect(line.hashes).toBe(0);
+    // The 1000 ms fetch/setup delay happens BEFORE solving starts, so the 6 ms CPU
+    // guard is measured from solveStartMs and the solver still runs its full 96-hash budget.
+    expect(line.hashes).toBe(96);
+    expect(summary.hashes).toBe(96);
   });
 
   it('Alarm-Boost: scheduled() only arms MinerDO via /arm (no direct tick)', async () => {

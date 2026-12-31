@@ -522,6 +522,18 @@ export interface IndexerRequestOptions {
 /** Strict typed indexer client over the protected transport. */
 export class IndexerClient {
   private readonly etagCache = new Map<string, { etag: string; body: unknown }>();
+
+  /** Node/genesis-namespaced ETag cache key (Agent #630). */
+  private etagKey(path: string): string {
+    const node = this.lastLoad?.nodeId ?? '';
+    const genesis = this.lastLoad?.genesis ?? '';
+    return `${node}|${genesis}|${path}`;
+  }
+
+  /** Visible for tests: number of cached ETag entries. */
+  get etagCacheSize(): number {
+    return this.etagCache.size;
+  }
   /** Parsed `X-LEC-*` info for the most recent response (drives LoadBadge). */
   lastLoad: LoadHeaderInfo | null = null;
   /** Unified telemetry snapshot of the most recent response. */
@@ -530,7 +542,10 @@ export class IndexerClient {
   constructor(private readonly transport: TransportController) {}
 
   private async getJson<T>(path: string, opts: IndexerRequestOptions = {}): Promise<T> {
-    const cached = this.etagCache.get(path);
+    // Agent #630: key the ETag cache by the last seen node/genesis so a failover to a
+    // different node can never replay another node's 304 body.
+    const cacheKey = this.etagKey(path);
+    const cached = this.etagCache.get(cacheKey);
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (cached?.etag) headers['If-None-Match'] = cached.etag;
     const res = await this.transport.fetch(path, { headers, signal: opts.signal });
@@ -559,9 +574,16 @@ export class IndexerClient {
     }
 
     let body: unknown = null;
-    try {
-      body = await res.json();
-    } catch {
+    // Agent #630: never call res.json() on a non-JSON body (e.g. an HTML SPA fallback).
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const jsonLike = contentType === '' || contentType.includes('json') || contentType.includes('text/plain');
+    if (jsonLike) {
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+    } else {
       body = null;
     }
     if (!res.ok) {
@@ -592,8 +614,12 @@ export class IndexerClient {
     const etag = res.headers.get('etag');
     if (etag) {
       // Only a bounded in-memory cache (per client instance, cleared on reload).
-      if (this.etagCache.size > 32) this.etagCache.clear();
-      this.etagCache.set(path, { etag, body });
+      // Agent #630: FIFO-evict the oldest entry instead of clearing the whole cache.
+      if (this.etagCache.size >= 32) {
+        const oldest = this.etagCache.keys().next().value;
+        if (oldest !== undefined) this.etagCache.delete(oldest);
+      }
+      this.etagCache.set(this.etagKey(path), { etag, body });
     }
     const obj = body as { snapshot?: SnapshotInfo };
     if (obj.snapshot) obj.snapshot = normalizeSnapshotInfo(obj.snapshot);

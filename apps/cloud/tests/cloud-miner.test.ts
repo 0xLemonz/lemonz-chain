@@ -192,7 +192,7 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
       deadlineMs: 6,
       nonceBase: 0n,
       nowMs: () => 0,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256,
       headerBytes,
       domain: domain(),
@@ -214,7 +214,7 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
       deadlineMs: 6,
       nonceBase: 0n,
       nowMs: () => 0, // never advances ⇒ deadline never fires
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: 0n, // impossible
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
@@ -224,7 +224,7 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
     expect(res.stoppedBy).toBe('budget');
   });
 
-  it('CPU guard: stops at the first 16-hash check after 6 ms from tickStart (stoppedBy=deadline)', () => {
+  it('CPU guard: stops at the first 16-hash check after 6 ms from solveStartMs (stoppedBy=deadline)', () => {
     const header = buildCandidateHeader(parseWorkBody(workBody(NOW), NOW), { address: ADDRESS, nowSec: NOW });
     let t = 0;
     const nowMs = () => {
@@ -237,7 +237,7 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
       deadlineMs: 6,
       nonceBase: 0n,
       nowMs,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: 0n,
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
@@ -258,7 +258,7 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
       deadlineMs: 6,
       nonceBase: 0n,
       nowMs: slowNow,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: 0n,
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
@@ -268,14 +268,14 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
     expect(res2.hashes).toBeLessThan(96);
   });
 
-  it('deadlineMs is hard-capped at 6 ms and an already-over-budget tick hashes zero times', () => {
+  it('deadlineMs is hard-capped at 6 ms and a solve already past its 6 ms solve budget hashes zero times', () => {
     const header = buildCandidateHeader(parseWorkBody(workBody(NOW), NOW), { address: ADDRESS, nowSec: NOW });
     const res = solveBounded({
       maxHashes: 96,
       deadlineMs: 1_000, // clamped to 6
       nonceBase: 0n,
       nowMs: () => 5_999,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: 0n,
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
@@ -289,13 +289,53 @@ describe('cloud-miner — solveBounded (96 hashes / 6 ms guard / pure BLAKE3)', 
       deadlineMs: 6,
       nonceBase: 0n,
       nowMs: () => 6,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: 0n,
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
     });
     expect(res2.hashes).toBe(0);
     expect(res2.stoppedBy).toBe('deadline');
+  });
+
+  it('CPU guard is measured from solveStartMs (instant solving begins), not the tick/epoch start — 500 ms fetch regression', () => {
+    const header = buildCandidateHeader(parseWorkBody(workBody(NOW), NOW), { address: ADDRESS, nowSec: NOW });
+    const headerBytes = encodeLightPowHeader(header);
+    // Solve begins 500 ms into the tick (after the ~500 ms /v1/work fetch) with a frozen clock:
+    // the full 96-hash budget still runs and elapsedMs is measured from solveStartMs (= 0).
+    const res = solveBounded({
+      maxHashes: 96,
+      deadlineMs: 6,
+      nonceBase: 0n,
+      nowMs: () => 500,
+      solveStartMs: 500,
+      targetU256: 0n,
+      headerBytes,
+      domain: domain(),
+    });
+    expect(res.stoppedBy).toBe('budget');
+    expect(res.hashes).toBe(96);
+    expect(res.elapsedMs).toBe(0);
+
+    // A slow solve (2 ms per check) starting at 500 ms still hits the 6 ms guard at 48 hashes.
+    let slow = 500;
+    const slowNow = () => {
+      const v = slow;
+      slow += 2;
+      return v;
+    };
+    const res2 = solveBounded({
+      maxHashes: 96,
+      deadlineMs: 6,
+      nonceBase: 0n,
+      nowMs: slowNow,
+      solveStartMs: 500,
+      targetU256: 0n,
+      headerBytes,
+      domain: domain(),
+    });
+    expect(res2.stoppedBy).toBe('deadline');
+    expect(res2.hashes).toBe(48);
   });
 });
 
@@ -312,7 +352,7 @@ function findWinningTick(baseNow: number): { nowSec: number; work: Record<string
       deadlineMs: 6,
       nonceBase: deriveNonceBase(seed, work.height, work.hash, tickIdFor(nowSec)),
       nowMs: () => 0,
-      tickStartMs: 0,
+      solveStartMs: 0,
       targetU256: header.target << 192n,
       headerBytes: encodeLightPowHeader(header),
       domain: domain(),
@@ -367,6 +407,33 @@ describe('cloud-miner — runMinerTick orchestration', () => {
     expect(res.stoppedBy).toBe('budget');
     expect(res.probes).toBe(1);
     expect(calls.map((c) => c.url)).toEqual([`${card.url}/v1/work`]);
+  });
+
+  it('regression: a 500 ms /v1/work fetch does NOT consume the 6 ms CPU solve guard — still hashes 96 (elapsedMs=500)', async () => {
+    const card = await signCard({ now: NOW });
+    let clock = 0;
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.endsWith('/v1/work')) {
+        clock += 500; // ~500 ms network round-trip to /v1/work
+        return jsonRes(workBody(NOW), { headers: okWorkHeaders() });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const res = await runMinerTick({
+      pins: PINS,
+      cards: [card],
+      minerId: MINER_ID,
+      seed: SEED,
+      payoutAddress: ADDRESS,
+      nowSec: NOW,
+      nowMs: () => clock,
+      fetchImpl,
+    });
+    expect(res.outcome).toBe('not_found');
+    expect(res.hashes).toBe(96);
+    expect(res.stoppedBy).toBe('budget');
+    // Total tick elapsedMs stays observable (from tick start), while the solve budget started at 500 ms.
+    expect(res.elapsedMs).toBe(500);
   });
 
   it('found ⇒ POSTs a canonical LECBLK1 wire with AbortSignal/redirect:error/X-LEC-Miner-Id and returns submitted', async () => {

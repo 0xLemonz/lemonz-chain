@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LIVE_INDEXER_BASE,
   handleProxy,
+  isSafeUpstreamHeaderValue,
   resolveUpstreamBase,
   type PagesFunctionContext,
 } from '../functions/v1/[[path]]';
@@ -116,6 +117,62 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(resolveUpstreamBase()).toBe(LIVE_INDEXER_BASE);
     expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://indexer.example/app/' })).toBe('https://indexer.example/app');
     expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'http://insecure.example' })).toBe(LIVE_INDEXER_BASE);
+  });
+
+  it('forwards Cloud-LEC edge diagnostic headers (X-LEC-Load/Quota/Genesis/Node/Failover, Retry-After, ETag) and drops unsafe values', async () => {
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-lec-load': 'ok',
+          'x-lec-quota': 'read=1;write=0;req=2;solo=0;reset=1798761600',
+          'x-lec-genesis': '99'.repeat(32),
+          'x-lec-node': 'local-no',
+          'x-lec-cache': 'MISS',
+          'x-lec-failover': 'https://node2.example.org',
+          'etag': '"abcdef0123"',
+          'retry-after': '42',
+          'x-lec-evil': 'must-not-pass',
+        },
+      })) as typeof fetch;
+    const res = await handleProxy(makeRequest('https://lemonz-explorer.pages.dev/v1/tip'), { fetchImpl });
+    expect(res.headers.get('x-lec-load')).toBe('ok');
+    expect(res.headers.get('x-lec-quota')).toBe('read=1;write=0;req=2;solo=0;reset=1798761600');
+    expect(res.headers.get('x-lec-genesis')).toBe('99'.repeat(32));
+    expect(res.headers.get('x-lec-node')).toBe('local-no');
+    expect(res.headers.get('x-lec-cache')).toBe('MISS');
+    expect(res.headers.get('x-lec-failover')).toBe('https://node2.example.org');
+    expect(res.headers.get('etag')).toBe('"abcdef0123"');
+    expect(res.headers.get('retry-after')).toBe('42');
+    expect(res.headers.get('x-lec-evil')).toBeNull();
+    // The proxy keeps its own no-store (live breaker state is never cached).
+    expect(res.headers.get('cache-control')).toBe('no-store');
+
+    // Unsafe / out-of-vocabulary upstream values are silently dropped.
+    expect(isSafeUpstreamHeaderValue('x-lec-failover', 'http://insecure.example')).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-lec-failover', 'https://evil.example/path?x=1')).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-lec-load', '<script>')).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-lec-quota', 'read=1\r\nset-cookie: x')).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-lec-genesis', 'zz'.repeat(32))).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-lec-node', 'a'.repeat(100))).toBe(false);
+
+    const evilImpl = (async () =>
+      new Response('{}', {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-lec-load': 'not-a-level',
+          'x-lec-failover': 'http://insecure.example',
+          'x-lec-genesis': 'not-hex',
+          'etag': 'bad etag"',
+        },
+      })) as typeof fetch;
+    const evil = await handleProxy(makeRequest('https://lemonz-explorer.pages.dev/v1/tip'), { fetchImpl: evilImpl });
+    expect(evil.headers.get('x-lec-load')).toBeNull();
+    expect(evil.headers.get('x-lec-failover')).toBeNull();
+    expect(evil.headers.get('x-lec-genesis')).toBeNull();
+    expect(evil.headers.get('etag')).toBeNull();
   });
 
   it('exported onRequest wires Cloudflare Pages context and env override to the handler', async () => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   handleRequest,
   probePqCapability,
+  resetAllIsolateState,
   resetPqProbeForTest,
   resetQuotaClient,
   type WorkerEnv,
@@ -11,12 +12,13 @@ import { buildBundle, buildTruncatedActionBundle, toHexStr } from './helpers/bun
 import { sha256, toHex, utf8Encode, canonicalJson } from '../src/crypto';
 import { computeTxid, parseBundle } from '../src/bundle';
 import { peerCardSigningBytes } from '../src/peer-card';
-import { LecError, MAX_BLOCK_BYTES, MAX_TX_BODY_BYTES } from '../src/types';
+import { BOOTSTRAP_QUANTA, LecError, MAX_BLOCK_BYTES, MAX_TX_BODY_BYTES } from '../src/types';
 
 const NOW = 1_800_000_000; // fixed clock
 const ORIGIN = 'https://lec.example.org';
 
 async function makeWorker(overrides: Partial<WorkerEnv> = {}) {
+  resetAllIsolateState();
   const tdo = await makeTestDo({}, NOW);
   const namespace = new InProcessDoNamespace(tdo.doObj);
   const cache = new InMemoryEdgeCache();
@@ -389,9 +391,9 @@ describe('GET /v1/bundles/:height — edge cache, negative TTL, read-spam defenc
     // Zero additional DO reads for bundle data; only the quota ledger grants touched the DO.
     expect(namespace.countPathPrefix('/internal/bundles/')).toBe(bundleReadsAfterWarm);
     expect(namespace.countPathPrefix('/internal/bundles/')).toBeLessThanOrEqual(2);
-    // Quota ledger grants are bounded: request leases renew at 80% (2,000/2,500)
-    // ⇒ ~6 request grants + 1 rows_read grant for the whole 10,000-request spam.
-    expect(namespace.countPathPrefix('/internal/quota/grant')).toBeLessThanOrEqual(8);
+    // Adaptive leases ramp 25 → 2,500 and renew at 80% ⇒ O(log) ramp grants plus
+    // 10,000 / (0.8 × 2,500) ≈ 5 steady-state grants, still bounded (≪ 10,000).
+    expect(namespace.countPathPrefix('/internal/quota/grant')).toBeLessThanOrEqual(30);
     // No DO data-table writes at all during the spam (only quota_lease ledger rows).
     expect(doObj.dataWrites).toBe(dataWritesBefore);
     expect(sql.countDataWrites()).toBe(0);
@@ -589,5 +591,212 @@ describe('Phase 6 — streaming body cap without Content-Length (no unbounded is
     const bundle = buildBundle(2, { seed: 99, circuitVersion: 3 });
     const res = await handleRequest(post('/v1/submit', bundle), env);
     expect(res.status).toBe(202);
+  });
+});
+
+
+describe('Phase 7 Wave 3 — cold-isolate adaptive lease ladder (live 2026-12-31 QUOTA_SHED regression)', () => {
+  function coldEnv(namespace: InProcessDoNamespace, meta: { genesis_hash: string; pvk_sha256: string }): WorkerEnv {
+    return {
+      CHAIN_DO: namespace,
+      GENESIS_HASH: meta.genesis_hash,
+      CHAIN_ID: 'lec-cloud-1',
+      NETWORK_ID: '1',
+      CIRCUIT_VERSION: '3',
+      PVK_SHA256: meta.pvk_sha256,
+      NODE_ID: 'abc12345deadbeef',
+      LEC_STORAGE: 'do',
+      EDGE_CACHE: new InMemoryEdgeCache(),
+      LOGGER: { log: () => undefined },
+      NOW: () => NOW,
+    };
+  }
+
+  it('57 cold isolates × 1 request then vanish: req_reserved=1,824 (2.8% of the 65,000 cap), ledger_writes=114, state ok', async () => {
+    resetAllIsolateState();
+    const tdo = await makeTestDo({}, NOW);
+    const namespace = new InProcessDoNamespace(tdo.doObj);
+    const meta = tdo.doObj.readMeta();
+    for (let i = 0; i < 57; i++) {
+      // Fresh module memory per request = a brand-new cold isolate (fresh client).
+      resetAllIsolateState();
+      const res = await handleRequest(get('/v1/tip'), coldEnv(namespace, meta));
+      expect(res.status, `cold isolate ${i}`).toBe(200);
+      await res.arrayBuffer();
+    }
+    const ledger = tdo.doObj.getLedger(NOW);
+    expect(ledger.req_reserved).toBe(57 * BOOTSTRAP_QUANTA.requests); // 57 × 32 = 1,824
+    expect(ledger.req_reserved).toBe(1_824);
+    expect(ledger.req_reserved / 65_000).toBeLessThan(0.03); // 2.8% of the 65,000 lease cap
+    expect(ledger.read_reserved).toBe(57 * BOOTSTRAP_QUANTA.rows_read); // 14,592
+    expect(ledger.solo_req_reserved).toBe(0);
+    expect(ledger.ledger_writes).toBe(114); // 57 × (requests + rows_read) grants
+    expect(ledger.state).toBe('ok'); // not warn (65%), not limit (85%)
+    // The 65,000/day lease ceiling is still virtually untouched.
+    const g = tdo.doObj.grantLease('requests', 2_500, NOW);
+    expect(g.granted).toBe(true);
+    expect(tdo.doObj.getLedger(NOW).req_reserved).toBeLessThan(0.1 * 100_000);
+  });
+
+  it('60 cold isolates calling /v1/work once each: solo_req_reserved=480 (≪ 6,500) and state stays ok', async () => {
+    resetAllIsolateState();
+    const tdo = await makeTestDo({}, NOW);
+    const namespace = new InProcessDoNamespace(tdo.doObj);
+    const meta = tdo.doObj.readMeta();
+    for (let i = 0; i < 60; i++) {
+      resetAllIsolateState();
+      const req = new Request(`${ORIGIN}/v1/work`, {
+        method: 'GET',
+        headers: { 'X-LEC-Miner-Id': `0123456789abcdef${String(i).padStart(2, '0')}` },
+      });
+      const res = await handleRequest(req, coldEnv(namespace, meta));
+      expect(res.status, `cold work isolate ${i}`).toBe(200);
+      await res.arrayBuffer();
+    }
+    const ledger = tdo.doObj.getLedger(NOW);
+    expect(ledger.solo_req_reserved).toBe(60 * BOOTSTRAP_QUANTA.solo_requests); // 480
+    expect(ledger.solo_req_reserved).toBeLessThan(0.1 * 6_500);
+    expect(ledger.req_reserved).toBe(60 * BOOTSTRAP_QUANTA.requests); // 1,920
+    expect(ledger.read_reserved).toBe(60 * BOOTSTRAP_QUANTA.rows_read); // 15,360
+    expect(ledger.ledger_writes).toBe(180); // 60 × 3 grants
+    expect(ledger.state).toBe('ok');
+  });
+
+  it('500 cold isolates × 1 request stress: req_reserved=16,000 (24.6% of the 65,000 cap), ledger_writes=1,000 ≤ 11,520 and total rows-written ≤ 77%', async () => {
+    resetAllIsolateState();
+    const tdo = await makeTestDo({}, NOW);
+    const namespace = new InProcessDoNamespace(tdo.doObj);
+    const meta = tdo.doObj.readMeta();
+    for (let i = 0; i < 500; i++) {
+      resetAllIsolateState();
+      const res = await handleRequest(get('/v1/tip'), coldEnv(namespace, meta));
+      expect(res.status, `cold isolate ${i}`).toBe(200);
+      await res.arrayBuffer();
+    }
+    const ledger = tdo.doObj.getLedger(NOW);
+    expect(ledger.req_reserved).toBe(500 * BOOTSTRAP_QUANTA.requests); // 16,000
+    expect(ledger.req_reserved).toBe(16_000);
+    expect(Math.round((ledger.req_reserved / 65_000) * 1000) / 10).toBe(24.6); // 24.6% of the lease cap
+    expect(ledger.req_reserved).toBeLessThan(0.65 * 100_000); // far below the 65% warn mark
+    expect(ledger.read_reserved).toBe(500 * BOOTSTRAP_QUANTA.rows_read); // 128,000
+    expect(ledger.solo_req_reserved).toBe(0);
+    expect(ledger.ledger_writes).toBe(1_000); // 500 × 2 grants
+    expect(ledger.ledger_writes).toBeLessThanOrEqual(11_520);
+    // DO SQLite Free invariant: write_reserved + alarm_write_used + ledger_writes ≤ 77,000 (77%).
+    const totalWritten = ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes;
+    expect(totalWritten).toBeLessThanOrEqual(77_000);
+    expect(totalWritten).toBeLessThanOrEqual(0.77 * 100_000);
+    expect(ledger.state).toBe('ok');
+    // Every cold isolate is served; the quota breaker never trips.
+    expect(tdo.doObj.grantLease('requests', 2_500, NOW).granted).toBe(true);
+  });
+});
+
+describe('Phase 7 Wave 3 — per-isolate caching survives workerd per-request env proxies (Jack #633 / Suçuk #631)', () => {
+  it('two sequential requests with DIFFERENT env object instances share the SAME cached lease (no new grants)', async () => {
+    const { env, doObj, namespace } = await makeWorker();
+    const envA = { ...env };
+    const envB = { ...env };
+    expect(envA).not.toBe(envB);
+    const r1 = await handleRequest(get('/v1/tip'), envA);
+    expect(r1.status).toBe(200);
+    await r1.arrayBuffer();
+    const grantsAfterFirst = namespace.countPathPrefix('/internal/quota/grant');
+    expect(grantsAfterFirst).toBe(2); // requests + rows_read bootstrap leases
+    const ledgerAfterFirst = doObj.getLedger(NOW);
+    expect(ledgerAfterFirst.active_leases).toBe(2);
+    expect(ledgerAfterFirst.req_reserved).toBe(BOOTSTRAP_QUANTA.requests);
+
+    // A brand-new env PROXY object (what workerd really passes per request): cache HIT.
+    const r2 = await handleRequest(get('/v1/tip'), envB);
+    expect(r2.status).toBe(200);
+    await r2.arrayBuffer();
+    expect(namespace.countPathPrefix('/internal/quota/grant')).toBe(grantsAfterFirst); // zero new leases
+    const ledgerAfterSecond = doObj.getLedger(NOW);
+    expect(ledgerAfterSecond.active_leases).toBe(2); // NOT 4
+    expect(ledgerAfterSecond.req_reserved).toBe(BOOTSTRAP_QUANTA.requests); // granted once
+  });
+
+  it('20 × GET /random-404 and 20 × GET /health create ZERO new leases and reserve zero quota', async () => {
+    const { env, doObj, namespace } = await makeWorker();
+    const grantsBefore = namespace.countPathPrefix('/internal/quota/grant');
+    for (let i = 0; i < 20; i++) {
+      const h = await handleRequest(get('/health'), { ...env });
+      expect(h.status).toBe(200);
+      await h.arrayBuffer();
+      const nf = await handleRequest(get(`/random-404-${i}`), { ...env });
+      expect(nf.status).toBe(404);
+      expect(((await nf.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-0404');
+    }
+    expect(namespace.countPathPrefix('/internal/quota/grant')).toBe(grantsBefore);
+    const ledger = doObj.getLedger(NOW);
+    expect(ledger.active_leases).toBe(0);
+    expect(ledger.req_reserved).toBe(0);
+    expect(ledger.read_reserved).toBe(0);
+    expect(ledger.ledger_writes).toBe(0);
+  });
+});
+
+describe('Phase 7 Wave 3 — breaker-open diagnostics & Retry-After bounds (Bob #627)', () => {
+  it('requests ceiling exhausted ⇒ /health and /v1/status stay 200 (degraded, quota_state=limit) while /v1/tip stays 503 — zero DO data RPCs', async () => {
+    const { env, doObj, namespace } = await makeWorker();
+    // Exhaust the 65% requests lease ceiling exactly like the live incident (26 × 2,500).
+    for (let i = 0; i < 26; i++) expect(doObj.grantLease('requests', 2_500, NOW).granted).toBe(true);
+    resetQuotaClient(env);
+
+    const tip = await handleRequest(get('/v1/tip'), { ...env });
+    expect(tip.status).toBe(503);
+    expect(tip.headers.get('x-lec-load')).toBe('limit');
+    expect(((await tip.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1102');
+
+    const doCallsAfterBreaker = namespace.calls.length;
+    const health = await handleRequest(get('/health'), { ...env });
+    expect(health.status).toBe(200);
+    assertCommonHeaders(health);
+    const hb = (await health.json()) as Record<string, unknown>;
+    expect(hb).toMatchObject({ ok: true, quota_state: 'warn' });
+
+    const status = await handleRequest(get('/v1/status'), { ...env });
+    expect(status.status).toBe(200);
+    assertCommonHeaders(status);
+    const sb = (await status.json()) as Record<string, unknown>;
+    expect(sb).toMatchObject({ ok: true, degraded: true, quota_state: 'limit', load: 'limit', height: null });
+    expect((sb.quota as { state: string }).state).toBe('warn');
+    expect((sb.quota as { req_reserved: number }).req_reserved).toBe(65_000);
+
+    // /v1/status never touched the DO data path (only /health's own /internal/status read did).
+    const statusRcalls = namespace.calls.slice(doCallsAfterBreaker);
+    expect(statusRcalls.some((p) => p.startsWith('/internal/quota/grant'))).toBe(false);
+  });
+
+  it('Retry-After stays bounded: seconds-to-midnight + anti-stampede jitter 0..900 (Suçuk #631 keeps the jitter)', async () => {
+    const tdo = await makeTestDo({}, NOW);
+    const namespace = new InProcessDoNamespace(tdo.doObj);
+    const meta = tdo.doObj.readMeta();
+    for (let i = 0; i < 26; i++) tdo.doObj.grantLease('requests', 2_500, NOW);
+    resetAllIsolateState();
+    const makeEnv = (): WorkerEnv => ({
+      CHAIN_DO: namespace,
+      GENESIS_HASH: meta.genesis_hash,
+      CHAIN_ID: 'lec-cloud-1',
+      NETWORK_ID: '1',
+      CIRCUIT_VERSION: '3',
+      PVK_SHA256: meta.pvk_sha256,
+      NODE_ID: 'abc12345deadbeef',
+      LEC_STORAGE: 'do',
+      EDGE_CACHE: new InMemoryEdgeCache(),
+      LOGGER: { log: () => undefined },
+      NOW: () => NOW,
+    });
+    const a = await handleRequest(get('/v1/tip'), makeEnv());
+    expect(a.status).toBe(503);
+    const secsToMidnight = (Math.floor(NOW / 86400) + 1) * 86400 - NOW;
+    const ra = Number(a.headers.get('retry-after'));
+    expect(ra).toBeGreaterThanOrEqual(secsToMidnight);
+    expect(ra).toBeLessThanOrEqual(secsToMidnight + 900);
+    // A follow-up /v1/status sees the same open breaker and answers degraded 200 with X-LEC-Load: limit.
+    const b = await handleRequest(get('/v1/status'), makeEnv());
+    expect(b.status).toBe(200);
+    expect(b.headers.get('x-lec-load')).toBe('limit');
   });
 });

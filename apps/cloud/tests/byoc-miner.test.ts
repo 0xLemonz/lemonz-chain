@@ -9,7 +9,7 @@ import {
   parseCliArgs,
   type ByocMinerOptions,
 } from '../tools/byoc-miner';
-import { handleRequest, type WorkerEnv } from '../src/worker';
+import { handleRequest, resetAllIsolateState, type WorkerEnv } from '../src/worker';
 import { makeTestDo } from './helpers/node-sql';
 import { compileGateWasm, fixturePinnedKeys } from './helpers/groth16-fixtures';
 
@@ -18,6 +18,7 @@ const PRIMARY = 'https://lec.example.org';
 const BACKUP = 'https://backup.example.org';
 
 async function makeEnv(extra: { genesisHash?: string; pvkSha256?: string } = {}) {
+  resetAllIsolateState();
   const tdo = await makeTestDo(
     {
       ...(extra.genesisHash ? { GENESIS_HASH: extra.genesisHash } : {}),

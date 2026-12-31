@@ -38,6 +38,7 @@ import {
   MAX_BUNDLES_PER_BLOCK,
   MAX_TX_BODY_BYTES,
   SENSITIVE_QUERY_PARAMS,
+  SOLO_REQ_CAP,
   WORK_CACHE_TTL_SECONDS,
   WORK_CLIENT_BURST,
   WORK_CLIENT_REFILL_S,
@@ -71,6 +72,7 @@ import {
   EdgeQuotaClient,
   loadHeaderValue,
   nextUtcMidnight,
+  parseLeaseCeilingRatio,
   quotaFailureCode,
   quotaHeaderValue,
 } from './quota-lease';
@@ -184,7 +186,19 @@ export function resetPqProbeForTest(): void {
 
 // ───────────────────────────── Per-isolate quota clients ─────────────────────────────
 
-const quotaClients = new WeakMap<object, EdgeQuotaClient>();
+/**
+ * Suçuk #631 (P0): workerd hands every invocation a FRESH `env` proxy object, so a
+ * `WeakMap<object, …>` keyed by `env` misses on every single request — the per-isolate
+ * lease cache never hit in production and every request re-granted full leases.
+ * Cache per isolate on a STABLE string key instead (module memory = isolate memory).
+ */
+function isolateKeyOf(env: WorkerEnv): string {
+  return `${env.CHAIN_ID ?? 'lec-cloud-1'}|${env.NETWORK_ID ?? '1'}|${env.CHAIN_DO_NAME ?? 'lec-cloud-1'}`;
+}
+
+const quotaClients = new Map<string, EdgeQuotaClient>();
+/** Latest invocation's env — grant closures always use the CURRENT request's proxy. */
+let currentQuotaEnv: WorkerEnv | null = null;
 
 function nowOf(env: WorkerEnv): number {
   return env.NOW ? Math.floor(env.NOW()) : Math.floor(Date.now() / 1000);
@@ -230,11 +244,14 @@ async function doRpc(
 }
 
 function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
-  let client = quotaClients.get(env);
+  currentQuotaEnv = env;
+  const key = isolateKeyOf(env);
+  let client = quotaClients.get(key);
   if (!client) {
     client = new EdgeQuotaClient({
       grant: async (resource: QuotaResource, quantum: number, nowSec: number) => {
-        const r = await doRpc(env, '/internal/quota/grant', {
+        const activeEnv = currentQuotaEnv ?? env;
+        const r = await doRpc(activeEnv, '/internal/quota/grant', {
           method: 'POST',
           body: { resource, quantum, nowSec },
         });
@@ -254,17 +271,23 @@ function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
           ledger: b.ledger ?? null,
         };
       },
-      now: () => nowOf(env),
+      now: () => nowOf(currentQuotaEnv ?? env),
       failoverUrl: safeFailoverUrl(env),
     });
-    quotaClients.set(env, client);
+    quotaClients.set(key, client);
   }
   return client;
 }
 
-/** Test helper: clear the cached quota client for an env object. */
+/** Test helper: clear the cached quota client for an env's isolate key. */
 export function resetQuotaClient(env: WorkerEnv): void {
-  quotaClients.delete(env);
+  quotaClients.delete(isolateKeyOf(env));
+}
+
+/** Test helper: clear every cached per-isolate quota client and token bucket. */
+export function resetAllIsolateState(): void {
+  quotaClients.clear();
+  bucketSets.clear();
 }
 
 // ───────────────────────────── Per-client token buckets (Phase 7 Wave 2) ─────────────────────────────
@@ -293,9 +316,12 @@ export class TokenBucketSet {
       this.map.set(key, { tokens: this.burst - 1, last: nowSec });
       return { ok: true, retryAfterSeconds: 0 };
     }
+    // True LRU: a hit refreshes recency (delete + re-set moves the key to the tail).
+    this.map.delete(key);
     const elapsed = Math.max(0, nowSec - e.last);
     e.tokens = Math.min(this.burst, e.tokens + elapsed / this.refillSeconds);
     e.last = nowSec;
+    this.map.set(key, e);
     if (e.tokens >= 1) {
       e.tokens -= 1;
       return { ok: true, retryAfterSeconds: 0 };
@@ -313,23 +339,24 @@ interface EdgeBuckets {
   block: TokenBucketSet;
 }
 
-const bucketSets = new WeakMap<object, EdgeBuckets>();
+const bucketSets = new Map<string, EdgeBuckets>();
 
 function bucketsFor(env: WorkerEnv): EdgeBuckets {
-  let b = bucketSets.get(env);
+  const key = isolateKeyOf(env);
+  let b = bucketSets.get(key);
   if (!b) {
     b = {
       work: new TokenBucketSet(WORK_CLIENT_BURST, WORK_CLIENT_REFILL_S),
       block: new TokenBucketSet(BLOCK_CLIENT_BURST, BLOCK_CLIENT_REFILL_S),
     };
-    bucketSets.set(env, b);
+    bucketSets.set(key, b);
   }
   return b;
 }
 
-/** Test helper: reset per-client token buckets for an env object. */
+/** Test helper: reset per-client token buckets for an env's isolate key. */
 export function resetBuckets(env: WorkerEnv): void {
-  bucketSets.delete(env);
+  bucketSets.delete(isolateKeyOf(env));
 }
 
 const MINER_ID_RE = /^[0-9a-f]{16,32}$/;
@@ -512,6 +539,70 @@ function breakerResponse(acquire: { load: LoadState; retryAfterSeconds: number }
     'Cache-Control': 'no-store',
     'Retry-After': String(retry),
   });
+}
+
+/**
+ * Breaker-open diagnostics: `/health` and `/v1/status` stay reachable (200) from the
+ * isolate-local cached ledger ONLY — zero DO data RPCs and zero quota granted — so
+ * monitors and the explorer never go blind on a QUOTA_SHED day (Bob #627).
+ * Anything that cannot be known without the DO is reported as `null`, never invented.
+ */
+function degradedDiagnosticsResponse(
+  kind: 'health' | 'status',
+  env: WorkerEnv,
+  quota: EdgeQuotaClient,
+  ctx: HeaderContext,
+  pq?: PqCapability,
+): Response {
+  const now = nowOf(env);
+  const ledger = quota.ledgerView();
+  const load = loadHeaderValue(ctx.load);
+  const common = {
+    ok: true,
+    degraded: true,
+    load,
+    quota_state: load,
+    quota: ledger,
+    lease_ceiling_ratio: parseLeaseCeilingRatio(env.LEASE_CEILING_RATIO),
+    ts: now,
+  };
+  const payload =
+    kind === 'health'
+      ? {
+          ...common,
+          chain_id: env.CHAIN_ID ?? 'lec-cloud-1',
+          network_id: Number(env.NETWORK_ID ?? '1'),
+          genesis_hash: env.GENESIS_HASH ?? ctx.genesisHash,
+          circuit_version: Number(env.CIRCUIT_VERSION ?? ACTIVE_CIRCUIT_VERSION),
+          pvk_sha256: env.PVK_SHA256 ?? null,
+          height: null,
+          finalized_height: null,
+          qc_phase: null,
+          ...(pq ? { pq_capability: pq } : {}),
+        }
+      : {
+          ...common,
+          chain_id: env.CHAIN_ID ?? 'lec-cloud-1',
+          network_id: Number(env.NETWORK_ID ?? '1'),
+          genesis_hash: env.GENESIS_HASH ?? ctx.genesisHash,
+          height: null,
+          finalized_height: null,
+          epoch: null,
+          qc_phase: null,
+          solo: ledger
+            ? {
+                cap: SOLO_REQ_CAP,
+                reserved: ledger.solo_req_reserved ?? 0,
+                pct: Math.max(0, Math.min(100, Math.floor(((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP) * 100))),
+              }
+            : null,
+          sync: null,
+          peers: null,
+          storage_backend: env.LEC_STORAGE ?? 'do',
+          circuit_version: Number(env.CIRCUIT_VERSION ?? ACTIVE_CIRCUIT_VERSION),
+          pvk_sha256: env.PVK_SHA256 ?? null,
+        };
+  return jsonResponse(200, payload, ctx, { 'Cache-Control': 'no-store' });
 }
 
 function errorResponse(err: LecError, ctx: HeaderContext): Response {
@@ -738,35 +829,45 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(jsonResponse(403, err.toBody(), headerCtx), headerCtx);
     }
 
-    // 3) Request lease (in-isolate cache; only a cache miss triggers the lightweight DO grant).
-    const reqLease = await quota.acquire('requests');
-    if (!reqLease.ok) {
-      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
-      return breakerResponse(reqLease, headerCtx);
-    }
-    quota.consume('requests', 1);
+    // 3) Route gate (Suçuk #631): unknown routes and /health NEVER acquire a quota
+    //    lease. /health is polled by monitors far more often than data traffic and
+    //    must stay reachable (200) even when the daily quota breaker is open.
+    const isHealth = method === 'GET' && path === '/health';
+    const isKnownRoute =
+      (method === 'GET' &&
+        (path === '/v1/tip' ||
+          path === '/v1/status' ||
+          path === '/v1/work' ||
+          path === '/v1/miner/template' ||
+          path === '/v1/pow' ||
+          path === '/v1/peers' ||
+          path === '/v1/compact' ||
+          path === '/v1/value-pools' ||
+          path === '/v1/turnstile' ||
+          path === '/v1/fee-schedule' ||
+          /^\/v1\/bundles\/\d+$/.test(path) ||
+          /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
+          /^\/v1\/headers\/\d+$/.test(path))) ||
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
     };
-    headerCtx = baseCtx();
 
-    // 4) Routes.
-    // ---- /health ----
-    if (method === 'GET' && path === '/health') {
+    if (!isHealth && !isKnownRoute) {
+      const err = new LecError('E-0404', `unknown route ${method} ${path}`);
+      return finalize(errorResponse(err, baseCtx()), baseCtx());
+    }
+
+    // ---- /health (zero quota leases: diagnostics only) ----
+    if (isHealth) {
       const pq = await probePqCapability();
       if (env.PQ_CAPABILITY_REQUIRED === '1' && !pq.supported) {
         const err = new LecError('E-1111', `PQ_CAPABILITY_MISSING: ${pq.detail}`);
         return finalize(errorResponse(err, baseCtx()), baseCtx());
       }
-      const readLease = await quota.acquire('rows_read');
-      if (!readLease.ok) {
-        headerCtx = baseCtx();
-        return breakerResponse(readLease, headerCtx);
-      }
-      quota.consume('rows_read', 4);
       const st = await doRpc(env, '/internal/status');
       if (st.status !== 200) {
         const b = (st.body ?? {}) as { error?: { lec_code?: string; message?: string } };
@@ -795,6 +896,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
         qc_phase: s.qc_phase,
+        quota_state: String(s.load ?? 'unknown'),
         pq_capability: pq,
         ts: nowOf(env),
       };
@@ -806,6 +908,22 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
 
+    // 4) Request lease (in-isolate cache; only a cache miss triggers the lightweight DO grant).
+    const reqLease = await quota.acquire('requests');
+    if (!reqLease.ok) {
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      // Breaker open: /v1/status answers 200 degraded from cached isolate state so the
+      // explorer can show quota_state=limit; every data route still fails closed (503).
+      if (method === 'GET' && path === '/v1/status') {
+        return finalize(degradedDiagnosticsResponse('status', env, quota, headerCtx), headerCtx);
+      }
+      return finalize(breakerResponse(reqLease, headerCtx), headerCtx);
+    }
+    quota.consume('requests', 1);
+
+    headerCtx = baseCtx();
+
+    // 5) Routes.
     // ---- /v1/tip ----
     if (method === 'GET' && path === '/v1/tip') {
       const readLease = await quota.acquire('rows_read');

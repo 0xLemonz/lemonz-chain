@@ -55,7 +55,15 @@ describe('@lec/core load-header — Phase 7 solo field', () => {
       solo: 42,
       reset: 1,
     });
-    expect(parseQuotaHeader('read=5;write=0;req=10;solo=101;reset=1')).toBeNull();
+    // Agent #632: overshoot percentages up to 999 are still parsed (never silently dropped).
+    expect(parseQuotaHeader('read=5;write=0;req=10;solo=101;reset=1')).toEqual({
+      read: 5,
+      write: 0,
+      req: 10,
+      solo: 101,
+      reset: 1,
+    });
+    expect(parseQuotaHeader('read=5;write=0;req=10;solo=1000;reset=1')).toBeNull();
     expect(parseQuotaHeader('garbage')).toBeNull();
   });
 

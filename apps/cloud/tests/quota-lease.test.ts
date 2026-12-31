@@ -3,6 +3,7 @@ import {
   EdgeQuotaClient,
   LeaseManager,
   QUOTA_LEASE_DDL,
+  WATCHDOG_STATE_DDL,
   QuotaLease,
   assertCeilingLocks,
   computeLoadState,
@@ -17,9 +18,12 @@ import {
   type GrantOutcome,
 } from '../src/quota-lease';
 import { NodeSqlStorage } from './helpers/node-sql';
+import type { SqlStorageLike } from '../src/sql';
 import {
   ERROR_HTTP_STATUS,
+  BOOTSTRAP_QUANTA,
   LEASE_CAPS,
+  LEASE_QUANTUM_LADDER,
   LEASE_CEILING_RATIO,
   LEDGER_WRITE_CEILING,
   LecError,
@@ -270,7 +274,8 @@ describe('P0-01 UTC midnight rollover + jitter', () => {
     const leaseA = await clientA.acquire('rows_written');
     expect(leaseA.ok).toBe(true);
     expect(leaseA.lease!.dayUtc).toBe('2026-12-30');
-    clientA.consume('rows_written', 150);
+    expect(leaseA.lease!.quantum).toBe(BOOTSTRAP_QUANTA.rows_written);
+    clientA.consume('rows_written', 3);
 
     // Simulate yesterday hitting limit right before midnight.
     sql.db.prepare(`UPDATE quota_lease SET write_reserved = 90_000 WHERE day_utc = ?`).run(utcDay(before));
@@ -301,14 +306,15 @@ describe('P0-01 UTC midnight rollover + jitter', () => {
     const newDay = mgr.ledger(after);
     expect(newDay.day_utc).toBe('2026-12-31');
     expect(newDay.state).toBe('ok');
-    expect(newDay.write_reserved).toBe(1_000); // fresh day; yesterday's 90,000 is gone
+    // Fresh day; yesterday's 90,000 is gone. A cold isolate gets the tiny bootstrap lease.
+    expect(newDay.write_reserved).toBe(BOOTSTRAP_QUANTA.rows_written);
 
     // Isolate A's old-day lease is ignored after midnight and re-granted on the new day.
     const renewedA = await clientA.acquire('rows_written');
     expect(renewedA.ok).toBe(true);
     expect(renewedA.lease!.dayUtc).toBe('2026-12-31');
-    expect(renewedA.lease!.quantum).toBe(1_000);
-    expect(mgr.ledger(after).write_reserved).toBe(2_000); // old lease did not decrement new day
+    expect(renewedA.lease!.quantum).toBe(BOOTSTRAP_QUANTA.rows_written);
+    expect(mgr.ledger(after).write_reserved).toBe(2 * BOOTSTRAP_QUANTA.rows_written); // old lease did not decrement new day
 
     // Day key is strictly UTC (independent of local timezone / DST).
     expect(utcDay(Date.UTC(2026, 2, 8, 0, 0, 0) / 1000)).toBe('2026-03-08');
@@ -336,12 +342,11 @@ describe('P0-01 UTC midnight rollover + jitter', () => {
 });
 
 describe('P0-01 edge circuit breaker (outside the DO)', () => {
-  function makeClientWithRealLedger(sql: NodeSqlStorage, clock: { value: number }, jitter = 0) {
+  function makeClientWithRealLedger(sql: NodeSqlStorage, clock: { value: number }) {
     const mgr = new LeaseManager(sql, () => clock.value);
     let grantCalls = 0;
     const client = new EdgeQuotaClient({
       now: () => clock.value,
-      jitter: () => jitter,
       grant: async (resource, quantum, nowSec) => {
         grantCalls++;
         const r = mgr.grant(resource, quantum, nowSec);
@@ -361,19 +366,42 @@ describe('P0-01 edge circuit breaker (outside the DO)', () => {
     sql.execScript(QUOTA_LEASE_DDL);
     const clock = { value: T0 };
     const { client, getGrantCalls, mgr } = makeClientWithRealLedger(sql, clock);
+    // Adaptive lease: a cold isolate starts at the first rung of the ladder (32).
+    const q0 = BOOTSTRAP_QUANTA.rows_written;
     const a1 = await client.acquire('rows_written');
     expect(a1.ok).toBe(true);
-    expect(a1.lease!.quantum).toBe(1_000);
+    expect(a1.lease!.quantum).toBe(q0);
     expect(getGrantCalls()).toBe(1);
-    expect(client.consume('rows_written', 799)).toBe(true);
+    // Consume 78% (< 80%) → still no renewal; then one more unit crosses 80%.
+    const below = Math.ceil(q0 * 0.8) - 1;
+    expect(client.consume('rows_written', below)).toBe(true);
     const a2 = await client.acquire('rows_written');
     expect(a2.ok).toBe(true);
-    expect(getGrantCalls()).toBe(1); // 799 < 80% -> no renewal, no DO call
-    expect(client.consume('rows_written', 1)).toBe(true); // 800 = 80%
+    expect(getGrantCalls()).toBe(1); // < 80% -> no renewal, no DO call
+    expect(client.consume('rows_written', 1)).toBe(true);
     const a3 = await client.acquire('rows_written');
     expect(a3.ok).toBe(true);
     expect(getGrantCalls()).toBe(2); // renewed by one DO grant
-    expect(mgr.ledger(T0).write_reserved).toBe(2_000);
+    // An active isolate climbs one rung of the doubling ladder: 32 → 64;
+    // the ledger accumulates both reservations.
+    expect(a3.lease!.quantum).toBe(LEASE_QUANTUM_LADDER.rows_written[1]);
+    expect(mgr.ledger(T0).write_reserved).toBe(q0 + a3.lease!.quantum);
+
+    // The ladder continues [32, 64, 128, 256, 512, 1000] and is hard-capped at QUANTA (1,000).
+    let lease = a3.lease!;
+    let guard = 0;
+    while (lease.quantum < QUANTA.rows_written && guard < 20) {
+      expect(client.consume('rows_written', lease.remaining)).toBe(true);
+      const nxt = await client.acquire('rows_written');
+      expect(nxt.ok).toBe(true);
+      lease = nxt.lease!;
+      guard += 1;
+    }
+    expect(lease.quantum).toBe(QUANTA.rows_written);
+    expect(client.consume('rows_written', lease.remaining)).toBe(true);
+    const capped = await client.acquire('rows_written');
+    expect(capped.ok).toBe(true);
+    expect(capped.lease!.quantum).toBe(QUANTA.rows_written); // never above the classic max quantum
   });
 
   it('test_circuit_breaker_does_not_self_dos_do_writes (1,000 rejected requests -> 0 DO writes)', async () => {
@@ -485,5 +513,65 @@ describe('P0-01 midnight clock skew never resets the current-day ledger (Phase 6
     const rows = sql.db.prepare('SELECT day_utc FROM quota_lease').all() as Array<{ day_utc: string }>;
     expect(rows.map((r) => r.day_utc)).toEqual(['2026-12-31']);
     expect(mgr.ledger(day2).write_reserved).toBe(1_000);
+  });
+});
+
+describe('Phase 7 Wave 3 — Suçuk #629 fixes (alarm-write state merge + solo column retry)', () => {
+  it('recordAlarmWrite merges external_ratio from watchdog_state and never downgrades limit/paused', () => {
+    // 1) Account-wide external_ratio 0.90 (watchdog) must land in the stored state.
+    const sql = new NodeSqlStorage();
+    sql.execScript(QUOTA_LEASE_DDL);
+    sql.execScript(WATCHDOG_STATE_DDL);
+    sql.db
+      .prepare(`INSERT INTO watchdog_state (id, day_utc, external_ratio, state, updated_at) VALUES (1, ?, 0.9, 'limit', ?)`)
+      .run(utcDay(T0), T0);
+    const mgr = new LeaseManager(sql, () => T0);
+    expect(mgr.ledger(T0).state).toBe('limit');
+    const rec = mgr.recordAlarmWrite(8, T0);
+    expect(rec.ok).toBe(true);
+    const raw = () => sql.db.prepare('SELECT state FROM quota_lease WHERE day_utc = ?').get(utcDay(T0)) as { state: string };
+    expect(raw().state).toBe('limit'); // external_ratio merged — NOT downgraded to ok
+    expect(rec.ledger.state).toBe('limit');
+    // External breaker still blocks new leases.
+    expect(mgr.grant('rows_written', 1_000, T0).granted).toBe(false);
+    expect(mgr.recordAlarmWrite(8, T0).ok).toBe(true);
+    expect(raw().state).toBe('limit');
+
+    // 2) A stored 'limit' state stays 'limit' even when only low ratios remain.
+    const sql2 = new NodeSqlStorage();
+    sql2.execScript(QUOTA_LEASE_DDL);
+    const mgr2 = new LeaseManager(sql2, () => T0);
+    expect(mgr2.ledger(T0).day_utc).toBe(utcDay(T0));
+    sql2.db.prepare(`UPDATE quota_lease SET state = 'limit' WHERE day_utc = ?`).run(utcDay(T0));
+    const rec2 = mgr2.recordAlarmWrite(8, T0);
+    expect(rec2.ok).toBe(true);
+    const raw2 = sql2.db.prepare('SELECT state FROM quota_lease WHERE day_utc = ?').get(utcDay(T0)) as { state: string };
+    expect(raw2.state).toBe('limit'); // never downgraded to ok/warn
+  });
+
+  it('ensureSoloColumn retries after a transient SQL failure instead of caching a false success', () => {
+    const base = new NodeSqlStorage();
+    base.execScript(QUOTA_LEASE_DDL);
+    let pragmaCalls = 0;
+    let thrown = false;
+    const flaky: SqlStorageLike = {
+      exec<T = Record<string, unknown>>(query: string, ...bindings: Array<number | string | null | ArrayBuffer>) {
+        if (/PRAGMA\s+table_info\(quota_lease\)/i.test(query)) {
+          pragmaCalls += 1;
+          if (!thrown) {
+            thrown = true;
+            throw new Error('transient SQLITE_BUSY');
+          }
+        }
+        return base.exec<T>(query, ...bindings);
+      },
+    };
+    const mgr = new LeaseManager(flaky, () => T0);
+    // First call swallows the transient failure (day row still created/read on the next path).
+    expect(() => mgr.ledger(T0)).not.toThrow();
+    expect(pragmaCalls).toBe(1);
+    // Second call MUST retry the PRAGMA (the old code set soloColumnVerified=true in catch and skipped it).
+    mgr.ledger(T0);
+    expect(pragmaCalls).toBe(2);
   });
 });

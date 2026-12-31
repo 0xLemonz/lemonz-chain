@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handleRequest, resolveVerifier, type WorkerEnv } from '../src/worker';
+import { handleRequest, resetAllIsolateState, resolveVerifier, type WorkerEnv } from '../src/worker';
 import {
   ChainDO,
   type ChainMeta,
@@ -88,6 +88,7 @@ interface Node {
 }
 
 async function makeNode(label: string, startNow: number = BASE_NOW): Promise<Node> {
+  resetAllIsolateState();
   const tdo = await makeTestDo(
     {
       GENESIS_HASH: PINS.genesis,

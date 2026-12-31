@@ -30,6 +30,7 @@ import {
   initWasmFromBytes,
   LOAD_WARN_PCT,
   LOAD_LIMIT_PCT,
+  cappedRetryDelayMs,
 } from '../src/index';
 import type { OhttpWasmPort } from '../src/ohttpClient';
 
@@ -220,12 +221,35 @@ describe('X-LEC-Load / X-LEC-Quota / X-LEC-Failover parser + backoff', () => {
     expect(bad.failoverUrl).toBeNull();
     expect(bad.failoverRejected).toBe(true);
     expect(parseQuotaHeader('read=5;write=0;req=10;reset=1')).toEqual({ read: 5, write: 0, req: 10, reset: 1 });
-    expect(parseQuotaHeader('read=130;write=0;req=10;reset=1')).toBeNull();
+    // Agent #632: overshoot percentages up to 999 parse instead of nulling telemetry.
+    expect(parseQuotaHeader('read=130;write=0;req=10;reset=1')).toEqual({ read: 130, write: 0, req: 10, reset: 1 });
+    expect(parseQuotaHeader('read=1000;write=0;req=10;reset=1')).toBeNull();
     expect(parseQuotaHeader('garbage')).toBeNull();
     expect(deriveLoadLevelFromQuota({ read: 0, write: 0, req: 85, reset: 1 })).toBe('limit');
     expect(deriveLoadLevelFromQuota(null)).toBeNull();
     expect(LOAD_WARN_PCT).toBe(65);
     expect(LOAD_LIMIT_PCT).toBe(85);
+  });
+
+  it('Agent #632: absent vs unrecognized X-LEC-Load, and max(header, quota-derived) wins', () => {
+    // Absent / empty header → unknown (poll at base interval).
+    const absent = parseLoadHeaders({});
+    expect(absent.level).toBe('unknown');
+    expect(absent.loadHeaderPresent).toBe(false);
+    expect(absent.unrecognizedLoadValue).toBe(false);
+    expect(parseLoadHeaders({ 'x-lec-load': '   ' }).level).toBe('unknown');
+    // Present but unrecognized → fail-closed warn (slowdown), never full speed.
+    const bogus = parseLoadHeaders({ 'x-lec-load': 'superfast' });
+    expect(bogus.level).toBe('warn');
+    expect(bogus.loadHeaderPresent).toBe(true);
+    expect(bogus.unrecognizedLoadValue).toBe(true);
+    expect(bogus.raw).toBe('superfast');
+    // `X-LEC-Load: ok` can never mask a hot quota header (solo=95 ⇒ limit).
+    const masked = parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=1;write=0;req=10;solo=95;reset=1' });
+    expect(masked.level).toBe('limit');
+    // And a worse header level is kept when the quota says ok.
+    expect(parseLoadHeaders({ 'x-lec-load': 'limit', 'x-lec-quota': 'read=1;write=0;req=1;reset=1' }).level).toBe('limit');
+    expect(parseLoadHeaders({ 'x-lec-load': 'shed', 'x-lec-quota': 'read=1;write=0;req=1;reset=1' }).level).toBe('shed');
   });
 
   it('Agent #572: rejects X-LEC-Failover values that are not a bare https origin (path, query, hash, creds)', () => {
@@ -454,6 +478,45 @@ describe('IndexerClient Phase 3 upgrades', () => {
     expect(calls.length).toBe(2);
     expect((calls[1]!.init?.headers as Record<string, string>)['If-None-Match']).toBe('"etag-1"');
     expect(client.lastTelemetry?.status).toBe(304);
+  });
+
+  it('Agent #630: ETag cache FIFO-evicts the oldest entry (keeps 32) and is keyed by nodeId/genesis', async () => {
+    let node = 'node-aaaaaaaa';
+    let seenInm: string | null = null;
+    const transport = new TransportController({ mode: 'live' }, async (input, init) => {
+      const url = String(input);
+      const inm = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
+      seenInm = inm ?? null;
+      return new Response(JSON.stringify({ url }), {
+        status: 200,
+        headers: { etag: `"e-${node}-${url.replace(/\W/g, '')}"`, 'x-lec-load': 'ok', 'x-lec-node': node, 'x-lec-genesis': 'cd'.repeat(32) },
+      });
+    });
+    const client = new IndexerClient(transport);
+    for (let i = 0; i < 33; i++) await client.header(i);
+    expect(client.etagCacheSize).toBe(32); // FIFO evict (not clear(): a clear would leave only 1)
+
+    seenInm = null;
+    await client.header(1); // a newer entry is still cached
+    expect(seenInm).not.toBeNull();
+    seenInm = null;
+    await client.header(0); // the oldest entry was evicted → no If-None-Match
+    expect(seenInm).toBeNull();
+
+    // A response from a different node updates the cache key namespace: old-node entries are not replayed.
+    node = 'node-bbbbbbbb';
+    await client.header(2);
+    seenInm = null;
+    await client.header(1);
+    expect(seenInm).toBeNull();
+  });
+
+  it('Agent #630: cappedRetryDelayMs bounds client backoff (Retry-After 59103 never sleeps 16 hours)', () => {
+    expect(cappedRetryDelayMs(59_103)).toBe(300_000);
+    expect(cappedRetryDelayMs(120)).toBe(120_000);
+    expect(cappedRetryDelayMs(10)).toBe(60_000);
+    expect(cappedRetryDelayMs(null)).toBe(60_000);
+    expect(cappedRetryDelayMs(undefined)).toBe(60_000);
   });
 
   it('keeps 503 Retry-After / loadState / failover in IndexerError instead of flattening', async () => {

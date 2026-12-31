@@ -4,10 +4,13 @@
  * Design (blueprint §6.3.1, locked v2.0):
  *  - Separate budgets for `requests`, `rows_read`, `rows_written` so cheap read
  *    spam can never exhaust the write/finality budget.
- *  - One `quota_lease` row per UTC day inside `ChainDO`; every edge isolate
- *    reserves a coarse quantum (`2,500 req / 10,000 rows read / 1,000 rows written`)
- *    with ONE atomic guarded `UPDATE ... RETURNING`. If no row comes back the
- *    lease was refused — nothing is granted.
+ *  - One `quota_lease` row per UTC day inside `ChainDO`; edge isolates reserve lease
+ *    quanta with ONE atomic guarded `UPDATE ... RETURNING`. If no row comes back the
+ *    lease was refused — nothing is granted. Quantile sizing is ADAPTIVE: a cold
+ *    isolate starts at `BOOTSTRAP_QUANTA` (25 req / 200 read / 4 write / 10 solo) and
+ *    doubles (≤ `QUANTA` max: 2,500 / 10,000 / 1,000 / 500) only after it consumes
+ *    ≥80% of its previous lease within TTL — so many short-lived Cloudflare PoPs can
+ *    never burn the whole 65,000/day lease ceiling on a handful of real requests.
  *  - Lease ceiling is 65% of each daily free-tier limit; 35% stays reserved.
  *  - Alarm/archival writes are ring-fenced (`RING_FENCE_ALARM = 11,520` =
  *    1,440 blocks × 8 writes) and can proceed even when the lease ceiling is
@@ -18,19 +21,22 @@
  *  - The edge breaker is outside the DO: when the lease cap is exhausted,
  *    the ledger is unreachable, or state ∈ {limit, shed, paused}, the Worker
  *    answers `503 E-1102` (or `E-1107` when paused) with `Retry-After`
- *    (seconds to 00:00 UTC + jitter 0..900), `X-LEC-Load`, `X-LEC-Failover`,
- *    and NEVER calls the DO data path.
+ *    (seconds to 00:00 UTC + anti-stampede jitter 0..900, Suçuk #631),
+ *    `X-LEC-Load`, `X-LEC-Failover`, and NEVER calls the DO data path.
  *  - Mathematical ceiling: 65,000 (leases) + 11,520 (alarm fence) + 430
  *    (ledger writes) = 76,950 = 76.95% ≤ 77% < 100,000.
  */
 
 import {
+  BOOTSTRAP_QUANTA,
   DAILY_LIMITS,
   DAY_SECONDS,
   JITTER_MAX_SECONDS,
   LEDGER_WRITE_CEILING,
   LEASE_CAPS,
   LEASE_CEILING_RATIO,
+  LEASE_QUANTUM_LADDER,
+  MAX_DAILY_ROWS_WRITTEN_CEILING,
   LEASE_RATIO_BOTH_BOOST,
   LEASE_RENEW_RATIO,
   LEASE_TTL_SECONDS,
@@ -293,8 +299,8 @@ export class LeaseManager {
       }
       this.soloColumnVerified = true;
     } catch {
-      // Table does not exist yet (CREATE will include the column) — retry on next call.
-      this.soloColumnVerified = true;
+      // Suçuk #629: the table may not exist yet (CREATE will include the column) —
+      // stay unverified so the next call retries instead of caching a false success.
     }
   }
 
@@ -403,10 +409,12 @@ export class LeaseManager {
             ? current.write_reserved
             : (current.solo_req_reserved ?? 0);
     const granted = Math.min(quantum, cap - currentReserved);
+    const writesAfter = current.write_reserved + (resource === 'rows_written' ? granted : 0) + current.alarm_write_used + current.ledger_writes + 1;
+    const overDailyWrites = writesAfter > MAX_DAILY_ROWS_WRITTEN_CEILING;
     if (granted <= 0) {
       let reason: GrantDenyReason = 'CAP_REACHED';
       if (current.state === 'limit' || current.state === 'shed' || current.state === 'paused') reason = 'STATE_BLOCKED';
-      else if (current.ledger_writes >= LEDGER_WRITE_CEILING) reason = 'LEDGER_WRITE_CAP';
+      else if (overDailyWrites) reason = 'LEDGER_WRITE_CAP';
       return { granted: false, reason, quantum, ledger: current };
     }
     const reqDelta = resource === 'requests' ? '?1' : '0';
@@ -442,14 +450,14 @@ export class LeaseManager {
            ELSE 'ok'
          END
        WHERE day_utc = ?3
-         AND ledger_writes < ?4
+         AND (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) <= ?4
          AND ${col} + ?1 <= ?5
          AND state IN ('ok','warn')
        RETURNING ${LEDGER_COLUMNS}`,
       granted,
       t,
       day,
-      LEDGER_WRITE_CEILING,
+      MAX_DAILY_ROWS_WRITTEN_CEILING,
       cap,
     );
 
@@ -460,9 +468,19 @@ export class LeaseManager {
     }
 
     const ledger = this.readRow(day)!;
+    const totalWritten = ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes + 1;
     let reason: GrantDenyReason = 'CAP_REACHED';
+    const currentReservedNow =
+      resource === 'requests'
+        ? ledger.req_reserved
+        : resource === 'rows_read'
+          ? ledger.read_reserved
+          : resource === 'rows_written'
+            ? ledger.write_reserved
+            : (ledger.solo_req_reserved ?? 0);
     if (ledger.state === 'limit' || ledger.state === 'shed' || ledger.state === 'paused') reason = 'STATE_BLOCKED';
-    else if (ledger.ledger_writes >= LEDGER_WRITE_CEILING) reason = 'LEDGER_WRITE_CAP';
+    else if (totalWritten > MAX_DAILY_ROWS_WRITTEN_CEILING) reason = 'LEDGER_WRITE_CAP';
+    else if (currentReservedNow >= cap) reason = 'CAP_REACHED';
     return { granted: false, reason, quantum, ledger };
   }
 
@@ -474,18 +492,23 @@ export class LeaseManager {
     const t = nowSec ?? this.now();
     const day = this.ensureDay(t).day_utc;
     if (!Number.isSafeInteger(units) || units <= 0) throw new RangeError('recordAlarmWrite requires positive integer units');
+    // Suçuk #629: merge the L1 watchdog's account-wide external ratio and NEVER
+    // downgrade an existing limit/paused state into a softer one.
+    const wd = this.externalRatioFor(day);
+    const extLiteral = Number(wd.ratio).toFixed(6);
     const maxExpr = `MAX(req_reserved * 1.0 / ${REQUESTS_LIMIT},
                     read_reserved * 1.0 / ${ROWS_READ_LIMIT},
-                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT})`;
+                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT},
+                    ${extLiteral})`;
     const row = queryOne<QuotaRow>(
       this.sql,
       `UPDATE quota_lease SET
          alarm_write_used = alarm_write_used + ?1,
          updated_at = ?2,
          state = CASE
-           WHEN ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
-           WHEN ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
-           WHEN ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
+           WHEN state = 'paused' OR ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
+           WHEN state = 'limit' OR ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
+           WHEN state = 'warn' OR ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
            ELSE 'ok'
          END
        WHERE day_utc = ?3
@@ -497,7 +520,6 @@ export class LeaseManager {
       day,
     );
     if (row) {
-      const wd = this.externalRatioFor(day);
       return { ok: true, ledger: toLedgerView(row, wd.ratio, wd.state) };
     }
     return { ok: false, ledger: this.readRow(day)! };
@@ -556,6 +578,30 @@ export class EdgeQuotaClient {
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.jitter = opts.jitter ?? (() => deriveJitter());
     this.failoverUrl = opts.failoverUrl ?? null;
+  }
+
+  /**
+   * Adaptive lease quantum for `resource`:
+   *  - cold start / missing or expired lease → tiny `BOOTSTRAP_QUANTA` (an evicted
+   *    isolate that served 1 request cannot burn a 2,500-request lease);
+   *  - active isolate that consumed ≥80% of its current lease within TTL → ×2 ramp,
+   *    hard-capped at the classic `QUANTA[resource]` maximum.
+   */
+  private nextQuantum(
+    resource: QuotaResource,
+    existing: QuotaLease | undefined,
+    now: number,
+    day: string,
+  ): number {
+    const ladder: readonly number[] = LEASE_QUANTUM_LADDER[resource];
+    if (existing && existing.dayUtc === day && !existing.isExpired(now) && existing.shouldRenew()) {
+      // Active isolate: climb one rung of the doubling ladder (capped at QUANTA).
+      const idx = ladder.findIndex((q) => q >= existing.quantum);
+      if (idx === -1) return ladder[ladder.length - 1]!;
+      return ladder[Math.min(ladder.length - 1, idx + 1)]!;
+    }
+    // Cold start / expired lease: always the first (tiny) rung.
+    return Math.min(QUANTA[resource], ladder[0]!);
   }
 
   /** Ledger view only if it belongs to the current UTC day (stale midnight data is ignored). */
@@ -636,15 +682,17 @@ export class EdgeQuotaClient {
 
     this.doGrantCalls += 1;
     let outcome: GrantOutcome;
+    // Adaptive quantum: bootstrap for a cold isolate, ×2 ramp while it keeps consuming.
+    const quantum = this.nextQuantum(resource, this.leases.get(resource), now, day);
     try {
-      outcome = await this.grantFn(resource, QUANTA[resource], now);
+      outcome = await this.grantFn(resource, quantum, now);
     } catch {
       outcome = { granted: false, reason: 'LEDGER_UNAVAILABLE', ledger: null };
     }
     if (outcome.ledger) this.ledger = outcome.ledger;
 
     if (outcome.granted) {
-      const lease = new QuotaLease(resource, day, outcome.quantum ?? QUANTA[resource], now, now + LEASE_TTL_SECONDS);
+      const lease = new QuotaLease(resource, day, outcome.quantum ?? quantum, now, now + LEASE_TTL_SECONDS);
       this.leases.set(resource, lease);
       if (isSolo) {
         this.soloDeniedUntil = 0;
@@ -698,6 +746,7 @@ export class EdgeQuotaClient {
   }
 
   private retryAfter(now: number): number {
+    // Suçuk #631: the 0..900 s anti-stampede jitter is intentional (do not remove).
     return secondsToUtcMidnight(now) + this.jitter();
   }
 }
@@ -707,7 +756,7 @@ export function loadHeaderValue(load: LoadState): 'ok' | 'warn' | 'limit' | 'she
   return load === 'paused' ? 'shed' : load;
 }
 
-/** Retry-After to send when paused/shed/limit (seconds to 00:00 UTC + jitter). */
+/** Retry-After to send when paused/shed/limit (seconds to 00:00 UTC + jitter 0..900). */
 export function quotaFailureCode(load: LoadState): 'E-1102' | 'E-1107' {
   return load === 'paused' ? 'E-1107' : 'E-1102';
 }
@@ -756,6 +805,30 @@ export function assertCeilingLocks(): void {
   if (QUANTA.requests !== 2500 || QUANTA.rows_read !== 10000 || QUANTA.rows_written !== 1000 || QUANTA.solo_requests !== 500) {
     throw new Error('lease quanta drifted');
   }
+  // Adaptive cold-start ladder (Jack #628): bootstrap = first rung, last rung = QUANTA.
+  if (
+    BOOTSTRAP_QUANTA.requests !== LEASE_QUANTUM_LADDER.requests[0] ||
+    BOOTSTRAP_QUANTA.rows_read !== LEASE_QUANTUM_LADDER.rows_read[0] ||
+    BOOTSTRAP_QUANTA.rows_written !== LEASE_QUANTUM_LADDER.rows_written[0] ||
+    BOOTSTRAP_QUANTA.solo_requests !== LEASE_QUANTUM_LADDER.solo_requests[0]
+  ) {
+    throw new Error('bootstrap lease quanta must be the first ladder rung');
+  }
+  for (const res of ['requests', 'rows_read', 'rows_written', 'solo_requests'] as const) {
+    const ladder: readonly number[] = LEASE_QUANTUM_LADDER[res];
+    if (ladder[ladder.length - 1] !== QUANTA[res]) throw new Error(`lease ladder top rung drifted for ${res}`);
+    for (let i = 1; i < ladder.length; i++) {
+      if (ladder[i]! <= ladder[i - 1]!) throw new Error(`lease ladder must increase for ${res}`);
+    }
+  }
+  // 57 cold isolates = 1,824 req (2.8% of the 65,000 cap); 500 cold isolates = 16,000 req (24.6%).
+  if (57 * BOOTSTRAP_QUANTA.requests !== 1_824) throw new Error('cold-isolate bootstrap burn drifted (57)');
+  if (500 * BOOTSTRAP_QUANTA.requests !== 16_000) throw new Error('cold-isolate bootstrap burn drifted (500)');
+  if (500 * BOOTSTRAP_QUANTA.requests >= LOAD_WARN_RATIO * REQUESTS_LIMIT) {
+    throw new Error('cold-isolate bootstrap burn must stay well below the 65% warn threshold');
+  }
+  if (MAX_DAILY_ROWS_WRITTEN_CEILING !== 77_000) throw new Error('daily rows-written 77% ceiling drifted');
+  if (MAX_DAILY_ROWS_WRITTEN_CEILING > 0.77 * ROWS_WRITTEN_LIMIT) throw new Error('daily rows-written ceiling must stay <= 77%');
   const caps59 = leaseCapsForRatio(LEASE_RATIO_BOTH_BOOST);
   if (caps59.requests !== 59_000 || caps59.rows_written !== 59_000 || caps59.rows_read !== 2_950_000) {
     throw new Error('both+boost lease caps drifted');

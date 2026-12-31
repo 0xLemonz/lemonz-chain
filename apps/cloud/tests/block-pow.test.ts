@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { handleRequest, resolveVerifier, type WorkerEnv } from '../src/worker';
+import { handleRequest, resetAllIsolateState, resolveVerifier, type WorkerEnv } from '../src/worker';
 import { makeTestDo, InProcessDoNamespace, InMemoryEdgeCache } from './helpers/node-sql';
 import { compileGateWasm, fixturePinnedKeys, readFixture } from './helpers/groth16-fixtures';
 import { headerForTip, mineHeader } from './helpers/block-builder';
@@ -20,6 +20,7 @@ const NOW = 1_800_000_000;
 const ORIGIN = 'https://lec.example.org';
 
 async function makeBlockWorker(extraEnv: Partial<WorkerEnv> = {}, wasmModule?: WebAssembly.Module) {
+  resetAllIsolateState();
   const tdo = await makeTestDo({}, NOW);
   const namespace = new InProcessDoNamespace(tdo.doObj);
   const cache = new InMemoryEdgeCache();

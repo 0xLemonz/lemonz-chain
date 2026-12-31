@@ -51,7 +51,6 @@ var ROWS_READ_LEASE_CAP = Math.floor(ROWS_READ_LIMIT * LEASE_CEILING_RATIO);
 var ROWS_WRITTEN_LEASE_CAP = Math.floor(ROWS_WRITTEN_LIMIT * LEASE_CEILING_RATIO);
 var RING_FENCE_ALARM = 11520;
 var ALARM_WRITES_PER_BLOCK = 8;
-var LEDGER_WRITE_CEILING = 430;
 var SOLO_REQ_CAP = 6500;
 var SOLO_QUANTUM = 500;
 var SOLO_MAX_CLIENTS = 4;
@@ -75,6 +74,13 @@ var QUANTA = {
   rows_written: 1e3,
   solo_requests: SOLO_QUANTUM
 };
+var LEASE_QUANTUM_LADDER = {
+  requests: [32, 64, 128, 256, 512, 1024, 2500],
+  rows_read: [256, 512, 1024, 2048, 4096, 1e4],
+  rows_written: [32, 64, 128, 256, 512, 1e3],
+  solo_requests: [8, 16, 32, 64, 128, 256, 500]
+};
+var MAX_DAILY_ROWS_WRITTEN_CEILING = Math.floor(ROWS_WRITTEN_LIMIT * 0.77);
 var DAILY_LIMITS = {
   requests: REQUESTS_LIMIT,
   rows_read: ROWS_READ_LIMIT,
@@ -1829,7 +1835,6 @@ var LeaseManager = class {
       }
       this.soloColumnVerified = true;
     } catch {
-      this.soloColumnVerified = true;
     }
   }
   /** L1 watchdog external ratio for the day (cached; 1 read per day unless invalidated). */
@@ -1917,10 +1922,12 @@ var LeaseManager = class {
     const current = this.readRow(day);
     const currentReserved = resource === "requests" ? current.req_reserved : resource === "rows_read" ? current.read_reserved : resource === "rows_written" ? current.write_reserved : current.solo_req_reserved ?? 0;
     const granted = Math.min(quantum, cap - currentReserved);
+    const writesAfter = current.write_reserved + (resource === "rows_written" ? granted : 0) + current.alarm_write_used + current.ledger_writes + 1;
+    const overDailyWrites = writesAfter > MAX_DAILY_ROWS_WRITTEN_CEILING;
     if (granted <= 0) {
       let reason2 = "CAP_REACHED";
       if (current.state === "limit" || current.state === "shed" || current.state === "paused") reason2 = "STATE_BLOCKED";
-      else if (current.ledger_writes >= LEDGER_WRITE_CEILING) reason2 = "LEDGER_WRITE_CAP";
+      else if (overDailyWrites) reason2 = "LEDGER_WRITE_CAP";
       return { granted: false, reason: reason2, quantum, ledger: current };
     }
     const reqDelta = resource === "requests" ? "?1" : "0";
@@ -1952,14 +1959,14 @@ var LeaseManager = class {
            ELSE 'ok'
          END
        WHERE day_utc = ?3
-         AND ledger_writes < ?4
+         AND (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) <= ?4
          AND ${col} + ?1 <= ?5
          AND state IN ('ok','warn')
        RETURNING ${LEDGER_COLUMNS}`,
       granted,
       t,
       day,
-      LEDGER_WRITE_CEILING,
+      MAX_DAILY_ROWS_WRITTEN_CEILING,
       cap
     );
     if (row) {
@@ -1968,9 +1975,12 @@ var LeaseManager = class {
       return { granted: true, quantum: granted, lease, ledger: ledger2 };
     }
     const ledger = this.readRow(day);
+    const totalWritten = ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes + 1;
     let reason = "CAP_REACHED";
+    const currentReservedNow = resource === "requests" ? ledger.req_reserved : resource === "rows_read" ? ledger.read_reserved : resource === "rows_written" ? ledger.write_reserved : ledger.solo_req_reserved ?? 0;
     if (ledger.state === "limit" || ledger.state === "shed" || ledger.state === "paused") reason = "STATE_BLOCKED";
-    else if (ledger.ledger_writes >= LEDGER_WRITE_CEILING) reason = "LEDGER_WRITE_CAP";
+    else if (totalWritten > MAX_DAILY_ROWS_WRITTEN_CEILING) reason = "LEDGER_WRITE_CAP";
+    else if (currentReservedNow >= cap) reason = "CAP_REACHED";
     return { granted: false, reason, quantum, ledger };
   }
   /**
@@ -1981,18 +1991,21 @@ var LeaseManager = class {
     const t = nowSec ?? this.now();
     const day = this.ensureDay(t).day_utc;
     if (!Number.isSafeInteger(units) || units <= 0) throw new RangeError("recordAlarmWrite requires positive integer units");
+    const wd = this.externalRatioFor(day);
+    const extLiteral = Number(wd.ratio).toFixed(6);
     const maxExpr = `MAX(req_reserved * 1.0 / ${REQUESTS_LIMIT},
                     read_reserved * 1.0 / ${ROWS_READ_LIMIT},
-                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT})`;
+                    (write_reserved + alarm_write_used + ?1 + ledger_writes) * 1.0 / ${ROWS_WRITTEN_LIMIT},
+                    ${extLiteral})`;
     const row = queryOne(
       this.sql,
       `UPDATE quota_lease SET
          alarm_write_used = alarm_write_used + ?1,
          updated_at = ?2,
          state = CASE
-           WHEN ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
-           WHEN ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
-           WHEN ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
+           WHEN state = 'paused' OR ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
+           WHEN state = 'limit' OR ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
+           WHEN state = 'warn' OR ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
            ELSE 'ok'
          END
        WHERE day_utc = ?3
@@ -2004,7 +2017,6 @@ var LeaseManager = class {
       day
     );
     if (row) {
-      const wd = this.externalRatioFor(day);
       return { ok: true, ledger: toLedgerView(row, wd.ratio, wd.state) };
     }
     return { ok: false, ledger: this.readRow(day) };
@@ -2029,6 +2041,22 @@ var EdgeQuotaClient = class {
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1e3));
     this.jitter = opts.jitter ?? (() => deriveJitter());
     this.failoverUrl = opts.failoverUrl ?? null;
+  }
+  /**
+   * Adaptive lease quantum for `resource`:
+   *  - cold start / missing or expired lease → tiny `BOOTSTRAP_QUANTA` (an evicted
+   *    isolate that served 1 request cannot burn a 2,500-request lease);
+   *  - active isolate that consumed ≥80% of its current lease within TTL → ×2 ramp,
+   *    hard-capped at the classic `QUANTA[resource]` maximum.
+   */
+  nextQuantum(resource, existing, now, day) {
+    const ladder = LEASE_QUANTUM_LADDER[resource];
+    if (existing && existing.dayUtc === day && !existing.isExpired(now) && existing.shouldRenew()) {
+      const idx = ladder.findIndex((q) => q >= existing.quantum);
+      if (idx === -1) return ladder[ladder.length - 1];
+      return ladder[Math.min(ladder.length - 1, idx + 1)];
+    }
+    return Math.min(QUANTA[resource], ladder[0]);
   }
   /** Ledger view only if it belongs to the current UTC day (stale midnight data is ignored). */
   freshLedger(now) {
@@ -2100,14 +2128,15 @@ var EdgeQuotaClient = class {
     }
     this.doGrantCalls += 1;
     let outcome;
+    const quantum = this.nextQuantum(resource, this.leases.get(resource), now, day);
     try {
-      outcome = await this.grantFn(resource, QUANTA[resource], now);
+      outcome = await this.grantFn(resource, quantum, now);
     } catch {
       outcome = { granted: false, reason: "LEDGER_UNAVAILABLE", ledger: null };
     }
     if (outcome.ledger) this.ledger = outcome.ledger;
     if (outcome.granted) {
-      const lease = new QuotaLease(resource, day, outcome.quantum ?? QUANTA[resource], now, now + LEASE_TTL_SECONDS);
+      const lease = new QuotaLease(resource, day, outcome.quantum ?? quantum, now, now + LEASE_TTL_SECONDS);
       this.leases.set(resource, lease);
       if (isSolo) {
         this.soloDeniedUntil = 0;
@@ -6364,7 +6393,11 @@ function probePqCapability() {
   }
   return pqProbePromise;
 }
-var quotaClients = /* @__PURE__ */ new WeakMap();
+function isolateKeyOf(env) {
+  return `${env.CHAIN_ID ?? "lec-cloud-1"}|${env.NETWORK_ID ?? "1"}|${env.CHAIN_DO_NAME ?? "lec-cloud-1"}`;
+}
+var quotaClients = /* @__PURE__ */ new Map();
+var currentQuotaEnv = null;
 function nowOf(env) {
   return env.NOW ? Math.floor(env.NOW()) : Math.floor(Date.now() / 1e3);
 }
@@ -6399,11 +6432,14 @@ async function doRpc(env, path, init = {}) {
   return { status: res.status, body };
 }
 function quotaClientFor(env) {
-  let client = quotaClients.get(env);
+  currentQuotaEnv = env;
+  const key = isolateKeyOf(env);
+  let client = quotaClients.get(key);
   if (!client) {
     client = new EdgeQuotaClient({
       grant: async (resource, quantum, nowSec) => {
-        const r = await doRpc(env, "/internal/quota/grant", {
+        const activeEnv = currentQuotaEnv ?? env;
+        const r = await doRpc(activeEnv, "/internal/quota/grant", {
           method: "POST",
           body: { resource, quantum, nowSec }
         });
@@ -6418,10 +6454,10 @@ function quotaClientFor(env) {
           ledger: b.ledger ?? null
         };
       },
-      now: () => nowOf(env),
+      now: () => nowOf(currentQuotaEnv ?? env),
       failoverUrl: safeFailoverUrl(env)
     });
-    quotaClients.set(env, client);
+    quotaClients.set(key, client);
   }
   return client;
 }
@@ -6442,9 +6478,11 @@ var TokenBucketSet = class {
       this.map.set(key, { tokens: this.burst - 1, last: nowSec });
       return { ok: true, retryAfterSeconds: 0 };
     }
+    this.map.delete(key);
     const elapsed = Math.max(0, nowSec - e.last);
     e.tokens = Math.min(this.burst, e.tokens + elapsed / this.refillSeconds);
     e.last = nowSec;
+    this.map.set(key, e);
     if (e.tokens >= 1) {
       e.tokens -= 1;
       return { ok: true, retryAfterSeconds: 0 };
@@ -6455,15 +6493,16 @@ var TokenBucketSet = class {
     return this.map.size;
   }
 };
-var bucketSets = /* @__PURE__ */ new WeakMap();
+var bucketSets = /* @__PURE__ */ new Map();
 function bucketsFor(env) {
-  let b = bucketSets.get(env);
+  const key = isolateKeyOf(env);
+  let b = bucketSets.get(key);
   if (!b) {
     b = {
       work: new TokenBucketSet(WORK_CLIENT_BURST, WORK_CLIENT_REFILL_S),
       block: new TokenBucketSet(BLOCK_CLIENT_BURST, BLOCK_CLIENT_REFILL_S)
     };
-    bucketSets.set(env, b);
+    bucketSets.set(key, b);
   }
   return b;
 }
@@ -6582,6 +6621,52 @@ function breakerResponse(acquire, ctx) {
     "Cache-Control": "no-store",
     "Retry-After": String(retry)
   });
+}
+function degradedDiagnosticsResponse(kind, env, quota, ctx, pq) {
+  const now = nowOf(env);
+  const ledger = quota.ledgerView();
+  const load = loadHeaderValue(ctx.load);
+  const common = {
+    ok: true,
+    degraded: true,
+    load,
+    quota_state: load,
+    quota: ledger,
+    lease_ceiling_ratio: parseLeaseCeilingRatio(env.LEASE_CEILING_RATIO),
+    ts: now
+  };
+  const payload = kind === "health" ? {
+    ...common,
+    chain_id: env.CHAIN_ID ?? "lec-cloud-1",
+    network_id: Number(env.NETWORK_ID ?? "1"),
+    genesis_hash: env.GENESIS_HASH ?? ctx.genesisHash,
+    circuit_version: Number(env.CIRCUIT_VERSION ?? ACTIVE_CIRCUIT_VERSION),
+    pvk_sha256: env.PVK_SHA256 ?? null,
+    height: null,
+    finalized_height: null,
+    qc_phase: null,
+    ...pq ? { pq_capability: pq } : {}
+  } : {
+    ...common,
+    chain_id: env.CHAIN_ID ?? "lec-cloud-1",
+    network_id: Number(env.NETWORK_ID ?? "1"),
+    genesis_hash: env.GENESIS_HASH ?? ctx.genesisHash,
+    height: null,
+    finalized_height: null,
+    epoch: null,
+    qc_phase: null,
+    solo: ledger ? {
+      cap: SOLO_REQ_CAP,
+      reserved: ledger.solo_req_reserved ?? 0,
+      pct: Math.max(0, Math.min(100, Math.floor((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP * 100)))
+    } : null,
+    sync: null,
+    peers: null,
+    storage_backend: env.LEC_STORAGE ?? "do",
+    circuit_version: Number(env.CIRCUIT_VERSION ?? ACTIVE_CIRCUIT_VERSION),
+    pvk_sha256: env.PVK_SHA256 ?? null
+  };
+  return jsonResponse2(200, payload, ctx, { "Cache-Control": "no-store" });
 }
 function errorResponse(err, ctx) {
   const headers = { "Cache-Control": "no-store" };
@@ -6737,29 +6822,22 @@ async function handleRequest(request, env, ctx = {}) {
       const err = new LecError("E-1103", "cross-origin request rejected (same-origin only)");
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
-    const reqLease = await quota.acquire("requests");
-    if (!reqLease.ok) {
-      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
-      return breakerResponse(reqLease, headerCtx);
-    }
-    quota.consume("requests", 1);
+    const isHealth = method === "GET" && path === "/health";
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path)) || method === "POST" && (path === "/v1/submit" || path === "/v1/block");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
     };
-    headerCtx = baseCtx();
-    if (method === "GET" && path === "/health") {
+    if (!isHealth && !isKnownRoute) {
+      const err = new LecError("E-0404", `unknown route ${method} ${path}`);
+      return finalize(errorResponse(err, baseCtx()), baseCtx());
+    }
+    if (isHealth) {
       const pq = await probePqCapability();
       if (env.PQ_CAPABILITY_REQUIRED === "1" && !pq.supported) {
         const err = new LecError("E-1111", `PQ_CAPABILITY_MISSING: ${pq.detail}`);
         return finalize(errorResponse(err, baseCtx()), baseCtx());
       }
-      const readLease = await quota.acquire("rows_read");
-      if (!readLease.ok) {
-        headerCtx = baseCtx();
-        return breakerResponse(readLease, headerCtx);
-      }
-      quota.consume("rows_read", 4);
       const st = await doRpc(env, "/internal/status");
       if (st.status !== 200) {
         const b = st.body ?? {};
@@ -6788,6 +6866,7 @@ async function handleRequest(request, env, ctx = {}) {
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
         qc_phase: s.qc_phase,
+        quota_state: String(s.load ?? "unknown"),
         pq_capability: pq,
         ts: nowOf(env)
       };
@@ -6798,6 +6877,16 @@ async function handleRequest(request, env, ctx = {}) {
       if (n304) return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
+    const reqLease = await quota.acquire("requests");
+    if (!reqLease.ok) {
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      if (method === "GET" && path === "/v1/status") {
+        return finalize(degradedDiagnosticsResponse("status", env, quota, headerCtx), headerCtx);
+      }
+      return finalize(breakerResponse(reqLease, headerCtx), headerCtx);
+    }
+    quota.consume("requests", 1);
+    headerCtx = baseCtx();
     if (method === "GET" && path === "/v1/tip") {
       const readLease = await quota.acquire("rows_read");
       if (!readLease.ok) {

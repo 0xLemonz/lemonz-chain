@@ -22,6 +22,71 @@ export const LIVE_PROXY_HEADERS = {
   'cross-origin-resource-policy': 'same-origin',
 } as const;
 
+/**
+ * Cloud-LEC edge diagnostics forwarded verbatim (after value validation) so the UI's
+ * `LoadBadge` / provenance badges read the real `X-LEC-Load`, `X-LEC-Quota`, … values.
+ * Before the 2026-12-31 live fix the proxy only forwarded provenance/snapshot/finality
+ * and silently dropped every other `X-LEC-*` header ⇒ the explorer showed `load: —`.
+ * `cache-control` stays the proxy's own `no-store` (never cache live breaker state).
+ */
+const FORWARDED_UPSTREAM_HEADERS = [
+  'x-lec-load',
+  'x-lec-quota',
+  'x-lec-failover',
+  'x-lec-node',
+  'x-lec-genesis',
+  'x-lec-cache',
+  'x-lec-provenance',
+  'x-lec-snapshot',
+  'x-lec-finality-state',
+  'retry-after',
+  'etag',
+] as const;
+
+/** Strict https origin check for `X-LEC-Failover` (no credentials, path or query). */
+function isHttpsOrigin(value: string): boolean {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return false;
+    return Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Reject header-injection and out-of-vocabulary values before forwarding upstream headers. */
+export function isSafeUpstreamHeaderValue(name: string, value: string): boolean {
+  if (value.length === 0 || value.length > 512) return false;
+  if (/[\r\n\u0000]/.test(value)) return false;
+  const v = value.trim();
+  switch (name) {
+    case 'x-lec-load':
+      return /^(ok|warn|limit|shed)$/i.test(v);
+    case 'x-lec-quota':
+      return v.length <= 200 && /^[a-z0-9=;_-]+$/i.test(v);
+    case 'x-lec-failover':
+      return isHttpsOrigin(v);
+    case 'x-lec-node':
+      return /^[A-Za-z0-9_.:-]{1,64}$/.test(v);
+    case 'x-lec-genesis':
+      return /^[0-9a-f]{64}$/i.test(v);
+    case 'x-lec-cache':
+      return /^[A-Za-z0-9_-]{1,32}$/.test(v);
+    case 'x-lec-provenance':
+    case 'x-lec-snapshot':
+    case 'x-lec-finality-state':
+      return /^[A-Za-z0-9_.: -]{1,128}$/.test(v);
+    case 'retry-after':
+      return /^\d{1,9}$/.test(v);
+    case 'etag':
+      return /^"?[A-Za-z0-9._:-]{1,80}"?$/.test(v);
+    default:
+      return false;
+  }
+}
+
 export interface PagesFunctionContext {
   request: Request;
   env?: Record<string, unknown>;
@@ -134,10 +199,11 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     'content-type',
     upstreamType && /json/i.test(upstreamType) ? 'application/json; charset=utf-8' : upstreamType ?? 'application/json; charset=utf-8',
   );
-  // Preserve the indexer's provenance/snapshot/finality metadata headers when present.
-  for (const name of ['x-lec-provenance', 'x-lec-snapshot', 'x-lec-finality-state']) {
+  // Preserve the indexer's provenance/snapshot/finality + Cloud-LEC edge diagnostics
+  // (`X-LEC-Load`, `X-LEC-Quota`, `X-LEC-Failover`, `X-LEC-Node`, `X-LEC-Genesis`, …).
+  for (const name of FORWARDED_UPSTREAM_HEADERS) {
     const value = upstream.headers.get(name);
-    if (value) headers.set(name, value);
+    if (value && isSafeUpstreamHeaderValue(name, value)) headers.set(name, value);
   }
 
   return new Response(body, { status: upstream.status, headers });

@@ -42,6 +42,10 @@ export interface LoadHeaderInfo {
   nodeId: string | null;
   genesis: string | null;
   cache: string | null;
+  /** True when a non-empty `X-LEC-Load` header was present (even if unrecognized). */
+  loadHeaderPresent?: boolean;
+  /** True when `X-LEC-Load` was present but outside the known vocabulary (fail-closed `warn`). */
+  unrecognizedLoadValue?: boolean;
 }
 
 export type HeaderSource = Headers | Readonly<Record<string, string | undefined>> | null | undefined;
@@ -88,9 +92,10 @@ export function parseQuotaHeader(value: string | null | undefined): LoadQuota | 
     const [k, v] = part.split('=').map((s) => s?.trim() ?? '');
     if (!k || v === undefined || v === '') continue;
     if (k === 'read' || k === 'write' || k === 'req' || k === 'solo') {
+      // Agent #632: percentages > 100 (overshoot) must still be parsed — accept 0..999.
       if (!/^\d{1,3}$/.test(v)) return null;
       const n = Number(v);
-      if (!Number.isSafeInteger(n) || n < 0 || n > 100) return null;
+      if (!Number.isSafeInteger(n) || n < 0 || n > 999) return null;
       out[k] = n;
     } else if (k === 'reset') {
       if (!/^\d{1,12}$/.test(v)) return null;
@@ -120,13 +125,21 @@ export function deriveLoadLevelFromQuota(quota: LoadQuota | null | undefined): L
   return 'ok';
 }
 
-function normalizeLevel(raw: string | null): LoadLevel {
-  if (raw === null) return 'unknown';
+function normalizeLevel(raw: string | null): { level: LoadLevel; present: boolean; unrecognized: boolean } {
+  if (raw === null) return { level: 'unknown', present: false, unrecognized: false };
   const v = raw.trim().toLowerCase();
-  if (v === '') return 'unknown';
-  if (v === 'ok' || v === 'warn' || v === 'limit' || v === 'shed') return v;
-  if (v === 'paused') return 'shed';
-  return 'unknown';
+  if (v === '') return { level: 'unknown', present: false, unrecognized: false };
+  if (v === 'ok' || v === 'warn' || v === 'limit' || v === 'shed') return { level: v, present: true, unrecognized: false };
+  if (v === 'paused') return { level: 'shed', present: true, unrecognized: false };
+  // Agent #632: an unrecognized non-empty value fails closed to `warn` (slowdown),
+  // never silently treated as full speed.
+  return { level: 'warn', present: true, unrecognized: true };
+}
+
+/** Severity order used to take the WORSE of the header level and the quota-derived level. */
+export function maxLoadLevel(a: LoadLevel, b: LoadLevel): LoadLevel {
+  const rank: Record<LoadLevel, number> = { unknown: -1, ok: 0, warn: 1, limit: 2, shed: 3 };
+  return rank[a] >= rank[b] ? a : b;
 }
 
 /** Parse every `X-LEC-*` edge header from a response (or header map). */
@@ -134,10 +147,11 @@ export function parseLoadHeaders(src: HeaderSource): LoadHeaderInfo {
   const rawLoad = readHeader(src, 'x-lec-load');
   const raw = rawLoad === null ? null : rawLoad.trim();
   const quota = parseQuotaHeader(readHeader(src, 'x-lec-quota'));
-  let level = normalizeLevel(rawLoad);
-  if (level === 'unknown' && quota) {
-    level = deriveLoadLevelFromQuota(quota) ?? 'unknown';
-  }
+  const header = normalizeLevel(rawLoad);
+  const quotaLevel = deriveLoadLevelFromQuota(quota);
+  // Agent #632: take the WORSE of both signals — `X-LEC-Load: ok` can never mask
+  // a quota header that says `solo=95` (or read/req ≥ 65%).
+  const level: LoadLevel = maxLoadLevel(header.level, quotaLevel ?? 'unknown');
   const failoverRaw = readHeader(src, 'x-lec-failover');
   let failoverUrl: string | null = null;
   let failoverRejected = false;
@@ -158,6 +172,8 @@ export function parseLoadHeaders(src: HeaderSource): LoadHeaderInfo {
     nodeId: node ? node.trim().slice(0, 32) : null,
     genesis: genesis ? genesis.trim().slice(0, 128) : null,
     cache: cache ? cache.trim().slice(0, 32) : null,
+    loadHeaderPresent: header.present,
+    unrecognizedLoadValue: header.unrecognized,
   };
 }
 
@@ -170,6 +186,28 @@ export function parseRetryAfter(value: string | null | undefined, nowMs: number 
   const t = Date.parse(v);
   if (Number.isNaN(t)) return null;
   return Math.max(0, Math.ceil((t - nowMs) / 1000));
+}
+
+/** Agent #630 — client-side polling backoff ceiling (5 minutes). */
+export const MAX_CLIENT_POLL_BACKOFF_MS = 300_000;
+/** Agent #630 — floor for client-side polling backoff (60 seconds). */
+export const MIN_CLIENT_POLL_BACKOFF_MS = 60_000;
+
+/**
+ * Cap a server `Retry-After` for CLIENT-side backoff so `retry-after: 59103` (16.4 h)
+ * never sleeps the UI for hours. The raw `retryAfterSec` stays on `EdgeTelemetry` /
+ * `IndexerError` for honest display; this only bounds the internal poll timer.
+ */
+export function cappedRetryDelayMs(
+  retryAfterSec: number | null | undefined,
+  baseMs: number = MIN_CLIENT_POLL_BACKOFF_MS,
+  maxMs: number = MAX_CLIENT_POLL_BACKOFF_MS,
+): number {
+  const floor = Math.max(0, Math.min(baseMs, maxMs));
+  if (retryAfterSec === null || retryAfterSec === undefined || !Number.isFinite(retryAfterSec) || retryAfterSec < 0) {
+    return floor;
+  }
+  return Math.min(maxMs, Math.max(floor, Math.round(retryAfterSec * 1000)));
 }
 
 // ---------------------------------------------------------------------------------------------

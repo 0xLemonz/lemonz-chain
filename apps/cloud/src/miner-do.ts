@@ -124,7 +124,8 @@ export class MinerDO {
 
   private nowMs(): number {
     if (this.env.NOW_MS) return this.env.NOW_MS();
-    if (this.env.NOW) return this.env.NOW();
+    // `NOW()` is seconds (see `nowSec()` above); the alarm/CPU-guard clock is ms.
+    if (this.env.NOW) return this.env.NOW() * 1000;
     return Date.now();
   }
 

@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { handleRequest, resetBuckets, resetQuotaClient, type WorkerEnv } from '../src/worker';
+import { handleRequest, resetAllIsolateState, resetBuckets, resetQuotaClient, type WorkerEnv } from '../src/worker';
 import { InMemoryEdgeCache, InProcessDoNamespace, makeTestDo } from './helpers/node-sql';
 import { makeFetch, signCard, TEST_CHAIN } from './helpers/peer-cards';
 import { parseQuotaHeader, probeWork, type SelectorPins } from '../src/peer-selector';
 import { parseWorkBody, runMinerTick } from '../src/cloud-miner';
-import { SOLO_REQ_CAP, WORK_ROWS_READ_COST } from '../src/types';
+import { BOOTSTRAP_QUANTA, SOLO_REQ_CAP, WORK_ROWS_READ_COST } from '../src/types';
 import type { PeerCard } from '../src/peer-card';
 
 const NOW = 1_800_000_000;
@@ -12,6 +12,7 @@ const ORIGIN = 'https://lec.example.org';
 const MINER_ID = '0123456789abcdef';
 
 async function makeWorker(overrides: Partial<WorkerEnv> = {}) {
+  resetAllIsolateState();
   const tdo = await makeTestDo({}, NOW);
   const namespace = new InProcessDoNamespace(tdo.doObj);
   const cache = new InMemoryEdgeCache();
@@ -185,8 +186,9 @@ describe('GET /v1/work (alias /v1/miner/template) — solo work endpoint', () =>
     // The DO ledger view returned by the grant for rows_read is cached on the client;
     // query the DO directly to confirm the solo + read reservations were granted.
     const ledger = doObj.getLedger(NOW);
-    expect(ledger.solo_req_reserved).toBeGreaterThanOrEqual(500);
-    expect(ledger.read_reserved).toBeGreaterThanOrEqual(10_000);
+    // Adaptive bootstrap quotas: a cold isolate starts solo=10, read=200 (not 500 / 10,000).
+    expect(ledger.solo_req_reserved).toBeGreaterThanOrEqual(BOOTSTRAP_QUANTA.solo_requests);
+    expect(ledger.read_reserved).toBeGreaterThanOrEqual(BOOTSTRAP_QUANTA.rows_read);
   });
 
   it('cross-origin requests are rejected 403 and CORS headers are never emitted', async () => {

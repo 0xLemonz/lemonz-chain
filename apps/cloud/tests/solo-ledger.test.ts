@@ -15,6 +15,7 @@ import {
 } from '../src/quota-lease';
 import { NodeSqlStorage, makeTestDo } from './helpers/node-sql';
 import {
+  BOOTSTRAP_QUANTA,
   DAILY_LIMITS,
   LEASE_CAPS,
   LEASE_CEILING_RATIO,
@@ -25,7 +26,7 @@ import {
   leaseCapsForRatio,
   type LoadState,
 } from '../src/types';
-import { handleRequest, type WorkerEnv } from '../src/worker';
+import { handleRequest, resetAllIsolateState, type WorkerEnv } from '../src/worker';
 import { InMemoryEdgeCache, InProcessDoNamespace } from './helpers/node-sql';
 
 const T0 = Date.UTC(2026, 11, 30, 12, 0, 0) / 1000;
@@ -124,20 +125,26 @@ describe('Phase 7 Wave 2 — solo_requests ledger source', () => {
     let grantCalls = 0;
     const client = new EdgeQuotaClient({
       now: () => T0,
-      jitter: () => 0,
       grant: async (resource, quantum, nowSec) => {
         grantCalls += 1;
         const r = mgr.grant(resource, quantum, nowSec);
         return { granted: r.granted, ...(r.reason ? { reason: r.reason } : {}), quantum: r.quantum, ledger: r.ledger } satisfies GrantOutcome;
       },
     });
-    // Exhaust the solo budget: 13 leases × 500; consume ≥ 400 of each so the next acquire renews.
-    for (let i = 0; i < 13; i++) {
+    // Exhaust the solo budget through the adaptive ramp: bootstrap 10 → 20 → … → 500 (cap),
+    // consuming every lease fully (≥80% ⇒ renew) until the 6,500 cap refuses the next grant.
+    const quanta: number[] = [];
+    for (let i = 0; i < 40; i++) {
       const a = await client.acquire('solo_requests');
-      expect(a.ok, `solo lease ${i}`).toBe(true);
-      expect(a.lease!.quantum).toBe(500);
-      expect(client.consume('solo_requests', 400)).toBe(true);
+      if (!a.ok) break;
+      quanta.push(a.lease!.quantum);
+      expect(client.consume('solo_requests', a.lease!.remaining)).toBe(true);
     }
+    // 8+16+32+64+128+256 = 504, then 11 × 500 = 5,500 (6,004), then a partial 496 → 6,500.
+    expect(quanta.slice(0, 6)).toEqual([8, 16, 32, 64, 128, 256]);
+    expect(quanta.every((q) => q <= 500)).toBe(true);
+    expect(quanta[quanta.length - 1]).toBe(496);
+    expect(quanta.reduce((s, q) => s + q, 0)).toBe(6_500);
     const denied = await client.acquire('solo_requests');
     expect(denied.ok).toBe(false);
     expect(denied.load).toBe('limit');
@@ -145,7 +152,7 @@ describe('Phase 7 Wave 2 — solo_requests ledger source', () => {
     expect(client.currentLoad()).toBe('ok');
     const req = await client.acquire('requests');
     expect(req.ok).toBe(true);
-    expect(req.lease!.quantum).toBe(2_500);
+    expect(req.lease!.quantum).toBe(BOOTSTRAP_QUANTA.requests);
     // Subsequent solo attempts hit the local solo breaker without more DO grants.
     const callsBefore = grantCalls;
     for (let i = 0; i < 5; i++) {
@@ -223,6 +230,7 @@ describe('Phase 7 Wave 2 — LEASE_CEILING_RATIO configurability (0.59 both+boos
 
 describe('Phase 7 Wave 2 — ChainDO watchdog integration & /internal/work', () => {
   it('POST/GET /internal/watchdog persists the snapshot, merges external_ratio into load, and is visible on /v1/status', async () => {
+    resetAllIsolateState();
     const tdo = await makeTestDo({}, T0);
     const namespace = new InProcessDoNamespace(tdo.doObj);
     const env: WorkerEnv = {

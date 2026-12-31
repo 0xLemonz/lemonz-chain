@@ -161,6 +161,45 @@ export const QUANTA = {
   solo_requests: SOLO_QUANTUM,
 } as const;
 
+/**
+ * Phase 7 Wave 3 (live quota fix, 2026-12-31) — cold-start lease doubling ladder
+ * (Jack #628). A cold isolate evicted after 1–2 requests must NEVER burn a full
+ * 2,500-request lease: 26 cold isolates did exactly that and exhausted the whole
+ * 65,000/day lease ceiling on ~65 real requests (live QUOTA_SHED / E-1102).
+ *
+ *  - Cold start (no lease / expired lease) → the first rung of the ladder.
+ *  - Active isolate (≥80% of its lease consumed within TTL) → the next rung (×2,
+ *    capped at `QUANTA`).
+ *  - Worst cases: 57 cold isolates = 57 × 32 = 1,824 req (2.8% of the 65,000 cap);
+ *    500 cold isolates = 16,000 req (24.6%) — still far below the 65% warn mark.
+ */
+export const BOOTSTRAP_QUANTA = {
+  requests: 32,
+  rows_read: 256,
+  rows_written: 32,
+  solo_requests: 8,
+} as const;
+
+export const LEASE_QUANTUM_LADDER = {
+  requests: [32, 64, 128, 256, 512, 1024, 2500],
+  rows_read: [256, 512, 1024, 2048, 4096, 10000],
+  rows_written: [32, 64, 128, 256, 512, 1000],
+  solo_requests: [8, 16, 32, 64, 128, 256, 500],
+} as const;
+
+/** Ramp factor applied when an active isolate renews its lease (≤ `QUANTA`). */
+export const LEASE_QUANTUM_RAMP_FACTOR = 2;
+
+/**
+ * Dynamic hard ceiling on total rows written per UTC day (0.77 × 100,000 = 77,000):
+ * `write_reserved + alarm_write_used + ledger_writes` may never exceed this. The
+ * static `LEDGER_WRITE_CEILING = 430` is the ledger share when the write leases and
+ * the alarm ring-fence are fully saturated; with adaptive bootstrap leases a
+ * read-only day legitimately needs more than 430 quota-ledger writes, so the SQL
+ * guard enforces the true ≤ 77% total directly instead of a fixed 430.
+ */
+export const MAX_DAILY_ROWS_WRITTEN_CEILING = Math.floor(ROWS_WRITTEN_LIMIT * 0.77); // 77,000
+
 export type QuotaResource = keyof typeof QUANTA;
 
 export const DAILY_LIMITS: Record<QuotaResource, number> = {

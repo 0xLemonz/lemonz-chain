@@ -149,6 +149,18 @@ describe('MinerDO — Alarm-Boost 30 s cadence with a hard 2,880/day cap', () =>
     expect(doObj.readState().last_outcome).toMatch(/^error:/);
   });
 
+  it('NOW() is in seconds: with NOW_MS unset, arm()/alarm() convert it to ms when scheduling the alarm (#nowMs seconds->ms)', async () => {
+    const { doObj, storage, clock } = makeMinerDo({ NOW_MS: undefined, PEERS_JSON: '[]' });
+    await doObj.arm();
+    expect(storage.alarmAt).toBe(clock.sec * 1000 + ALARM_BOOST_MS);
+    // Advance the seconds clock by 30 s ⇒ the re-armed alarm lands at the new NOW()*1000 + 30 s.
+    clock.sec += 30;
+    clock.ms = clock.sec * 1000;
+    await doObj.alarm();
+    expect(storage.alarmAt).toBe(clock.sec * 1000 + ALARM_BOOST_MS);
+    expect(storage.alarmAt).toBeGreaterThan(1_700_000_000_000);
+  });
+
   it('fetch routes: GET /state, POST /arm, POST /disarm and 404 for anything else', async () => {
     const { doObj } = makeMinerDo();
     const stateRes = await doObj.fetch(new Request('https://miner-do.internal/state', { method: 'GET' }));

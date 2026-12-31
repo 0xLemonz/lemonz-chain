@@ -10,7 +10,9 @@
  *  3. `nonceBase = le64(BLAKE3("LEC_MINER_NONCE_V1" ‖ MINER_SECRET_SEED(32) ‖
  *      height_le64 ‖ prev_hash(32) ‖ tick_id_le64)[0..8])` (random 8 B without seed);
  *  4. `solveBounded`: at most `HASHES_PER_INVOCATION = 96` hashes, cut off at
- *     `CPU_GUARD_MS = 6` measured from the start of the tick (every 16 hashes);
+ *     `CPU_GUARD_MS = 6` measured from `solveStartMs` — the instant solving
+ *     begins, right after `/v1/work` is fetched & validated — checked every 16
+ *     hashes (network I/O never burns the 6 ms CPU solve budget);
  *  5. if `pow_hash < target << 192` → `POST /v1/block` (`LECBLK1`, ≤64 KiB) with
  *     `AbortSignal.timeout(3000)`, `redirect: 'error'`, `credentials: 'omit'`;
  *  6. failover (max 3 nodes per tick) on 503/429/timeout/limit/shed; 409 E-1105
@@ -304,13 +306,17 @@ export function buildCandidateHeader(work: WorkInfo, opts: BuildHeaderOptions): 
 export interface BoundedSolveOptions {
   /** Hard-capped to `HASHES_PER_INVOCATION = 96`. */
   maxHashes: number;
-  /** Hard-capped to `CPU_GUARD_MS = 6`; measured from `tickStartMs`. */
+  /** Hard-capped to `CPU_GUARD_MS = 6`; measured from `solveStartMs`. */
   deadlineMs: number;
   nonceBase: bigint;
   /** Monotonic clock in ms (e.g. `performance.now`). */
   nowMs: () => number;
-  /** Start of the tick (`scheduled()` entry) — the CPU guard counts from here. */
-  tickStartMs: number;
+  /**
+   * Instant solving begins (same ms clock as `nowMs`), captured right after the
+   * work body was fetched & validated — the CPU guard counts from here, NOT from
+   * the tick start, so a ~500 ms `/v1/work` fetch never eats the 6 ms solve budget.
+   */
+  solveStartMs: number;
   /** 256-bit threshold = `target_u64 << 192`; defaults from the header target. */
   targetU256?: bigint;
   /** 316-byte canonical header with `nonce = 0`. */
@@ -329,13 +335,13 @@ export interface BoundedSolveResult {
 
 /**
  * Bounded BLAKE3 Light-PoW scan: at most `min(maxHashes, 96)` hashes and cutoff at
- * `min(deadlineMs, 6)` ms from the start of the tick (checked every 16 hashes).
+ * `min(deadlineMs, 6)` ms from `solveStartMs` (checked every 16 hashes).
  */
 export function solveBounded(opts: BoundedSolveOptions): BoundedSolveResult {
   const maxHashes = Math.max(0, Math.min(Math.floor(opts.maxHashes), HASHES_PER_INVOCATION));
   const deadlineMs = Math.max(0, Math.min(opts.deadlineMs, CPU_GUARD_MS));
   const target256 = opts.targetU256;
-  const t0 = opts.tickStartMs;
+  const t0 = opts.solveStartMs;
   const base: Blake3Hasher = powPrefixHasher(opts.headerBytes, opts.domain);
   const elapsed = () => Math.max(0, opts.nowMs() - t0);
   if (opts.nowMs() - t0 >= deadlineMs) {
@@ -588,12 +594,15 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
       };
     }
     const headerBytes = encodeLightPowHeader(header);
+    // The 6 ms CPU guard starts here — after the network probe/fetch & validation —
+    // while `tickStartMs` (t0) is kept only for the total `elapsedMs` observability.
+    const solveStartMs = deps.nowMs();
     const solve = solveBounded({
       maxHashes: deps.maxHashes ?? HASHES_PER_INVOCATION,
       deadlineMs: deps.cpuGuardMs ?? CPU_GUARD_MS,
       nonceBase,
       nowMs: deps.nowMs,
-      tickStartMs: t0,
+      solveStartMs,
       targetU256: header.target << 192n,
       headerBytes,
       domain,

@@ -1,32 +1,54 @@
 /**
- * Phase 8B Wave 7C-4 — dedicated same-origin **shielded prover Web Worker**
- * (`worker-src 'self'`, no `blob:`).
+ * Phase 8B Wave 7C-4 + Phase 9B Wave 2C — dedicated same-origin **shielded prover
+ * Web Worker** (`worker-src 'self'`, no `blob:`).
  *
- * Runs the real `lec-shielded-prover-wasm` (BN254 Groth16 `ShieldedActionCircuit<2>`):
- *   1. `downloading_pk`: Cache API warm hit (~66 ms) OR lazy same-origin fetch of
- *      `/prover/pk2_shielded_compressed.bin` with real `bytes / total` progress,
- *      SHA-256 pin verification (`e7107e87…`) BEFORE deserializing, then
- *      `decompress_and_serialize_pk` (cold ~14 s) and a best-effort Cache API store
- *      of `sha256(uncompressed) || uncompressed` (14,993,584 B, verified on read).
- *   2. `preparing_witness`: validate the 2,555 B canonical `LECW1` witness.
+ * Runs the real `lec-shielded-prover-wasm` (rebuilt in Wave 2A with BOTH circuit
+ * versions): `ShieldedActionCircuit<2>` (v1, `LECW1` → 404 B `LECS1`) and
+ * `ShieldedActionCircuitV2<2>` (v2, `LECW2` → 484 B `LECS2`).
+ *
+ * v1 flow (`msg.version` absent/1):
+ *   1. `downloading_pk`: Cache API warm hit (`lec-shielded-prover-v1`) OR lazy
+ *      fetch of `/prover/pk2_shielded_compressed.bin` + SHA-256 pin (`e7107e87…`),
+ *      `decompress_and_serialize_pk` (cold ~14 s) + best-effort cache store.
+ *   2. `preparing_witness`: validate the 2,555 B `LECW1` witness.
  *   3. `proving_groth16`: `prove_shielded_bundle_lecs1(witness)` → 404 B `LECS1`.
  *
+ * v2 flow (`msg.version === 2`):
+ *   1. `downloading_pk`: Cache API warm hit (`lec-shielded-prover-v2`, 15,377,904 B
+ *      uncompressed frame verified by SHA-256) OR lazy fetch of
+ *      `/prover/pk2_v2_shielded_compressed.bin` (7,688,976 B, pin `205fa4b3…`),
+ *      `prover_init_pk_v2(2, compressed, true)` (pin + validated deserialize inside
+ *      the wasm against `vk2_v2 ∈ 0e246ab9…`), then `prover_pk_uncompressed_v2(2)`
+ *      verified against the uncompressed pin and cached best-effort.
+ *   2. `preparing_witness`: validate the 2,667 B `LECW2` witness.
+ *   3. `proving_groth16`: `prove_shielded_bundle_lecs2(witness)` → 484 B `LECS2`.
+ *
  * `cancel()` on the main thread calls `worker.terminate()`, immediately freeing the
- * WASM linear memory (~132 MiB with the loaded proving key).
+ * WASM linear memory.
  */
 import {
   LECW1_K2_WITNESS_BYTES,
+  LECW2_K2_WITNESS_BYTES,
+  LECS2_K2_BUNDLE_BYTES,
   PK2_CACHE_NAME,
   PK2_CACHE_URL,
   PK2_COMPRESSED_BYTES,
   PK2_SHA256_PIN,
   PK2_UNCOMPRESSED_BYTES,
   PK2_UNCOMPRESSED_SHA256_PIN,
+  PK2_V2_CACHE_NAME,
+  PK2_V2_CACHE_URL,
+  PK2_V2_COMPRESSED_BYTES,
+  PK2_V2_SHA256_PIN,
+  PK2_V2_UNCOMPRESSED_BYTES,
+  PK2_V2_UNCOMPRESSED_SHA256_PIN,
   PROVER_PK_URL,
+  PROVER_PK_V2_URL,
   PROVER_WASM_BIN_URL,
   PROVER_WASM_JS_URL,
   ProverError,
   VK2_SHA256_PIN,
+  VK2_V2_SHA256_PIN,
   encodePkCacheFrame,
   sha256HexOf,
   verifyPkCacheFrame,
@@ -37,6 +59,7 @@ import {
 } from './prover-protocol';
 
 const LECW1_MAGIC = 'LECW1';
+const LECW2_MAGIC = 'LECW2';
 
 interface WorkerScopeLike {
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -62,6 +85,15 @@ async function loadWasm(): Promise<ProverWasmModule> {
   if (mod.vk2_sha256_pin() !== VK2_SHA256_PIN) {
     throw new ProverError('E-1109', 'VK_PIN_MISMATCH: wasm vk2 pin differs');
   }
+  // Phase 9B v2 pins (same wasm binary).
+  if (
+    typeof mod.pk_sha256_pin_v2 !== 'function' ||
+    mod.pk_sha256_pin_v2() !== PK2_V2_SHA256_PIN ||
+    mod.pk_uncompressed_sha256_pin_v2() !== PK2_V2_UNCOMPRESSED_SHA256_PIN ||
+    mod.vk2_sha256_pin_v2() !== VK2_V2_SHA256_PIN
+  ) {
+    throw new ProverError('E-1109', 'PK_PIN_MISMATCH: wasm v2 pins differ from the wallet constants');
+  }
   wasmModule = mod;
   return mod;
 }
@@ -70,6 +102,8 @@ type EmitStage = (
   stage: 'downloading_pk' | 'preparing_witness' | 'proving_groth16',
   extra?: Partial<Pick<ProverStageMsg, 'loaded' | 'total' | 'source' | 'message'>>,
 ) => void;
+
+// ───────────────────────────── v1 proving key (unchanged) ─────────────────────────────
 
 async function tryCacheWarmPath(mod: ProverWasmModule, emit: EmitStage): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
@@ -101,16 +135,20 @@ async function tryCacheWarmPath(mod: ProverWasmModule, emit: EmitStage): Promise
   }
 }
 
-async function fetchCompressedPkWithProgress(emit: EmitStage): Promise<Uint8Array> {
-  emit('downloading_pk', { source: 'network', loaded: 0, total: PK2_COMPRESSED_BYTES });
-  const res = await fetch(PROVER_PK_URL, { credentials: 'omit', cache: 'no-store', redirect: 'error' });
+async function fetchCompressedPkWithProgress(
+  url: string,
+  expectedBytes: number,
+  emit: EmitStage,
+): Promise<Uint8Array> {
+  emit('downloading_pk', { source: 'network', loaded: 0, total: expectedBytes });
+  const res = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'error' });
   if (!res.ok) throw new ProverError('E-1109', `PK_FETCH_FAILED: HTTP ${res.status}`);
   const declared = Number(res.headers.get('content-length') ?? '');
-  const total = Number.isFinite(declared) && declared > 0 ? declared : PK2_COMPRESSED_BYTES;
+  const total = Number.isFinite(declared) && declared > 0 ? declared : expectedBytes;
   const reader = res.body?.getReader();
   if (!reader) {
     const buf = new Uint8Array(await res.arrayBuffer());
-    emit('downloading_pk', { source: 'network', loaded: buf.length, total: PK2_COMPRESSED_BYTES });
+    emit('downloading_pk', { source: 'network', loaded: buf.length, total: expectedBytes });
     return buf;
   }
   const chunks: Uint8Array[] = [];
@@ -121,19 +159,19 @@ async function fetchCompressedPkWithProgress(emit: EmitStage): Promise<Uint8Arra
     if (done) break;
     if (value && value.byteLength > 0) {
       loaded += value.byteLength;
-      if (loaded > PK2_COMPRESSED_BYTES) {
+      if (loaded > expectedBytes) {
         try {
           await reader.cancel();
         } catch {
           /* ignore */
         }
-        throw new ProverError('E-1109', `PK_PIN_MISMATCH: download exceeds ${PK2_COMPRESSED_BYTES} B`);
+        throw new ProverError('E-1109', `PK_PIN_MISMATCH: download exceeds ${expectedBytes} B`);
       }
       chunks.push(value);
       const now = Date.now();
       if (now - lastEmit >= 100 || loaded === total) {
         lastEmit = now;
-        emit('downloading_pk', { source: 'network', loaded, total: Math.max(total, PK2_COMPRESSED_BYTES) });
+        emit('downloading_pk', { source: 'network', loaded, total: Math.max(total, expectedBytes) });
       }
     }
   }
@@ -143,7 +181,7 @@ async function fetchCompressedPkWithProgress(emit: EmitStage): Promise<Uint8Arra
     out.set(c, off);
     off += c.byteLength;
   }
-  emit('downloading_pk', { source: 'network', loaded, total: PK2_COMPRESSED_BYTES });
+  emit('downloading_pk', { source: 'network', loaded, total: expectedBytes });
   return out;
 }
 
@@ -152,7 +190,7 @@ async function ensureProvingKey(mod: ProverWasmModule, emit: EmitStage): Promise
   if (await tryCacheWarmPath(mod, emit)) return;
 
   // Tier 2 (cold): lazy same-origin fetch + streaming bytes/total progress.
-  const compressed = await fetchCompressedPkWithProgress(emit);
+  const compressed = await fetchCompressedPkWithProgress(PROVER_PK_URL, PK2_COMPRESSED_BYTES, emit);
   const compressedPin = mod.pk_sha256_pin();
   if (compressed.length !== mod.pk_compressed_bytes() || compressed.length !== PK2_COMPRESSED_BYTES) {
     throw new ProverError('E-1109', `PK_PIN_MISMATCH: compressed pk is ${compressed.length} B, expected ${PK2_COMPRESSED_BYTES} B`);
@@ -197,6 +235,106 @@ async function ensureProvingKey(mod: ProverWasmModule, emit: EmitStage): Promise
   }
 }
 
+// ───────────────────────────── v2 proving key (Phase 9B) ─────────────────────────────
+
+function decodeV2CacheFrame(frame: Uint8Array): { digestHex: string; payload: Uint8Array } | null {
+  if (!(frame instanceof Uint8Array) || frame.length !== 32 + PK2_V2_UNCOMPRESSED_BYTES) return null;
+  let digestHex = '';
+  for (let i = 0; i < 32; i++) digestHex += frame[i]!.toString(16).padStart(2, '0');
+  const payload = frame.slice(32);
+  if (payload.length !== PK2_V2_UNCOMPRESSED_BYTES) return null;
+  return { digestHex, payload };
+}
+
+async function tryCacheWarmPathV2(mod: ProverWasmModule, emit: EmitStage): Promise<boolean> {
+  if (typeof caches === 'undefined') return false;
+  try {
+    const cache = await caches.open(PK2_V2_CACHE_NAME);
+    const hit = await cache.match(PK2_V2_CACHE_URL);
+    if (!hit) return false;
+    const frame = new Uint8Array(await hit.arrayBuffer());
+    const decoded = decodeV2CacheFrame(frame);
+    if (!decoded || decoded.digestHex !== PK2_V2_UNCOMPRESSED_SHA256_PIN) {
+      try {
+        await cache.delete(PK2_V2_CACHE_URL);
+      } catch {
+        /* best effort */
+      }
+      return false;
+    }
+    const actual = await sha256HexOf(decoded.payload);
+    if (actual !== PK2_V2_UNCOMPRESSED_SHA256_PIN) {
+      try {
+        await cache.delete(PK2_V2_CACHE_URL);
+      } catch {
+        /* best effort */
+      }
+      return false;
+    }
+    emit('downloading_pk', {
+      source: 'cache',
+      loaded: decoded.payload.length,
+      total: decoded.payload.length,
+      message: 'v2 proving key loaded from local cache (integrity verified)',
+    });
+    mod.prover_init_pk_v2(2, decoded.payload, false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureProvingKeyV2(mod: ProverWasmModule, emit: EmitStage): Promise<void> {
+  if (await tryCacheWarmPathV2(mod, emit)) return;
+  const compressed = await fetchCompressedPkWithProgress(PROVER_PK_V2_URL, PK2_V2_COMPRESSED_BYTES, emit);
+  if (compressed.length !== PK2_V2_COMPRESSED_BYTES || compressed.length !== mod.pk_compressed_bytes_v2()) {
+    throw new ProverError('E-1109', `PK_PIN_MISMATCH: compressed v2 pk is ${compressed.length} B, expected ${PK2_V2_COMPRESSED_BYTES} B`);
+  }
+  emit('downloading_pk', {
+    source: 'network',
+    loaded: compressed.length,
+    total: PK2_V2_COMPRESSED_BYTES,
+    message: 'verifying v2 SHA-256 pin',
+  });
+  const actualPin = await sha256HexOf(compressed);
+  if (actualPin !== PK2_V2_SHA256_PIN || mod.pk_sha256_pin_v2() !== PK2_V2_SHA256_PIN) {
+    throw new ProverError(
+      'E-1109',
+      `PK_PIN_MISMATCH: pk2_v2 SHA-256 ${actualPin.slice(0, 16)}… != pinned ${PK2_V2_SHA256_PIN.slice(0, 16)}…`,
+    );
+  }
+  emit('downloading_pk', {
+    source: 'network',
+    loaded: PK2_V2_COMPRESSED_BYTES,
+    total: PK2_V2_COMPRESSED_BYTES,
+    message: 'deserializing v2 proving key (first run only, ~15 s)',
+  });
+  // Pin-checked + Validate::Yes deserialize inside the wasm (vk2_v2 check included).
+  mod.prover_init_pk_v2(2, compressed, true);
+  // Uncompressed bytes for the Cache API warm path; verified against the pinned hash.
+  const uncompressed = mod.prover_pk_uncompressed_v2(2);
+  if (!(uncompressed instanceof Uint8Array) || uncompressed.length !== PK2_V2_UNCOMPRESSED_BYTES) {
+    throw new ProverError('E-1109', `PK_DESERIALIZE: unexpected v2 uncompressed length ${uncompressed?.length ?? 0}`);
+  }
+  const uncompressedPin = await sha256HexOf(uncompressed);
+  if (uncompressedPin !== PK2_V2_UNCOMPRESSED_SHA256_PIN) {
+    throw new ProverError('E-1109', `PK_PIN_MISMATCH: uncompressed v2 pk SHA-256 ${uncompressedPin.slice(0, 16)}… != pinned`);
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(PK2_V2_CACHE_NAME);
+      const digest = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) digest[i] = parseInt(uncompressedPin.slice(i * 2, i * 2 + 2), 16);
+      const frame = new Uint8Array(32 + uncompressed.length);
+      frame.set(digest, 0);
+      frame.set(uncompressed, 32);
+      await cache.put(PK2_V2_CACHE_URL, new Response(frame as unknown as BodyInit, { headers: { 'content-type': 'application/octet-stream' } }));
+    } catch {
+      /* Cache API quota/unavailable — the warm path is an optimization only */
+    }
+  }
+}
+
 function codeOf(e: unknown): string {
   if (e && typeof e === 'object' && typeof (e as { code?: unknown }).code === 'string') {
     const c = (e as { code: string }).code;
@@ -209,6 +347,7 @@ function codeOf(e: unknown): string {
 
 async function handleProve(msg: ProverRequestMsg): Promise<void> {
   const id = msg.id;
+  const version = msg.version === 2 ? 2 : 1;
   const start = Date.now();
   const emit: EmitStage = (stage, extra) => {
     const ev: ProverStageMsg = { id, type: 'stage', stage, elapsedMs: Date.now() - start, ...(extra ?? {}) };
@@ -217,10 +356,33 @@ async function handleProve(msg: ProverRequestMsg): Promise<void> {
   let witnessView: Uint8Array | null = null;
   try {
     const mod = await loadWasm();
-    await ensureProvingKey(mod, emit);
+    if (version === 2) await ensureProvingKeyV2(mod, emit);
+    else await ensureProvingKey(mod, emit);
 
     emit('preparing_witness');
     witnessView = new Uint8Array(msg.witness);
+    if (version === 2) {
+      if (witnessView.length !== LECW2_K2_WITNESS_BYTES) {
+        throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW2_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);
+      }
+      for (let i = 0; i < LECW2_MAGIC.length; i++) {
+        if (witnessView[i] !== LECW2_MAGIC.charCodeAt(i)) {
+          throw new ProverError('E-1113', 'WITNESS_INVALID: bad LECW2 magic');
+        }
+      }
+      emit('proving_groth16');
+      const bundle = mod.prove_shielded_bundle_lecs2(witnessView);
+      witnessView.fill(0);
+      witnessView = null;
+      if (!(bundle instanceof Uint8Array) || bundle.length !== LECS2_K2_BUNDLE_BYTES) {
+        throw new ProverError('E-1113', `PROOF_INVALID: unexpected LECS2 bundle length ${bundle?.length ?? 0}`);
+      }
+      const out = new Uint8Array(bundle);
+      const done: ProverEventMsg = { id, type: 'done', bundle: out.buffer, elapsedMs: Date.now() - start };
+      scope.postMessage(done, [out.buffer]);
+      return;
+    }
+
     if (witnessView.length !== LECW1_K2_WITNESS_BYTES) {
       throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW1_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);
     }

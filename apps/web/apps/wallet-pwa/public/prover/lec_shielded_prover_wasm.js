@@ -20,6 +20,36 @@ export function decompress_and_serialize_pk(compressed_pk) {
 }
 
 /**
+ * Blueprint §5.6 `derive_diversified_pk(nk_hex, d_hex)` → 32-byte LE hex of
+ * `pk_d = Poseidon1(TAG_DIV = 0x07, [nk, d_fr])` (`d_hex` = 11-byte diversifier).
+ * @param {string} nk_hex
+ * @param {string} d_hex
+ * @returns {string}
+ */
+export function derive_diversified_pk(nk_hex, d_hex) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(nk_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(d_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.derive_diversified_pk(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * Blueprint §3.4 key helper → JSON `{"nk":"<hex>","owner_pk":"<hex>"}`.
  * @param {string} seed_hex
  * @param {number} account
@@ -103,6 +133,15 @@ export function pk_compressed_bytes() {
 }
 
 /**
+ * Exact compressed K = 2 v2 proving-key byte length (7,688,976).
+ * @returns {number}
+ */
+export function pk_compressed_bytes_v2() {
+    const ret = wasm.pk_compressed_bytes_v2();
+    return ret >>> 0;
+}
+
+/**
  * Compile-time SHA-256 pin of the compressed K = 2 proving key.
  * @returns {string}
  */
@@ -120,11 +159,37 @@ export function pk_sha256_pin() {
 }
 
 /**
+ * Compile-time SHA-256 pin of the compressed K = 2 v2 proving key.
+ * @returns {string}
+ */
+export function pk_sha256_pin_v2() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.pk_sha256_pin_v2();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * Exact uncompressed K = 2 proving-key byte length (14,993,584).
  * @returns {number}
  */
 export function pk_uncompressed_bytes() {
     const ret = wasm.pk_uncompressed_bytes();
+    return ret >>> 0;
+}
+
+/**
+ * Exact uncompressed K = 2 v2 proving-key byte length (15,377,904).
+ * @returns {number}
+ */
+export function pk_uncompressed_bytes_v2() {
+    const ret = wasm.pk_uncompressed_bytes_v2();
     return ret >>> 0;
 }
 
@@ -146,6 +211,23 @@ export function pk_uncompressed_sha256_pin() {
 }
 
 /**
+ * Compile-time SHA-256 pin of the canonical uncompressed K = 2 v2 proving key.
+ * @returns {string}
+ */
+export function pk_uncompressed_sha256_pin_v2() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.pk_uncompressed_sha256_pin_v2();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * Blueprint §3.4 alias of [`prove_shielded_bundle_lecs1`].
  * @param {Uint8Array} witness
  * @returns {Uint8Array}
@@ -154,6 +236,23 @@ export function prove_lecs1(witness) {
     const ptr0 = passArray8ToWasm0(witness, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.prove_lecs1(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * Blueprint §5.6 alias of [`prove_shielded_bundle_lecs2`].
+ * @param {Uint8Array} witness
+ * @returns {Uint8Array}
+ */
+export function prove_lecs2(witness) {
+    const ptr0 = passArray8ToWasm0(witness, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.prove_lecs2(ptr0, len0);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }
@@ -181,11 +280,37 @@ export function prove_shielded_bundle_lecs1(witness_lecw1) {
 }
 
 /**
+ * Prove a canonical K = 2 `LECW2` witness (2,667 B) → canonical 484-byte `LECS2`
+ * bundle (real CSPRNG v2 Groth16 proof, internally self-verified against `vk2_v2`).
+ * @param {Uint8Array} witness_lecw2
+ * @returns {Uint8Array}
+ */
+export function prove_shielded_bundle_lecs2(witness_lecw2) {
+    const ptr0 = passArray8ToWasm0(witness_lecw2, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.prove_shielded_bundle_lecs2(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
  * Blueprint §3.4 `prover_drop_pk(kind)`.
  * @param {number} kind
  */
 export function prover_drop_pk(kind) {
     wasm.prover_drop_pk(kind);
+}
+
+/**
+ * Blueprint §5.6 `prover_drop_pk_v2(kind)`.
+ * @param {number} kind
+ */
+export function prover_drop_pk_v2(kind) {
+    wasm.prover_drop_pk_v2(kind);
 }
 
 /**
@@ -218,12 +343,56 @@ export function prover_init_pk(kind, pk_bytes, compressed) {
 }
 
 /**
+ * Blueprint §5.6 `prover_init_pk_v2(kind, pk_bytes, compressed)` → JSON
+ * `{"ok":true,"ms":…,"mode":"compressed"|"cache","bytes":…,"v":2}`.
+ * @param {number} kind
+ * @param {Uint8Array} pk_bytes
+ * @param {boolean} compressed
+ * @returns {string}
+ */
+export function prover_init_pk_v2(kind, pk_bytes, compressed) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passArray8ToWasm0(pk_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.prover_init_pk_v2(kind, ptr0, len0, compressed);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * Blueprint §3.4 `prover_pk_uncompressed(kind)` → 14,993,584 B for the Cache API.
  * @param {number} kind
  * @returns {Uint8Array}
  */
 export function prover_pk_uncompressed(kind) {
     const ret = wasm.prover_pk_uncompressed(kind);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * Blueprint §5.6 `prover_pk_uncompressed_v2(kind)` → 15,377,904 B for the Cache API.
+ * @param {number} kind
+ * @returns {Uint8Array}
+ */
+export function prover_pk_uncompressed_v2(kind) {
+    const ret = wasm.prover_pk_uncompressed_v2(kind);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }
@@ -241,6 +410,23 @@ export function prover_version() {
     let deferred1_1;
     try {
         const ret = wasm.prover_version();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * `"lec-shielded-prover-wasm/2 (K=2 v2, vk 0e246ab9…, pk 205fa4b3…)"`.
+ * @returns {string}
+ */
+export function prover_version_v2() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.prover_version_v2();
         deferred1_0 = ret[0];
         deferred1_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
@@ -282,10 +468,33 @@ export function verify_lecs1(bundle) {
 }
 
 /**
+ * Local self-check of a `LECS2` K = 2 bundle against the embedded pinned `vk2_v2`
+ * + v2 policy (domain 5,505,026, ext recompute, Σvb signed == amount, fee 0).
+ * @param {Uint8Array} bundle
+ * @returns {boolean}
+ */
+export function verify_lecs2(bundle) {
+    const ptr0 = passArray8ToWasm0(bundle, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.verify_lecs2(ptr0, len0);
+    return ret !== 0;
+}
+
+/**
  * Hash the embedded `vk2_shielded.bin` and compare with the pinned SHA-256.
  */
 export function verify_vk_pin() {
     const ret = wasm.verify_vk_pin();
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Hash the embedded `vk2_v2_shielded.bin` and compare with the pinned SHA-256.
+ */
+export function verify_vk_pin_v2() {
+    const ret = wasm.verify_vk_pin_v2();
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -300,6 +509,23 @@ export function vk2_sha256_pin() {
     let deferred1_1;
     try {
         const ret = wasm.vk2_sha256_pin();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Compile-time SHA-256 pin of the embedded `vk2_v2_shielded.bin`.
+ * @returns {string}
+ */
+export function vk2_sha256_pin_v2() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.vk2_sha256_pin_v2();
         deferred1_0 = ret[0];
         deferred1_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);

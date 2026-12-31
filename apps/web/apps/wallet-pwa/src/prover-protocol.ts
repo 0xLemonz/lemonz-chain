@@ -11,6 +11,8 @@
 export const PROVER_WASM_JS_URL = '/prover/lec_shielded_prover_wasm.js';
 export const PROVER_WASM_BIN_URL = '/prover/lec_shielded_prover_wasm_bg.wasm';
 export const PROVER_PK_URL = '/prover/pk2_shielded_compressed.bin';
+/** Phase 9B — Circuit v2 compressed K=2 proving key (7,688,976 B, SHA-256 pinned). */
+export const PROVER_PK_V2_URL = '/prover/pk2_v2_shielded_compressed.bin';
 
 /** Compile-time pins from `crates/lec-shielded-prover-wasm` (README / pk_store.rs). */
 export const PK2_SHA256_PIN = 'e7107e874cc0e02bfab63bc7450a7fb7e704290343dc6951d7358e31e94cf877';
@@ -27,11 +29,34 @@ export const LECS1_K2_BUNDLE_BYTES = 404;
 export const PK2_CACHE_NAME = 'lec-shielded-prover-v1';
 export const PK2_CACHE_URL = '/__lec-prover-cache/pk2-shielded-uncompressed-v1';
 
+// ── Phase 9B Wave 2A/2C — Circuit v2 prover pins (pk2_v2, vk2_v2, LECW2/LECS2) ──────────
+/** SHA-256 of `pk2_v2_shielded_compressed.bin` (7,688,976 B) — compile-time wasm pin. */
+export const PK2_V2_SHA256_PIN = '205fa4b3ce2272b5e8f3aa0fbdbce7574fb5ce1ad0fde7be2803441b3b36a457';
+export const PK2_V2_UNCOMPRESSED_SHA256_PIN = 'aba98ca24675b618b849484f774f599a06f972f4a2c4b48eb5ba694c92904e6e';
+/** SHA-256 of the embedded `vk2_v2_shielded.bin` (584 B, VK2_V2_PIN). */
+export const VK2_V2_SHA256_PIN = '0e246ab99253f8ee3a744965a3aba9e3b1fad00fef994dd307b539e1121ef6d4';
+export const PK2_V2_COMPRESSED_BYTES = 7_688_976;
+export const PK2_V2_UNCOMPRESSED_BYTES = 15_377_904;
+/** Exact canonical K=2 `LECW2` v2 witness size (65 + 2 × 1,301). */
+export const LECW2_K2_WITNESS_BYTES = 2667;
+/** Exact canonical K=2 `LECS2` v2 bundle size (228 + 2 × 128). */
+export const LECS2_K2_BUNDLE_BYTES = 484;
+/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 exports). */
+export const PROVER_WASM_SHA256_PIN = 'fff6ab5eaa300d125dee46b30672bfadec993394e83e4d3ee12b9aac4a8ebe58';
+export const PROVER_WASM_BYTES = 1_193_319;
+/** Cache API slot for the v2 uncompressed pk frame (separate namespace from v1). */
+export const PK2_V2_CACHE_NAME = 'lec-shielded-prover-v2';
+export const PK2_V2_CACHE_URL = '/__lec-prover-cache/pk2-v2-shielded-uncompressed';
+/** Maximum admissible v2 bundle bytes accepted on the wire (K=8 cap mirrors the proxy). */
+export const LECS2_MAX_BUNDLE_BYTES = 1252;
+
 /** The 4 real stages of a browser shielded send (plus done/error on the UI). */
 export type ProverStage = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs1';
+/** v2 (LECS2) adds its own submit stage label. */
+export type ProverStageV2 = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2';
 
 export interface ProverProgress {
-  stage: ProverStage;
+  stage: ProverStage | ProverStageV2;
   /** Wall-clock elapsed since the send started (live timer). */
   elapsedMs: number;
   /** Real streamed bytes for `downloading_pk` (compressed pk). */
@@ -116,7 +141,9 @@ export async function verifyPkCacheFrame(frame: Uint8Array): Promise<Uint8Array 
 export interface ProverRequestMsg {
   id: number;
   type: 'prove';
-  /** 2,555 B `LECW1` witness transferred from the main thread (never copied to disk). */
+  /** Circuit version: 1 (`LECW1` → `LECS1`, default) or 2 (`LECW2` → `LECS2`). */
+  version?: 1 | 2;
+  /** 2,555 B `LECW1` (v1) or 2,667 B `LECW2` (v2) witness transferred from the main thread. */
   witness: ArrayBuffer;
 }
 
@@ -134,7 +161,7 @@ export type ProverStageMsg = {
 export type ProverDoneMsg = {
   id: number;
   type: 'done';
-  /** 404 B canonical `LECS1` bundle (transferred back). */
+  /** 404 B canonical `LECS1` bundle (v1) or 484 B canonical `LECS2` bundle (v2), transferred back. */
   bundle: ArrayBuffer;
   elapsedMs: number;
 };
@@ -165,4 +192,17 @@ export interface ProverWasmModule {
   verify_lecs1(bundle: Uint8Array): boolean;
   derive_shielded_keys(seed_hex: string, account: number): string;
   note_cm(value_lem: bigint, owner_pk_hex: string, rho_hex: string, rcm_hex: string): string;
+  // ---- Phase 9B Circuit v2 exports (same wasm binary) ----
+  prover_version_v2(): string;
+  pk_sha256_pin_v2(): string;
+  pk_uncompressed_sha256_pin_v2(): string;
+  vk2_sha256_pin_v2(): string;
+  pk_compressed_bytes_v2(): number;
+  pk_uncompressed_bytes_v2(): number;
+  prover_init_pk_v2(kind: number, pk_bytes: Uint8Array, compressed: boolean): string;
+  prover_pk_uncompressed_v2(kind: number): Uint8Array;
+  prover_drop_pk_v2(kind: number): void;
+  prove_shielded_bundle_lecs2(witness_lecw2: Uint8Array): Uint8Array;
+  verify_lecs2(bundle: Uint8Array): boolean;
+  derive_diversified_pk(nk_hex: string, d_hex: string): string;
 }

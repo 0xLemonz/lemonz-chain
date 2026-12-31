@@ -10,6 +10,7 @@ import { BridgeCard, type BridgeCardProps } from '../src/screens';
 import { createShieldNote, shieldedNoteCounts, shieldedPendingLem } from '../src/shielded-witness';
 import { frToLeHex, hashCm } from '../src/shielded-poseidon';
 import { noteCommitmentHex } from '../src/shielded-keys';
+import { buildUnshieldPreview } from '../src/shielded-address';
 
 const noop = () => {};
 const amount: Lect1AmountParse = { ok: true, lem: 420_000_000n };
@@ -45,6 +46,21 @@ const base: BridgeCardProps = {
   onSyncLeaves: noop,
   onRebroadcast: noop,
   onClearStatus: noop,
+  // Phase 9B Wave 2C — Unshield tab props (unlocked with circuit v2).
+  notes: [],
+  unshieldNoteCm: null,
+  onUnshieldNote: noop,
+  unshieldRecipient: '',
+  onUnshieldRecipient: noop,
+  unshieldAmount: '',
+  onUnshieldAmount: noop,
+  unshieldPreview: buildUnshieldPreview({ amountLem: null, recipient: null, deadlineHeight: 0n }),
+  unshieldStatus: { phase: 'idle' },
+  unshieldBusy: false,
+  onUnshield: noop,
+  onUpgradeLegacy: noop,
+  upgradeBusy: false,
+  upgradeStatus: null,
 };
 
 describe('Phase 9 Wave 2B — BridgeCard (EN): active Shield tab preview + honest notices (SH-42)', () => {
@@ -127,28 +143,27 @@ describe('Phase 9 Wave 2B — BridgeCard (EN): active Shield tab preview + hones
   });
 });
 
-describe('Phase 9 Wave 2B — BridgeCard (locked Unshield tab): honest notice, disabled submit, zero fake preview', () => {
-  it('EN: shows the ShieldedActionCircuit v2 lock notice and a disabled button with no preview/inputs', () => {
+describe('Phase 9B Wave 2C — BridgeCard (Unshield tab unlocked with Circuit v2): honest v2 panel, no notes ⇒ clear empty state', () => {
+  it('EN: shows the ShieldedActionCircuit v2 LECS2 notice, the v2 badge and a clear no-notes message (no fake preview)', () => {
     const html = renderToStaticMarkup(<BridgeCard {...base} tab="unshield" />);
-    expect(html).toContain('data-testid="bridge-unshield-locked"');
-    expect(html).toContain(
-      'Unshield requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in this build.',
-    );
-    expect(html).toMatch(/<button[^>]*\sdisabled(?:=""|\s|>)[^>]*data-testid="bridge-unshield-button"/);
-    // No fake preview / inputs / balances.
-    expect(html).not.toContain('data-testid="bridge-preview"');
-    expect(html).not.toContain('data-testid="bridge-amount"');
-    expect(html).not.toContain('data-testid="bridge-confirm"');
-    expect(html).not.toContain('data-testid="bridge-visible-line"');
-    expect(html).not.toContain('Recipient Hijack'.repeat(0) + 'On-chain visible');
+    expect(html).toContain('data-testid="bridge-unshield-panel"');
+    expect(html).toContain('data-testid="bridge-unshield-v2-badge"');
+    expect(html).toContain('Unshield (Private → Public) — secure with circuit v2');
+    expect(html).toContain('LECS2 bundle (484 B) with ext_data_hash bound inside the proof');
+    expect(html).toContain('data-testid="unshield-no-notes"');
+    // No note selected ⇒ no form / no fake preview / no confirm button.
+    expect(html).not.toContain('data-testid="unshield-preview"');
+    expect(html).not.toContain('data-testid="unshield-amount"');
+    expect(html).not.toContain('data-testid="unshield-confirm"');
+    expect(html).not.toContain('data-testid="bridge-unshield-locked"');
   });
 
-  it('FA: renders the Persian lock notice + disabled button (RTL copy)', () => {
+  it('FA: renders the Persian v2 Unshield notice + tab badge (RTL copy)', () => {
     const html = renderToStaticMarkup(<BridgeCard {...base} tab="unshield" lang="fa" />);
-    expect(html).toContain('data-testid="bridge-unshield-locked"');
-    expect(html).toContain('Unshield به مدار ShieldedActionCircuit v2 (گره‌زدن گیرنده در پروف) نیاز دارد — در این نسخه فعال نیست.');
-    expect(html).toContain('data-testid="bridge-unshield-button"');
-    expect(html).toContain('قفل');
+    expect(html).toContain('data-testid="bridge-unshield-panel"');
+    expect(html).toContain('Unshield (پرایوت → پابلیک) — امن با مدار v2');
+    expect(html).toContain('باندل LECS2 (۴۸۴ بایت) و ext_data_hash داخل پروف');
+    expect(html).toContain('v2');
     expect(html).toContain('data-testid="bridge-tab-shield"');
     expect(html).toContain('Shield (پابلیک → پرایوت)');
     expect(html).toContain('Unshield (پرایوت → پابلیک)');

@@ -89,6 +89,23 @@ export const LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecshield1';
 /** Reserved Stage-2 media type for `Unshield` (z→t) — fail-closed 501 until circuit v2 ships. */
 export const LECUNSHIELD1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecunshield1';
 
+/**
+ * Phase 9B Wave 2C — Circuit v2 `LECS2` media types on `POST /v1/submit`:
+ *  - `application/lecunshield2` ⇔ `LECS2` exit ONLY (`unshield_amount_lem > 0`) — the
+ *    only Unshield carrier (circuit v2, pinned `vk2_v2`);
+ *  - `application/lecs2` ⇔ `LECS2` z→z ONLY (`unshield_amount_lem == 0`).
+ * `application/lecunshield1` above stays fail-closed 501 `UNSHIELD_DISABLED` forever.
+ */
+export const LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecunshield2';
+export const LECS2_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecs2';
+/** Stream-enforced body cap for both v2 media — mirrors `LECS2_SUBMIT_MAX_BYTES` (2 KiB, 413 E-1106). */
+export const MAX_SHIELDED_V2_SUBMIT_PROXY_BODY_BYTES = 2048;
+/** `LECS2` wire sizes: 228 + 128·K → K=2 484 B, K=8 1,252 B. */
+export const SHIELDED_V2_K2_BYTES = 484;
+export const SHIELDED_V2_K8_BYTES = 1252;
+const LECS2_MAGIC = 'LECS2';
+const LECS2_MIN_BYTES = 16 + 128 + 80 + 4; // 228
+
 /** Stream-enforced body cap for `application/lecshield1` — mirrors `LECT1_SHIELD_MAX_TX_BYTES` (4 KiB, 413 E-1106). */
 export const MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES = 4096;
 
@@ -787,6 +804,13 @@ async function handleSubmitPost(
   if (ct === LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleShieldSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
   }
+  // Phase 9B Wave 2C — Circuit v2 LECS2 media (strict media ↔ exit/z→z match).
+  if (ct === LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedV2Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'unshield');
+  }
+  if (ct === LECS2_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedV2Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'transfer');
+  }
   // Phase 10 Wave 2B — token factory / AMM wires (strict media ↔ magic match).
   if (ct === LECTK1_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleLectK1Submit(request, url, upstreamBase, fetchImpl, timeoutMs);
@@ -798,7 +822,7 @@ async function handleSubmitPost(
     return jsonError(
       415,
       'E-0903',
-      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}, ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}, ${LECTK1_SUBMIT_PROXY_CONTENT_TYPE} or ${LECAMM1_SUBMIT_PROXY_CONTENT_TYPE}`,
+      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}, ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}, ${LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE}, ${LECS2_SUBMIT_PROXY_CONTENT_TYPE}, ${LECTK1_SUBMIT_PROXY_CONTENT_TYPE} or ${LECAMM1_SUBMIT_PROXY_CONTENT_TYPE}`,
     );
   }
   const declared = request.headers.get('content-length');
@@ -928,6 +952,98 @@ async function handleShieldSubmit(
     {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE },
+      body: bytes as unknown as BodyInit,
+    },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+/**
+ * `POST /v1/submit` with `Content-Type: application/lecunshield2` (exit) or
+ * `application/lecs2` (z→z) — Phase 9B Circuit v2 `LECS2` bundles. Query/CSRF gates
+ * already ran in `handleSubmitPost`; here we enforce:
+ *   · declared + ACTUAL streamed byte cap `≤ 2,048 B` (`413 E-1106`) BEFORE any DO hop;
+ *   · magic `LECS2`, wire version 1, kind ∈ {2, 8}, flags 0, exact length 228 + 128·kind
+ *     (484 / 1,252 B), `total_len` u32 trailer == byte length (`400 E-1103`);
+ *   · strict media ↔ bundle-kind: `lecunshield2` requires `unshield_amount_lem > 0`,
+ *     `lecs2` requires `unshield_amount_lem == 0` (`400 E-1103`).
+ * The edge re-parses the whole bundle, runs `checkShieldedV2Policy` + the deadline
+ * pre-check and verifies the proof with the separate pinned `lec-groth16-gate-v2`.
+ * Single upstream attempt — NO auto-retry on this POST.
+ */
+async function handleShieldedV2Submit(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  mode: 'unshield' | 'transfer',
+): Promise<Response> {
+  const contentType =
+    mode === 'unshield' ? LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE : LECS2_SUBMIT_PROXY_CONTENT_TYPE;
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_SHIELDED_V2_SUBMIT_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `LECS2 bundle exceeds ${MAX_SHIELDED_V2_SUBMIT_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_SHIELDED_V2_SUBMIT_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `LECS2 bundle exceeds ${MAX_SHIELDED_V2_SUBMIT_PROXY_BODY_BYTES} B`);
+  }
+  if (bytes.length < LECS2_MIN_BYTES) {
+    return jsonError(400, 'E-1103', `LECS2 bundle truncated (${bytes.length} B < ${LECS2_MIN_BYTES} B)`);
+  }
+  if (bytes.length > SHIELDED_V2_K8_BYTES) {
+    return jsonError(413, 'E-1106', `LECS2 bundle exceeds ${SHIELDED_V2_K8_BYTES} B`);
+  }
+  for (let i = 0; i < LECS2_MAGIC.length; i++) {
+    if (bytes[i] !== LECS2_MAGIC.charCodeAt(i)) {
+      return jsonError(400, 'E-1103', 'MEDIA_MAGIC_MISMATCH: bundle magic invalid, expected LECS2');
+    }
+  }
+  if (bytes[5] !== 1) {
+    return jsonError(400, 'E-1103', 'LECS2 wire version must be 1');
+  }
+  const kind = bytes[6]!;
+  if (kind !== 2 && kind !== 8) {
+    return jsonError(400, 'E-1103', `unsupported LECS2 bundle kind ${kind} (expected 2 or 8)`);
+  }
+  if (bytes[7] !== 0) {
+    return jsonError(400, 'E-1103', 'LECS2 reserved flags byte must be 0');
+  }
+  const expectedLen = 228 + 128 * kind;
+  if (bytes.length !== expectedLen) {
+    return jsonError(400, 'E-1103', `LECS2 bundle length ${bytes.length} B != ${expectedLen} B for kind ${kind}`);
+  }
+  if (readU32LE(bytes, bytes.length - 4) !== bytes.length) {
+    return jsonError(400, 'E-1103', 'LECS2 total_len trailer does not match byte length');
+  }
+  // Exit metadata: ext(32) | recipient_pkh_32(32) | unshield_amount_lem u64 | deadline u64.
+  const exitMetaOff = 16 + 128 + 128 * kind;
+  const unshieldAmountOff = exitMetaOff + 32 + 32;
+  let unshieldAmount = 0n;
+  for (let i = 7; i >= 0; i--) unshieldAmount = (unshieldAmount << 8n) | BigInt(bytes[unshieldAmountOff + i]!);
+  const isExit = unshieldAmount > 0n;
+  if (mode === 'unshield' && !isExit) {
+    return jsonError(400, 'E-1103', 'application/lecunshield2 requires an exit bundle (unshield_amount_lem > 0)');
+  }
+  if (mode === 'transfer' && isExit) {
+    return jsonError(400, 'E-1103', 'application/lecs2 carries only z→z bundles (unshield_amount_lem == 0); use application/lecunshield2');
+  }
+  const target = `${upstreamBase}${url.pathname}`;
+  return fetchUpstream(
+    target,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': contentType },
       body: bytes as unknown as BodyInit,
     },
     fetchImpl,

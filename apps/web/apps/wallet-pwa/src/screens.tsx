@@ -33,6 +33,8 @@ import {
   type ShieldedParamsResponse,
   type ShieldedStatusResponse,
   type ShieldedSubmitResponse,
+  type ShieldedNoteRecord,
+  type OneTimeAddressRecord,
   type TrustState,
   type ViewingKeyExportAck,
   type VaultInfo,
@@ -57,6 +59,14 @@ import {
 } from './shielded';
 import { leHexToFrCanonical } from './shielded-poseidon';
 import { parseShieldedAmountLem } from './shielded-keys';
+import {
+  activeOneTimeRecord,
+  decodeUnshieldRecipient,
+  formatDeadlineHeight,
+  oneTimeAddressString,
+  staticShieldedAddress,
+  type UnshieldPreview,
+} from './shielded-address';
 
 /** Format a view amount (`number | string | bigint`) as a LEC decimal string; `—` when malformed. */
 export function lemText(v: number | string | bigint | null | undefined): string {
@@ -673,6 +683,11 @@ export function ReceiveScreen({
   builtUri,
   onBuildUri,
   uriError,
+  oneTimeAddresses,
+  onNewOneTimeAddress,
+  oneTimeBusy,
+  oneTimeMessage,
+  networkId,
 }: {
   lang: Lang;
   /** Real Shielded BN254 receiving key (`owner_pk`, 32-byte LE Fr hex = 64 hex chars). */
@@ -693,9 +708,32 @@ export function ReceiveScreen({
   builtUri: string | null;
   onBuildUri: () => void;
   uriError: string | null;
+  /** Phase 9B — local one-time/stealth address book (vault-only, encrypted). */
+  oneTimeAddresses?: readonly OneTimeAddressRecord[];
+  onNewOneTimeAddress?: () => void;
+  oneTimeBusy?: boolean;
+  oneTimeMessage?: { ok: boolean; code?: string | null; message?: string | null } | null;
+  /** Active wallet network id for address encoding (defaults to testnet 0x54). */
+  networkId?: number;
 }) {
   const fa = lang === 'fa';
   const current = addresses[activeIndex] ?? '';
+  const otNet = networkId ?? 0x54;
+  const otRecords = oneTimeAddresses ?? [];
+  const activeOt = activeOneTimeRecord(otRecords) ?? null;
+  const staticAddr = staticShieldedAddress(shieldedOwnerPkHex, otNet);
+  const otBadgeLabel = (r: OneTimeAddressRecord): string =>
+    r.status === 'fresh'
+      ? fa
+        ? 'فعال'
+        : 'Active'
+      : r.status === 'used'
+        ? fa
+          ? 'استفاده‌شده'
+          : 'Used'
+        : fa
+          ? 'بازنشسته'
+          : 'Retired';
   return (
     <div className="space-y-4" data-testid="receive-screen">
       {/* 1) REAL private receiving key — Shielded BN254 owner_pk */}
@@ -797,6 +835,175 @@ export function ReceiveScreen({
           {fa
             ? 'پابلیک — نه محرمانه: این آدرس، موجودی و تاریخچه‌اش روی زنجیره برای همه قابل خواندن است.'
             : 'Public — not private: this address, its balance and its history are readable by everyone on chain.'}
+        </Banner>
+      </SectionCard>
+
+      {/* 2b) Phase 9B — One-Time Diversified / Stealth Address (zuot1…) — zero server calls */}
+      <SectionCard
+        title={fa ? 'آدرس یک‌بارمصرف — Stealth (zuot1…)' : 'One-Time Address — Stealth (zuot1…)'}
+        subtitle={
+          fa
+            ? 'برای هر پرداخت یک آدرس تازه؛ کاملاً محلی و بدون تماس با سرور — آدرس‌های قبلی همچنان پول می‌گیرند.'
+            : 'A fresh address per payment; purely local, zero server calls — previous addresses still receive funds.'
+        }
+        testId="receive-onetime-card"
+        actions={
+          <span
+            data-testid="receive-onetime-badge"
+            className="inline-flex items-center rounded-chip border border-success/50 bg-success/10 px-2 py-0.5 text-[10px] font-semibold text-success"
+          >
+            {fa ? 'یک‌بارمصرف — Stealth' : 'One-time — stealth'}
+          </span>
+        }
+      >
+        {/* Static / Primary shielded address (zu21…) */}
+        <div className="rounded-card border border-borderSubtle bg-canvas p-3" data-testid="receive-static-address-block">
+          <div className="break-words text-[10px] font-semibold uppercase tracking-wide text-fg3">
+            {fa ? 'آدرس ثابت / اصلی (zu2…)' : 'Static / Primary address (zu2…)'}
+          </div>
+          {staticAddr ? (
+            <>
+              <MonoAddress value={staticAddr} full testId="receive-static-address" className="mt-1" />
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <CopyButton value={staticAddr} lang={lang} label={fa ? 'کپی آدرس ثابت' : 'Copy static address'} />
+              </div>
+              <p className="mt-1 text-[10px] leading-4 text-fg3">
+                {fa
+                  ? 'آدرس ثابت قابل استفادهٔ مجدد است — کمترین حریم خصوصی؛ در صورت امکان از آدرس یک‌بارمصرف استفاده کن.'
+                  : 'Static address is reusable — lowest privacy. Prefer a one-time address whenever possible.'}
+              </p>
+            </>
+          ) : (
+            <p className="mt-1 text-[11px] text-fg3" data-testid="receive-static-address-missing">
+              {fa ? 'در حال مشتق‌سازی آدرس ثابت از کلید محرمانه…' : 'Deriving the static address from your shielded key…'}
+            </p>
+          )}
+        </div>
+
+        {/* Active one-time address (zuot1…) */}
+        <div className="mt-3 rounded-card border border-accent/40 bg-accent/5 p-3" data-testid="receive-onetime-active">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-fg3">
+              {fa ? 'آدرس یک‌بارمصرف فعلی (zuot1…)' : 'Current one-time address (zuot1…)'}
+            </span>
+            {activeOt ? (
+              <span
+                data-testid="receive-onetime-active-badge"
+                data-status={activeOt.status}
+                className={cx(
+                  'rounded-chip px-2 py-0.5 text-[10px] font-semibold',
+                  activeOt.status === 'fresh' ? 'bg-success/10 text-success' : 'bg-surface2 text-fg3',
+                )}
+              >
+                {otBadgeLabel(activeOt)}
+              </span>
+            ) : null}
+          </div>
+          {activeOt ? (
+            <>
+              <MonoAddress
+                value={oneTimeAddressString(activeOt, otNet)}
+                full
+                testId="receive-onetime-address"
+                className="mt-1"
+              />
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <CopyButton
+                  value={oneTimeAddressString(activeOt, otNet)}
+                  lang={lang}
+                  label={fa ? 'کپی آدرس یک‌بارمصرف' : 'Copy one-time address'}
+                />
+                <span className="font-mono text-[10px] text-fg3" data-testid="receive-onetime-index">
+                  index <bdi dir="ltr">{activeOt.index}</bdi>
+                </span>
+              </div>
+            </>
+          ) : (
+            <p className="mt-1 text-[11px] text-fg3" data-testid="receive-onetime-empty">
+              {fa
+                ? 'هنوز آدرس یک‌بارمصرفی نساخته‌ای — دکمهٔ «آدرس یک‌بارمصرف جدید» را بزن.'
+                : 'No one-time address yet — press “New one-time address”.'}
+            </p>
+          )}
+          <div className="mt-3">
+            <Button
+              onClick={() => onNewOneTimeAddress?.()}
+              disabled={!onNewOneTimeAddress || oneTimeBusy === true}
+              data-testid="receive-onetime-new-button"
+            >
+              {fa ? 'آدرس یک‌بارمصرف جدید' : 'New one-time address'}
+            </Button>
+          </div>
+          {oneTimeMessage && !oneTimeMessage.ok ? (
+            <p className="mt-1 text-[11px] text-danger" data-testid="receive-onetime-error">
+              <bdi dir="ltr" className="font-mono">
+                {oneTimeMessage.code ?? 'E-0702'}
+              </bdi>
+              {oneTimeMessage.message ? ` — ${oneTimeMessage.message}` : ''}
+            </p>
+          ) : null}
+          <p className="mt-2 text-[11px] leading-5 text-warning" data-testid="receive-onetime-prior-note">
+            {fa
+              ? 'آدرس‌های قبلی هنوز پول دریافت می‌کنند، ولی استفادهٔ دوباره از آن‌ها حریم خصوصی را کم می‌کند.'
+              : 'Previous addresses still receive funds, but reusing them lowers privacy.'}
+          </p>
+        </div>
+
+        {otRecords.length > 0 ? (
+          <ul className="mt-3 space-y-1" data-testid="receive-onetime-list">
+            {otRecords.map((r) => {
+              const addr = oneTimeAddressString(r, otNet);
+              return (
+                <li
+                  key={r.index}
+                  data-testid="receive-onetime-row"
+                  data-status={r.status}
+                  data-ot-index={r.index}
+                  className="rounded-field border border-borderSubtle bg-canvas px-2 py-1.5 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-fg3">
+                      #<bdi dir="ltr">{r.index}</bdi>
+                    </span>
+                    <span className="flex items-center gap-2">
+                      <span
+                        data-testid="receive-onetime-row-status"
+                        className={cx(
+                          'rounded-chip px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                          r.status === 'fresh' ? 'bg-success/10 text-success' : 'bg-surface2 text-fg3',
+                        )}
+                      >
+                        {otBadgeLabel(r)}
+                      </span>
+                      {typeof r.use_count === 'number' && r.use_count > 1 ? (
+                        <span className="rounded-chip bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] text-warning" data-testid="receive-onetime-reuse-count">
+                          x<bdi dir="ltr">{r.use_count}</bdi>
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <MonoAddress value={addr} full testId="receive-onetime-row-address" className="mt-1 !text-[11px]" />
+                  {r.status !== 'fresh' || (r.use_count ?? 0) > 1 ? (
+                    <p className="mt-1 text-[10px] leading-4 text-warning" data-testid="receive-onetime-reuse-warning">
+                      {fa
+                        ? 'این آدرس یک‌بارمصرف قبلاً استفاده شده — پول امن است و می‌توانی خرجش کنی، ولی با پرداخت قبلی قابل پیوند است. آدرس یک‌بارمصرف تازه را به اشتراک بگذار.'
+                        : 'This one-time address was already used — funds are safe and spendable, but they are linkable to the previous payment. Share your fresh one-time address instead.'}
+                    </p>
+                  ) : null}
+                  <div className="mt-1">
+                    <CopyButton value={addr} lang={lang} label={fa ? 'کپی' : 'Copy'} />
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+        <Banner tone="info" className="mt-3">
+          <span data-testid="receive-onetime-explain">
+            {fa
+              ? 'آدرس‌های یک‌بارمصرف فقط روی همین دستگاه ساخته و در Vault رمزگذاری‌شده نگه داشته می‌شوند؛ پس از دریافت، آدرس خودکار استفاده‌شده علامت می‌خورد و آدرس تازه آماده می‌شود.'
+              : 'One-time addresses are generated on this device only inside the encrypted vault; after a matching note arrives the address is marked used and a fresh one is rotated in automatically.'}
+          </span>
         </Banner>
       </SectionCard>
 
@@ -1962,6 +2169,11 @@ export interface ShieldedNoteView {
   status: 'pending' | 'pending_shield' | 'confirmed' | 'spent';
   leaf_index: number | null;
   height: number | null;
+  /** Phase 9B — `2` = Circuit v2 note; absent/1 ⇒ calm `v1 Legacy` chip. */
+  note_version?: 1 | 2;
+  address_kind?: 'static' | 'one_time';
+  address_index?: number;
+  spend_pending?: string;
 }
 
 export interface ShieldedFlowProps {
@@ -2325,9 +2537,11 @@ export function ShieldedSendCard({
                 className={f.importMessage.ok ? 'text-[11px] text-success' : 'text-[11px] text-danger'}
               >
                 {f.importMessage.ok
-                  ? fa
-                    ? 'یادداشت وارد شد (در انتظار تأیید در برگه‌ها).'
-                    : 'Note imported (pending until its leaf appears).'
+                  ? (f.importMessage.message ?? '').trim().length > 0
+                    ? f.importMessage.message
+                    : fa
+                      ? 'یادداشت وارد شد (در انتظار تأیید در برگه‌ها).'
+                      : 'Note imported (pending until its leaf appears).'
                   : `${f.importMessage.code ?? 'E-1103'} — ${f.importMessage.message ?? ''}`}
               </span>
             ) : null}
@@ -2623,6 +2837,22 @@ export function ShieldedPoolCard({
                         <bdi dir="ltr" className="font-mono text-fg">
                           {lemText(n.value_lem)} LEC
                         </bdi>
+                        <span
+                          data-testid="shielded-note-version-chip"
+                          data-version={(n.note_version ?? 1) === 2 ? '2' : '1'}
+                          className="rounded-chip border border-borderSubtle bg-surface2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fg3"
+                          title={
+                            (n.note_version ?? 1) === 2
+                              ? fa
+                                ? 'یادداشت ساخته‌شده با مدار v2 — قابل آنشیلد'
+                                : 'Note created on ShieldedActionCircuit v2 — Unshield ready'
+                              : fa
+                                ? 'یادداشت قدیمی مدار v1 — برای آنشیلد امن ارتقا بده'
+                                : 'Pre-v2 note — upgrade privately before secure Unshield'
+                          }
+                        >
+                          {(n.note_version ?? 1) === 2 ? 'v2' : 'v1 Legacy'}
+                        </span>
                         <span
                           data-testid="shielded-note-status"
                           data-status={n.status}
@@ -3096,6 +3326,27 @@ export interface BridgeShieldUiState {
   errorMessage?: string | null;
 }
 
+/** Phase 9B Wave 2C — live Unshield (z→t) state on the Bridge card. */
+export interface BridgeUnshieldUiState {
+  phase: 'idle' | 'preparing' | 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2' | 'queued' | 'reconcile' | 'error' | 'confirmed';
+  txid?: string | null;
+  /** Change note cm (pre-persisted pending v2 note back to the static key). */
+  changeCmHex?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  /** Height of the block that included the exit once its change leaf is confirmed. */
+  blockHeight?: number | null;
+}
+
+/** Phase 9B Wave 2C — Upgrade (v2 self-transfer) state for a `v1 Legacy` note. */
+export interface BridgeUpgradeUiState {
+  phase: 'idle' | 'preparing' | 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2' | 'queued' | 'reconcile' | 'error';
+  txid?: string | null;
+  outputCmHex?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
 export interface BridgeCardProps {
   lang: Lang;
   tab: BridgeTab;
@@ -3126,6 +3377,23 @@ export interface BridgeCardProps {
   onClearStatus?: () => void;
   /** Set once the `pending_shield` note's `cm` appears in `/v1/shielded/leaves` (confirmed). */
   noteConfirmed?: { leafIndex: number | null; height: number | null } | null;
+  // ---- Phase 9B Wave 2C — live Unshield (z→t) tab + v1 Legacy guard + Upgrade ----
+  /** All shielded notes in the encrypted vault (Unshield picker + v1 Legacy guard). */
+  notes: readonly ShieldedNoteRecord[];
+  unshieldNoteCm: string | null;
+  onUnshieldNote: (cmHex: string) => void;
+  unshieldRecipient: string;
+  onUnshieldRecipient: (v: string) => void;
+  unshieldAmount: string;
+  onUnshieldAmount: (v: string) => void;
+  /** Recomputed `ext_data_hash`-bound pre-sign preview (`buildUnshieldPreview`). */
+  unshieldPreview: UnshieldPreview;
+  unshieldStatus: BridgeUnshieldUiState;
+  unshieldBusy: boolean;
+  onUnshield: () => void;
+  onUpgradeLegacy: (cmHex: string) => void;
+  upgradeBusy?: boolean;
+  upgradeStatus?: BridgeUpgradeUiState | null;
 }
 
 export function BridgeCard({
@@ -3154,6 +3422,20 @@ export function BridgeCard({
   onRebroadcast,
   onClearStatus,
   noteConfirmed,
+  notes,
+  unshieldNoteCm,
+  onUnshieldNote,
+  unshieldRecipient,
+  onUnshieldRecipient,
+  unshieldAmount,
+  onUnshieldAmount,
+  unshieldPreview,
+  unshieldStatus,
+  unshieldBusy,
+  onUnshield,
+  onUpgradeLegacy,
+  upgradeBusy,
+  upgradeStatus,
 }: BridgeCardProps) {
   const fa = lang === 'fa';
   const testnet = (networkId ?? 0x54) === 0x54;
@@ -3162,6 +3444,37 @@ export function BridgeCard({
   const planOk = plan !== null && plan.ok;
   const canShield = !busy && !blocked && testnet && previewReady && planOk && !!ownerPkHex && publicAddress.length > 0;
   const shieldAmount = amountCheck?.ok ? amountCheck.lem : null;
+  // ---- Phase 9B — Unshield tab derived state ----
+  const confirmedNotes = notes.filter((n) => n.status === 'confirmed');
+  const selectedNote = unshieldNoteCm ? notes.find((n) => n.cm_hex === unshieldNoteCm) ?? null : null;
+  const selectedVersion = selectedNote ? (selectedNote.note_version ?? 1) : null;
+  const selectedIsLegacy = selectedVersion === 1;
+  const unshieldRecipientCheck = unshieldRecipient.trim()
+    ? decodeUnshieldRecipient(unshieldRecipient, networkId ?? 0x54)
+    : null;
+  const unshieldAmountLem = parseShieldedAmountLem(unshieldAmount);
+  const unshieldAmountTooHigh =
+    selectedNote && unshieldAmountLem !== null && unshieldAmountLem >= BigInt(selectedNote.value_lem);
+  const unshieldPreviewReady =
+    !!selectedNote &&
+    !selectedIsLegacy &&
+    unshieldPreview.ok &&
+    !!unshieldRecipientCheck &&
+    unshieldRecipientCheck.ok &&
+    unshieldAmountLem !== null &&
+    !unshieldAmountTooHigh;
+  const canUnshield =
+    !busy &&
+    !blocked &&
+    testnet &&
+    !unshieldBusy &&
+    unshieldPreviewReady;
+  const unshieldStageActive =
+    unshieldStatus.phase === 'downloading_pk' ||
+    unshieldStatus.phase === 'preparing_witness' ||
+    unshieldStatus.phase === 'proving_groth16' ||
+    unshieldStatus.phase === 'submitting_lecs2' ||
+    unshieldStatus.phase === 'preparing';
   const pubBefore = publicConfirmedLem;
   const pubAfter = pubBefore !== null && shieldAmount !== null && pubBefore >= shieldAmount ? pubBefore - shieldAmount : null;
   const privBefore = shieldedSynced ? shieldedConfirmedLem : null;
@@ -3235,8 +3548,11 @@ export function BridgeCard({
           )}
         >
           {fa ? 'Unshield (پرایوت → پابلیک)' : 'Unshield (Private → Public)'}
-          <span className="ms-1 rounded-chip border border-borderSubtle bg-surface1 px-1 py-0.5 text-[10px] text-fg3">
-            {fa ? 'قفل' : 'locked'}
+          <span
+            className="ms-1 rounded-chip border border-accent/50 bg-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-accent"
+            data-testid="bridge-unshield-v2-badge"
+          >
+            v2
           </span>
         </button>
       </div>
@@ -3244,29 +3560,312 @@ export function BridgeCard({
       {tab === 'unshield' ? (
         <div
           className="rounded-card border border-borderSubtle bg-canvas p-3 text-xs leading-5 text-fg2"
-          data-testid="bridge-unshield-locked"
+          data-testid="bridge-unshield-panel"
         >
           <div className="mb-1 flex flex-wrap items-center gap-2">
-            <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
-              Stage 2 · locked
+            <span className="rounded-chip border border-accent/50 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-accent">
+              v2 · LECS2
             </span>
-            <span className="font-semibold text-fg">{fa ? 'Unshield (Private → Public)' : 'Unshield (Private → Public)'}</span>
+            <span className="font-semibold text-fg">
+              {fa ? 'Unshield (پرایوت → پابلیک) — امن با مدار v2' : 'Unshield (Private → Public) — secure with circuit v2'}
+            </span>
           </div>
           <p data-testid="bridge-unshield-notice">
             {fa
-              ? 'Unshield به مدار ShieldedActionCircuit v2 (گره‌زدن گیرنده در پروف) نیاز دارد — در این نسخه فعال نیست.'
-              : 'Unshield requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in this build.'}
+              ? 'خروج z→t با باندل LECS2 (۴۸۴ بایت) و ext_data_hash داخل پروف — گیرنده، مبلغ، کارمزد ۰ و ددلاین در اثبات گره خورده‌اند و رله/ماینر نمی‌تواند آن‌ها را عوض کند.'
+              : 'z→t exit via a LECS2 bundle (484 B) with ext_data_hash bound inside the proof — recipient, amount, fee 0 and deadline cannot be swapped by a relayer/miner.'}
           </p>
-          <p className="mt-1 text-[11px] text-fg3">
-            {fa
-              ? 'در مدار v1 گیرندهٔ tut… داخل پروف گره نمی‌خورد، پس هر رله‌کننده یا ماینر می‌تواند گیرنده را عوض کند (Recipient Hijack). هیچ دکمهٔ جعلی یا پیش‌نمایش ساختگی نمایش داده نمی‌شود.'
-              : 'The v1 circuit does not bind the tut… recipient inside the proof, so any relayer/miner could swap it (Recipient Hijack). No fake button or fake preview is shown.'}
-          </p>
-          <div className="mt-3">
-            <Button variant="secondary" disabled data-testid="bridge-unshield-button">
-              {fa ? 'Unshield — قفل تا مدار v2' : 'Unshield — locked until circuit v2'}
-            </Button>
-          </div>
+
+          {/* 1) Note picker — v2 notes selectable; v1 Legacy shown calmly */}
+          {confirmedNotes.length === 0 ? (
+            <p className="mt-2 text-[11px] text-fg3" data-testid="unshield-no-notes">
+              {fa
+                ? 'هیچ یادداشت تأییدشده‌ای برای آنشیلد نیست — اول برگه‌ها را به‌روز کن یا از فاوست محرمانه بگیر.'
+                : 'No confirmed note to unshield — sync shielded leaves first or request the shielded faucet.'}
+            </p>
+          ) : (
+            <div className="mt-2 space-y-1" role="radiogroup" aria-label={fa ? 'یادداشت برای آنشیلد' : 'Note to unshield'} data-testid="unshield-note-picker">
+              {confirmedNotes.map((n) => {
+                const ver = (n.note_version ?? 1) === 2 ? 2 : 1;
+                const sel = n.cm_hex === unshieldNoteCm;
+                return (
+                  <button
+                    key={n.cm_hex}
+                    type="button"
+                    role="radio"
+                    aria-checked={sel}
+                    onClick={() => onUnshieldNote(n.cm_hex)}
+                    data-testid="unshield-note-option"
+                    data-note-version={ver}
+                    data-selected={sel ? 'true' : 'false'}
+                    className={cx(
+                      'flex w-full flex-wrap items-center justify-between gap-2 rounded-field border px-2 py-1.5 text-start text-[11px] transition',
+                      sel ? 'border-accent/60 bg-accent/10 text-fg' : 'border-borderSubtle bg-surface2/60 text-fg2 hover:text-fg',
+                    )}
+                  >
+                    <span className="font-mono">
+                      cm <bdi dir="ltr">{truncateMiddle(n.cm_hex, 10, 6)}</bdi>
+                    </span>
+                    <span className="flex items-center gap-2">
+                      <bdi dir="ltr" className="font-mono text-fg">
+                        {lemText(n.value_lem)} LEC
+                      </bdi>
+                      <span
+                        data-testid={ver === 1 ? 'unshield-note-legacy-chip' : 'unshield-note-v2-chip'}
+                        className="rounded-chip border border-borderSubtle bg-surface2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fg3"
+                      >
+                        {ver === 1 ? 'v1 Legacy' : 'v2'}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 2) v1 Legacy guard: calm explanation + Upgrade (v2 self-transfer) — no error, no downgrade */}
+          {selectedNote && selectedIsLegacy ? (
+            <div
+              className="mt-2 rounded-field border border-borderSubtle bg-surface2/60 p-2.5 text-[11px] leading-5"
+              data-testid="unshield-legacy-panel"
+              data-note-version="1"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-chip border border-borderSubtle bg-surface2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fg3">
+                  v1 Legacy
+                </span>
+                <span className="font-semibold text-fg">
+                  {fa ? 'این یادداشت به ارتقای v2 نیاز دارد' : 'This note needs a v2 upgrade'}
+                </span>
+              </div>
+              <p className="mt-1" data-testid="unshield-legacy-explanation">
+                {fa
+                  ? 'این یادداشت روی مدار v1 ساخته شده (v1 Legacy). آنشیلد امن به یادداشت v2 نیاز دارد. می‌توانی خصوصی ارتقایش بدهی: یک self-transfer v2 آن را یادداشت v2 می‌کند — پول از آنِ تو می‌ماند.'
+                  : 'This note was created on ShieldedActionCircuit v1 (v1 Legacy). Secure Unshield requires a v2 note. You can upgrade it privately: one v2 self-transfer makes it a v2 note — your funds stay yours.'}
+              </p>
+              <div className="mt-2">
+                <Button
+                  variant="secondary"
+                  onClick={() => onUpgradeLegacy(selectedNote.cm_hex)}
+                  disabled={busy || blocked || upgradeBusy === true}
+                  data-testid="unshield-upgrade-legacy"
+                >
+                  {fa ? 'ارتقا به v2 (self-transfer خصوصی)' : 'Upgrade to v2 (private self-transfer)'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Upgrade (v2 self-transfer) progress stays visible even after the spent v1 note leaves the picker. */}
+          {upgradeStatus && upgradeStatus.phase !== 'idle' && !(selectedNote && selectedIsLegacy) ? (
+            <div className="mt-2 rounded-field border border-borderSubtle bg-canvas p-2 text-[10px] text-fg3" data-testid="unshield-upgrade-status" data-phase={upgradeStatus.phase}>
+              {upgradeStatus.phase === 'queued'
+                ? fa
+                  ? 'ارتقا در صف mempool — یادداشت v2 پس از تأیید برگه قابل آنشیلد است.'
+                  : 'Upgrade queued in mempool — the v2 note becomes unshieldable once its leaf confirms.'
+                : upgradeStatus.phase === 'error' || upgradeStatus.phase === 'reconcile'
+                  ? `${upgradeStatus.errorCode ?? 'E-0404'}${upgradeStatus.errorMessage ? ` — ${upgradeStatus.errorMessage}` : ''}`
+                  : fa
+                    ? 'در حال ساخت اثبات self-transfer v2…'
+                    : 'Proving the v2 self-transfer…'}
+            </div>
+          ) : null}
+
+          {/* 3) v2 Unshield form */}
+          {selectedNote && !selectedIsLegacy ? (
+            <>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Field
+                  label={fa ? 'گیرنده (tut…)' : 'Recipient (tut…)'}
+                  hint={fa ? 'آدرس شفاف ۴۶ کاراکتری tut1…' : '46-char transparent tut1… address'}
+                >
+                  <input
+                    className={cx(inputClass, 'font-mono text-[11px]')}
+                    dir="ltr"
+                    spellCheck={false}
+                    autoComplete="off"
+                    placeholder="tut1…"
+                    value={unshieldRecipient}
+                    onChange={(e) => onUnshieldRecipient(e.target.value)}
+                    data-testid="unshield-recipient"
+                  />
+                </Field>
+                <Field
+                  label={fa ? 'مبلغ آنشیلد (LEC)' : 'Unshield amount (LEC)'}
+                  hint={fa ? `حداکثر ۸ اعشار · یادداشت: ${formatLem(BigInt(selectedNote.value_lem))} LEC` : `Max 8 decimals · note: ${formatLem(BigInt(selectedNote.value_lem))} LEC`}
+                >
+                  <input
+                    className={cx(inputClass, 'font-mono text-[11px]')}
+                    dir="ltr"
+                    inputMode="decimal"
+                    autoComplete="off"
+                    placeholder="1.0"
+                    value={unshieldAmount}
+                    onChange={(e) => onUnshieldAmount(e.target.value)}
+                    data-testid="unshield-amount"
+                  />
+                </Field>
+              </div>
+              {unshieldRecipient.trim() && unshieldRecipientCheck && !unshieldRecipientCheck.ok ? (
+                <p className="mt-1 text-[11px] text-danger" data-testid="unshield-recipient-error">
+                  {fa
+                    ? 'گیرنده باید یک آدرس شفاف tut1… همین شبکه باشد.'
+                    : 'Recipient must be a transparent tut1… address on this network.'}
+                </p>
+              ) : null}
+              {unshieldAmount.trim() && unshieldAmountLem === null ? (
+                <p className="mt-1 text-[11px] text-danger" data-testid="unshield-amount-error">
+                  {fa ? 'مبلغ باید عددی مثبت با حداکثر ۸ اعشار باشد.' : 'Amount must be a positive number with at most 8 decimals.'}
+                </p>
+              ) : null}
+              {unshieldAmountTooHigh ? (
+                <p className="mt-1 text-[11px] text-warning" data-testid="unshield-amount-too-high">
+                  {fa
+                    ? 'مبلغ باید کمتر از ارزش یادداشت باشد (باقی‌مانده به کلید ثابت خودت برمی‌گردد).'
+                    : 'Amount must be less than the note value (change returns to your static key).'}
+                </p>
+              ) : null}
+
+              {unshieldPreviewReady ? (
+                <div className="mt-3 rounded-field border border-borderSubtle bg-surface2/60 p-2.5 text-[11px]" data-testid="unshield-preview">
+                  <div className="mb-1 flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-fg">{fa ? 'پیش‌نمایش پیش از امضا' : 'Pre-sign summary'}</span>
+                    <span className="rounded-chip border border-accent/50 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-accent">
+                      ext_data_hash bound
+                    </span>
+                  </div>
+                  <dl className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-fg3">{fa ? 'گیرندهٔ (tut…)' : 'Recipient (tut…)'}</dt>
+                      <dd data-testid="unshield-preview-recipient" className="break-all font-mono">
+                        <bdi dir="ltr">{unshieldRecipient.trim()}</bdi>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-fg3">{fa ? 'مبلغ (LEC)' : 'Amount (LEC)'}</dt>
+                      <dd data-testid="unshield-preview-amount">
+                        <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                          {formatLem(unshieldPreview.amountLem)} LEC
+                        </bdi>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-fg3">{fa ? 'کارمزد (۰ LEC تست‌نت)' : 'Fee (0 LEC testnet)'}</dt>
+                      <dd data-testid="unshield-preview-fee">
+                        <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                          0 LEC
+                        </bdi>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-fg3">{fa ? 'ارتفاع ددلاین (deadline_height)' : 'deadline_height'}</dt>
+                      <dd data-testid="unshield-preview-deadline">
+                        <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                          {formatDeadlineHeight(unshieldPreview.deadlineHeight)}
+                        </bdi>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-fg3">{fa ? 'دریافت می‌کنی (مبلغ − کارمزد)' : 'You receive (amount − fee)'}</dt>
+                      <dd data-testid="unshield-preview-payout">
+                        <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                          {formatLem(unshieldPreview.payoutLem)} LEC
+                        </bdi>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-fg3">ext_data_hash</dt>
+                      <dd data-testid="unshield-preview-ext-hash" title={unshieldPreview.extDataHashHex} className="font-mono">
+                        <bdi dir="ltr">0x{unshieldPreview.extDataHashHex.slice(0, 16)}…</bdi>
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="mt-2 text-[11px] leading-5 text-warning" data-testid="unshield-visible-line">
+                    {fa
+                      ? `روی زنجیره دیده می‌شود: مبلغ (${formatLem(unshieldPreview.amountLem)} LEC) + گیرندهٔ tut… + nullifier یادداشت.`
+                      : `On-chain visible: amount (${formatLem(unshieldPreview.amountLem)} LEC) + tut… recipient + the note nullifier.`}
+                  </p>
+                  <p className="mt-1 text-[11px] leading-5 text-fg3" data-testid="unshield-linkability-warning">
+                    {fa
+                      ? 'آنشیلد مبلغ و گیرنده را آشکار می‌کند؛ بین Shield و Unshield فاصله بینداز و مبلغ‌ها را متفاوت بگیر تا پیوند کمتر شود.'
+                      : 'Unshield reveals the amount and recipient; wait between Shield and Unshield and vary amounts to reduce linking.'}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button onClick={onUnshield} disabled={!canUnshield} data-testid="unshield-confirm">
+                  {unshieldBusy
+                    ? fa
+                      ? 'در حال اثبات و ارسال…'
+                      : 'Proving & submitting…'
+                    : fa
+                      ? 'آنشیلد کن (پرایوت → پابلیک)'
+                      : 'Unshield (Private → Public)'}
+                </Button>
+                {!testnet ? (
+                  <span className="text-[11px] text-warning">{fa ? 'فقط تست‌نت (0x54)' : 'Testnet only (0x54)'}</span>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+
+          {/* Status blocks render regardless of note selection so queued/confirmed/error stay visible
+              after the spent source note drops out of the picker. */}
+          {unshieldStageActive ? (
+                <div
+                  className="mt-2 rounded-field border border-accent/40 bg-accent/5 p-2.5 text-[11px] text-fg2"
+                  data-testid="unshield-progress"
+                  data-stage={unshieldStatus.phase}
+                >
+                  {fa ? 'در حال ساخت اثبات واقعی v2 و ارسال باندل LECS2…' : 'Building the real v2 proof and submitting the LECS2 bundle…'}
+                </div>
+              ) : null}
+
+              {unshieldStatus.phase === 'queued' ? (
+                <div className="mt-2 rounded-field border border-warning/40 bg-warning/5 p-2.5 text-[11px] text-fg2" data-testid="unshield-result">
+                  <div className="font-semibold text-fg">
+                    {fa ? 'آنشیلد در صف mempool — یادداشت باقی‌مانده pending v2' : 'Unshield queued in mempool — change note pending v2'}
+                  </div>
+                  {unshieldStatus.txid ? (
+                    <div className="mt-1 break-all font-mono text-[10px]" data-testid="unshield-txid">
+                      txid <bdi dir="ltr">{unshieldStatus.txid}</bdi>
+                    </div>
+                  ) : null}
+                  <p className="mt-1 text-[10px] leading-4 text-fg3">
+                    {fa
+                      ? 'پس از استخراج بلاک، پرداخت عمومی به آدرس tut… مقصد اضافه می‌شود و یادداشت باقی‌مانده با «به‌روزرسانی برگ‌ها» تأیید می‌شود.'
+                      : 'After a block confirms, the public payout appears on the recipient tut… account and “Sync leaves” confirms the v2 change note.'}
+                  </p>
+                </div>
+              ) : null}
+
+              {unshieldStatus.phase === 'reconcile' ? (
+                <div className="mt-2 rounded-field border border-warning/50 bg-warning/5 p-2.5 text-[11px] text-fg2" role="status" data-testid="unshield-reconcile">
+                  <div className="font-semibold text-fg">{fa ? 'نتیجهٔ POST نامعلوم — آشتی لازم است (بدون ارسال مجدد خودکار)' : 'POST outcome unknown — reconcile (NO auto-retry)'}</div>
+                  <p className="mt-1 text-[10px] leading-4 text-fg3">
+                    {fa
+                      ? 'یادداشت باقی‌مانده و علامت spend_pending رمزگذاری‌شده در Vault مانده‌اند؛ با /v1/shielded/leaves بررسی کن.'
+                      : 'The change note and spend_pending marker stay encrypted in the vault; reconcile via /v1/shielded/leaves.'}
+                  </p>
+                </div>
+              ) : null}
+
+              {unshieldStatus.phase === 'confirmed' ? (
+                <div className="mt-2 rounded-field border border-success/40 bg-success/5 p-2.5 text-[11px] text-fg2" data-testid="unshield-confirmed">
+                  {fa ? 'آنشیلد تأیید شد — یادداشت باقی‌ماندهٔ v2 در برگه‌ها دیده شد' : 'Unshield confirmed — the v2 change note is in the leaves'}
+                </div>
+              ) : null}
+
+              {unshieldStatus.phase === 'error' ? (
+                <div className="mt-2 rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger" role="alert" data-testid="unshield-error" data-code={unshieldStatus.errorCode ?? ''}>
+                  {fa ? 'آنشیلد ناموفق: ' : 'Unshield failed: '}
+                  <bdi dir="ltr" className="font-mono">
+                    {unshieldStatus.errorCode ?? 'E-0404'}
+                  </bdi>
+                  {unshieldStatus.errorMessage ? <span className="break-all"> — {unshieldStatus.errorMessage}</span> : null}
+                </div>
+              ) : null}
         </div>
       ) : (
         <>

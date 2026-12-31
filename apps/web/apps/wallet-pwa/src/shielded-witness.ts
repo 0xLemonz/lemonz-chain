@@ -13,7 +13,17 @@
  * output rho = 0, `value_balance = −change mod q`). With fee 0:
  * `Σ value_balance = (V − A) + (−(V − A)) = 0 == fee_lem`.
  */
-import type { ShieldedLeafRow, ShieldedNoteRecord } from '@lec/core';
+import type { OneTimeAddressRecord, ShieldedLeafRow, ShieldedNoteRecord } from '@lec/core';
+import {
+  ACTION_KIND_SHIELDED_TRANSFER,
+  ACTION_KIND_UNSHIELD,
+  LECW2_K2_BYTES,
+  buildRecipientPkh32,
+  computeExtDataHashV2,
+  diversifierToFrHex,
+  encodeLecw2K2,
+  extDataHashHexV2,
+} from '@lec/core';
 import {
   NCT_DEPTH,
   buildMerklePath,
@@ -414,4 +424,397 @@ export function createShieldNote(args: {
     source: 'shield',
     created_at: args.nowSec ?? Math.floor(Date.now() / 1000),
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 9B Wave 2C — Circuit v2 (`LECW2` → `LECS2`) witness builders
+// ---------------------------------------------------------------------------------------------
+
+export const LECW2_WITNESS_K2_BYTES = LECW2_K2_BYTES; // 2,667
+export { LECW2_K2_BYTES };
+
+/** Resolved ownership branch of a note for the v2 circuit (`is_static` bit + `d`). */
+export interface NoteSpendBranch {
+  isStatic: boolean;
+  /** 32-byte LE Fr hex of `d_fr` (0 when static). */
+  dFrHex: string;
+  /** `diversifier_index` of the owning one-time address (undefined for static). */
+  addressIndex?: number;
+}
+
+/**
+ * Pick the v2 ownership branch from the note's `owner_pk`: static owner_pk ⇒
+ * `is_static=1, d=0`; a stored one-time `pk_d` (ANY status — fresh/used/retired,
+ * Suçuk `#756`) ⇒ `is_static=0, d=int_le(d_hex)`; otherwise refuse closed.
+ */
+export function resolveNoteSpendBranch(
+  note: Pick<ShieldedNoteRecord, 'owner_pk_hex'>,
+  staticOwnerPkHex: string,
+  otAddresses: readonly OneTimeAddressRecord[],
+): NoteSpendBranch {
+  const owner = note.owner_pk_hex.toLowerCase();
+  if (owner === staticOwnerPkHex.toLowerCase()) {
+    return { isStatic: true, dFrHex: frToLeHex(0n) };
+  }
+  const ot = otAddresses.find((r) => r.owner_pk_hex.toLowerCase() === owner);
+  if (ot) {
+    return { isStatic: false, dFrHex: diversifierToFrHex(ot.d_hex), addressIndex: ot.index };
+  }
+  throw new ShieldedWitnessError(
+    'E-1103',
+    'note owner_pk is not derived from this wallet (v2 ownership binding)',
+  );
+}
+
+export interface NoteSpendProofArgs {
+  note: ShieldedNoteRecord;
+  /** Wallet `nk` and static `owner_pk` (32-byte LE Fr hex). */
+  nkHex: string;
+  staticOwnerPkHex: string;
+  otAddresses: readonly OneTimeAddressRecord[];
+  leavesHex: readonly string[];
+  expectedRootHex: string;
+}
+
+interface NoteSpendCore {
+  nk: { bytes: Uint8Array; value: bigint };
+  anchorHex: string;
+  root: bigint;
+  path: bigint[];
+  leafIndex: number;
+  nf: bigint;
+  nfHex: string;
+  valueIn: bigint;
+  branch: NoteSpendBranch;
+  ownerSelf: { bytes: Uint8Array; value: bigint };
+  rcmIn: { bytes: Uint8Array; value: bigint };
+}
+
+/** Shared validation + Merkle path + nullifier for any v2 spend of one confirmed note. */
+function prepareNoteSpendV2(args: NoteSpendProofArgs): NoteSpendCore {
+  const { note, nkHex, staticOwnerPkHex, otAddresses, leavesHex, expectedRootHex } = args;
+  if (note.status !== 'confirmed' || typeof note.leaf_index !== 'number' || note.leaf_index < 0) {
+    throw new ShieldedWitnessError('E-1103', 'note must be confirmed with a leaf_index before spending');
+  }
+  const valueIn = BigInt(note.value_lem);
+  if (valueIn <= 0n) throw new ShieldedWitnessError('E-1103', 'note value must be > 0');
+  const nk = frBytes(nkHex, 'nk');
+  const ownerSelf = frBytes(staticOwnerPkHex, 'owner_pk');
+  const rhoIn = frBytes(note.rho_hex, 'note rho');
+  const rcmIn = frBytes(note.rcm_hex, 'note rcm');
+  const noteCm = frBytes(note.cm_hex, 'note cm');
+  const branch = resolveNoteSpendBranch(note, staticOwnerPkHex, otAddresses);
+
+  if (leavesHex.length === 0) throw new ShieldedWitnessError('E-1103', 'no shielded leaves available');
+  if (note.leaf_index >= leavesHex.length) {
+    throw new ShieldedWitnessError('E-1109', `leaf_index ${note.leaf_index} is beyond the fetched leaf list (${leavesHex.length})`);
+  }
+  const leaves = leavesHexToFr(leavesHex);
+  if (leaves[note.leaf_index] !== noteCm.value) {
+    throw new ShieldedWitnessError('E-1109', 'note cm does not match the leaf at leaf_index');
+  }
+  const expectedRoot = leHexToFrCanonical(expectedRootHex);
+  if (expectedRoot === null) throw new ShieldedWitnessError('E-1103', 'expectedRootHex is not a canonical Fr');
+  const { path, root } = buildMerklePath(leaves, note.leaf_index);
+  if (root !== expectedRoot) {
+    throw new ShieldedWitnessError(
+      'E-1109',
+      `rebuilt Merkle root ${frToLeHex(root).slice(0, 16)}… != chain note_root ${expectedRootHex.slice(0, 16)}…`,
+    );
+  }
+  const nf = hashNf(nk.value, rhoIn.value, BigInt(note.leaf_index));
+  return {
+    nk,
+    anchorHex: frToLeHex(root),
+    root,
+    path,
+    leafIndex: note.leaf_index,
+    nf,
+    nfHex: frToLeHex(nf),
+    valueIn,
+    branch,
+    ownerSelf,
+    rcmIn,
+  };
+}
+
+function zeroPathHex(): string[] {
+  const zero = frToLeHex(0n);
+  return new Array<string>(NCT_DEPTH).fill(zero);
+}
+
+/** Build the canonical 2,667 B `LECW2` witness from the two action arguments. */
+function assembleLecw2(args: {
+  feeLem: bigint;
+  unshieldAmountLem: bigint;
+  deadlineHeight: bigint;
+  recipientPkh32: Uint8Array;
+  spend: NoteSpendCore;
+  note: ShieldedNoteRecord;
+  outputValueLem: bigint;
+  outputOwnerPkHex: string;
+  outputRcmHex: string;
+  outputCm: bigint;
+  dummyRcmHex: string;
+  dummyOwnerPkHex: string;
+}): Uint8Array {
+  const { spend, note, outputValueLem, outputOwnerPkHex, outputRcmHex } = args;
+  const zeroHex = frToLeHex(0n);
+  const witness = encodeLecw2K2({
+    feeLem: args.feeLem,
+    unshieldAmountLem: args.unshieldAmountLem,
+    deadlineHeight: args.deadlineHeight,
+    recipientPkh32: args.recipientPkh32,
+    actions: [
+      {
+        isDummy: false,
+        isStatic: spend.branch.isStatic,
+        anchorHex: spend.anchorHex,
+        valueIn: spend.valueIn,
+        valueOut: outputValueLem,
+        rcmInHex: note.rcm_hex,
+        ownerPkInHex: note.owner_pk_hex,
+        nkHex: frToLeHex(spend.nk.value),
+        rhoHex: note.rho_hex,
+        merklePathHex: spend.path.map((p) => frToLeHex(p)),
+        merkleIndex: spend.leafIndex,
+        rcmOutHex: outputRcmHex,
+        ownerPkOutHex: outputOwnerPkHex,
+        dHex: spend.branch.dFrHex,
+      },
+      {
+        isDummy: true,
+        isStatic: false,
+        anchorHex: spend.anchorHex,
+        valueIn: 0n,
+        valueOut: 0n,
+        rcmInHex: zeroHex,
+        ownerPkInHex: zeroHex,
+        nkHex: zeroHex,
+        rhoHex: zeroHex,
+        merklePathHex: zeroPathHex(),
+        merkleIndex: 0,
+        rcmOutHex: args.dummyRcmHex,
+        ownerPkOutHex: args.dummyOwnerPkHex,
+        dHex: zeroHex,
+      },
+    ],
+  });
+  if (witness.length !== LECW2_K2_BYTES) {
+    throw new ShieldedWitnessError('E-1103', 'internal LECW2 witness length drift');
+  }
+  return witness;
+}
+
+export interface UnshieldWitnessV2Result {
+  /** Exact 2,667 B canonical `LECW2` witness (zero it after proving). */
+  witness: Uint8Array;
+  anchorHex: string;
+  nullifierHex: string;
+  extDataHashHex: string;
+  recipientPkh32Hex: string;
+  unshieldAmountLem: bigint;
+  feeLem: bigint;
+  deadlineHeight: bigint;
+  /** Change note back to the static self key (`note_version: 2`, rho = nf). */
+  changeNote: ShieldedNoteRecord;
+  changeLem: bigint;
+}
+
+export interface BuildUnshieldWitnessV2Args {
+  /** Confirmed note to spend. MUST be a `v2` note (`note_version === 2`). */
+  note: ShieldedNoteRecord;
+  nkHex: string;
+  staticOwnerPkHex: string;
+  otAddresses: readonly OneTimeAddressRecord[];
+  leavesHex: readonly string[];
+  expectedRootHex: string;
+  /** 20-byte transparent account id of the `tut1…` recipient. */
+  recipientAccountId: Uint8Array;
+  /** Gross exit amount (`unshield_amount_lem`); fee is pinned 0 on testnet. */
+  amountLem: bigint;
+  /** `0` = no deadline (the wallet UI defaults to `tip + 720`). */
+  deadlineHeight?: bigint;
+  nowSec?: number;
+}
+
+/**
+ * Build the real K=2 `LECW2` witness for an **Unshield (z→t)**:
+ *   action 0: real spend of the v2 note → change back to the static self key
+ *             (`value_out = V − amount`, `value_balance = +amount`);
+ *   action 1: dummy output-only (`value_out = 0`, `value_balance = 0`).
+ * `Σ value_balance == unshield_amount_lem`; `ext_data_hash` binds the recipient
+ * (`account_id ‖ 0^12`), gross amount, fee 0 and deadline (Jack `#755`).
+ *
+ * Agent `#757` guard: a `v1 Legacy` note (absent/1 `note_version`) is refused —
+ * secure Unshield requires a v2 note (upgrade first via a v2 self-transfer).
+ */
+export function buildUnshieldWitnessV2(args: BuildUnshieldWitnessV2Args): UnshieldWitnessV2Result {
+  const { note, amountLem } = args;
+  if (note.note_version !== 2) {
+    throw new ShieldedWitnessError('E-1103', 'Secure Unshield requires a v2 note (this is a v1 Legacy note)');
+  }
+  if (args.recipientAccountId.length !== 20) {
+    throw new ShieldedWitnessError('E-1103', 'unshield recipient account_id must be 20 bytes');
+  }
+  const feeLem = 0n;
+  if (typeof amountLem !== 'bigint' || amountLem <= 0n) {
+    throw new ShieldedWitnessError('E-1103', 'unshield amount must be > 0');
+  }
+  if (amountLem > 1n << 64n) throw new ShieldedWitnessError('E-1103', 'unshield amount out of u64 range');
+  const deadlineHeight = args.deadlineHeight ?? 0n;
+  if (deadlineHeight < 0n || deadlineHeight >= 1n << 64n) {
+    throw new ShieldedWitnessError('E-1103', 'deadline_height out of u64 range');
+  }
+  const spend = prepareNoteSpendV2(args);
+  if (amountLem >= spend.valueIn) {
+    throw new ShieldedWitnessError('E-1103', 'unshield amount must be less than the note value (change must stay >= 1 lemoni)');
+  }
+  const changeLem = spend.valueIn - amountLem;
+  const recipientPkh32 = buildRecipientPkh32(args.recipientAccountId);
+  const extFr = computeExtDataHashV2({
+    actionKind: ACTION_KIND_UNSHIELD,
+    recipientPkh32,
+    unshieldAmountLem: amountLem,
+    feeLem,
+    deadlineHeight,
+  });
+  const extHex = extDataHashHexV2({
+    actionKind: ACTION_KIND_UNSHIELD,
+    recipientPkh32,
+    unshieldAmountLem: amountLem,
+    feeLem,
+    deadlineHeight,
+  });
+
+  const rcmOutHex = randomFrHex();
+  const rcmDummyHex = randomFrHex();
+  const rcmOut = leHexToFrCanonical(rcmOutHex)!;
+  const rcmDummy = leHexToFrCanonical(rcmDummyHex)!;
+  // Output leaf cm: cm = P(Cm, [value_out, owner_pk_out, nf, rcm_out]) — rho = nf.
+  const changeCm = hashCm(changeLem, spend.ownerSelf.value, spend.nf, rcmOut);
+  // Dummy output leaf (value 0, nf = 0) — unique per proof via CSPRNG rcm.
+  hashCm(0n, spend.ownerSelf.value, 0n, rcmDummy);
+
+  const witness = assembleLecw2({
+    feeLem,
+    unshieldAmountLem: amountLem,
+    deadlineHeight,
+    recipientPkh32,
+    spend,
+    note,
+    outputValueLem: changeLem,
+    outputOwnerPkHex: frToLeHex(spend.ownerSelf.value),
+    outputRcmHex: rcmOutHex,
+    outputCm: changeCm,
+    dummyRcmHex: rcmDummyHex,
+    dummyOwnerPkHex: frToLeHex(spend.ownerSelf.value),
+  });
+
+  const nowSec = args.nowSec ?? Math.floor(Date.now() / 1000);
+  const changeNote: ShieldedNoteRecord = {
+    cm_hex: frToLeHex(changeCm),
+    value_lem: changeLem.toString(),
+    rho_hex: spend.nfHex,
+    rcm_hex: rcmOutHex,
+    owner_pk_hex: frToLeHex(spend.ownerSelf.value),
+    leaf_index: null,
+    height: null,
+    status: 'pending',
+    created_at: nowSec,
+    note_version: 2,
+    address_kind: 'static',
+  };
+
+  return {
+    witness,
+    anchorHex: spend.anchorHex,
+    nullifierHex: spend.nfHex,
+    extDataHashHex: extHex,
+    recipientPkh32Hex: bytesToHex(recipientPkh32),
+    unshieldAmountLem: amountLem,
+    feeLem,
+    deadlineHeight,
+    changeNote,
+    changeLem,
+  };
+}
+
+export interface SelfTransferV2Result {
+  witness: Uint8Array;
+  anchorHex: string;
+  nullifierHex: string;
+  extDataHashHex: string;
+  /** New `v2` note (value = input note value, owner_pk = static self key). */
+  outputNote: ShieldedNoteRecord;
+  valueLem: bigint;
+}
+
+/**
+ * Build the K=2 `LECW2` witness for a **v2 private self-transfer (z→z)**: spend the
+ * note and re-output its full value to the wallet's own static `owner_pk`. Used as
+ * the one-click **Upgrade** for a `v1 Legacy` note (branch A static input is valid
+ * in v2) so it becomes a `v2` note and Unshield gets enabled (Agent `#757` D-24).
+ * Null exit tuple: `unshield_amount = 0`, `recipient_pkh_32 = 0^32`, fee 0, deadline 0.
+ */
+export function buildSelfTransferWitnessV2(args: NoteSpendProofArgs & { nowSec?: number }): SelfTransferV2Result {
+  const spend = prepareNoteSpendV2(args);
+  const feeLem = 0n;
+  const recipientPkh32 = new Uint8Array(32);
+  const extHex = extDataHashHexV2({
+    actionKind: ACTION_KIND_SHIELDED_TRANSFER,
+    recipientPkh32,
+    unshieldAmountLem: 0n,
+    feeLem,
+    deadlineHeight: 0n,
+  });
+  const rcmOutHex = randomFrHex();
+  const rcmDummyHex = randomFrHex();
+  const rcmOut = leHexToFrCanonical(rcmOutHex)!;
+  const rcmDummy = leHexToFrCanonical(rcmDummyHex)!;
+  const outCm = hashCm(spend.valueIn, spend.ownerSelf.value, spend.nf, rcmOut);
+  hashCm(0n, spend.ownerSelf.value, 0n, rcmDummy);
+
+  const witness = assembleLecw2({
+    feeLem,
+    unshieldAmountLem: 0n,
+    deadlineHeight: 0n,
+    recipientPkh32,
+    spend,
+    note: args.note,
+    outputValueLem: spend.valueIn,
+    outputOwnerPkHex: frToLeHex(spend.ownerSelf.value),
+    outputRcmHex: rcmOutHex,
+    outputCm: outCm,
+    dummyRcmHex: rcmDummyHex,
+    dummyOwnerPkHex: frToLeHex(spend.ownerSelf.value),
+  });
+  const nowSec = args.nowSec ?? Math.floor(Date.now() / 1000);
+  const outputNote: ShieldedNoteRecord = {
+    cm_hex: frToLeHex(outCm),
+    value_lem: spend.valueIn.toString(),
+    rho_hex: spend.nfHex,
+    rcm_hex: rcmOutHex,
+    owner_pk_hex: frToLeHex(spend.ownerSelf.value),
+    leaf_index: null,
+    height: null,
+    status: 'pending',
+    created_at: nowSec,
+    note_version: 2,
+    address_kind: 'static',
+  };
+  return {
+    witness,
+    anchorHex: spend.anchorHex,
+    nullifierHex: spend.nfHex,
+    extDataHashHex: extHex,
+    outputNote,
+    valueLem: spend.valueIn,
+  };
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
 }

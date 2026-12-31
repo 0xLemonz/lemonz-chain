@@ -60,6 +60,7 @@ import {
   type ShieldedSubmitResponse,
   type ShieldedNoteRecord,
   type ShieldedLeafRow,
+  type OneTimeAddressRecord,
   type TransportConfig,
   type VaultInfo,
   type ViewingKeyExportAck,
@@ -111,6 +112,8 @@ import {
   type BalanceView,
   type BridgeShieldUiState,
   type BridgeTab,
+  type BridgeUnshieldUiState,
+  type BridgeUpgradeUiState,
   type FaucetUiState,
   type GraftingInfo,
   type HomePublicSummary,
@@ -133,7 +136,9 @@ import {
 import { leHexToFrCanonical } from './shielded-poseidon';
 import {
   ShieldedWitnessError,
+  buildSelfTransferWitnessV2,
   buildShieldedSpendWitness,
+  buildUnshieldWitnessV2,
   createShieldNote,
   createShieldedMintNote,
   shieldedNoteCounts,
@@ -141,6 +146,15 @@ import {
   shieldedSpendableLem,
   syncShieldedNotesWithLeaves,
 } from './shielded-witness';
+import {
+  buildUnshieldPreview,
+  decodeUnshieldRecipient,
+  defaultUnshieldDeadline,
+  generateNewOneTimeAddress,
+  markOwnerOneTimeUsed,
+  ownerPkBelongsToWallet,
+  verifyOneTimeRecordDerivation,
+} from './shielded-address';
 import { ShieldedProverClient, proveAndSubmitShielded } from './prover-client';
 import { ProverError, type ProverProgress } from './prover-protocol';
 import { TokensScreen, type TokenSubTab } from './tokens-screens';
@@ -271,12 +285,22 @@ export default function App() {
   // Wave 6 — encrypted IndexedDB vault (only {version, salt, kdf_params, nonce, ciphertext, aad}).
   const vaultStoreRef = useRef<VaultRecordStore | null>(null);
   const passphraseRef = useRef<string>('');
+  /** Serializes `persistEncryptedVault` calls (WASM seal + IndexedDB save are not re-entrant). */
+  const persistChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const [storedRecord, setStoredRecord] = useState<EncryptedVaultRecord | null>(null);
   const [unlockPassword, setUnlockPassword] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [vaultPersisted, setVaultPersisted] = useState(false);
-  const vaultStateRef = useRef({ networkId, history, addresses, phrase: '', shieldedNotes: [] as ShieldedNoteRecord[] });
+  const vaultStateRef = useRef({
+    networkId,
+    history,
+    addresses,
+    phrase: '',
+    shieldedNotes: [] as ShieldedNoteRecord[],
+    otAddresses: [] as OneTimeAddressRecord[],
+    otNextIndex: 0,
+  });
 
   // Phase 8B Wave 7C-4 — real shielded identity, encrypted notes, faucet mint + Send Shielded (LECS1).
   const [shieldedIdentity, setShieldedIdentity] = useState<ShieldedIdentity | null>(null);
@@ -298,11 +322,31 @@ export default function App() {
   const shieldedSendTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const shieldedSendAbortedRef = useRef(false);
 
-  // Phase 9 Wave 2B — Bridge: Shield (Public → Private) + locked Unshield tab.
+  // Phase 9 Wave 2B — Bridge: Shield (Public → Private) + Unshield (Circuit v2).
   const [bridgeTab, setBridgeTab] = useState<BridgeTab>('shield');
   const [bridgeAmount, setBridgeAmount] = useState('');
   const [bridgeStatus, setBridgeStatus] = useState<BridgeShieldUiState>({ phase: 'idle' });
   const [bridgeBusy, setBridgeBusy] = useState(false);
+
+  // Phase 9B Wave 2C — local one-time/stealth address book (vault-only, encrypted).
+  const [otAddresses, setOtAddresses] = useState<OneTimeAddressRecord[]>([]);
+  const otAddressesRef = useRef<OneTimeAddressRecord[]>([]);
+  otAddressesRef.current = otAddresses;
+  const [otNextIndex, setOtNextIndex] = useState(0);
+  const otNextIndexRef = useRef(0);
+  otNextIndexRef.current = otNextIndex;
+  const [oneTimeBusy, setOneTimeBusy] = useState(false);
+  const [oneTimeMessage, setOneTimeMessage] = useState<{ ok: boolean; code?: string | null; message?: string | null } | null>(null);
+  const otAutoKeyRef = useRef<string | null>(null);
+  const otReconcileInFlightRef = useRef(false);
+  // Phase 9B Wave 2C — live Unshield (z→t) + v1 Legacy Upgrade state.
+  const [unshieldNoteCm, setUnshieldNoteCm] = useState<string | null>(null);
+  const [unshieldRecipient, setUnshieldRecipient] = useState('');
+  const [unshieldAmount, setUnshieldAmount] = useState('');
+  const [unshieldStatus, setUnshieldStatus] = useState<BridgeUnshieldUiState>({ phase: 'idle' });
+  const [unshieldBusy, setUnshieldBusy] = useState(false);
+  const [upgradeStatus, setUpgradeStatus] = useState<BridgeUpgradeUiState | null>(null);
+  const [upgradeBusy, setUpgradeBusy] = useState(false);
 
   vaultStateRef.current = {
     networkId,
@@ -310,6 +354,8 @@ export default function App() {
     addresses,
     phrase: onboarding.recoveryPhrase || newRecoveryPhrase,
     shieldedNotes,
+    otAddresses,
+    otNextIndex,
   };
 
   // The wallet's public (`tut…`) LEC address is derived from its deterministic
@@ -578,6 +624,19 @@ export default function App() {
     };
   }, [onboarding.step, phraseForShielded]);
 
+  // Phase 9B — ensure a fresh one-time address exists when the Receive tab opens
+  // (once per shielded identity; encrypted persistence only — rolled back on failure).
+  useEffect(() => {
+    if (tab !== 'receive') return;
+    if (!walletReady(onboarding)) return;
+    if (!shieldedIdentity) return;
+    if (otAddressesRef.current.length > 0) return;
+    if (otAutoKeyRef.current === shieldedIdentity.ownerPkHex) return;
+    otAutoKeyRef.current = shieldedIdentity.ownerPkHex;
+    void handleNewOneTimeAddress();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, onboarding.step, shieldedIdentity]);
+
   // Terminate any live prover worker + timer when the app unmounts / page hides.
   useEffect(() => {
     const dispose = () => {
@@ -601,6 +660,149 @@ export default function App() {
     vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: next };
     return persistEncryptedVault(undefined, next);
   };
+
+  /** Update the local one-time address book + persist it inside the encrypted vault body. */
+  const applyOneTimeAddresses = async (next: OneTimeAddressRecord[], nextIndex: number): Promise<boolean> => {
+    setOtAddresses(next);
+    otAddressesRef.current = next;
+    setOtNextIndex(nextIndex);
+    otNextIndexRef.current = nextIndex;
+    vaultStateRef.current = { ...vaultStateRef.current, otAddresses: next, otNextIndex: nextIndex };
+    return persistEncryptedVault();
+  };
+
+  /** Update notes + one-time address book together and persist ONCE (encrypted). */
+  const applyNotesAndOneTime = async (
+    nextNotes: ShieldedNoteRecord[],
+    nextBook: OneTimeAddressRecord[],
+    nextIndex: number,
+  ): Promise<boolean> => {
+    setShieldedNotes(nextNotes);
+    shieldedNotesRef.current = nextNotes;
+    setOtAddresses(nextBook);
+    otAddressesRef.current = nextBook;
+    setOtNextIndex(nextIndex);
+    otNextIndexRef.current = nextIndex;
+    vaultStateRef.current = {
+      ...vaultStateRef.current,
+      shieldedNotes: nextNotes,
+      otAddresses: nextBook,
+      otNextIndex: nextIndex,
+    };
+    return persistEncryptedVault(undefined, nextNotes);
+  };
+
+  /**
+   * Phase 9B — generate + ENCRYPTED-persist a fresh one-time address (`zuot1…`).
+   * Zero network calls; the encrypted vault body is the ONLY place it is stored.
+   * If the encrypted save fails (no vault password) the address is rolled back and
+   * never displayed.
+   */
+  const handleNewOneTimeAddress = async (): Promise<void> => {
+    if (oneTimeBusy) return;
+    const id = shieldedIdentity;
+    if (!id) {
+      setOneTimeMessage({ ok: false, code: 'E-0611', message: 'shielded identity not derived yet' });
+      return;
+    }
+    setOneTimeBusy(true);
+    const prevBook = otAddressesRef.current;
+    const prevIndex = otNextIndexRef.current;
+    try {
+      const gen = generateNewOneTimeAddress({
+        nkHex: id.nkHex,
+        networkId,
+        otAddresses: prevBook,
+        otNextIndex: prevIndex,
+        nowSec: Math.floor(Date.now() / 1000),
+      });
+      const persisted = await applyOneTimeAddresses(gen.otAddresses, gen.otNextIndex);
+      if (!persisted) {
+        setOtAddresses(prevBook);
+        otAddressesRef.current = prevBook;
+        setOtNextIndex(prevIndex);
+        otNextIndexRef.current = prevIndex;
+        vaultStateRef.current = { ...vaultStateRef.current, otAddresses: prevBook, otNextIndex: prevIndex };
+        setOneTimeMessage({
+          ok: false,
+          code: 'E-0702',
+          message: 'set a vault password first so the one-time address is saved encrypted',
+        });
+      } else {
+        setOneTimeMessage({ ok: true });
+      }
+    } catch (e) {
+      setOneTimeMessage({ ok: false, code: 'E-1103', message: e instanceof Error ? e.message : String(e) });
+    }
+    setOneTimeBusy(false);
+  };
+
+  /**
+   * Phase 9B — when a confirmed note is owned by a one-time address, mark it
+   * `used` (reuse → `use_count++`) and auto-rotate a fresh address if it was fresh.
+   * Prior `d_i`s stay in the vault + scan set (funds always spendable).
+   */
+  const reconcileOneTimeOnNotes = async (notes: ShieldedNoteRecord[]): Promise<void> => {
+    const id = shieldedIdentity;
+    if (!id) return;
+    if (otReconcileInFlightRef.current) return;
+    otReconcileInFlightRef.current = true;
+    try {
+    let book = otAddressesRef.current;
+    let nextIdx = otNextIndexRef.current;
+    let bookChanged = false;
+    let notesChanged = false;
+    let nextNotes = notes;
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const n of notes) {
+      if (n.status !== 'confirmed') continue;
+      const rec = book.find((r) => r.owner_pk_hex.toLowerCase() === n.owner_pk_hex.toLowerCase());
+      if (!rec) continue;
+      if (n.ot_reconciled) continue;
+      const wasFresh = rec.status === 'fresh';
+      const marked = markOwnerOneTimeUsed(book, n.owner_pk_hex, n.cm_hex, nowSec);
+      book = marked.otAddresses;
+      bookChanged = true;
+      if (wasFresh) {
+        const gen = generateNewOneTimeAddress({
+          nkHex: id.nkHex,
+          networkId,
+          otAddresses: book,
+          otNextIndex: nextIdx,
+          nowSec,
+        });
+        book = gen.otAddresses;
+        nextIdx = gen.otNextIndex;
+      }
+      nextNotes = nextNotes.map((x) =>
+        x.cm_hex === n.cm_hex
+          ? {
+              ...x,
+              address_kind: 'one_time' as const,
+              address_index: rec.index,
+              note_version: 2 as const,
+              ot_reconciled: true,
+            }
+          : x,
+      );
+      notesChanged = true;
+    }
+    if (bookChanged || notesChanged) {
+      await applyNotesAndOneTime(nextNotes, book, nextIdx);
+    }
+    } finally {
+      otReconcileInFlightRef.current = false;
+    }
+  };
+
+  // Phase 9B — when the shielded identity finishes deriving (or notes change), reconcile
+  // any already-confirmed note owned by a one-time address (marks used + rotates).
+  useEffect(() => {
+    if (!shieldedIdentity) return;
+    if (shieldedNotes.every((n) => n.status !== 'confirmed')) return;
+    void reconcileOneTimeOnNotes(shieldedNotesRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shieldedIdentity, shieldedNotes]);
 
   /** Fetch ALL canonical NCT leaf pages (`GET /v1/shielded/leaves`, 512/page, bounded). */
   const fetchAllShieldedLeaves = async (): Promise<{ leaves: ShieldedLeafRow[]; noteRoot: string | null }> => {
@@ -632,6 +834,8 @@ export default function App() {
       const { leaves, noteRoot } = await fetchAllShieldedLeaves();
       const sync = syncShieldedNotesWithLeaves(shieldedNotesRef.current, leaves, noteRoot);
       if (sync.changed) await applyShieldedNotes(sync.notes);
+      // Phase 9B — receipt at a one-time address ⇒ mark used + auto-rotate (local).
+      await reconcileOneTimeOnNotes(shieldedNotesRef.current);
       setShieldedNotesSynced(true);
       return { ok: true, matched: sync.matched };
     } catch (e) {
@@ -749,8 +953,10 @@ export default function App() {
       );
     }, 100);
     const onProgress = (p: ProverProgress) => {
+      // LECW1 (v1) send flow only — map a hypothetical v2 submit label back to lecs1.
+      const stage = p.stage === 'submitting_lecs2' ? 'submitting_lecs1' : p.stage;
       setShieldedSendState({
-        phase: p.stage,
+        phase: stage,
         elapsedMs: p.elapsedMs,
         progress: {
           ...(p.loaded !== undefined ? { loaded: p.loaded } : {}),
@@ -875,8 +1081,18 @@ export default function App() {
         throw new Error('value_lem must be a positive u64 decimal');
       }
       const value = BigInt(valueStr);
-      if (owner_pk_hex !== shieldedIdentity.ownerPkHex) {
-        throw new Error('owner_pk does not match this wallet');
+      // Phase 9B — owner_pk may be the static owner_pk (v1 Legacy note) OR any stored
+      // one-time pk_d (fresh/used/retired — Suçuk #756: prior d_i stay accepted).
+      const isStaticOwner = owner_pk_hex === shieldedIdentity.ownerPkHex;
+      let otRec: OneTimeAddressRecord | undefined;
+      if (!isStaticOwner) {
+        otRec = otAddressesRef.current.find((r) => r.owner_pk_hex.toLowerCase() === owner_pk_hex);
+        if (!otRec) {
+          throw new Error('owner_pk does not match this wallet (neither static owner_pk nor a stored one-time pk_d)');
+        }
+        if (!verifyOneTimeRecordDerivation(shieldedIdentity.nkHex, otRec)) {
+          throw new Error('pk_d does not re-derive as Poseidon1(TAG_DIV=0x07,[nk,d_fr])');
+        }
       }
       if (!isCanonicalFrHex(rho_hex) || !isCanonicalFrHex(rcm_hex) || !isCanonicalFrHex(cm_hex)) {
         throw new Error('rho/rcm/cm must be canonical 32-byte LE BN254 Fr hex');
@@ -899,15 +1115,41 @@ export default function App() {
         height: null,
         status: 'pending',
         created_at: Math.floor(Date.now() / 1000),
+        note_version: isStaticOwner ? 1 : 2,
+        address_kind: isStaticOwner ? 'static' : 'one_time',
+        ...(otRec ? { address_index: otRec.index, ot_reconciled: true } : {}),
       };
-      void applyShieldedNotes([...shieldedNotesRef.current, imported]).then((ok) => {
-        if (ok) {
-          setShieldedImportMessage({ ok: true });
-          setShieldedImportText('');
-        } else {
+      const nextNotes = [...shieldedNotesRef.current, imported];
+      void (async () => {
+        const ok = await applyShieldedNotes(nextNotes);
+        if (!ok) {
           setShieldedImportMessage({ ok: false, code: 'E-0702', message: 'vault encryption unavailable — set a vault password first' });
+          return;
         }
-      });
+        let reuseMessage = '';
+        if (otRec) {
+          // Receipt at a one-time address ⇒ mark used (reuse → use_count++) and auto-rotate.
+          const wasFresh = otRec.status === 'fresh';
+          const marked = markOwnerOneTimeUsed(otAddressesRef.current, otRec.owner_pk_hex, cm_hex, Math.floor(Date.now() / 1000));
+          let book = marked.otAddresses;
+          let nextIdx = otNextIndexRef.current;
+          if (wasFresh) {
+            const gen = generateNewOneTimeAddress({
+              nkHex: shieldedIdentity.nkHex,
+              networkId,
+              otAddresses: book,
+              otNextIndex: nextIdx,
+              nowSec: Math.floor(Date.now() / 1000),
+            });
+            book = gen.otAddresses;
+            nextIdx = gen.otNextIndex;
+          }
+          await applyOneTimeAddresses(book, nextIdx);
+          if (marked.wasReuse) reuseMessage = ' (address was already used — funds are still spendable; reuse warning shown)';
+        }
+        setShieldedImportMessage({ ok: true, message: `note imported${reuseMessage}` });
+        setShieldedImportText('');
+      })();
     } catch (e) {
       setShieldedImportMessage({ ok: false, code: 'E-1103', message: e instanceof Error ? e.message : String(e) });
     }
@@ -1079,6 +1321,264 @@ export default function App() {
   const bridgeStatusView: BridgeShieldUiState = {
     ...bridgeStatus,
     blockHeight: bridgeBlockHeight ?? bridgeNoteConfirmed?.height ?? null,
+  };
+
+  // ---- Phase 9B Wave 2C — Unshield (z→t) preview, note selection + status view ----
+  const unshieldTipHeight =
+    typeof shieldedStatus?.height === 'number'
+      ? shieldedStatus.height
+      : typeof liveNode?.height === 'number'
+        ? liveNode.height
+        : null;
+  const unshieldDeadline = defaultUnshieldDeadline(unshieldTipHeight);
+  const unshieldRecipientCheck = useMemo(
+    () => (unshieldRecipient.trim() ? decodeUnshieldRecipient(unshieldRecipient, networkId) : null),
+    [unshieldRecipient, networkId],
+  );
+  const unshieldAmountLem = useMemo(
+    () => (unshieldAmount.trim() ? parseShieldedAmountLem(unshieldAmount) : null),
+    [unshieldAmount],
+  );
+  const unshieldPreview = useMemo(
+    () =>
+      buildUnshieldPreview({
+        amountLem: unshieldAmountLem,
+        recipient:
+          unshieldRecipientCheck && unshieldRecipientCheck.ok
+            ? { ok: true, pkh32Hex: unshieldRecipientCheck.pkh32Hex }
+            : unshieldRecipientCheck
+              ? { ok: false, message: unshieldRecipientCheck.message }
+              : null,
+        deadlineHeight: unshieldDeadline,
+      }),
+    [unshieldAmountLem, unshieldRecipientCheck, unshieldDeadline],
+  );
+  // Default note selection: prefer a confirmed v2 note, else the first confirmed note.
+  useEffect(() => {
+    if (unshieldNoteCm && shieldedNotes.some((n) => n.cm_hex === unshieldNoteCm && n.status === 'confirmed')) return;
+    const confirmed = shieldedNotes.filter((n) => n.status === 'confirmed' && !n.spend_pending);
+    const pick = confirmed.find((n) => (n.note_version ?? 1) === 2) ?? confirmed[0] ?? null;
+    setUnshieldNoteCm(pick ? pick.cm_hex : null);
+  }, [shieldedNotes, unshieldNoteCm]);
+  const unshieldChangeNote = unshieldStatus.changeCmHex
+    ? shieldedNotes.find((n) => n.cm_hex === unshieldStatus.changeCmHex) ?? null
+    : null;
+  const unshieldStatusView: BridgeUnshieldUiState = {
+    ...unshieldStatus,
+    blockHeight: unshieldStatus.blockHeight ?? (unshieldChangeNote?.status === 'confirmed' ? unshieldChangeNote.height : null),
+    phase:
+      unshieldStatus.phase === 'queued' && unshieldChangeNote?.status === 'confirmed'
+        ? 'confirmed'
+        : unshieldStatus.phase,
+  };
+
+  /**
+   * Phase 9B — live `Unshield (z→t)` via Circuit v2 (`LECW2` → 484 B `LECS2` exit,
+   * `Content-Type: application/lecunshield2`).
+   *  - v1 Legacy notes are refused here (calm guard + Upgrade path instead).
+   *  - The v2 change note + `spend_pending` marker are persisted ENCRYPTED before
+   *    proving/POST; a failed encrypted save ⇒ E-0702 and zero POST.
+   *  - Single POST, no auto-retry; timeout keeps the pre-persisted state (reconcile).
+   */
+  const handleUnshieldV2 = async () => {
+    if (unshieldBusy) return;
+    if (transport.trustState === 'blocked') {
+      setUnshieldStatus({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const id = shieldedIdentity;
+    const note = shieldedNotesRef.current.find((n) => n.cm_hex === unshieldNoteCm && n.status === 'confirmed') ?? null;
+    if (!id || !note) {
+      setUnshieldStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'select a confirmed note first' });
+      return;
+    }
+    if (note.note_version !== 2) {
+      setUnshieldStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'Secure Unshield requires a v2 note' });
+      return;
+    }
+    const recipient = decodeUnshieldRecipient(unshieldRecipient, networkId);
+    if (!recipient.ok) {
+      setUnshieldStatus({ phase: 'error', errorCode: 'E-0101', errorMessage: 'recipient must be a transparent tut1… address on this network' });
+      return;
+    }
+    const amountLem = parseShieldedAmountLem(unshieldAmount);
+    if (amountLem === null || amountLem >= BigInt(note.value_lem)) {
+      setUnshieldStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'amount must be > 0 and less than the note value' });
+      return;
+    }
+    const deadlineHeight = defaultUnshieldDeadline(unshieldTipHeight);
+    setUnshieldBusy(true);
+    setUnshieldStatus({ phase: 'preparing', changeCmHex: null });
+    let witness: Uint8Array | null = null;
+    let preNotes: ShieldedNoteRecord[] = shieldedNotesRef.current;
+    let changeCm: string | null = null;
+    let submitAttempted = false;
+    try {
+      const { leaves, noteRoot } = await fetchAllShieldedLeaves();
+      if (!noteRoot) throw new ShieldedWitnessError('E-1109', 'server did not return note_root');
+      for (let i = 0; i < leaves.length; i++) {
+        if ((leaves[i]!.leaf_index ?? i) !== i) {
+          throw new ShieldedWitnessError('E-1109', `leaf list is not contiguous from 0 (gap at ${i})`);
+        }
+      }
+      const built = buildUnshieldWitnessV2({
+        note,
+        nkHex: id.nkHex,
+        staticOwnerPkHex: id.ownerPkHex,
+        otAddresses: otAddressesRef.current,
+        leavesHex: leaves.map((l) => l.cm_hex.toLowerCase()),
+        expectedRootHex: noteRoot,
+        recipientAccountId: recipient.accountId,
+        amountLem,
+        deadlineHeight,
+      });
+      witness = built.witness;
+      changeCm = built.changeNote.cm_hex;
+      preNotes = shieldedNotesRef.current;
+      const withPending = [
+        ...preNotes.map((n) => (n.cm_hex === note.cm_hex ? { ...n, spend_pending: built.changeNote.cm_hex } : n)),
+        built.changeNote,
+      ];
+      const persisted = await applyShieldedNotes(withPending);
+      if (!persisted) {
+        await applyShieldedNotes(preNotes);
+        throw new ShieldedWitnessError('E-0702', 'set a vault password first so the change note is saved encrypted before proving');
+      }
+      if (!proverClientRef.current) proverClientRef.current = new ShieldedProverClient();
+      const { response } = await proveAndSubmitShielded<ShieldedSubmitResponse>({
+        client: proverClientRef.current,
+        witness,
+        version: 2,
+        onProgress: (p) => setUnshieldStatus({ phase: p.stage as BridgeUnshieldUiState['phase'], changeCmHex: built.changeNote.cm_hex }),
+        submit: (bytes) => {
+          submitAttempted = true;
+          return new IndexerClient(transport).submitShieldedV2(bytes, { mode: 'unshield' });
+        },
+      });
+      witness = null; // zeroed inside proveAndSubmitShielded
+      const txid = response.txid ?? null;
+      const spentNotes = shieldedNotesRef.current.map((n) =>
+        n.cm_hex === note.cm_hex ? { ...n, status: 'spent' as const, spend_pending: undefined } : n,
+      );
+      await applyShieldedNotes(spentNotes);
+      setUnshieldStatus({ phase: 'queued', txid, changeCmHex: built.changeNote.cm_hex });
+      setUnshieldAmount('');
+      await refreshShielded();
+      await refreshPublicAccount();
+    } catch (e) {
+      if (witness) {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+      }
+      const err = e as { message?: string; status?: number };
+      const hasHttpStatus = typeof err?.status === 'number' && err.status > 0;
+      const code = fetchErrorCode(e, 'E-0404');
+      const message = err?.message ?? String(e);
+      if (changeCm && (!submitAttempted || hasHttpStatus)) {
+        // Nothing was sent (local proof/witness failure) or the server definitively rejected it:
+        // roll the pre-persisted change note + spend_pending marker back (zero orphan notes).
+        const rolled = preNotes.map((n) => (n.cm_hex === note.cm_hex ? { ...n, spend_pending: undefined } : n));
+        await applyShieldedNotes(rolled);
+        setUnshieldStatus({ phase: 'error', txid: null, changeCmHex: null, errorCode: code, errorMessage: message });
+      } else {
+        // Timeout / network — outcome unknown: keep the pre-persisted state, NEVER auto-retry.
+        setUnshieldStatus({ phase: 'reconcile', txid: null, changeCmHex: changeCm, errorCode: code, errorMessage: message });
+      }
+    }
+    setUnshieldBusy(false);
+  };
+
+  /**
+   * Phase 9B — one-click private Upgrade for a `v1 Legacy` note: a v2 self-transfer
+   * (`LECW2` → `LECW2`→`LECS2` z→z, `Content-Type: application/lecs2`) whose output
+   * note is `note_version: 2` (unshieldable once confirmed). No downgrade, no error.
+   */
+  const handleUpgradeLegacyV2 = async (cmHex: string) => {
+    if (upgradeBusy) return;
+    if (transport.trustState === 'blocked') {
+      setUpgradeStatus({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const id = shieldedIdentity;
+    const note = shieldedNotesRef.current.find((n) => n.cm_hex === cmHex && n.status === 'confirmed') ?? null;
+    if (!id || !note) {
+      setUpgradeStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'note not found or not confirmed' });
+      return;
+    }
+    setUpgradeBusy(true);
+    setUpgradeStatus({ phase: 'preparing' });
+    let witness: Uint8Array | null = null;
+    let preNotes: ShieldedNoteRecord[] = shieldedNotesRef.current;
+    let outputCm: string | null = null;
+    let submitAttempted = false;
+    try {
+      const { leaves, noteRoot } = await fetchAllShieldedLeaves();
+      if (!noteRoot) throw new ShieldedWitnessError('E-1109', 'server did not return note_root');
+      for (let i = 0; i < leaves.length; i++) {
+        if ((leaves[i]!.leaf_index ?? i) !== i) {
+          throw new ShieldedWitnessError('E-1109', `leaf list is not contiguous from 0 (gap at ${i})`);
+        }
+      }
+      const built = buildSelfTransferWitnessV2({
+        note,
+        nkHex: id.nkHex,
+        staticOwnerPkHex: id.ownerPkHex,
+        otAddresses: otAddressesRef.current,
+        leavesHex: leaves.map((l) => l.cm_hex.toLowerCase()),
+        expectedRootHex: noteRoot,
+      });
+      witness = built.witness;
+      outputCm = built.outputNote.cm_hex;
+      preNotes = shieldedNotesRef.current;
+      const withPending = [
+        ...preNotes.map((n) => (n.cm_hex === note.cm_hex ? { ...n, spend_pending: built.outputNote.cm_hex } : n)),
+        built.outputNote,
+      ];
+      const persisted = await applyShieldedNotes(withPending);
+      if (!persisted) {
+        await applyShieldedNotes(preNotes);
+        throw new ShieldedWitnessError('E-0702', 'set a vault password first so the upgraded note is saved encrypted before proving');
+      }
+      if (!proverClientRef.current) proverClientRef.current = new ShieldedProverClient();
+      const { response } = await proveAndSubmitShielded<ShieldedSubmitResponse>({
+        client: proverClientRef.current,
+        witness,
+        version: 2,
+        onProgress: (p) => setUpgradeStatus({ phase: p.stage as BridgeUpgradeUiState['phase'], outputCmHex: built.outputNote.cm_hex }),
+        submit: (bytes) => {
+          submitAttempted = true;
+          return new IndexerClient(transport).submitShieldedV2(bytes, { mode: 'transfer' });
+        },
+      });
+      witness = null;
+      const spent = shieldedNotesRef.current.map((n) =>
+        n.cm_hex === note.cm_hex ? { ...n, status: 'spent' as const, spend_pending: undefined } : n,
+      );
+      await applyShieldedNotes(spent);
+      setUpgradeStatus({ phase: 'queued', txid: response.txid ?? null, outputCmHex: built.outputNote.cm_hex });
+      await refreshShielded();
+    } catch (e) {
+      if (witness) {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+      }
+      const err = e as { message?: string; status?: number };
+      const hasHttpStatus = typeof err?.status === 'number' && err.status > 0;
+      const code = fetchErrorCode(e, 'E-1103');
+      const message = err?.message ?? String(e);
+      if (outputCm && (!submitAttempted || hasHttpStatus)) {
+        const rolled = preNotes.map((n) => (n.cm_hex === note.cm_hex ? { ...n, spend_pending: undefined } : n));
+        await applyShieldedNotes(rolled);
+      }
+      setUpgradeStatus({ phase: !submitAttempted || hasHttpStatus ? 'error' : 'reconcile', errorCode: code, errorMessage: message });
+    }
+    setUpgradeBusy(false);
   };
 
   /**
@@ -1343,6 +1843,14 @@ export default function App() {
       wasmVaultRef.current = vaultHandle;
       setShieldedNotes([]);
       shieldedNotesRef.current = [];
+      setOtAddresses([]);
+      otAddressesRef.current = [];
+      setOtNextIndex(0);
+      otNextIndexRef.current = 0;
+      otAutoKeyRef.current = null;
+      setUnshieldNoteCm(null);
+      setUnshieldStatus({ phase: 'idle' });
+      setUpgradeStatus(null);
       setShieldedNotesSynced(false);
       setAddresses([zu0]);
       setActiveIndex(0);
@@ -1385,6 +1893,14 @@ export default function App() {
       wasmVaultRef.current = vaultHandle;
       setShieldedNotes([]);
       shieldedNotesRef.current = [];
+      setOtAddresses([]);
+      otAddressesRef.current = [];
+      setOtNextIndex(0);
+      otNextIndexRef.current = 0;
+      otAutoKeyRef.current = null;
+      setUnshieldNoteCm(null);
+      setUnshieldStatus({ phase: 'idle' });
+      setUpgradeStatus(null);
       setShieldedNotesSynced(false);
       setAddresses([zu0]);
       setActiveIndex(0);
@@ -1640,6 +2156,8 @@ export default function App() {
             phrase: onboarding.recoveryPhrase || newRecoveryPhrase,
             addressCount: Math.max(1, addresses.length),
             shieldedNotes: vaultStateRef.current.shieldedNotes,
+            otAddresses: vaultStateRef.current.otAddresses,
+            otNextIndex: vaultStateRef.current.otNextIndex,
           }),
         );
         vaultStateRef.current = { ...vaultStateRef.current, history: nextHistory };
@@ -1655,40 +2173,50 @@ export default function App() {
 
   // ---- Encrypted vault persistence (Wave 6) ---------------------------------
 
-  const persistEncryptedVault = async (passphraseOverride?: string, notesOverride?: ShieldedNoteRecord[]): Promise<boolean> => {
-    const hv = wasmVaultRef.current;
-    const store = vaultStoreRef.current;
-    if (!hv || !store) return false;
-    const passphrase = passphraseOverride ?? passphraseRef.current;
-    if (!passphrase) return false;
-    try {
-      const info = parseVaultInfo(hv.info_json());
-      // Only an unlockable (password-wrapped) vault can be encrypted under a passphrase.
-      if (!info.wraps.includes('password')) return false;
-      if (hv.is_unlocked()) {
-        const snap = vaultStateRef.current;
-        const phrase = snap.phrase || onboarding.recoveryPhrase || newRecoveryPhrase;
-        hv.seal_body(
-          encodeWalletVaultBodyHex({
-            v: 2,
-            network: snap.networkId,
-            history: snap.history,
-            phrase,
-            addressCount: Math.max(1, snap.addresses.length),
-            shieldedNotes: notesOverride ?? snap.shieldedNotes,
-          }),
-        );
+  const persistEncryptedVault = (passphraseOverride?: string, notesOverride?: ShieldedNoteRecord[]): Promise<boolean> => {
+    // Serialize vault persistence: the WASM vault handle (`seal_body`/`toBytesHex`) and the
+    // IndexedDB save are not re-entrant, so overlapping saves (e.g. leaf-sync confirm →
+    // one-time address rotation) must apply in call order and never race to overwrite.
+    const run = async (): Promise<boolean> => {
+      const hv = wasmVaultRef.current;
+      const store = vaultStoreRef.current;
+      if (!hv || !store) return false;
+      const passphrase = passphraseOverride ?? passphraseRef.current;
+      if (!passphrase) return false;
+      try {
+        const info = parseVaultInfo(hv.info_json());
+        // Only an unlockable (password-wrapped) vault can be encrypted under a passphrase.
+        if (!info.wraps.includes('password')) return false;
+        if (hv.is_unlocked()) {
+          const snap = vaultStateRef.current;
+          const phrase = snap.phrase || onboarding.recoveryPhrase || newRecoveryPhrase;
+          hv.seal_body(
+            encodeWalletVaultBodyHex({
+              v: 2,
+              network: snap.networkId,
+              history: snap.history,
+              phrase,
+              addressCount: Math.max(1, snap.addresses.length),
+              shieldedNotes: notesOverride ?? snap.shieldedNotes,
+              otAddresses: snap.otAddresses,
+              otNextIndex: snap.otNextIndex,
+            }),
+          );
+        }
+        const vaultHex = hv.toBytesHex();
+        const record = await encryptVaultRecord(vaultHex, passphrase, vaultStateRef.current.networkId);
+        await store.save(record);
+        setStoredRecord(record);
+        setVaultPersisted(true);
+        void requestVaultPersistence();
+        return true;
+      } catch {
+        return false;
       }
-      const vaultHex = hv.toBytesHex();
-      const record = await encryptVaultRecord(vaultHex, passphrase, vaultStateRef.current.networkId);
-      await store.save(record);
-      setStoredRecord(record);
-      setVaultPersisted(true);
-      void requestVaultPersistence();
-      return true;
-    } catch {
-      return false;
-    }
+    };
+    const next = persistChainRef.current.then(run, run);
+    persistChainRef.current = next;
+    return next;
   };
 
   const handleUnlockStored = async (rawPassphrase: string) => {
@@ -1740,6 +2268,12 @@ export default function App() {
       const loadedNotes = body.shieldedNotes ?? [];
       setShieldedNotes(loadedNotes);
       shieldedNotesRef.current = loadedNotes;
+      const loadedOt = body.otAddresses ?? [];
+      setOtAddresses(loadedOt);
+      otAddressesRef.current = loadedOt;
+      const loadedOtNext = typeof body.otNextIndex === 'number' ? body.otNextIndex : 0;
+      setOtNextIndex(loadedOtNext);
+      otNextIndexRef.current = loadedOtNext;
       setShieldedNotesSynced(false);
       const addrs: string[] = [];
       for (let i = 0; i < count; i++) {
@@ -1810,6 +2344,19 @@ export default function App() {
     setShieldedIdentity(null);
     setShieldedNotes([]);
     shieldedNotesRef.current = [];
+    setOtAddresses([]);
+    otAddressesRef.current = [];
+    setOtNextIndex(0);
+    otNextIndexRef.current = 0;
+    otAutoKeyRef.current = null;
+    setOneTimeMessage(null);
+    setUnshieldNoteCm(null);
+    setUnshieldRecipient('');
+    setUnshieldAmount('');
+    setUnshieldStatus({ phase: 'idle' });
+    setUnshieldBusy(false);
+    setUpgradeStatus(null);
+    setUpgradeBusy(false);
     setShieldedNotesSynced(false);
     setShieldedFaucetState({ phase: 'idle' });
     setShieldedFaucetBusy(false);
@@ -2127,6 +2674,30 @@ export default function App() {
       onRebroadcast={() => void handleRebroadcastShield()}
       onClearStatus={() => setBridgeStatus({ phase: 'idle' })}
       noteConfirmed={bridgeNoteConfirmed}
+      notes={shieldedNotes}
+      unshieldNoteCm={unshieldNoteCm}
+      onUnshieldNote={(cm) => {
+        setUnshieldNoteCm(cm);
+        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
+        if (upgradeStatus && (upgradeStatus.phase === 'error' || upgradeStatus.phase === 'reconcile')) setUpgradeStatus(null);
+      }}
+      unshieldRecipient={unshieldRecipient}
+      onUnshieldRecipient={(v) => {
+        setUnshieldRecipient(v);
+        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
+      }}
+      unshieldAmount={unshieldAmount}
+      onUnshieldAmount={(v) => {
+        setUnshieldAmount(v);
+        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
+      }}
+      unshieldPreview={unshieldPreview}
+      unshieldStatus={unshieldStatusView}
+      unshieldBusy={unshieldBusy}
+      onUnshield={() => void handleUnshieldV2()}
+      onUpgradeLegacy={(cm) => void handleUpgradeLegacyV2(cm)}
+      upgradeBusy={upgradeBusy}
+      upgradeStatus={upgradeStatus}
     />
   );
 
@@ -2405,6 +2976,11 @@ export default function App() {
           builtUri={builtUri}
           onBuildUri={handleBuildUri}
           uriError={uriError}
+          oneTimeAddresses={otAddresses}
+          onNewOneTimeAddress={() => void handleNewOneTimeAddress()}
+          oneTimeBusy={oneTimeBusy}
+          oneTimeMessage={oneTimeMessage}
+          networkId={networkId}
         />
       ) : null}
 

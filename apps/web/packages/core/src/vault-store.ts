@@ -14,6 +14,7 @@
  * is never auto-deleted; Reset requires an explicit user confirmation in the UI.
  */
 import { LecError } from './errors';
+import { sanitizeOneTimeAddressBook, type OneTimeAddressRecord } from './stealth-address';
 
 export const VAULT_RECORD_VERSION = 1;
 export const VAULT_PBKDF2_ITERATIONS = 600_000;
@@ -384,6 +385,20 @@ export interface ShieldedNoteRecord {
   source?: ShieldedNoteSource;
   /** Phase 9 Wave 2B — LECT1 kind=3 txid attached to a `pending_shield` note. */
   shield_txid?: string;
+  /**
+   * Phase 9B — provenance: `2` for a note produced by any Circuit v2 flow (LECS2
+   * output / change / Upgrade), absent or `1` for pre-v2 notes → rendered calmly
+   * as **`v1 Legacy`** (Agent `#757`, D-24).
+   */
+  note_version?: 1 | 2;
+  /** Which wallet key owns the note: static `owner_pk` or a one-time `pk_d`. */
+  address_kind?: 'static' | 'one_time';
+  /** `diversifier_index` of the one-time address owning the note (local only). */
+  address_index?: number;
+  /** Phase 9B — set while a v2 spend (Unshield / Upgrade) is in flight for this note. */
+  spend_pending?: string;
+  /** Phase 9B — true once this note has been counted for its one-time address (used/use_count). */
+  ot_reconciled?: boolean;
 }
 
 const SHIELDED_HEX64 = /^[0-9a-f]{64}$/;
@@ -428,6 +443,13 @@ export function sanitizeShieldedNoteRecord(raw: unknown): ShieldedNoteRecord | n
   if (typeof r.created_at === 'number' && Number.isFinite(r.created_at)) out.created_at = r.created_at;
   if (r.source === 'mint' || r.source === 'shield') out.source = r.source;
   if (typeof r.shield_txid === 'string' && /^[0-9a-f]{64}$/.test(r.shield_txid)) out.shield_txid = r.shield_txid;
+  if (r.note_version === 1 || r.note_version === 2) out.note_version = r.note_version;
+  if (r.address_kind === 'static' || r.address_kind === 'one_time') out.address_kind = r.address_kind;
+  if (typeof r.address_index === 'number' && Number.isSafeInteger(r.address_index) && r.address_index >= 0) {
+    out.address_index = Math.floor(r.address_index);
+  }
+  if (typeof r.spend_pending === 'string' && /^[0-9a-f]{64}$/.test(r.spend_pending)) out.spend_pending = r.spend_pending;
+  if (r.ot_reconciled === true) out.ot_reconciled = true;
   return out;
 }
 
@@ -439,6 +461,14 @@ export interface WalletVaultBody {
   addressCount: number;
   /** Phase 8B Wave 7C-4 — shielded notes (encrypted at rest with the rest of the body). */
   shieldedNotes?: ShieldedNoteRecord[];
+  /**
+   * Phase 9B — local one-time/stealth address book (`diversifier_index`, `d_hex`,
+   * `pk_d`, `fresh|used|retired`). Lives ONLY inside this AES-GCM-sealed vault body
+   * — never `localStorage`, never any server request/URL/header/log.
+   */
+  otAddresses?: OneTimeAddressRecord[];
+  /** Next monotonic `diversifier_index` (local only). */
+  otNextIndex?: number;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -459,6 +489,11 @@ export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
   const shieldedNotes = Array.isArray(body.shieldedNotes)
     ? body.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
     : [];
+  const { otAddresses, otNextIndex } = sanitizeOneTimeAddressBook(body.otAddresses);
+  const nextIndex =
+    typeof body.otNextIndex === 'number' && Number.isSafeInteger(body.otNextIndex) && body.otNextIndex >= otNextIndex
+      ? Math.floor(body.otNextIndex)
+      : otNextIndex;
   return bytesToHex(
     new TextEncoder().encode(
       JSON.stringify({
@@ -468,6 +503,8 @@ export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
         phrase: body.phrase,
         addressCount: Math.max(1, Math.floor(body.addressCount || 1)),
         shieldedNotes,
+        otAddresses,
+        otNextIndex: nextIndex,
       }),
     ),
   );
@@ -485,6 +522,11 @@ export function parseWalletVaultBodyHex(hex: string): WalletVaultBody | null {
     const shieldedNotes = Array.isArray(j.shieldedNotes)
       ? j.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
       : [];
+    const { otAddresses, otNextIndex } = sanitizeOneTimeAddressBook(j.otAddresses);
+    const nextIndex =
+      typeof j.otNextIndex === 'number' && Number.isSafeInteger(j.otNextIndex) && j.otNextIndex >= otNextIndex
+        ? Math.floor(j.otNextIndex)
+        : otNextIndex;
     return {
       v: typeof j.v === 'number' ? j.v : 1,
       network: j.network,
@@ -492,6 +534,8 @@ export function parseWalletVaultBodyHex(hex: string): WalletVaultBody | null {
       phrase: j.phrase,
       addressCount: typeof j.addressCount === 'number' && j.addressCount >= 1 ? Math.floor(j.addressCount) : 1,
       shieldedNotes,
+      otAddresses,
+      otNextIndex: nextIndex,
     };
   } catch {
     return null;

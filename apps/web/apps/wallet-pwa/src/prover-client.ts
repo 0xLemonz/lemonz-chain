@@ -16,6 +16,7 @@ import {
   type ProverProgress,
   type ProverRequestMsg,
   type ProverStage,
+  type ProverStageV2,
 } from './prover-protocol';
 
 /** Minimal Web Worker surface used here (injectable for tests). */
@@ -81,11 +82,11 @@ export class ShieldedProverClient {
   }
 
   /**
-   * Prove a canonical 2,555 B `LECW1` witness. The witness buffer is copied and the
-   * copy is transferred to the worker (no structured-clone duplicate); the caller's
-   * own buffer is detached by the caller after this returns/rejects.
+   * Prove a canonical `LECW1` (v1, 2,555 B) or `LECW2` (v2, 2,667 B) witness. The
+   * witness buffer is copied and the copy is transferred to the worker (no
+   * structured-clone duplicate).
    */
-  prove(witness: Uint8Array, onProgress: ProveProgressHandler): Promise<Uint8Array> {
+  prove(witness: Uint8Array, onProgress: ProveProgressHandler, version: 1 | 2 = 1): Promise<Uint8Array> {
     if (this.pending) {
       return Promise.reject(new ProverError('E-0501', 'a shielded proof is already running'));
     }
@@ -141,7 +142,7 @@ export class ShieldedProverClient {
       };
 
       const copy = new Uint8Array(witness);
-      const req: ProverRequestMsg = { id, type: 'prove', witness: copy.buffer };
+      const req: ProverRequestMsg = { id, type: 'prove', version, witness: copy.buffer };
       try {
         worker.postMessage(req, [copy.buffer]);
       } catch (e) {
@@ -172,7 +173,9 @@ export class ShieldedProverClient {
 export interface ProveAndSubmitArgs {
   client: ShieldedProverClient;
   witness: Uint8Array;
-  /** POST the 404 B `LECS1` bundle to `/v1/submit` (Content-Type: application/lecs1, NO retry). */
+  /** Circuit version of the witness (`1` LECW1→LECS1, `2` LECW2→LECS2). */
+  version?: 1 | 2;
+  /** POST the bundle to `/v1/submit` (application/lecs1 | lecs2 | lecunshield2, NO retry). */
   submit: (bundle: Uint8Array) => Promise<unknown>;
   onProgress: (p: ProverProgress) => void;
   now?: () => number;
@@ -180,18 +183,19 @@ export interface ProveAndSubmitArgs {
 
 /**
  * Full browser send pipeline with the 4 real progress stages:
- * `downloading_pk` → `preparing_witness` → `proving_groth16` → `submitting_lecs1`.
+ * `downloading_pk` → `preparing_witness` → `proving_groth16` → `submitting_lecs1|lecs2`.
  * `elapsedMs` is measured from the start of the whole send (live timer).
  */
 export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promise<{ bundle: Uint8Array; response: T }> {
   const now = args.now ?? (() => Date.now());
   const start = now();
+  const version = args.version ?? 1;
   const progress = (p: ProverProgress): void => {
     args.onProgress({ ...p, elapsedMs: now() - start });
   };
   let bundle: Uint8Array;
   try {
-    bundle = await args.client.prove(args.witness, progress);
+    bundle = await args.client.prove(args.witness, progress, version);
   } finally {
     // Never leave witness secrets in main-thread memory after the attempt.
     try {
@@ -200,7 +204,7 @@ export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promi
       /* detached */
     }
   }
-  const submitting: ProverStage = 'submitting_lecs1';
+  const submitting: ProverStage | ProverStageV2 = version === 2 ? 'submitting_lecs2' : 'submitting_lecs1';
   progress({ stage: submitting, elapsedMs: now() - start });
   const response = (await args.submit(bundle)) as T;
   return { bundle, response };

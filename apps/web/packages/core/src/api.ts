@@ -17,6 +17,12 @@
  */
 import type { TransportController, EdgeTelemetry } from './trust';
 import {
+  LECS2_MEDIA_TYPE,
+  LECUNSHIELD2_MEDIA_TYPE,
+  SHIELDED_V2_MAX_BUNDLE_BYTES,
+  parseShieldedBundleV2,
+} from './shielded-v2';
+import {
   LECTK1_MAGIC,
   LECTK1_MEDIA_TYPE,
   LECTK1_SUBMIT_MAX_BYTES,
@@ -399,6 +405,15 @@ export interface ShieldedStatusResponse {
   value_pools_v2_active?: boolean;
   shielded_mint_domain?: string;
   shielded_faucet_drip_lem?: string;
+  /** Phase 9B — Circuit v2 dual-track counters (unshield z→t + LECS2 transfers). */
+  shielded_circuit_version_v2?: number;
+  shielded_v2_enabled?: boolean;
+  shield_v2_tx_count?: number;
+  unshield_tx_count?: number;
+  unshield_last_height?: number | null;
+  unshield_pending_count?: number;
+  unshield_fees_burned_lem?: string;
+  total_burned_lem?: string;
   ts?: number;
 }
 
@@ -458,9 +473,27 @@ export interface ShieldedParamsResponse {
   shielded_faucet_enabled?: boolean;
   shielded_faucet_drip_lem?: string;
   shielded_mint_domain?: string;
+  /** Phase 9B — v2 pins / media / domain (all optional: older edges don't send them). */
+  circuit_version_v2?: number;
+  vk2_v2_sha256?: string;
+  vk8_v2_sha256?: string;
+  unshield_v2_enabled?: boolean;
+  shielded_v2_circuit_version?: number;
+  shielded_v2_chain_id?: number;
+  shielded_v2_domain_id?: number;
+  shielded_v2_setup_label?: string;
+  shielded_v2_wire_magic?: string;
+  shielded_v2_wire_version?: number;
+  shielded_v2_bundle_kinds?: number[];
+  shielded_v2_public_inputs?: Record<string, number>;
+  shielded_v2_media?: { unshield?: string; transfer?: string };
+  shielded_v2_bundle_bytes?: Record<string, number>;
+  ext_data_hash_domain?: string;
+  ext_data_hash_bits?: number;
+  poseidon_tag_div?: number;
 }
 
-/** `POST /v1/submit` (LECS1 binary, Content-Type: application/lecs1) — accepted into the shielded mempool. */
+  /** `application/lecs2` or `application/lecunshield2` → accepted into the shielded mempool. */
 export interface ShieldedSubmitResponse {
   ok: boolean;
   txid?: string;
@@ -469,6 +502,13 @@ export interface ShieldedSubmitResponse {
   actionWeight?: number;
   verified?: boolean;
   duplicate?: boolean;
+  unshield?: {
+    recipient_pkh_hex?: string;
+    unshield_amount_lem?: string;
+    payout_lem?: string;
+    deadline_height?: string;
+    ext_data_hash?: string;
+  };
 }
 
 export interface CloudPowWindowEntry {
@@ -1297,6 +1337,48 @@ export class IndexerClient {
       throw new IndexerError('E-0106', `LECS1 bundle length ${bytes.length} B != ${expected} B for kind ${kind}`, 0);
     }
     return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, 'application/lecs1', opts);
+  }
+
+  /**
+   * Phase 9B — `POST /v1/submit` for a Circuit v2 `LECS2` bundle:
+   *  - `mode: 'unshield'` ⇒ `Content-Type: application/lecunshield2` (exit only:
+   *    `unshield_amount_lem > 0`), the ONLY Unshield carrier (circuit v2);
+   *  - `mode: 'transfer'` ⇒ `Content-Type: application/lecs2` (z→z only:
+   *    `unshield_amount_lem === 0`);
+   *  - `mode: 'auto'` (default) derives the media from the 484/1,252-byte wire.
+   * Only the wire header + exit fields are checked here (the edge re-parses the
+   * bundle, runs `checkShieldedV2Policy`, the deadline pre-check and the pinned
+   * `lec-groth16-gate-v2` pairing check). Single upstream POST, no auto-retry.
+   */
+  async submitShieldedV2(
+    bytes: Uint8Array,
+    opts: IndexerRequestOptions & { mode?: 'auto' | 'unshield' | 'transfer' } = {},
+  ): Promise<ShieldedSubmitResponse> {
+    const mode = opts.mode ?? 'auto';
+    if (!(bytes instanceof Uint8Array)) {
+      throw new IndexerError('E-1103', 'LECS2 bundle must be raw bytes', 0);
+    }
+    if (bytes.length > SHIELDED_V2_MAX_BUNDLE_BYTES) {
+      throw new IndexerError('E-1106', `LECS2 bundle is ${bytes.length} B > ${SHIELDED_V2_MAX_BUNDLE_BYTES} B cap`, 0);
+    }
+    const parsed = parseShieldedBundleV2(bytes);
+    if (!parsed.ok) {
+      throw new IndexerError(parsed.code, parsed.message, 0);
+    }
+    const isExit = parsed.meta.unshieldAmountLem > 0n;
+    if (mode === 'unshield' && !isExit) {
+      throw new IndexerError('E-1103', 'application/lecunshield2 carries only exit bundles (unshield_amount_lem > 0)', 0);
+    }
+    if (mode === 'transfer' && isExit) {
+      throw new IndexerError('E-1103', 'application/lecs2 carries only z→z bundles (unshield_amount_lem == 0); use lecunshield2', 0);
+    }
+    const contentType = isExit ? LECUNSHIELD2_MEDIA_TYPE : LECS2_MEDIA_TYPE;
+    return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, contentType, opts);
+  }
+
+  /** Convenience alias: submit an Unshield (z→t) `LECS2` exit bundle (`application/lecunshield2`). */
+  submitUnshieldV2(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<ShieldedSubmitResponse> {
+    return this.submitShieldedV2(bytes, { ...opts, mode: 'unshield' });
   }
 
   /** Shared binary POST handler for `/v1/submit` (`LECT1` + `LECS1`): telemetry + fail-closed errors. */

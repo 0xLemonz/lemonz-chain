@@ -2,7 +2,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { PK2_COMPRESSED_BYTES, PK2_SHA256_PIN, PK2_UNCOMPRESSED_BYTES } from '../src/prover-protocol';
+import {
+  PK2_COMPRESSED_BYTES,
+  PK2_SHA256_PIN,
+  PK2_UNCOMPRESSED_BYTES,
+  PK2_V2_COMPRESSED_BYTES,
+  PK2_V2_SHA256_PIN,
+  PK2_V2_UNCOMPRESSED_BYTES,
+  PK2_V2_UNCOMPRESSED_SHA256_PIN,
+  PROVER_WASM_BYTES,
+  PROVER_WASM_SHA256_PIN,
+  VK2_V2_SHA256_PIN,
+} from '../src/prover-protocol';
 
 const APP_DIR = resolve(process.cwd(), 'apps/wallet-pwa');
 const PROVER_DIR = resolve(APP_DIR, 'public/prover');
@@ -20,10 +31,14 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     const pkPath = resolve(PROVER_DIR, 'pk2_shielded_compressed.bin');
     for (const p of [wasmPath, jsPath, dtsPath, pkPath]) expect(existsSync(p), p).toBe(true);
 
-    // wasm 1.07 MB, pk 7.50 MB — each well under the Cloudflare Pages 25 MiB single-asset limit.
+    // wasm ~1.19 MB (rebuilt Wave 2A with v1 + v2 exports), pk 7.50 MB — each well under the
+    // Cloudflare Pages 25 MiB single-asset limit.
     const wasmSize = statSync(wasmPath).size;
     const pkSize = statSync(pkPath).size;
-    expect(wasmSize).toBe(1_070_365);
+    expect(wasmSize).toBe(PROVER_WASM_BYTES);
+    expect(wasmSize).toBe(1_193_319);
+    expect(sha256File(wasmPath)).toBe(PROVER_WASM_SHA256_PIN);
+    expect(PROVER_WASM_SHA256_PIN).toBe('fff6ab5eaa300d125dee46b30672bfadec993394e83e4d3ee12b9aac4a8ebe58');
     expect(wasmSize).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
     expect(pkSize).toBe(PK2_COMPRESSED_BYTES);
     expect(pkSize).toBe(7_496_816);
@@ -34,7 +49,7 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     expect(sha256File(pkPath)).toBe(PK2_SHA256_PIN);
     expect(PK2_SHA256_PIN).toBe('e7107e874cc0e02bfab63bc7450a7fb7e704290343dc6951d7358e31e94cf877');
 
-    // The wasm-bindgen glue exports the pinned API used by the worker.
+    // The wasm-bindgen glue exports the pinned API used by the worker (v1 + Phase 9B v2).
     const js = readFileSync(jsPath, 'utf8');
     for (const fn of [
       'decompress_and_serialize_pk',
@@ -44,9 +59,48 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
       'pk_sha256_pin',
       'derive_shielded_keys',
       'note_cm',
+      'prove_shielded_bundle_lecs2',
+      'verify_lecs2',
+      'prover_init_pk_v2',
+      'prover_pk_uncompressed_v2',
+      'prover_drop_pk_v2',
+      'pk_sha256_pin_v2',
+      'pk_uncompressed_sha256_pin_v2',
+      'vk2_sha256_pin_v2',
+      'pk_compressed_bytes_v2',
+      'pk_uncompressed_bytes_v2',
+      'derive_diversified_pk',
+      'prover_version_v2',
     ]) {
       expect(js).toContain(`export function ${fn}`);
     }
+  });
+
+  it('Phase 9B Wave 2C — ships pk2_v2_shielded_compressed.bin (7,688,976 B, SHA-256 pinned) alongside v1 + clean single headers', () => {
+    const pkV2Path = resolve(PROVER_DIR, 'pk2_v2_shielded_compressed.bin');
+    expect(existsSync(pkV2Path)).toBe(true);
+    expect(statSync(pkV2Path).size).toBe(PK2_V2_COMPRESSED_BYTES);
+    expect(statSync(pkV2Path).size).toBe(7_688_976);
+    expect(statSync(pkV2Path).size).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
+    // Pins from Wave 2A (`proving_key_pins_v2.json` / `pk_store_v2.rs`).
+    expect(sha256File(pkV2Path)).toBe(PK2_V2_SHA256_PIN);
+    expect(PK2_V2_SHA256_PIN).toBe('205fa4b3ce2272b5e8f3aa0fbdbce7574fb5ce1ad0fde7be2803441b3b36a457');
+    expect(PK2_V2_UNCOMPRESSED_SHA256_PIN).toBe('aba98ca24675b618b849484f774f599a06f972f4a2c4b48eb5ba694c92904e6e');
+    expect(PK2_V2_UNCOMPRESSED_BYTES).toBe(15_377_904);
+    expect(VK2_V2_SHA256_PIN).toBe('0e246ab99253f8ee3a744965a3aba9e3b1fad00fef994dd307b539e1121ef6d4');
+
+    // `_headers` stays clean: a single application/wasm content-type for /prover/*.wasm, a
+    // single immutable cache-control, and one octet-stream rule per proving key (no duplicates).
+    const headers = readFileSync(resolve(APP_DIR, 'public/_headers'), 'utf8');
+    expect(headers.match(/Content-Type: application\/wasm/g)?.length).toBe(1);
+    expect(headers).toContain('/prover/pk2_v2_shielded_compressed.bin');
+    expect(headers).toContain('/prover/pk2_shielded_compressed.bin');
+    const v2Block = headers.slice(headers.indexOf('/prover/pk2_v2_shielded_compressed.bin'));
+    const block = v2Block.slice(0, v2Block.indexOf('\n\n')) .split('\n');
+    expect(block.filter((l) => l.trim().startsWith('Content-Type:')).length).toBe(1);
+    expect(block.filter((l) => l.trim().startsWith('Cache-Control:')).length).toBe(1);
+    expect(block.some((l) => l.includes('Content-Type: application/octet-stream'))).toBe(true);
+    expect(block.some((l) => l.includes('Cache-Control: public, max-age=31536000, immutable'))).toBe(true);
   });
 
   it('serves /prover/* same-origin with application/wasm + immutable cache and a worker-src self CSP (no blob:)', () => {
@@ -55,9 +109,18 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     expect(headers).toContain('Content-Type: application/wasm');
     expect(headers).toContain('/prover/pk2_shielded_compressed.bin');
     expect(headers).toContain('Cache-Control: public, max-age=31536000, immutable');
-    expect(headers).toContain("worker-src 'self'");
+    expect(headers).toContain('worker-src \'self\'');
     expect(headers).not.toMatch(/worker-src[^;]*blob:/);
     expect(headers).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    // Zero duplicate header lines anywhere in _headers (single content-type/cache-control per block).
+    const blocks = headers.split(/\n\s*\n/);
+    for (const b of blocks) {
+      const lines = b.split('\n').map((l) => l.trim()).filter(Boolean);
+      const cts = lines.filter((l) => l.startsWith('Content-Type:')).length;
+      const ccs = lines.filter((l) => l.startsWith('Cache-Control:')).length;
+      expect(cts).toBeLessThanOrEqual(1);
+      expect(ccs).toBeLessThanOrEqual(1);
+    }
     // No third-party CDN anywhere in the prover client/worker or index.html.
     const index = readFileSync(resolve(APP_DIR, 'index.html'), 'utf8');
     expect(index).not.toMatch(/https?:\/\//);

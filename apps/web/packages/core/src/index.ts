@@ -3,6 +3,8 @@ export * from './tokens';
 export * from './amm';
 export * from './errors';
 export * from './address';
+export * from './shielded-v2';
+export * from './stealth-address';
 export * from './lect1';
 export * from './uri';
 export * from './trust';

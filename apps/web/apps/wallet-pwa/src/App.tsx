@@ -55,6 +55,9 @@ import {
   type PublicEd25519Keypair,
   type ShieldedParamsResponse,
   type ShieldedStatusResponse,
+  type ShieldedSubmitResponse,
+  type ShieldedNoteRecord,
+  type ShieldedLeafRow,
   type TransportConfig,
   type VaultInfo,
   type ViewingKeyExportAck,
@@ -98,14 +101,35 @@ import {
   ShieldedPoolCard,
   UnlockWalletScreen,
   VaultScreen,
+  isShieldedSendBusyPhase,
   scanStateLabel,
   type BalanceView,
   type FaucetUiState,
   type GraftingInfo,
   type PublicSendStatus,
+  type ShieldedFaucetUiState,
+  type ShieldedSendUiState,
   type ShieldedSubmitUiState,
 } from './screens';
 import { DEFAULT_WALLET_NETWORK_ID } from './network';
+import {
+  SHIELDED_MINT_LABEL,
+  deriveShieldedIdentityFromPhrase,
+  isCanonicalFrHex,
+  noteCommitmentHex,
+  parseShieldedAmountLem,
+  type ShieldedIdentity,
+} from './shielded-keys';
+import { leHexToFrCanonical } from './shielded-poseidon';
+import {
+  ShieldedWitnessError,
+  buildShieldedSpendWitness,
+  createShieldedMintNote,
+  shieldedSpendableLem,
+  syncShieldedNotesWithLeaves,
+} from './shielded-witness';
+import { ShieldedProverClient, proveAndSubmitShielded } from './prover-client';
+import { ProverError, type ProverProgress } from './prover-protocol';
 
 export const WALLET_WALLET_URL = '/';
 const WALLET_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
@@ -221,13 +245,32 @@ export default function App() {
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [vaultPersisted, setVaultPersisted] = useState(false);
-  const vaultStateRef = useRef({ networkId, history, addresses, phrase: '' });
+  const vaultStateRef = useRef({ networkId, history, addresses, phrase: '', shieldedNotes: [] as ShieldedNoteRecord[] });
+
+  // Phase 8B Wave 7C-4 — real shielded identity, encrypted notes, faucet mint + Send Shielded (LECS1).
+  const [shieldedIdentity, setShieldedIdentity] = useState<ShieldedIdentity | null>(null);
+  const [shieldedNotes, setShieldedNotes] = useState<ShieldedNoteRecord[]>([]);
+  const shieldedNotesRef = useRef<ShieldedNoteRecord[]>([]);
+  shieldedNotesRef.current = shieldedNotes;
+  const [shieldedLeafSyncBusy, setShieldedLeafSyncBusy] = useState(false);
+  const [shieldedFaucetState, setShieldedFaucetState] = useState<ShieldedFaucetUiState>({ phase: 'idle' });
+  const [shieldedFaucetBusy, setShieldedFaucetBusy] = useState(false);
+  const [shieldedSendRecipient, setShieldedSendRecipient] = useState('');
+  const [shieldedSendAmount, setShieldedSendAmount] = useState('');
+  const [shieldedSendState, setShieldedSendState] = useState<ShieldedSendUiState>({ phase: 'idle' });
+  const [shieldedSendBusy, setShieldedSendBusy] = useState(false);
+  const [shieldedImportText, setShieldedImportText] = useState('');
+  const [shieldedImportMessage, setShieldedImportMessage] = useState<{ ok: boolean; code?: string | null; message?: string | null } | null>(null);
+  const proverClientRef = useRef<ShieldedProverClient | null>(null);
+  const shieldedSendTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const shieldedSendAbortedRef = useRef(false);
 
   vaultStateRef.current = {
     networkId,
     history,
     addresses,
     phrase: onboarding.recoveryPhrase || newRecoveryPhrase,
+    shieldedNotes,
   };
 
   // The wallet's public (`tut…`) LEC address is derived from its deterministic
@@ -474,6 +517,362 @@ export default function App() {
     setShieldedSubmitBusy(false);
   };
 
+  // ---- Phase 8B Wave 7C-4 — shielded identity, encrypted notes, faucet mint + Send Shielded ----
+
+  // Deterministic BN254 shielded identity from the wallet phrase (in memory only).
+  const phraseForShielded = onboarding.recoveryPhrase || newRecoveryPhrase;
+  useEffect(() => {
+    if (!walletReady(onboarding) || !phraseForShielded) {
+      setShieldedIdentity(null);
+      return;
+    }
+    let cancelled = false;
+    deriveShieldedIdentityFromPhrase(phraseForShielded)
+      .then((id) => {
+        if (!cancelled) setShieldedIdentity(id);
+      })
+      .catch(() => {
+        if (!cancelled) setShieldedIdentity(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [onboarding.step, phraseForShielded]);
+
+  // Terminate any live prover worker + timer when the app unmounts / page hides.
+  useEffect(() => {
+    const dispose = () => {
+      proverClientRef.current?.dispose();
+      if (shieldedSendTimerRef.current) {
+        clearInterval(shieldedSendTimerRef.current);
+        shieldedSendTimerRef.current = null;
+      }
+    };
+    if (typeof window !== 'undefined') window.addEventListener('pagehide', dispose);
+    return () => {
+      if (typeof window !== 'undefined') window.removeEventListener('pagehide', dispose);
+      dispose();
+    };
+  }, []);
+
+  /** Update shielded notes in memory + persist them inside the encrypted vault body. */
+  const applyShieldedNotes = async (next: ShieldedNoteRecord[]): Promise<boolean> => {
+    setShieldedNotes(next);
+    shieldedNotesRef.current = next;
+    vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: next };
+    return persistEncryptedVault(undefined, next);
+  };
+
+  /** Fetch ALL canonical NCT leaf pages (`GET /v1/shielded/leaves`, 512/page, bounded). */
+  const fetchAllShieldedLeaves = async (): Promise<{ leaves: ShieldedLeafRow[]; noteRoot: string | null }> => {
+    const client = new IndexerClient(transport);
+    const all: ShieldedLeafRow[] = [];
+    let noteRoot: string | null = null;
+    let from = 0;
+    for (let page = 0; page < 64; page++) {
+      const res = await client.shieldedLeaves(from, 512);
+      if (typeof res.note_root === 'string' && /^[0-9a-fA-F]{64}$/.test(res.note_root)) {
+        noteRoot = res.note_root.toLowerCase();
+      }
+      const rows = Array.isArray(res.leaves) ? res.leaves : [];
+      all.push(...rows);
+      if (rows.length < 512) break;
+      const last = rows[rows.length - 1];
+      const nextFrom = typeof last?.leaf_index === 'number' ? last.leaf_index + 1 : from + rows.length;
+      if (nextFrom <= from) break;
+      from = nextFrom;
+    }
+    all.sort((a, b) => (a.leaf_index ?? 0) - (b.leaf_index ?? 0));
+    return { leaves: all, noteRoot };
+  };
+
+  const syncShieldedLeaves = async (): Promise<{ ok: boolean; matched?: number; code?: string }> => {
+    if (transport.trustState === 'blocked') return { ok: false, code: 'E-0501' };
+    setShieldedLeafSyncBusy(true);
+    try {
+      const { leaves, noteRoot } = await fetchAllShieldedLeaves();
+      const sync = syncShieldedNotesWithLeaves(shieldedNotesRef.current, leaves, noteRoot);
+      if (sync.changed) await applyShieldedNotes(sync.notes);
+      return { ok: true, matched: sync.matched };
+    } catch (e) {
+      if (isAbortError(e)) return { ok: false, code: 'E-0404' };
+      return { ok: false, code: fetchErrorCode(e, 'E-0404') };
+    } finally {
+      setShieldedLeafSyncBusy(false);
+    }
+  };
+
+  /**
+   * `Request Shielded 10 LEC (Faucet)` — Client-Blind Mint.
+   * CRITICAL (Suçuk #721): the note `{ rcm, rho, value, cm }` is saved ENCRYPTED in
+   * IndexedDB BEFORE `POST /v1/faucet/shielded`; if that local save fails, nothing is sent.
+   */
+  const handleRequestShieldedFaucet = async () => {
+    if (shieldedFaucetBusy) return;
+    if (transport.trustState === 'blocked') {
+      setShieldedFaucetState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const id = shieldedIdentity;
+    if (!id?.ownerPkHex) {
+      setShieldedFaucetState({ phase: 'error', errorCode: 'E-0611', errorMessage: 'shielded identity not derived yet' });
+      return;
+    }
+    setShieldedFaucetBusy(true);
+    setShieldedFaucetState({ phase: 'requesting' });
+    const note = createShieldedMintNote({ ownerPkHex: id.ownerPkHex });
+    const prevNotes = shieldedNotesRef.current;
+    // 1) PRE-SAVE the full note (rho/rcm/value/cm) encrypted before any network call.
+    const persisted = await applyShieldedNotes([...prevNotes, note]);
+    if (!persisted) {
+      setShieldedNotes(prevNotes);
+      shieldedNotesRef.current = prevNotes;
+      vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: prevNotes };
+      setShieldedFaucetState({
+        phase: 'error',
+        errorCode: 'E-0702',
+        errorMessage: 'set a vault password first so the shielded note is saved encrypted before minting',
+      });
+      setShieldedFaucetBusy(false);
+      return;
+    }
+    // 2) Only the commitment crosses the wire: { cm_hex } (NO auto-retry).
+    try {
+      const res = await new IndexerClient(transport).shieldedFaucetMint(note.cm_hex);
+      setShieldedFaucetState({
+        phase: 'ok',
+        label: res.label || SHIELDED_MINT_LABEL,
+        cm_hex: res.cm_hex || note.cm_hex,
+        value_lem: res.value_lem || note.value_lem,
+        nonce: res.nonce ?? null,
+        mint_id: typeof res.mint_id === 'number' ? res.mint_id : null,
+      });
+      const withMint = shieldedNotesRef.current.map((n) =>
+        n.cm_hex === note.cm_hex
+          ? { ...n, nonce: res.nonce ?? null, mint_id: typeof res.mint_id === 'number' ? res.mint_id : null }
+          : n,
+      );
+      await applyShieldedNotes(withMint);
+    } catch (e) {
+      if (!isAbortError(e)) {
+        const err = e as { message?: string };
+        setShieldedFaucetState({
+          phase: 'error',
+          errorCode: fetchErrorCode(e, 'E-0404'),
+          errorMessage: err?.message ?? String(e),
+        });
+      }
+      // The saved pending note stays in the encrypted vault — never deleted/lost.
+    }
+    setShieldedFaucetBusy(false);
+  };
+
+  const handleCancelShieldedSend = () => {
+    // Set the abort flag (covers the pre-worker witness build) and call
+    // worker.terminate() ⇒ WASM RAM freed immediately; pending promise rejects E-0501.
+    shieldedSendAbortedRef.current = true;
+    proverClientRef.current?.cancel();
+  };
+
+  /** Real `Send Shielded (LECS1)`: rebuild NCT path locally → prove in worker → POST 404 B. */
+  const handleSendShielded = async () => {
+    if (shieldedSendBusy || !shieldedIdentity) return;
+    if (transport.trustState === 'blocked') {
+      setShieldedSendState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const amountLem = parseShieldedAmountLem(shieldedSendAmount);
+    const recipientHex = shieldedSendRecipient.trim().toLowerCase();
+    const recipientFr = leHexToFrCanonical(recipientHex);
+    if (amountLem === null || recipientFr === null || recipientFr === 0n) return;
+    const candidates = shieldedNotesRef.current
+      .filter((n) => n.status === 'confirmed' && typeof n.leaf_index === 'number')
+      .slice()
+      .sort((a, b) => (BigInt(b.value_lem) > BigInt(a.value_lem) ? 1 : BigInt(b.value_lem) < BigInt(a.value_lem) ? -1 : 0));
+    const note = candidates.find((n) => BigInt(n.value_lem) >= amountLem);
+    if (!note) {
+      setShieldedSendState({
+        phase: 'error',
+        errorCode: 'E-1103',
+        errorMessage: 'no single confirmed shielded note covers this amount — sync shielded leaves first',
+      });
+      return;
+    }
+    setShieldedSendBusy(true);
+    shieldedSendAbortedRef.current = false;
+    const start = Date.now();
+    setShieldedSendState({ phase: 'preparing_witness', elapsedMs: 0, progress: null });
+    if (shieldedSendTimerRef.current) clearInterval(shieldedSendTimerRef.current);
+    shieldedSendTimerRef.current = setInterval(() => {
+      setShieldedSendState((prev) =>
+        isShieldedSendBusyPhase(prev.phase) ? { ...prev, elapsedMs: Date.now() - start } : prev,
+      );
+    }, 100);
+    const onProgress = (p: ProverProgress) => {
+      setShieldedSendState({
+        phase: p.stage,
+        elapsedMs: p.elapsedMs,
+        progress: {
+          ...(p.loaded !== undefined ? { loaded: p.loaded } : {}),
+          ...(p.total !== undefined ? { total: p.total } : {}),
+          ...(p.source ? { source: p.source } : {}),
+          ...(p.message ? { message: p.message } : {}),
+        },
+      });
+    };
+    let witness: Uint8Array | null = null;
+    try {
+      // 1) Fetch the canonical leaf list and rebuild the exact depth-32 Merkle path.
+      const { leaves, noteRoot } = await fetchAllShieldedLeaves();
+      if (!noteRoot) throw new ShieldedWitnessError('E-1109', 'server did not return note_root');
+      for (let i = 0; i < leaves.length; i++) {
+        if (leaves[i]!.leaf_index !== i) {
+          throw new ShieldedWitnessError('E-1109', `leaf list is not contiguous from 0 (gap at ${i})`);
+        }
+      }
+      const built = buildShieldedSpendWitness({
+        note,
+        nkHex: shieldedIdentity.nkHex,
+        ownerPkHex: shieldedIdentity.ownerPkHex,
+        leavesHex: leaves.map((l) => l.cm_hex.toLowerCase()),
+        expectedRootHex: noteRoot,
+        recipientOwnerPkHex: recipientHex,
+        amountLem,
+      });
+      witness = built.witness;
+      if (shieldedSendAbortedRef.current) {
+        throw new ProverError('E-0501', 'shielded proving cancelled');
+      }
+      // 2) Persist the pending change note (+ recipient note when sending to self) BEFORE proving.
+      const prevNotes = shieldedNotesRef.current;
+      const extra: ShieldedNoteRecord[] = [built.changeNote];
+      if (built.recipientNote.owner_pk_hex === shieldedIdentity.ownerPkHex) extra.push(built.recipientNote);
+      const persisted = await applyShieldedNotes([...prevNotes, ...extra]);
+      if (!persisted) {
+        setShieldedNotes(prevNotes);
+        shieldedNotesRef.current = prevNotes;
+        vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: prevNotes };
+        throw new ShieldedWitnessError('E-0702', 'set a vault password first so the output notes are saved encrypted before proving');
+      }
+      if (shieldedSendAbortedRef.current) {
+        throw new ProverError('E-0501', 'shielded proving cancelled');
+      }
+      // 3) Prove in the dedicated Web Worker + submit the 404 B LECS1 (NO retry).
+      if (!proverClientRef.current) proverClientRef.current = new ShieldedProverClient();
+      const { response, bundle } = await proveAndSubmitShielded<ShieldedSubmitResponse>({
+        client: proverClientRef.current,
+        witness,
+        submit: (bytes) => new IndexerClient(transport).submitShieldedBundle(bytes),
+        onProgress,
+      });
+      witness = null; // zeroed inside proveAndSubmitShielded
+      // 4) Mark the source note spent only AFTER the edge accepted the bundle.
+      const spentNotes = shieldedNotesRef.current.map((n) =>
+        n.cm_hex === note.cm_hex ? { ...n, status: 'spent' as const } : n,
+      );
+      await applyShieldedNotes(spentNotes);
+      setShieldedSendState({
+        phase: 'done',
+        elapsedMs: Date.now() - start,
+        txid: response.txid ?? null,
+        bundleBytes: bundle.length,
+        changeLem: built.changeLem.toString(),
+        recipientPackage: {
+          cm_hex: built.recipientNote.cm_hex,
+          value_lem: built.recipientNote.value_lem,
+          rho_hex: built.recipientNote.rho_hex,
+          rcm_hex: built.recipientNote.rcm_hex,
+          owner_pk_hex: built.recipientNote.owner_pk_hex,
+        },
+      });
+      setShieldedSendRecipient('');
+      setShieldedSendAmount('');
+      await refreshShielded();
+    } catch (e) {
+      if (witness) {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+      }
+      if (e instanceof ProverError && e.code === 'E-0501') {
+        setShieldedSendState({ phase: 'cancelled', elapsedMs: Date.now() - start });
+      } else {
+        const err = e as { message?: string };
+        setShieldedSendState({
+          phase: 'error',
+          errorCode: fetchErrorCode(e, 'E-1103'),
+          errorMessage: err?.message ?? String(e),
+          elapsedMs: Date.now() - start,
+        });
+      }
+    } finally {
+      if (shieldedSendTimerRef.current) {
+        clearInterval(shieldedSendTimerRef.current);
+        shieldedSendTimerRef.current = null;
+      }
+      setShieldedSendBusy(false);
+    }
+  };
+
+  /** Import a recipient note package (JSON shared out-of-band by a sender). */
+  const handleImportShieldedNote = () => {
+    if (!shieldedIdentity) return;
+    try {
+      const raw = JSON.parse(shieldedImportText) as Record<string, unknown>;
+      const cm_hex = String(raw.cm_hex ?? '').toLowerCase();
+      const rho_hex = String(raw.rho_hex ?? '').toLowerCase();
+      const rcm_hex = String(raw.rcm_hex ?? '').toLowerCase();
+      const owner_pk_hex = String(raw.owner_pk_hex ?? '').toLowerCase();
+      const valueStr =
+        typeof raw.value_lem === 'string'
+          ? raw.value_lem
+          : typeof raw.value_lem === 'number'
+            ? String(raw.value_lem)
+            : '';
+      if (!/^\d{1,20}$/.test(valueStr) || BigInt(valueStr) <= 0n) {
+        throw new Error('value_lem must be a positive u64 decimal');
+      }
+      const value = BigInt(valueStr);
+      if (owner_pk_hex !== shieldedIdentity.ownerPkHex) {
+        throw new Error('owner_pk does not match this wallet');
+      }
+      if (!isCanonicalFrHex(rho_hex) || !isCanonicalFrHex(rcm_hex) || !isCanonicalFrHex(cm_hex)) {
+        throw new Error('rho/rcm/cm must be canonical 32-byte LE BN254 Fr hex');
+      }
+      const recomputed = noteCommitmentHex(value, owner_pk_hex, rho_hex, rcm_hex);
+      if (recomputed !== cm_hex) {
+        throw new Error('cm does not match Poseidon1(Cm,[value,owner_pk,rho,rcm])');
+      }
+      if (shieldedNotesRef.current.some((n) => n.cm_hex === cm_hex)) {
+        setShieldedImportMessage({ ok: true, message: 'note already imported' });
+        return;
+      }
+      const imported: ShieldedNoteRecord = {
+        cm_hex,
+        value_lem: value.toString(),
+        rho_hex,
+        rcm_hex,
+        owner_pk_hex,
+        leaf_index: null,
+        height: null,
+        status: 'pending',
+        created_at: Math.floor(Date.now() / 1000),
+      };
+      void applyShieldedNotes([...shieldedNotesRef.current, imported]).then((ok) => {
+        if (ok) {
+          setShieldedImportMessage({ ok: true });
+          setShieldedImportText('');
+        } else {
+          setShieldedImportMessage({ ok: false, code: 'E-0702', message: 'vault encryption unavailable — set a vault password first' });
+        }
+      });
+    } catch (e) {
+      setShieldedImportMessage({ ok: false, code: 'E-1103', message: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
   // Tab-resume recovery (#8599): returning to the tab refreshes node status + balances once.
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -714,9 +1113,11 @@ export default function App() {
         '',
         '',
         '',
-        encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1 }),
+        encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1, shieldedNotes: [] }),
       );
       wasmVaultRef.current = vaultHandle;
+      setShieldedNotes([]);
+      shieldedNotesRef.current = [];
       setAddresses([zu0]);
       setActiveIndex(0);
       setNewRecoveryPhrase(phrase);
@@ -746,7 +1147,7 @@ export default function App() {
       const zu0 = account.zu_address(0);
       setupPublicIdentity(phrase);
       void requestVaultPersistence();
-      const bodyHex = encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1 });
+      const bodyHex = encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1, shieldedNotes: [] });
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
         '',
@@ -756,6 +1157,8 @@ export default function App() {
         bodyHex,
       );
       wasmVaultRef.current = vaultHandle;
+      setShieldedNotes([]);
+      shieldedNotesRef.current = [];
       setAddresses([zu0]);
       setActiveIndex(0);
       setNewRecoveryPhrase(phrase);
@@ -991,6 +1394,7 @@ export default function App() {
             history: nextHistory,
             phrase: onboarding.recoveryPhrase || newRecoveryPhrase,
             addressCount: Math.max(1, addresses.length),
+            shieldedNotes: vaultStateRef.current.shieldedNotes,
           }),
         );
         vaultStateRef.current = { ...vaultStateRef.current, history: nextHistory };
@@ -1006,7 +1410,7 @@ export default function App() {
 
   // ---- Encrypted vault persistence (Wave 6) ---------------------------------
 
-  const persistEncryptedVault = async (passphraseOverride?: string): Promise<boolean> => {
+  const persistEncryptedVault = async (passphraseOverride?: string, notesOverride?: ShieldedNoteRecord[]): Promise<boolean> => {
     const hv = wasmVaultRef.current;
     const store = vaultStoreRef.current;
     if (!hv || !store) return false;
@@ -1026,6 +1430,7 @@ export default function App() {
             history: snap.history,
             phrase,
             addressCount: Math.max(1, snap.addresses.length),
+            shieldedNotes: notesOverride ?? snap.shieldedNotes,
           }),
         );
       }
@@ -1087,6 +1492,9 @@ export default function App() {
       setupPublicIdentity(body.phrase);
       void requestVaultPersistence();
       const count = Math.max(1, Math.min(64, body.addressCount || 1));
+      const loadedNotes = body.shieldedNotes ?? [];
+      setShieldedNotes(loadedNotes);
+      shieldedNotesRef.current = loadedNotes;
       const addrs: string[] = [];
       for (let i = 0; i < count; i++) {
         try {
@@ -1153,6 +1561,18 @@ export default function App() {
     setNewRecoveryPhrase('');
     setRecoveryInput('');
     setPassword('');
+    setShieldedIdentity(null);
+    setShieldedNotes([]);
+    shieldedNotesRef.current = [];
+    setShieldedFaucetState({ phase: 'idle' });
+    setShieldedFaucetBusy(false);
+    setShieldedSendRecipient('');
+    setShieldedSendAmount('');
+    setShieldedSendState({ phase: 'idle' });
+    setShieldedSendBusy(false);
+    setShieldedImportText('');
+    setShieldedImportMessage(null);
+    proverClientRef.current?.dispose();
     setLiveNode(null);
     setLiveNodeError(null);
     setFaucetBalance(null);
@@ -1454,7 +1874,7 @@ export default function App() {
         <ul className="list-disc space-y-1 ps-4">
           <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status؛ فاست فقط آدرس عمومی دریافت را می‌فرستد — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status; the faucet sends only your public receiving address — never /v1/tx/{txid}.'}</li>
           <li>{lang === 'fa' ? 'LEC عمومی (tut…): خواندن /v1/public/account و ارسال /v1/submit با تراکنش امضاشدهٔ LECT1 — شفاف، نه محرمانه؛ هرگز /v1/tx/{txid}.' : 'Public LEC (tut…): reads /v1/public/account and submits the signed LECT1 tx to /v1/submit — transparent, not private; still never /v1/tx/{txid}.'}</li>
-          <li>{lang === 'fa' ? 'استخر محرمانه: خواندن /v1/shielded/status و /v1/shielded/params؛ ارسال باندل خام LECS1 فقط همان بایت‌ها را به /v1/submit می‌فرستد — بدون اثبات ساختگی.' : 'Shielded pool: reads /v1/shielded/status and /v1/shielded/params; submitting a raw LECS1 bundle sends only those bytes to /v1/submit — no fabricated proof.'}</li>
+          <li>{lang === 'fa' ? 'استخر محرمانه: خواندن /v1/shielded/status، /v1/shielded/params و /v1/shielded/leaves؛ فاوست محرمانه فقط cm_hex را به /v1/faucet/shielded می‌فرستد؛ اثبات Groth16 در Web Worker هم‌مبدأ با پروور WASM اجرا می‌شود و باندل ۴۰۴ بایتی LECS1 به /v1/submit می‌رود — rho/rcm/nk هرگز از دستگاه خارج نمی‌شوند.' : 'Shielded pool: reads /v1/shielded/status, /v1/shielded/params and /v1/shielded/leaves; the shielded faucet sends only cm_hex to /v1/faucet/shielded; Groth16 proving runs in a same-origin Web Worker running the prover WASM and posts the 404-byte LECS1 bundle to /v1/submit — rho/rcm/nk never leave this device.'}</li>
           <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
           <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
         </ul>
@@ -1567,6 +1987,39 @@ export default function App() {
             submitBusy={shieldedSubmitBusy}
             submitState={shieldedSubmitState}
             onClearSubmitState={() => setShieldedSubmitState({ phase: 'idle' })}
+            flow={{
+              ownerPkHex: shieldedIdentity?.ownerPkHex ?? null,
+              notes: shieldedNotes,
+              spendableLem: shieldedSpendableLem(shieldedNotes),
+              syncing: shieldedLeafSyncBusy,
+              onSync: () => void syncShieldedLeaves(),
+              faucetState: shieldedFaucetState,
+              faucetBusy: shieldedFaucetBusy,
+              onRequestFaucet: () => void handleRequestShieldedFaucet(),
+              recipient: shieldedSendRecipient,
+              onRecipient: (v) => {
+                setShieldedSendRecipient(v);
+                if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
+                  setShieldedSendState({ phase: 'idle' });
+                }
+              },
+              amountText: shieldedSendAmount,
+              onAmountText: (v) => {
+                setShieldedSendAmount(v);
+                if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
+                  setShieldedSendState({ phase: 'idle' });
+                }
+              },
+              sendState: shieldedSendState,
+              sendBusy: shieldedSendBusy,
+              onSend: () => void handleSendShielded(),
+              onCancelSend: handleCancelShieldedSend,
+              onDismissSend: () => setShieldedSendState({ phase: 'idle' }),
+              importText: shieldedImportText,
+              onImportText: setShieldedImportText,
+              onImportNote: handleImportShieldedNote,
+              importMessage: shieldedImportMessage,
+            }}
           />
           <PublicLecCard
             lang={lang}

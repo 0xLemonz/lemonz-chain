@@ -353,12 +353,79 @@ export function recoveryWordCount(raw: string): number {
 // Wallet vault body (lives ONLY inside the WASM vault's AES/XChaCha-encrypted body)
 // ---------------------------------------------------------------------------------------------
 
+export type ShieldedNoteStatus = 'pending' | 'confirmed' | 'spent';
+
+/**
+ * One BN254 shielded note (`LECS1`). Lives ONLY inside the encrypted vault body —
+ * `rho`/`rcm` are spending secrets and must never be persisted in plaintext.
+ * `cm_hex`, `rho_hex`, `rcm_hex`, `owner_pk_hex` are 32-byte little-endian BN254 Fr hex.
+ */
+export interface ShieldedNoteRecord {
+  cm_hex: string;
+  /** Value in lemoni (u64 decimal string). */
+  value_lem: string;
+  rho_hex: string;
+  rcm_hex: string;
+  owner_pk_hex: string;
+  leaf_index: number | null;
+  height: number | null;
+  status: ShieldedNoteStatus;
+  nonce?: string | null;
+  mint_id?: number | null;
+  created_at?: number;
+}
+
+const SHIELDED_HEX64 = /^[0-9a-f]{64}$/;
+const SHIELDED_DEC_U64 = /^\d{1,20}$/;
+
+/** Strict shape validation for one stored shielded note (returns null when malformed). */
+export function sanitizeShieldedNoteRecord(raw: unknown): ShieldedNoteRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.cm_hex !== 'string' || !SHIELDED_HEX64.test(r.cm_hex)) return null;
+  if (typeof r.rho_hex !== 'string' || !SHIELDED_HEX64.test(r.rho_hex)) return null;
+  if (typeof r.rcm_hex !== 'string' || !SHIELDED_HEX64.test(r.rcm_hex)) return null;
+  if (typeof r.owner_pk_hex !== 'string' || !SHIELDED_HEX64.test(r.owner_pk_hex)) return null;
+  const valueStr =
+    typeof r.value_lem === 'string'
+      ? r.value_lem
+      : typeof r.value_lem === 'number' && Number.isSafeInteger(r.value_lem) && r.value_lem >= 0
+        ? String(r.value_lem)
+        : null;
+  if (!valueStr || !SHIELDED_DEC_U64.test(valueStr)) return null;
+  const status: ShieldedNoteStatus | null =
+    r.status === 'pending' || r.status === 'confirmed' || r.status === 'spent' ? r.status : null;
+  if (!status) return null;
+  const leafIndex =
+    typeof r.leaf_index === 'number' && Number.isSafeInteger(r.leaf_index) && r.leaf_index >= 0
+      ? Math.floor(r.leaf_index)
+      : null;
+  const height =
+    typeof r.height === 'number' && Number.isSafeInteger(r.height) && r.height >= 0 ? Math.floor(r.height) : null;
+  const out: ShieldedNoteRecord = {
+    cm_hex: r.cm_hex,
+    value_lem: valueStr,
+    rho_hex: r.rho_hex,
+    rcm_hex: r.rcm_hex,
+    owner_pk_hex: r.owner_pk_hex,
+    leaf_index: leafIndex,
+    height,
+    status,
+  };
+  if (typeof r.nonce === 'string' && SHIELDED_DEC_U64.test(r.nonce)) out.nonce = r.nonce;
+  if (typeof r.mint_id === 'number' && Number.isSafeInteger(r.mint_id)) out.mint_id = r.mint_id;
+  if (typeof r.created_at === 'number' && Number.isFinite(r.created_at)) out.created_at = r.created_at;
+  return out;
+}
+
 export interface WalletVaultBody {
   v: number;
   network: number;
   history: string[];
   phrase: string;
   addressCount: number;
+  /** Phase 8B Wave 7C-4 — shielded notes (encrypted at rest with the rest of the body). */
+  shieldedNotes?: ShieldedNoteRecord[];
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -376,6 +443,9 @@ function hexToBytes(hex: string): Uint8Array | null {
 
 /** Encode the wallet vault body as hex for `LecVault` create/seal_body. */
 export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
+  const shieldedNotes = Array.isArray(body.shieldedNotes)
+    ? body.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
+    : [];
   return bytesToHex(
     new TextEncoder().encode(
       JSON.stringify({
@@ -384,6 +454,7 @@ export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
         history: Array.isArray(body.history) ? body.history : [],
         phrase: body.phrase,
         addressCount: Math.max(1, Math.floor(body.addressCount || 1)),
+        shieldedNotes,
       }),
     ),
   );
@@ -398,12 +469,16 @@ export function parseWalletVaultBodyHex(hex: string): WalletVaultBody | null {
     if (!j || typeof j !== 'object') return null;
     if (typeof j.phrase !== 'string' || j.phrase.trim().length === 0) return null;
     if (typeof j.network !== 'number' || !VALID_NETWORKS.has(j.network)) return null;
+    const shieldedNotes = Array.isArray(j.shieldedNotes)
+      ? j.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
+      : [];
     return {
       v: typeof j.v === 'number' ? j.v : 1,
       network: j.network,
       history: Array.isArray(j.history) ? j.history.filter((x): x is string => typeof x === 'string') : [],
       phrase: j.phrase,
       addressCount: typeof j.addressCount === 'number' && j.addressCount >= 1 ? Math.floor(j.addressCount) : 1,
+      shieldedNotes,
     };
   } catch {
     return null;

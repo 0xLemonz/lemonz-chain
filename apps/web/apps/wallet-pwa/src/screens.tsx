@@ -56,6 +56,8 @@ import {
   type Lecs1Meta,
   type Lecs1ParseResult,
 } from './shielded';
+import { leHexToFrCanonical } from './shielded-poseidon';
+import { parseShieldedAmountLem } from './shielded-keys';
 
 /** Format a view amount (`number | string | bigint`) as a LEC decimal string; `—` when malformed. */
 export function lemText(v: number | string | bigint | null | undefined): string {
@@ -1563,6 +1565,129 @@ export type ShieldedSubmitUiState =
   | { phase: 'ok'; response: ShieldedSubmitResponse }
   | { phase: 'error'; errorCode?: string | null; errorMessage?: string | null };
 
+// ---------------------------------------------------------------------------------------------
+// Phase 8B Wave 7C-4 — real browser shielded flow UI state (faucet mint + LECS1 send)
+// ---------------------------------------------------------------------------------------------
+
+export type ShieldedFaucetUiState =
+  | { phase: 'idle' }
+  | { phase: 'requesting' }
+  | { phase: 'ok'; label: string; cm_hex: string; value_lem: string; nonce?: string | null; mint_id?: number | null }
+  | { phase: 'error'; errorCode?: string | null; errorMessage?: string | null };
+
+export type ShieldedSendPhase =
+  | 'idle'
+  | 'downloading_pk'
+  | 'preparing_witness'
+  | 'proving_groth16'
+  | 'submitting_lecs1'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface ShieldedSendUiState {
+  phase: ShieldedSendPhase;
+  /** Live elapsed wall-clock time from the start of the send (ms). */
+  elapsedMs?: number;
+  progress?: { loaded?: number; total?: number; source?: 'cache' | 'network'; message?: string } | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  txid?: string | null;
+  bundleBytes?: number;
+  changeLem?: string | null;
+  recipientPackage?: {
+    cm_hex: string;
+    value_lem: string;
+    rho_hex: string;
+    rcm_hex: string;
+    owner_pk_hex: string;
+  } | null;
+}
+
+export interface ShieldedNoteView {
+  cm_hex: string;
+  value_lem: string;
+  status: 'pending' | 'confirmed' | 'spent';
+  leaf_index: number | null;
+  height: number | null;
+}
+
+export interface ShieldedFlowProps {
+  /** This wallet's public shielded receiving key (owner_pk, 32-byte LE Fr hex). */
+  ownerPkHex: string | null;
+  notes: ShieldedNoteView[];
+  /** Confirmed (spendable) shielded balance in lemoni. */
+  spendableLem: bigint;
+  syncing?: boolean;
+  onSync?: () => void;
+  faucetState: ShieldedFaucetUiState;
+  faucetBusy?: boolean;
+  onRequestFaucet?: () => void;
+  recipient: string;
+  onRecipient: (v: string) => void;
+  amountText: string;
+  onAmountText: (v: string) => void;
+  sendState: ShieldedSendUiState;
+  sendBusy?: boolean;
+  onSend: () => void;
+  onCancelSend?: () => void;
+  onDismissSend?: () => void;
+  importText?: string;
+  onImportText?: (v: string) => void;
+  onImportNote?: () => void;
+  importMessage?: { ok: boolean; code?: string | null; message?: string | null } | null;
+}
+
+const EMPTY_SHIELDED_FLOW: ShieldedFlowProps = {
+  ownerPkHex: null,
+  notes: [],
+  spendableLem: 0n,
+  faucetState: { phase: 'idle' },
+  recipient: '',
+  onRecipient: () => {},
+  amountText: '',
+  onAmountText: () => {},
+  sendState: { phase: 'idle' },
+  onSend: () => {},
+};
+
+const SHIELDED_SEND_BUSY_PHASES: readonly ShieldedSendPhase[] = [
+  'downloading_pk',
+  'preparing_witness',
+  'proving_groth16',
+  'submitting_lecs1',
+];
+
+export function isShieldedSendBusyPhase(phase: ShieldedSendPhase): boolean {
+  return SHIELDED_SEND_BUSY_PHASES.includes(phase);
+}
+
+export function formatElapsedMs(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '0.0s';
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function shieldedStageLabel(phase: ShieldedSendPhase, fa: boolean): string {
+  switch (phase) {
+    case 'downloading_pk':
+      return fa ? 'در حال آماده‌سازی کلید اثبات (pk2)…' : 'Preparing proving key (pk2)…';
+    case 'preparing_witness':
+      return fa ? 'در حال ساخت و اعتبارسنجی شاهد LECW1…' : 'Preparing witness (LECW1)…';
+    case 'proving_groth16':
+      return fa ? 'در حال اثبات Groth16 (BN254)… چند ثانیه طول می‌کشد' : 'Proving Groth16 (BN254)… may take a few seconds';
+    case 'submitting_lecs1':
+      return fa ? 'در حال ارسال باندل LECS1 به /v1/submit…' : 'Submitting LECS1 bundle to /v1/submit…';
+    case 'done':
+      return fa ? 'ارسال محرمانه پذیرفته شد' : 'Shielded send accepted';
+    case 'cancelled':
+      return fa ? 'ارسال محرمانه لغو شد' : 'Shielded send cancelled';
+    case 'error':
+      return fa ? 'ارسال محرمانه ناموفق بود' : 'Shielded send failed';
+    default:
+      return '';
+  }
+}
+
 function shieldNum(v: number | undefined | null): string {
   return typeof v === 'number' && Number.isFinite(v) ? String(v) : '—';
 }
@@ -1580,6 +1705,7 @@ export function ShieldedPoolCard({
   submitBusy = false,
   submitState,
   onClearSubmitState,
+  flow,
 }: {
   lang: Lang;
   status: ShieldedStatusResponse | null;
@@ -1594,8 +1720,11 @@ export function ShieldedPoolCard({
   submitBusy?: boolean;
   submitState: ShieldedSubmitUiState;
   onClearSubmitState?: () => void;
+  /** Phase 8B Wave 7C-4 — real shielded faucet mint + `Send Shielded (LECS1)` flow. */
+  flow?: ShieldedFlowProps;
 }) {
   const fa = lang === 'fa';
+  const f: ShieldedFlowProps = flow ?? EMPTY_SHIELDED_FLOW;
   const [hexInput, setHexInput] = useState('');
   const [parsed, setParsed] = useState<Lecs1ParseResult | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -1684,8 +1813,8 @@ export function ShieldedPoolCard({
       <Banner tone="info">
         <span data-testid="shielded-public-vs-shielded">
           {fa
-            ? 'LEC عمومی (tut…، LECT1 با امضای Ed25519) همین حالا زنده و قابل خرج است — شفاف، نه محرمانه. استخر محرمانه (LECS1، BN254 Groth16) وریفایر واقعی روی زنجیره دارد (vk2/vk8 پین‌شده)؛ ولی خرج‌کردن از این مرورگر به WASM پروور ark-groth16 کامپایل‌شده (proving_key برای ShieldedActionCircuit<2>) نیاز دارد.'
-            : 'Public LEC (tut…, LECT1 signed with Ed25519) is live and spendable now — transparent, not private. The Shielded Pool (LECS1, BN254 Groth16) has a real verifier live on-chain (pinned vk2/vk8); spending from this browser needs the compiled ark-groth16 prover WASM (proving_key for ShieldedActionCircuit<2>).'}
+            ? 'LEC عمومی (tut…، LECT1 با امضای Ed25519) همین حالا زنده و قابل خرج است — شفاف، نه محرمانه. استخر محرمانه (LECS1، BN254 Groth16) وریفایر واقعی روی زنجیره دارد (vk2/vk8 پین‌شده) و حالا WASM پروور ark-groth16 (proving_key برای ShieldedActionCircuit<2>) داخل همین مرورگر در یک Web Worker هم‌مبدأ اثبات واقعی می‌سازد؛ pk2 فقط یک‌بار و با بررسی SHA-256 بارگیری می‌شود.'
+            : 'Public LEC (tut…, LECT1 signed with Ed25519) is live and spendable now — transparent, not private. The Shielded Pool (LECS1, BN254 Groth16) has a real verifier live on-chain (pinned vk2/vk8), and the compiled ark-groth16 prover WASM (proving_key for ShieldedActionCircuit<2>) now proves in a dedicated same-origin Web Worker in this browser; the 7.5 MB pk2 is fetched once and SHA-256 pin-verified.'}
         </span>
       </Banner>
 
@@ -1755,12 +1884,428 @@ export function ShieldedPoolCard({
       >
         {SHIELDED_PROVER_WASM_BUNDLED
           ? fa
-            ? 'پروور ark-groth16 در مرورگر فعال است.'
-            : 'The ark-groth16 prover WASM is bundled in this build.'
+            ? 'پروور ark-groth16 در مرورگر فعال است: اثبات واقعی در یک Web Worker هم‌مبدأ (worker-src self، بدون blob:) انجام می‌شود؛ کلید اثبات ۷٫۵ MB فقط هنگام اولین ارسال محرمانه و با بررسی SHA-256 بارگیری و در Cache API محلی نگه داشته می‌شود (بار دوم ~۶۶ میلی‌ثانیه). هیچ اثبات ساختگی ساخته نمی‌شود.'
+            : 'The ark-groth16 prover WASM is bundled in this build: real proving runs in a dedicated same-origin Web Worker (worker-src self, no blob:); the 7.5 MB proving key is lazy-fetched only on your first shielded send, verified against its SHA-256 pin and cached locally in the Cache API (~66 ms warm load). No proof is ever fabricated.'
           : fa
-            ? 'اثبات محرمانه در مرورگر: در این بیلد موجود نیست — WASM پروور ark-groth16 (proving_key برای ShieldedActionCircuit<2>) داخل apps/web کامپایل نشده. هیچ دکمهٔ «ارسال محرمانه» ساختگی نمایش داده نمی‌شود؛ می‌توانی یک باندل خام واقعی LECS1 را پایین بررسی و به /v1/submit بفرستی (لبه اثبات Groth16 آن را دوباره تأیید می‌کند).'
-            : 'In-browser shielded proving: not available in this build — the ark-groth16 prover WASM (proving_key for ShieldedActionCircuit<2>) is not compiled into apps/web yet. No fake “Send Shielded” button is shown; you can inspect and submit a real raw LECS1 bundle below (the edge re-verifies its Groth16 proof).'}
+            ? 'اثبات محرمانه در مرورگر: در این بیلد موجود نیست — WASM پروور ark-groth16 (proving_key برای ShieldedActionCircuit<2>) داخل apps/web کامپایل نشده.'
+            : 'In-browser shielded proving: not available in this build.'}
       </p>
+
+      {/* Phase 8B Wave 7C-4 — encrypted shielded wallet: notes, faucet mint, real Send Shielded */}
+      {(() => {
+        const identity = f.ownerPkHex;
+        const amountLem = parseShieldedAmountLem(f.amountText);
+        const recipientFr = f.recipient.trim() ? leHexToFrCanonical(f.recipient.trim()) : null;
+        const recipientValid = recipientFr !== null && recipientFr > 0n;
+        const sendBusy = f.sendBusy === true || isShieldedSendBusyPhase(f.sendState.phase);
+        const canSend =
+          SHIELDED_PROVER_WASM_BUNDLED &&
+          !blocked &&
+          !sendBusy &&
+          !!identity &&
+          recipientValid &&
+          amountLem !== null &&
+          f.spendableLem >= amountLem;
+        const faucetBusy = f.faucetBusy === true || f.faucetState.phase === 'requesting';
+        const confirmedCount = f.notes.filter((n) => n.status === 'confirmed').length;
+        const pendingCount = f.notes.filter((n) => n.status === 'pending').length;
+        const pkg = f.sendState.recipientPackage;
+        const pkgJson = pkg ? JSON.stringify(pkg) : '';
+        return (
+          <div className="mt-3 space-y-3" data-testid="shielded-wallet-flow">
+            <div className="rounded-card border border-borderSubtle bg-surface2/50 p-3" data-testid="shielded-wallet">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-fg">
+                    {fa ? 'کیف پول محرمانه — یادداشت‌های BN254' : 'Shielded wallet — BN254 notes'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-fg3">
+                    {fa
+                      ? 'یادداشت‌ها فقط به‌صورت رمزگذاری‌شده در Vault محلی نگه داشته می‌شوند؛ rho/rcm هرگز از دستگاه خارج نمی‌شوند.'
+                      : 'Notes live only inside the encrypted local vault; rho/rcm never leave this device.'}
+                  </div>
+                </div>
+                <Button
+                  variant="secondary"
+                  onClick={() => f.onSync?.()}
+                  disabled={blocked || f.syncing === true || !f.onSync}
+                  data-testid="shielded-sync-button"
+                >
+                  {f.syncing ? (fa ? 'در حال خواندن برگه‌ها…' : 'Syncing leaves…') : fa ? 'به‌روزرسانی برگه‌ها' : 'Sync shielded leaves'}
+                </Button>
+              </div>
+
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
+                  <div className="text-fg3">{fa ? 'کلید دریافتی محرمانهٔ شما (owner_pk)' : 'Your shielded receiving key (owner_pk)'}</div>
+                  {identity ? (
+                    <CopyHash
+                      value={identity}
+                      lang={lang}
+                      label={fa ? 'کپی کلید محرمانه (Copy Shielded Key)' : 'Copy Shielded Key'}
+                      truncate={{ head: 12, tail: 8 }}
+                      testId="shielded-owner-pk"
+                      buttonTestId="shielded-owner-pk-copy"
+                      className="mt-1"
+                    />
+                  ) : (
+                    <span className="mt-1 block font-mono text-fg3" data-testid="shielded-owner-pk-missing">
+                      —
+                    </span>
+                  )}
+                  <div className="mt-1 text-[10px] text-fg3">
+                    {fa
+                      ? 'این کلید را با دکمهٔ Copy به فرستنده بده (نه عبارت بازیابی یا nk را هرگز!).'
+                      : 'Share this key (Copy Shielded Key) with a sender — never share your phrase or nk.'}
+                  </div>
+                </div>
+                <div className="rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
+                  <div className="text-fg3">{fa ? 'موجودی قابل خرج محرمانه' : 'Shielded spendable balance'}</div>
+                  <bdi
+                    dir="ltr"
+                    className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg"
+                    data-testid="shielded-spendable-balance"
+                  >
+                    {`${formatLem(f.spendableLem)} LEC`}
+                  </bdi>
+                  <div className="mt-1 text-[10px] text-fg3" data-testid="shielded-note-counts">
+                    {fa
+                      ? `${confirmedCount} تأییدشده · ${pendingCount} در انتظار بلاک`
+                      : `${confirmedCount} confirmed · ${pendingCount} pending block`}
+                  </div>
+                </div>
+              </div>
+
+              {f.notes.length > 0 ? (
+                <ul className="mt-2 space-y-1" data-testid="shielded-notes-list">
+                  {f.notes.map((n) => (
+                    <li
+                      key={n.cm_hex}
+                      data-testid="shielded-note-row"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-field border border-borderSubtle bg-canvas px-2 py-1.5 text-[11px]"
+                    >
+                      <span className="font-mono text-fg2" title={n.cm_hex}>
+                        cm <bdi dir="ltr">{truncateMiddle(n.cm_hex, 10, 6)}</bdi>
+                      </span>
+                      <span className="flex items-center gap-2">
+                        <bdi dir="ltr" className="font-mono text-fg">
+                          {lemText(n.value_lem)} LEC
+                        </bdi>
+                        <span
+                          data-testid="shielded-note-status"
+                          data-status={n.status}
+                          className={cx(
+                            'rounded-chip px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                            n.status === 'confirmed'
+                              ? 'bg-success/10 text-success'
+                              : n.status === 'spent'
+                                ? 'bg-surface2 text-fg3'
+                                : 'bg-warning/10 text-warning',
+                          )}
+                        >
+                          {n.status === 'confirmed'
+                            ? fa
+                              ? `تأییدشده · برگه #${n.leaf_index ?? '—'}`
+                              : `confirmed · leaf #${n.leaf_index ?? '—'}`
+                            : n.status === 'spent'
+                              ? fa
+                                ? 'خرج‌شده'
+                                : 'spent'
+                              : fa
+                                ? 'در انتظار بلاک'
+                                : 'pending — waiting for a block'}
+                        </span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button
+                  onClick={() => f.onRequestFaucet?.()}
+                  disabled={blocked || faucetBusy || !identity || !f.onRequestFaucet}
+                  data-testid="shielded-faucet-button"
+                >
+                  {faucetBusy
+                    ? fa
+                      ? 'در حال درخواست فاوست محرمانه…'
+                      : 'Requesting shielded mint…'
+                    : fa
+                      ? 'درخواست ۱۰ LEC محرمانه (Faucet)'
+                      : 'Request Shielded 10 LEC (Faucet)'}
+                </Button>
+                <span
+                  data-testid="shielded-mint-label"
+                  className="rounded-chip border border-violet/50 bg-violet/10 px-2 py-0.5 text-[10px] font-semibold text-violet"
+                >
+                  Public Mint → Private Spend (testnet only)
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] leading-4 text-fg3">
+                {fa
+                  ? 'یادداشت پیش از ارسال POST به‌صورت رمزگذاری‌شده در Vault ذخیره می‌شود؛ فقط cm_hex (تعهد یادداشت) به سرور می‌رود و ارزش آن ۱۰ LEC تست‌نت است.'
+                  : 'The note is saved encrypted in the vault BEFORE the POST; only cm_hex (the note commitment) is sent, for a fixed 10 testnet LEC drip.'}
+              </p>
+              {f.faucetState.phase === 'ok' ? (
+                <div
+                  className="mt-2 rounded-field border border-warning/40 bg-warning/5 p-2.5 text-[11px] text-fg2"
+                  data-testid="shielded-faucet-result"
+                >
+                  <div className="font-semibold text-warning">
+                    {fa ? 'یادداشت در انتظار بلاک (Pending note)' : 'Pending note — waiting for a block'}
+                  </div>
+                  <div className="mt-1 break-all font-mono text-[10px]" data-testid="shielded-faucet-cm">
+                    cm <bdi dir="ltr">{f.faucetState.cm_hex}</bdi>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-2 text-[10px] text-fg3">
+                    <span>{f.faucetState.label}</span>
+                    <span>{lemText(f.faucetState.value_lem)} LEC</span>
+                    {typeof f.faucetState.mint_id === 'number' ? <span>mint #{f.faucetState.mint_id}</span> : null}
+                  </div>
+                </div>
+              ) : null}
+              {f.faucetState.phase === 'error' ? (
+                <div
+                  role="alert"
+                  className="mt-2 rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger"
+                  data-testid="shielded-faucet-error"
+                >
+                  {fa ? 'درخواست فاوست محرمانه ناموفق بود: ' : 'Shielded faucet failed: '}
+                  <bdi dir="ltr" className="font-mono">
+                    {f.faucetState.errorCode ?? 'E-0404'}
+                  </bdi>
+                  {f.faucetState.errorMessage ? <span className="break-all"> — {f.faucetState.errorMessage}</span> : null}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Real Send Shielded (LECS1) */}
+            <div className="rounded-card border border-borderSubtle bg-surface2/50 p-3" data-testid="shielded-send-section">
+              <div className="text-xs font-semibold text-fg">
+                {fa ? 'ارسال محرمانه (LECS1) — BN254 Groth16' : 'Send Shielded (LECS1) — BN254 Groth16'}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-5 text-fg3">
+                {fa
+                  ? 'کارمزد ۰ · باقی‌مانده به خودت برمی‌گردد · گیرنده با کلید owner_pk خودش دریافت می‌کند. اثبات واقعی Groth16 در همین مرورگر ساخته می‌شود و باندل ۴۰۴ بایتی LECS1 به /v1/submit می‌رود.'
+                  : 'Fee 0 · change goes back to you · the recipient receives with their own owner_pk. A real Groth16 proof is built in this browser and the 404-byte LECS1 bundle is posted to /v1/submit.'}
+              </p>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Field
+                  label={fa ? 'کلید محرمانهٔ گیرنده (owner_pk hex)' : 'Recipient shielded key (owner_pk hex)'}
+                  hint={fa ? '۶۴ کاراکتر hex — از دکمهٔ Copy گیرنده' : '64 hex chars — copied from the recipient'}
+                >
+                  <input
+                    className={cx(inputClass, 'font-mono text-[11px]')}
+                    dir="ltr"
+                    spellCheck={false}
+                    autoComplete="off"
+                    placeholder="9f5a2ec2…"
+                    value={f.recipient}
+                    onChange={(e) => f.onRecipient(e.target.value)}
+                    data-testid="shielded-send-recipient"
+                  />
+                </Field>
+                <Field
+                  label={fa ? 'مبلغ (LEC)' : 'Amount (LEC)'}
+                  hint={fa ? 'حداکثر ۸ اعشار · از یک یادداشت تأییدشده' : 'Max 8 decimals · from one confirmed note'}
+                >
+                  <input
+                    className={cx(inputClass, 'font-mono text-[11px]')}
+                    dir="ltr"
+                    inputMode="decimal"
+                    autoComplete="off"
+                    placeholder="2.5"
+                    value={f.amountText}
+                    onChange={(e) => f.onAmountText(e.target.value)}
+                    data-testid="shielded-send-amount"
+                  />
+                </Field>
+              </div>
+              {f.recipient.trim() && !recipientValid ? (
+                <p className="mt-1 text-[11px] text-danger" data-testid="shielded-send-recipient-error">
+                  {fa ? 'کلید گیرنده باید یک Fr متعارف (< q) و غیرصفر باشد (۶۴ hex).' : 'Recipient key must be a canonical non-zero BN254 Fr (64 hex chars).'}
+                </p>
+              ) : null}
+              {f.amountText.trim() && amountLem === null ? (
+                <p className="mt-1 text-[11px] text-danger" data-testid="shielded-send-amount-error">
+                  {fa ? 'مبلغ باید عددی مثبت با حداکثر ۸ اعشار باشد.' : 'Amount must be a positive number with at most 8 decimals.'}
+                </p>
+              ) : null}
+              {amountLem !== null && f.spendableLem < amountLem ? (
+                <p className="mt-1 text-[11px] text-warning" data-testid="shielded-send-insufficient">
+                  {fa
+                    ? `موجودی قابل خرج کافی نیست (${formatLem(f.spendableLem)} LEC).`
+                    : `Insufficient spendable balance (${formatLem(f.spendableLem)} LEC).`}
+                </p>
+              ) : null}
+              {confirmedCount === 0 ? (
+                <p className="mt-1 text-[11px] text-fg3" data-testid="shielded-send-no-notes">
+                  {fa
+                    ? 'هنوز یادداشت تأییدشده‌ای نداری — از فاوست محرمانه بگیر و پس از استخراج بلاک «به‌روزرسانی برگه‌ها» را بزن.'
+                    : 'No confirmed shielded note yet — request the shielded faucet, then Sync shielded leaves after a block.'}
+                </p>
+              ) : null}
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button onClick={() => f.onSend()} disabled={!canSend} data-testid="shielded-send-button">
+                  {sendBusy
+                    ? fa
+                      ? 'در حال ارسال محرمانه…'
+                      : 'Sending shielded…'
+                    : fa
+                      ? 'ارسال محرمانه (LECS1)'
+                      : 'Send Shielded (LECS1)'}
+                </Button>
+                {sendBusy && f.onCancelSend ? (
+                  <Button variant="secondary" onClick={() => f.onCancelSend?.()} data-testid="shielded-send-cancel">
+                    {fa ? 'لغو' : 'Cancel'}
+                  </Button>
+                ) : null}
+                {f.sendState.phase !== 'idle' && !sendBusy && f.onDismissSend ? (
+                  <Button variant="ghost" onClick={() => f.onDismissSend?.()} data-testid="shielded-send-dismiss">
+                    {fa ? 'پاک‌کردن وضعیت' : 'Clear'}
+                  </Button>
+                ) : null}
+                {blocked ? (
+                  <span className="text-[11px] text-warning">{fa ? 'مسیر فعلی مسدود است' : 'Current route is blocked'}</span>
+                ) : null}
+              </div>
+
+              {sendBusy ? (
+                <div
+                  className="mt-2 rounded-field border border-accent/40 bg-accent/5 p-2.5 text-[11px] text-fg2"
+                  data-testid="shielded-send-progress"
+                  data-stage={f.sendState.phase}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-fg">{shieldedStageLabel(f.sendState.phase, fa)}</span>
+                    <bdi dir="ltr" className="font-mono tabular-nums text-fg" data-testid="shielded-send-elapsed">
+                      {formatElapsedMs(f.sendState.elapsedMs)}
+                    </bdi>
+                  </div>
+                  {f.sendState.phase === 'downloading_pk' && f.sendState.progress ? (
+                    <div className="mt-1 text-[10px] text-fg3" data-testid="shielded-send-pk-progress">
+                      {f.sendState.progress.source === 'cache'
+                        ? fa
+                          ? 'کلید اثبات از کش محلی (با بررسی یکپارچگی) بارگذاری شد'
+                          : 'proving key loaded from local cache (integrity verified)'
+                        : `${Math.round(f.sendState.progress.loaded ?? 0)} / ${f.sendState.progress.total ?? 0} B`}
+                      {f.sendState.progress.message ? ` · ${f.sendState.progress.message}` : ''}
+                    </div>
+                  ) : null}
+                  {f.sendState.phase === 'proving_groth16' ? (
+                    <div className="mt-1 text-[10px] text-fg3">
+                      {fa ? 'اثبات در Web Worker جداگانه اجرا می‌شود؛ لغو یعنی terminate فوری حافظهٔ WASM.' : 'Proving runs in a dedicated Web Worker; Cancel terminates it and frees WASM RAM immediately.'}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {f.sendState.phase === 'done' ? (
+                <div
+                  className="mt-2 rounded-field border border-success/40 bg-success/5 p-2.5 text-[11px] text-fg2"
+                  data-testid="shielded-send-result"
+                >
+                  <div className="font-semibold text-success">
+                    {fa ? 'باندل LECS1 پذیرفته شد (mempool محرمانه)' : 'LECS1 bundle accepted into the shielded mempool'}
+                  </div>
+                  {f.sendState.txid ? (
+                    <div className="mt-1 break-all font-mono text-[10px]" data-testid="shielded-send-txid">
+                      txid <bdi dir="ltr">{f.sendState.txid}</bdi>
+                    </div>
+                  ) : null}
+                  <div className="mt-1 flex flex-wrap gap-2 text-[10px] text-fg3">
+                    <span>{f.sendState.bundleBytes ?? 404} B LECS1</span>
+                    {f.sendState.changeLem ? <span>{fa ? 'باقی‌مانده' : 'change'} {lemText(f.sendState.changeLem)} LEC</span> : null}
+                    <span>{fa ? 'زمان' : 'elapsed'} <bdi dir="ltr">{formatElapsedMs(f.sendState.elapsedMs)}</bdi></span>
+                  </div>
+                  {pkg ? (
+                    <div className="mt-2 rounded-field border border-borderSubtle bg-canvas p-2" data-testid="shielded-send-recipient-package">
+                      <div className="text-[10px] font-semibold text-fg">
+                        {fa ? 'بستهٔ یادداشت گیرنده (خارج از باند، به گیرنده بده)' : 'Recipient note package (share out-of-band with the recipient)'}
+                      </div>
+                      <p className="mt-0.5 text-[10px] leading-4 text-fg3">
+                        {fa
+                          ? 'گیرنده این JSON را در بخش «ورود یادداشت محرمانه» وارد می‌کند تا پس از استخراج بلاک یادداشتش را ببیند و خرج کند.'
+                          : 'The recipient pastes this JSON into “Import shielded note” so their wallet can sync and spend it after a block.'}
+                      </p>
+                      <textarea
+                        className={cx(inputClass, 'mt-1 min-h-[54px] py-1.5 font-mono text-[10px]')}
+                        dir="ltr"
+                        readOnly
+                        value={pkgJson}
+                        data-testid="shielded-send-recipient-package-json"
+                      />
+                      <CopyButton value={pkgJson} lang={lang} label={fa ? 'کپی بستهٔ گیرنده' : 'Copy recipient package'} />
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {f.sendState.phase === 'error' ? (
+                <div
+                  role="alert"
+                  className="mt-2 rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger"
+                  data-testid="shielded-send-error"
+                >
+                  {fa ? 'ارسال محرمانه ناموفق بود: ' : 'Shielded send failed: '}
+                  <bdi dir="ltr" className="font-mono">
+                    {f.sendState.errorCode ?? 'E-0404'}
+                  </bdi>
+                  {f.sendState.errorMessage ? <span className="break-all"> — {f.sendState.errorMessage}</span> : null}
+                </div>
+              ) : null}
+              {f.sendState.phase === 'cancelled' ? (
+                <div
+                  className="mt-2 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px] text-fg3"
+                  data-testid="shielded-send-cancelled"
+                >
+                  {fa ? 'ارسال محرمانه لغو شد — حافظهٔ WASM آزاد شد.' : 'Shielded send cancelled — WASM memory freed.'}
+                </div>
+              ) : null}
+
+              {f.onImportNote ? (
+                <details className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="shielded-import-drawer">
+                  <summary className="cursor-pointer text-[11px] font-semibold text-fg">
+                    {fa ? 'ورود یادداشت محرمانهٔ دریافتی' : 'Import shielded note (received)'}
+                  </summary>
+                  <p className="mt-1 text-[10px] leading-4 text-fg3">
+                    {fa
+                      ? 'JSON بستهٔ یادداشت گیرنده را وارد کن؛ فقط اگر owner_pk با کلید تو یکی باشد و cm بازتولید شود پذیرفته می‌شود.'
+                      : 'Paste the recipient note package JSON; it is accepted only when owner_pk matches your key and cm re-derives exactly.'}
+                  </p>
+                  <textarea
+                    className={cx(inputClass, 'mt-1 min-h-[54px] py-1.5 font-mono text-[10px]')}
+                    dir="ltr"
+                    spellCheck={false}
+                    autoComplete="off"
+                    placeholder='{"cm_hex":"…","value_lem":"…","rho_hex":"…","rcm_hex":"…","owner_pk_hex":"…"}'
+                    value={f.importText ?? ''}
+                    onChange={(e) => f.onImportText?.(e.target.value)}
+                    data-testid="shielded-import-input"
+                  />
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Button variant="secondary" onClick={() => f.onImportNote?.()} disabled={blocked || !(f.importText ?? '').trim()} data-testid="shielded-import-button">
+                      {fa ? 'ورود یادداشت' : 'Import note'}
+                    </Button>
+                    {f.importMessage ? (
+                      <span
+                        data-testid="shielded-import-message"
+                        className={f.importMessage.ok ? 'text-[11px] text-success' : 'text-[11px] text-danger'}
+                      >
+                        {f.importMessage.ok
+                          ? fa
+                            ? 'یادداشت وارد شد (در انتظار تأیید در برگه‌ها).'
+                            : 'Note imported (pending until its leaf appears).'
+                          : `${f.importMessage.code ?? 'E-1103'} — ${f.importMessage.message ?? ''}`}
+                      </span>
+                    ) : null}
+                  </div>
+                </details>
+              ) : null}
+            </div>
+          </div>
+        );
+      })()}
 
       <details className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3" data-testid="shielded-raw-drawer">
         <summary className="cursor-pointer text-xs font-semibold text-fg" data-testid="shielded-raw-summary">

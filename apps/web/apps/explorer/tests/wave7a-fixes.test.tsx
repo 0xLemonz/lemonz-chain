@@ -52,6 +52,11 @@ describe('Phase 8B Wave 7A — F-2: Explorer ShieldedPanel plain — for legitim
     shielded_last_height: null,
     shielded_pending_count: 0,
     shielded_pending_includable: 0,
+    // Phase 8B Wave 7C-3/4 real empty-pool counters (present on the live node).
+    shielded_pool_supply_lem: '0',
+    shielded_mint_count: 0,
+    shielded_pending_mint_count: 0,
+    shielded_leaf_count: 0,
   };
   const params: ShieldedParamsResponse = {
     ok: true,

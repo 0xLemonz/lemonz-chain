@@ -411,6 +411,16 @@ export function ShieldedPanel({
     typeof status?.shielded_note_root === 'string' && /^[0-9a-fA-F]{64}$/.test(status.shielded_note_root)
       ? status.shielded_note_root
       : null;
+  // Phase 8B Wave 7C-4 — live shielded-faucet supply formatted in LEC (never invented).
+  const supplyLemText = (() => {
+    const raw = status?.shielded_pool_supply_lem;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+    try {
+      return `${formatLem(BigInt(raw))} LEC`;
+    } catch {
+      return null;
+    }
+  })();
   return (
     <SectionCard
       title={fa ? 'استخر محرمانه BN254 Groth16 (/v1/shielded/status)' : 'Shielded pool — BN254 Groth16 (/v1/shielded/status)'}
@@ -527,6 +537,28 @@ export function ShieldedPanel({
                   dash
                 )
               }
+            />
+            <StatTile
+              testId="shielded-pool-supply"
+              label="shielded_pool_supply_lem"
+              value={supplyLemText !== null ? <Mono>{supplyLemText}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-mint-count"
+              label="shielded_mint_count"
+              value={typeof status.shielded_mint_count === 'number' ? <Mono>{status.shielded_mint_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-pending-mint-count"
+              label="shielded_pending_mint_count"
+              value={
+                typeof status.shielded_pending_mint_count === 'number' ? <Mono>{status.shielded_pending_mint_count}</Mono> : dash
+              }
+            />
+            <StatTile
+              testId="shielded-leaf-count"
+              label="shielded_leaf_count"
+              value={typeof status.shielded_leaf_count === 'number' ? <Mono>{status.shielded_leaf_count}</Mono> : dash}
             />
           </div>
           <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">

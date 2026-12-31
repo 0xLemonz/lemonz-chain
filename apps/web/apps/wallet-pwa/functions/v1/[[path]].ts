@@ -9,12 +9,18 @@
  * - Explicit method/path allowlist: read-only GET on a fixed set of indexer routes
  *   (`/v1/tip`, `/v1/status`, `/v1/pow`, `/v1/value-pools`, `/v1/fee-schedule`,
  *   `/v1/compact`, `/v1/peers`, `/v1/subtrees`, `/v1/headers/:h`, `/v1/bundles/:h`,
- *   `/v1/faucet/balance`). Everything else ⇒ 405/404.
- * - `POST` is allowed ONLY on `/v1/faucet` and `/v1/submit`, and only with:
+ *   `/v1/faucet/balance`, `/v1/shielded/status`, `/v1/shielded/params`,
+ *   `/v1/shielded/leaves?from=&limit=`). Everything else ⇒ 405/404.
+ * - `POST` is allowed ONLY on `/v1/faucet`, `/v1/faucet/shielded` and `/v1/submit`, and
+ *   only with:
  *     · same-origin proof (`Origin` === request origin or `Sec-Fetch-Site: same-origin`,
  *       conflicting markers rejected),
  *     · `POST /v1/faucet`: `Content-Type: application/json` + shape gate + ACTUAL streamed
  *       byte cap of 1,024 B (Content-Length is never trusted),
+ *     · `POST /v1/faucet/shielded` (Phase 8B Wave 7C-4, Client-Blind Mint):
+ *       `Content-Type: application/json` + shape gate exactly `{"cm_hex":"<64 hex>"}`
+ *       (canonical non-zero BN254 Fr) + ACTUAL streamed byte cap of 256 B, single upstream
+ *       attempt (NO auto-retry), `no-store`, `x-robots-tag: noindex, nofollow`, zero CORS,
  *     · `POST /v1/submit`: `Content-Type: application/lect1` + cheap `LECT1` transfer magic gate
  *       + ACTUAL streamed byte cap of 8,192 B (mirrors `LECT1_MAX_TX_BYTES`), OR
  *       `Content-Type: application/lecs1` + cheap `LECS1` shielded bundle wire gate
@@ -44,6 +50,19 @@ export const LIVE_PROXY_HEADERS = {
 
 /** Actual streamed byte cap for `POST /v1/faucet` (wallet sends its compact 45/46-char testnet `tut…` public receiving address, ~60 B JSON; the 2.7 kB shielded `zut…` form is intentionally rejected here). */
 export const MAX_FAUCET_PROXY_BODY_BYTES = 1024;
+
+/** Actual streamed byte cap for `POST /v1/faucet/shielded` (mirrors `MAX_SHIELDED_FAUCET_BODY_BYTES`; `{"cm_hex":"<64>"}` ≈ 80 B). */
+export const MAX_SHIELDED_FAUCET_PROXY_BODY_BYTES = 256;
+
+/** Hard page cap for `GET /v1/shielded/leaves` (mirrors `SHIELDED_LEAVES_MAX_LIMIT`). */
+export const SHIELDED_LEAVES_MAX_LIMIT = 512;
+
+/** Query parameters allowlisted on `GET /v1/shielded/leaves` (both optional, decimal digits only). */
+export const SHIELDED_LEAVES_QUERY_KEYS: readonly string[] = ['from', 'limit'];
+
+/** BN254 scalar field modulus `q` (Fr) — `cm_hex` must be canonical `0 < cm < q`. */
+const BN254_FR_MODULUS =
+  21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
 /** Actual streamed byte cap for `POST /v1/submit` — mirrors `LECT1_MAX_TX_BYTES` (lec-edge). */
 export const MAX_SUBMIT_PROXY_BODY_BYTES = 8192;
@@ -100,6 +119,7 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/public/account',
   '/v1/shielded/status',
   '/v1/shielded/params',
+  '/v1/shielded/leaves',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [/^\/v1\/headers\/\d+$/, /^\/v1\/bundles\/\d+$/];
 
@@ -178,13 +198,118 @@ function jsonError(status: number, code: string, message: string, extra?: Record
   });
 }
 
-/** Resolve an optional HTTPS upstream override; the pinned live testnet edge is the default. */
+/** Expand an IPv6 literal (already URL-canonicalized, e.g. `::ffff:7f00:1`) to 8 groups. */
+function expandIPv6(hostIn: string): number[] | null {
+  let host = hostIn;
+  const zone = host.indexOf('%');
+  if (zone >= 0) host = host.slice(0, zone);
+  if (host === '::') return [0, 0, 0, 0, 0, 0, 0, 0];
+  const parts = host.split('::');
+  if (parts.length > 2) return null;
+  const parseGroups = (s: string): number[] | null => {
+    if (s === '') return [];
+    const out: number[] = [];
+    for (const seg of s.split(':')) {
+      if (seg.includes('.')) {
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(seg);
+        if (!m) return null;
+        const oct = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+        if (oct.some((n) => n > 255)) return null;
+        out.push(((oct[0]! << 8) | oct[1]!) & 0xffff, ((oct[2]! << 8) | oct[3]!) & 0xffff);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return null;
+      out.push(parseInt(seg, 16));
+    }
+    return out;
+  };
+  if (parts.length === 1) {
+    const g = parseGroups(parts[0]!);
+    return g && g.length === 8 ? g : null;
+  }
+  const head = parseGroups(parts[0]!);
+  const tail = parseGroups(parts[1]!);
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4IsPrivate(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10/8, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
+  if (a === 192 && b === 168) return true; // 192.168/16
+  return false;
+}
+
+/**
+ * Phase 8B Wave 7C-4 (matches explorer Wave 7C-1 Suçuk #718 P1) — true when `hostname`
+ * is a loopback / private / link-local literal (SSRF guard). Fail-closed on malformed
+ * literals. Handles WHATWG-URL-normalized forms such as `127.0.0.1` (from
+ * `0x7f000001` / `2130706433`), `[::1]` and `[::ffff:7f00:1]`.
+ */
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (!host.startsWith('[') || !host.endsWith(']')) return true;
+    host = host.slice(1, -1);
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  const m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m4) {
+    const oct = [Number(m4[1]), Number(m4[2]), Number(m4[3]), Number(m4[4])];
+    if (oct.some((n) => n > 255)) return true;
+    return ipv4IsPrivate(oct[0]!, oct[1]!);
+  }
+  if (host.includes(':')) {
+    const g = expandIPv6(host);
+    if (!g) return true;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0) {
+      if (g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+      return ipv4IsPrivate(g[6]! >> 8, g[6]! & 0xff);
+    }
+    if (allZeroPrefix && g[5] === 0xffff) {
+      return ipv4IsPrivate(g[6]! >> 8, g[6]! & 0xff);
+    }
+    if ((g[0]! & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
+    if ((g[0]! & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((g[0]! & 0xffc0) === 0xfec0) return true; // site-local fec0::/10
+    return false;
+  }
+  // Bare numeric / hex-encoded hostnames are rejected fail-closed.
+  if (/^[0-9]+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Resolve an optional HTTPS upstream override; the pinned live testnet edge is the
+ * default. Phase 8B Wave 7C-4: the override must be a bare https origin — no
+ * credentials, path, query or fragment, and never a loopback/private IP literal —
+ * otherwise it is ignored (fail closed to `LIVE_INDEXER_BASE`).
+ */
 export function resolveUpstreamBase(env?: Record<string, unknown>): string {
   const raw = typeof env?.LEC_LIVE_INDEXER_BASE === 'string' ? env.LEC_LIVE_INDEXER_BASE.trim() : '';
-  if (raw) {
+  if (raw && !/[?#]/.test(raw)) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'https:') return raw.replace(/\/+$/, '');
+      if (
+        u.protocol === 'https:' &&
+        !u.username &&
+        !u.password &&
+        u.pathname === '/' &&
+        u.search === '' &&
+        u.hash === '' &&
+        !isPrivateOrLoopbackHost(u.hostname)
+      ) {
+        return u.origin;
+      }
     } catch {
       /* fall back to the pinned live base */
     }
@@ -340,6 +465,49 @@ export function validatePublicAccountQuery(url: URL): Response | null {
   return jsonError(400, 'E-0903', 'address or account_id query parameter is required');
 }
 
+/**
+ * Strict query allowlist for `GET /v1/shielded/leaves`: only `from` and `limit`
+ * (optional, decimal digits only, each at most once) and bounded to the edge's
+ * contract (`limit` in 1..512). Anything else ⇒ 400 `E-0903` before any upstream call.
+ */
+export function validateShieldedLeavesQuery(url: URL): Response | null {
+  for (const key of url.searchParams.keys()) {
+    if (!SHIELDED_LEAVES_QUERY_KEYS.includes(key)) {
+      return jsonError(400, 'E-0903', `query parameter "${key}" is not allowed on /v1/shielded/leaves`);
+    }
+  }
+  const froms = url.searchParams.getAll('from');
+  const limits = url.searchParams.getAll('limit');
+  if (froms.length > 1 || limits.length > 1) {
+    return jsonError(400, 'E-0903', 'duplicate query parameter on /v1/shielded/leaves');
+  }
+  if (froms.length === 1) {
+    const v = froms[0] ?? '';
+    if (!/^\d{1,10}$/.test(v) || !Number.isSafeInteger(Number(v))) {
+      return jsonError(400, 'E-0903', 'from must be a non-negative decimal integer');
+    }
+  }
+  if (limits.length === 1) {
+    const v = limits[0] ?? '';
+    if (!/^\d{1,10}$/.test(v)) {
+      return jsonError(400, 'E-0903', 'limit must be a positive decimal integer');
+    }
+    const n = Number(v);
+    if (!Number.isSafeInteger(n) || n < 1 || n > SHIELDED_LEAVES_MAX_LIMIT) {
+      return jsonError(400, 'E-0903', `limit must be an integer in [1, ${SHIELDED_LEAVES_MAX_LIMIT}]`);
+    }
+  }
+  return null;
+}
+
+/** True when a 64-hex little-endian BN254 Fr is canonical and non-zero (`0 < cm < q`). */
+export function isCanonicalNonZeroFrHex(hex: string): boolean {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) return false;
+  let v = 0n;
+  for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+  return v > 0n && v < BN254_FR_MODULUS;
+}
+
 async function handleFaucetPost(
   request: Request,
   url: URL,
@@ -406,8 +574,80 @@ async function handleFaucetPost(
 }
 
 /**
- * `POST /v1/submit` — the wallet's ONLY binary write route (signed `LECT1` public transfer).
- * Hardened like portal's `POST /v1/block`: query/CSRF → content-type → size cap
+ * `POST /v1/faucet/shielded` — Phase 8B Wave 7C-4 Client-Blind Mint. Only
+ * `{"cm_hex":"<64 hex>"}` crosses the wire (the client keeps rho/rcm/nk local).
+ * Same-origin CSRF → content-type JSON → declared + ACTUAL streamed 256 B cap →
+ * strict body shape + canonical non-zero BN254 Fr → single upstream POST (NO retry).
+ */
+async function handleShieldedFaucetPost(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  if (url.search !== '') {
+    return jsonError(400, 'E-0903', 'query string is not allowed on /v1/faucet/shielded');
+  }
+  if (!hasSameOriginProof(request, url)) {
+    return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
+  }
+  const ct = (request.headers.get('content-type') ?? '').toLowerCase();
+  if (!ct.startsWith('application/json')) {
+    return jsonError(415, 'E-0903', 'content-type must be application/json');
+  }
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_SHIELDED_FAUCET_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `shielded faucet body exceeds ${MAX_SHIELDED_FAUCET_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_SHIELDED_FAUCET_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `shielded faucet body exceeds ${MAX_SHIELDED_FAUCET_PROXY_BODY_BYTES} B`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return jsonError(400, 'E-1103', 'shielded faucet body must be valid JSON');
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    Object.keys(parsed as Record<string, unknown>).length !== 1 ||
+    typeof (parsed as { cm_hex?: unknown }).cm_hex !== 'string' ||
+    !isCanonicalNonZeroFrHex(((parsed as { cm_hex: string }).cm_hex ?? '').toLowerCase())
+  ) {
+    return jsonError(400, 'E-1103', 'shielded faucet body must be exactly {"cm_hex":"<64 hex canonical non-zero BN254 Fr>"}');
+  }
+  // Normalize to lowercase hex before forwarding (the edge is case-insensitive too).
+  const normalized = (parsed as { cm_hex: string }).cm_hex.toLowerCase();
+  const body = new TextEncoder().encode(JSON.stringify({ cm_hex: normalized }));
+  const target = `${upstreamBase}/v1/faucet/shielded`;
+  // Single upstream attempt — no automatic retry on this POST.
+  return fetchUpstream(
+    target,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: body as unknown as BodyInit,
+    },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+/**
+ * `POST /v1/submit` — the wallet's binary write route (signed `LECT1` public transfer
+ * or canonical `LECS1` shielded bundle). Hardened like portal's `POST /v1/block`: query/CSRF → content-type → size cap
  * (declared + ACTUAL streamed bytes) → cheap LECT1 transfer magic gate → forward bytes.
  */
 async function handleSubmitPost(
@@ -565,14 +805,17 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     if (url.pathname === '/v1/faucet') {
       return handleFaucetPost(request, url, upstreamBase, fetchImpl, timeoutMs);
     }
+    if (url.pathname === '/v1/faucet/shielded') {
+      return handleShieldedFaucetPost(request, url, upstreamBase, fetchImpl, timeoutMs);
+    }
     if (url.pathname === '/v1/submit') {
       return handleSubmitPost(request, url, upstreamBase, fetchImpl, timeoutMs);
     }
-    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet and /v1/submit', { allow: 'GET' });
+    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet, /v1/faucet/shielded and /v1/submit', { allow: 'GET' });
   }
   if (method !== 'GET') {
-    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/faucet and /v1/submit)', {
-      allow: url.pathname === '/v1/faucet' || url.pathname === '/v1/submit' ? 'POST' : 'GET',
+    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/faucet, /v1/faucet/shielded and /v1/submit)', {
+      allow: url.pathname === '/v1/faucet' || url.pathname === '/v1/faucet/shielded' || url.pathname === '/v1/submit' ? 'POST' : 'GET',
     });
   }
   if (!isAllowedGetPath(url.pathname)) {
@@ -580,6 +823,10 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   }
   if (url.pathname === '/v1/public/account') {
     const qErr = validatePublicAccountQuery(url);
+    if (qErr) return qErr;
+  }
+  if (url.pathname === '/v1/shielded/leaves') {
+    const qErr = validateShieldedLeavesQuery(url);
     if (qErr) return qErr;
   }
   if ((url.pathname === '/v1/shielded/status' || url.pathname === '/v1/shielded/params') && url.search !== '') {

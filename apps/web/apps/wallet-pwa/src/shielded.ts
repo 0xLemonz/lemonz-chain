@@ -25,11 +25,12 @@ export const SHIELDED_DOMAIN_ID = 5_505_025; // 0x540001 = chain_id 0x54 · 2^16
 export const SHIELDED_SETUP_LABEL_FALLBACK = 'single-party testnet setup (NOT mainnet MPC ceremony)';
 
 /**
- * Build-time fact: the `ark-groth16` prover WASM (`proving_key` for
- * `ShieldedActionCircuit<2>`) is NOT compiled into `apps/web/`. Do not flip this
- * flag without actually shipping and testing the prover WASM.
+ * Build-time fact (Phase 8B Wave 7C-4): the real `ark-groth16` prover WASM
+ * (`lec-shielded-prover-wasm`, 1.07 MB) + lazy-fetched SHA-256-pinned `pk2`
+ * (7.50 MB) are shipped under `/prover/` and run in a dedicated same-origin Web
+ * Worker (`prover.worker.ts`). No fake state: the flag reflects the real bundle.
  */
-export const SHIELDED_PROVER_WASM_BUNDLED = false;
+export const SHIELDED_PROVER_WASM_BUNDLED = true;
 
 /** BN254 scalar field modulus `q` (Fr). */
 export const BN254_FR_MODULUS =

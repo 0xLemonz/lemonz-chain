@@ -215,8 +215,8 @@ describe('Phase 8B Wave 5 — shielded.ts LECS1 wire parser (client-side header 
     expectErr(parseLecs1Hex('00'.repeat(SHIELDED_MAX_BUNDLE_BYTES + 1)), 'E-1106', 'cap');
   });
 
-  it('locks the honest build facts: prover WASM not bundled, setup label pinned', () => {
-    expect(SHIELDED_PROVER_WASM_BUNDLED).toBe(false);
+  it('locks the honest build facts: real prover WASM bundled (Wave 7C-4), setup label pinned', () => {
+    expect(SHIELDED_PROVER_WASM_BUNDLED).toBe(true);
     expect(SHIELDED_SETUP_LABEL_FALLBACK).toContain('single-party testnet setup');
     expect(SHIELDED_SETUP_LABEL_FALLBACK).toContain('NOT mainnet MPC ceremony');
   });
@@ -252,11 +252,19 @@ describe('Phase 8B Wave 5 — ShieldedPoolCard (live status, honest explanation,
     expect(html).toContain('data-testid="shielded-vk8"');
 
     expect(html).toContain('data-testid="shielded-proving-status"');
-    expect(html).toContain('data-prover-bundled="false"');
-    expect(html).toContain('not available in this build');
-    // No fake shielded send button: only the raw-bundle drawer submit button exists.
-    expect(html).not.toMatch(/<button[^>]*>[^<]*Send Shielded/);
-    expect(html).not.toContain('data-testid="shielded-send-button"');
+    expect(html).toContain('data-prover-bundled="true"');
+    expect(html).toContain('The ark-groth16 prover WASM is bundled in this build');
+    expect(html).not.toContain('not available in this build');
+    // Real Send Shielded (LECS1) form is present but disabled without identity / confirmed notes.
+    expect(html).toContain('data-testid="shielded-send-button"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-send-button"/);
+    expect(html).toContain('Send Shielded (LECS1)');
+    expect(html).toContain('data-testid="shielded-faucet-button"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-faucet-button"/);
+    expect(html).toContain('Request Shielded 10 LEC (Faucet)');
+    expect(html).toContain('Public Mint → Private Spend (testnet only)');
+    expect(html).toContain('data-testid="shielded-spendable-balance"');
+    expect(html).toContain('0 LEC');
     expect(html).toContain('data-testid="shielded-raw-drawer"');
     expect(html).toContain('Verify / Submit raw LECS1 bundle');
     expect(html).toContain('data-testid="shielded-file-input"');

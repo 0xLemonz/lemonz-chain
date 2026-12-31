@@ -1,0 +1,74 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { PK2_COMPRESSED_BYTES, PK2_SHA256_PIN, PK2_UNCOMPRESSED_BYTES } from '../src/prover-protocol';
+
+const APP_DIR = resolve(process.cwd(), 'apps/wallet-pwa');
+const PROVER_DIR = resolve(APP_DIR, 'public/prover');
+const MAX_CF_PAGES_ASSET_BYTES = 25 * 1024 * 1024; // Cloudflare Pages per-asset limit
+
+function sha256File(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-origin, no CDN)', () => {
+  it('ships the real prover wasm, JS glue and the SHA-256-pinned compressed pk2 under public/prover/', () => {
+    const wasmPath = resolve(PROVER_DIR, 'lec_shielded_prover_wasm_bg.wasm');
+    const jsPath = resolve(PROVER_DIR, 'lec_shielded_prover_wasm.js');
+    const dtsPath = resolve(PROVER_DIR, 'lec_shielded_prover_wasm.d.ts');
+    const pkPath = resolve(PROVER_DIR, 'pk2_shielded_compressed.bin');
+    for (const p of [wasmPath, jsPath, dtsPath, pkPath]) expect(existsSync(p), p).toBe(true);
+
+    // wasm 1.07 MB, pk 7.50 MB — each well under the Cloudflare Pages 25 MiB single-asset limit.
+    const wasmSize = statSync(wasmPath).size;
+    const pkSize = statSync(pkPath).size;
+    expect(wasmSize).toBe(1_070_365);
+    expect(wasmSize).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
+    expect(pkSize).toBe(PK2_COMPRESSED_BYTES);
+    expect(pkSize).toBe(7_496_816);
+    expect(pkSize).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
+    expect(PK2_UNCOMPRESSED_BYTES).toBe(14_993_584);
+
+    // pk2 SHA-256 matches the compile-time wasm pin exactly (verified before deserializing).
+    expect(sha256File(pkPath)).toBe(PK2_SHA256_PIN);
+    expect(PK2_SHA256_PIN).toBe('e7107e874cc0e02bfab63bc7450a7fb7e704290343dc6951d7358e31e94cf877');
+
+    // The wasm-bindgen glue exports the pinned API used by the worker.
+    const js = readFileSync(jsPath, 'utf8');
+    for (const fn of [
+      'decompress_and_serialize_pk',
+      'load_pk_uncompressed_unchecked',
+      'prove_shielded_bundle_lecs1',
+      'verify_lecs1',
+      'pk_sha256_pin',
+      'derive_shielded_keys',
+      'note_cm',
+    ]) {
+      expect(js).toContain(`export function ${fn}`);
+    }
+  });
+
+  it('serves /prover/* same-origin with application/wasm + immutable cache and a worker-src self CSP (no blob:)', () => {
+    const headers = readFileSync(resolve(APP_DIR, 'public/_headers'), 'utf8');
+    expect(headers).toContain('/prover/*.wasm');
+    expect(headers).toContain('Content-Type: application/wasm');
+    expect(headers).toContain('/prover/pk2_shielded_compressed.bin');
+    expect(headers).toContain('Cache-Control: public, max-age=31536000, immutable');
+    expect(headers).toContain("worker-src 'self'");
+    expect(headers).not.toMatch(/worker-src[^;]*blob:/);
+    expect(headers).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    // No third-party CDN anywhere in the prover client/worker or index.html.
+    const index = readFileSync(resolve(APP_DIR, 'index.html'), 'utf8');
+    expect(index).not.toMatch(/https?:\/\//);
+    const workerSrc = readFileSync(resolve(APP_DIR, 'src/prover.worker.ts'), 'utf8');
+    expect(workerSrc).toContain('PROVER_WASM_JS_URL');
+    expect(workerSrc).not.toMatch(/https?:\/\//);
+    const protocolSrc = readFileSync(resolve(APP_DIR, 'src/prover-protocol.ts'), 'utf8');
+    expect(protocolSrc).toContain("PROVER_WASM_JS_URL = '/prover/lec_shielded_prover_wasm.js'");
+    expect(protocolSrc).not.toMatch(/https?:\/\//);
+    const clientSrc = readFileSync(resolve(APP_DIR, 'src/prover-client.ts'), 'utf8');
+    expect(clientSrc).toContain("new Worker(new URL('./prover.worker.ts', import.meta.url)");
+    expect(clientSrc).not.toMatch(/https?:\/\//);
+  });
+});

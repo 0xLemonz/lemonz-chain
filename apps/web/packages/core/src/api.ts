@@ -341,7 +341,51 @@ export interface ShieldedStatusResponse {
   shielded_pending_count?: number;
   shielded_pending_includable?: number;
   shielded_pending_nullifier_reservations?: number;
+  /** Phase 8B Wave 7C-3 — real shielded-faucet supply / mint / leaf counters. */
+  shielded_pool_supply_lem?: string;
+  shielded_mint_count?: number;
+  shielded_pending_mint_count?: number;
+  shielded_pending_mint_includable?: number;
+  shielded_leaf_count?: number;
+  shielded_mint_domain?: string;
+  shielded_faucet_drip_lem?: string;
   ts?: number;
+}
+
+/** One canonical BN254 NCT leaf from `GET /v1/shielded/leaves`. */
+export interface ShieldedLeafRow {
+  leaf_index: number;
+  cm_hex: string;
+  height: number;
+  source?: string;
+}
+
+/** `GET /v1/shielded/leaves?from=&limit=` — paginated NCT leaves (≤ 512/page). */
+export interface ShieldedLeavesResponse {
+  ok: boolean;
+  leaf_index_start: number;
+  leaf_index_end: number;
+  count: number;
+  total: number;
+  nct_leaf_rows?: number;
+  note_tree_size: number;
+  note_root: string;
+  empty_roots_bn254?: string[];
+  leaves: ShieldedLeafRow[];
+}
+
+/** `POST /v1/faucet/shielded` — Client-Blind Mint accepted (202; only `cm_hex` crossed the wire). */
+export interface ShieldedFaucetMintResponse {
+  ok: boolean;
+  state?: string;
+  mint_id?: number;
+  nonce?: string;
+  cm_hex?: string;
+  value_lem?: string;
+  record_hex?: string;
+  domain?: string;
+  label?: string;
+  testnet_only?: boolean;
 }
 
 /** `GET /v1/shielded/params` — pinned shielded circuit / Poseidon / NCT params (no chain state). */
@@ -361,6 +405,9 @@ export interface ShieldedParamsResponse {
   empty_roots_vector_sha256?: string;
   poseidon_params_sha256?: string;
   value_model?: string;
+  shielded_faucet_enabled?: boolean;
+  shielded_faucet_drip_lem?: string;
+  shielded_mint_domain?: string;
 }
 
 /** `POST /v1/submit` (LECS1 binary, Content-Type: application/lecs1) — accepted into the shielded mempool. */
@@ -975,6 +1022,30 @@ export class IndexerClient {
   /** `GET /v1/shielded/params` — pinned vk2/vk8 hashes, domain id, setup label, empty root. */
   shieldedParams(opts: IndexerRequestOptions = {}): Promise<ShieldedParamsResponse> {
     return this.getJson<ShieldedParamsResponse>('/v1/shielded/params', opts);
+  }
+
+  /**
+   * `GET /v1/shielded/leaves?from=&limit=` — canonical NCT leaf pages (limit 1..512)
+   * used by the browser wallet to rebuild the depth-32 BN254 Merkle path locally.
+   */
+  shieldedLeaves(from: number = 0, limit: number = 512, opts: IndexerRequestOptions = {}): Promise<ShieldedLeavesResponse> {
+    assertNonNegativeInt('from', from);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 512) {
+      throw new IndexerError('E-0106', 'shielded leaves limit must be an integer in 1..512', 0);
+    }
+    return this.getJson<ShieldedLeavesResponse>(`/v1/shielded/leaves?from=${from}&limit=${limit}`, opts);
+  }
+
+  /**
+   * `POST /v1/faucet/shielded` — Client-Blind Mint: only the locally computed note
+   * commitment `cm_hex` crosses the wire; `rho`/`rcm`/`nk` stay on the device.
+   */
+  shieldedFaucetMint(cmHex: string, opts: IndexerRequestOptions = {}): Promise<ShieldedFaucetMintResponse> {
+    const v = typeof cmHex === 'string' ? cmHex.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(v)) {
+      throw new IndexerError('E-0106', 'cm_hex must be 64 lowercase hex chars (32-byte LE BN254 Fr)', 0);
+    }
+    return this.postJson<ShieldedFaucetMintResponse>('/v1/faucet/shielded', { cm_hex: v }, opts);
   }
 
   /**

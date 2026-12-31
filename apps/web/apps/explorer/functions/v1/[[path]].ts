@@ -35,7 +35,45 @@ export const LIVE_PROXY_HEADERS = {
  * `cache-control` stays the proxy's own `no-store` (never cache live breaker state).
  */
 /** Phase 8B Wave 5 — shielded pool GET routes explicitly allowed through the explorer proxy. */
-export const ALLOWED_SHIELDED_GET_PATHS: readonly string[] = ['/v1/shielded/status', '/v1/shielded/params'];
+export const ALLOWED_SHIELDED_GET_PATHS: readonly string[] = [
+  '/v1/shielded/status',
+  '/v1/shielded/params',
+  '/v1/shielded/leaves',
+];
+
+/** Bound for `limit` on `GET /v1/shielded/leaves` (mirrors `SHIELDED_LEAVES_MAX_LIMIT`). */
+export const SHIELDED_LEAVES_MAX_LIMIT = 512;
+
+/** Strict query allowlist for `GET /v1/shielded/leaves` (`from`/`limit`, decimal, each once). */
+export function validateShieldedLeavesQuery(url: URL): Response | null {
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'from' && key !== 'limit') {
+      return jsonError(400, 'E-0903', `query parameter "${key}" is not allowed on /v1/shielded/leaves`);
+    }
+  }
+  const froms = url.searchParams.getAll('from');
+  const limits = url.searchParams.getAll('limit');
+  if (froms.length > 1 || limits.length > 1) {
+    return jsonError(400, 'E-0903', 'duplicate query parameter on /v1/shielded/leaves');
+  }
+  if (froms.length === 1) {
+    const v = froms[0] ?? '';
+    if (!/^\d{1,10}$/.test(v) || !Number.isSafeInteger(Number(v))) {
+      return jsonError(400, 'E-0903', 'from must be a non-negative decimal integer');
+    }
+  }
+  if (limits.length === 1) {
+    const v = limits[0] ?? '';
+    if (!/^\d{1,10}$/.test(v)) {
+      return jsonError(400, 'E-0903', 'limit must be a positive decimal integer');
+    }
+    const n = Number(v);
+    if (!Number.isSafeInteger(n) || n < 1 || n > SHIELDED_LEAVES_MAX_LIMIT) {
+      return jsonError(400, 'E-0903', `limit must be an integer in [1, ${SHIELDED_LEAVES_MAX_LIMIT}]`);
+    }
+  }
+  return null;
+}
 
 const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-load',
@@ -258,13 +296,17 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
   if (url.pathname.startsWith('/v1/tx/')) {
     return jsonError(403, 'E-0404', 'tx lookup by id is not proxied; decode compact data locally');
   }
-  // Phase 8B Wave 5 — explicit shielded read allowlist: only the two live
-  // shielded GET routes are proxied (no query string needed, none allowed).
+  // Phase 8B Wave 5 — explicit shielded read allowlist: only the live shielded GET
+  // routes are proxied. Status/params take no query string; leaves accepts only bounded
+  // `from`/`limit` (Phase 8B Wave 7C-4).
   if (url.pathname.startsWith('/v1/shielded/')) {
     if (!ALLOWED_SHIELDED_GET_PATHS.includes(url.pathname)) {
       return jsonError(404, 'E-0404', `shielded route ${url.pathname} is not proxied`);
     }
-    if (url.search !== '') {
+    if (url.pathname === '/v1/shielded/leaves') {
+      const qErr = validateShieldedLeavesQuery(url);
+      if (qErr) return qErr;
+    } else if (url.search !== '') {
       return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
     }
   }

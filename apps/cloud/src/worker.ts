@@ -79,6 +79,23 @@ import {
   verifyLect1Signatures,
 } from './lect1';
 import {
+  LECAMM1_MEDIA_TYPE,
+  LECAMM1_SUBMIT_MAX_BYTES,
+  LECTK1_MEDIA_TYPE,
+  LECTK1_SUBMIT_MAX_BYTES,
+  MAX_ICON_BYTES,
+  chainIdHashOf,
+  hasLectK1Magic,
+  parseLectK1Tx,
+  verifyLectK1Signature,
+} from './tokens';
+import {
+  hasLecAmm1Magic,
+  parseLecAmm1Tx,
+  verifyLecAmm1Signature,
+} from './amm';
+import { parsePublicTxAny, verifyPublicTxAny } from './public-tx';
+import {
   buildFinalityQc,
   deriveValidatorSeeds,
   resolveFaucetOperatorPubkey,
@@ -181,6 +198,9 @@ export const SUBMIT_ALLOWED_CONTENT_TYPES = [
   'application/lect1',
   // Phase 9 Wave 2A (D-16) — dedicated media type for `LECT1` v1 kind=3 (Shield).
   'application/lecshield1',
+  // Phase 10 Wave 2A — token factory (`LECTK1`) and AMM (`LECAMM1`) public txs.
+  'application/lectk1',
+  'application/lecamm1',
   'application/lecb1',
   'application/lec-action-bundle',
   'application/octet-stream',
@@ -855,6 +875,20 @@ function jsonResponse(
   return makeResponse(status, JSON.stringify(payload), { 'Content-Type': 'application/json; charset=utf-8', ...headers }, ctx, extra);
 }
 
+/** Binary response (icon bytes) with the exact security header set; never JSON-coerced. */
+function makeBinaryResponse(
+  status: number,
+  bytes: Uint8Array,
+  headers: Record<string, string>,
+  ctx: HeaderContext,
+): Response {
+  const h = new Headers(headers);
+  applyCommonHeaders(h, ctx);
+  if (!h.has('Content-Type')) h.set('Content-Type', 'application/octet-stream');
+  if (!h.has('Cache-Control')) h.set('Cache-Control', 'no-store');
+  return new Response(bytes, { status, headers: h });
+}
+
 function breakerResponse(acquire: { load: LoadState; retryAfterSeconds: number }, ctx: HeaderContext): Response {
   const code = quotaFailureCode(acquire.load);
   const err = new LecError(
@@ -1285,11 +1319,19 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/shielded/status' ||
           path === '/v1/shielded/leaves' ||
           path === '/v1/public/account' ||
+          path === '/v1/tokens' ||
+          path === '/v1/pools' ||
+          path === '/v1/pools/quote' ||
+          /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) ||
+          /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) ||
+          /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) ||
+          /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) ||
+          /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
           /^\/v1\/headers\/\d+$/.test(path) ||
           path === '/v1/faucet/balance')) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/faucet/shielded' || path === '/v1/checkpoint' || path === '/v1/sync'));
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/faucet/shielded' || path === '/v1/tokens/icon' || path === '/v1/checkpoint' || path === '/v1/sync'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -1819,6 +1861,214 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
 
+    // ---- Phase 10 Wave 2A — tokens / balances / pools / icons ----
+    if (method === 'GET' && path === '/v1/tokens') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const q = new URLSearchParams();
+      const limit = url.searchParams.get('limit');
+      const offset = url.searchParams.get('offset');
+      const creator = url.searchParams.get('creator');
+      const owner = url.searchParams.get('owner');
+      if (limit !== null) {
+        if (!/^\d{1,4}$/.test(limit)) throw new LecError('E-1103', 'limit must be an integer 0..100');
+        q.set('limit', String(Math.min(100, Number(limit))));
+      }
+      if (offset !== null) {
+        if (!/^\d{1,9}$/.test(offset)) throw new LecError('E-1103', 'offset must be a non-negative integer');
+        q.set('offset', offset);
+      }
+      if (creator !== null) {
+        if (!/^[0-9a-fA-F]{40}$/.test(creator)) throw new LecError('E-1103', 'creator must be 40-hex account id');
+        q.set('creator', creator.toLowerCase());
+      }
+      if (owner !== null) {
+        if (!/^[0-9a-fA-F]{40}$/.test(owner)) throw new LecError('E-1103', 'owner must be 40-hex account id');
+        q.set('owner', owner.toLowerCase());
+      }
+      const r = await doRpc(env, `/internal/tokens?${q.toString()}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=5' }), headerCtx);
+    }
+    const tokenIconM = /^\/v1\/tokens\/([0-9a-f]{64})\/icon$/.exec(path);
+    if (method === 'GET' && tokenIconM) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/tokens/${tokenIconM[1]}/icon`);
+      if (r.status !== 200) throw mapDoError(r);
+      const ic = (r.body ?? {}) as { mime?: string; bytes_hex?: string };
+      if ((ic.mime !== 'image/png' && ic.mime !== 'image/webp') || typeof ic.bytes_hex !== 'string') {
+        throw new LecError('E-0404', 'ICON_NOT_FOUND: asset has no icon');
+      }
+      const bytes = fromHex(ic.bytes_hex);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        makeBinaryResponse(
+          200,
+          bytes,
+          {
+            'Content-Type': ic.mime,
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Content-Length': String(bytes.length),
+          },
+          headerCtx,
+        ),
+        headerCtx,
+      );
+    }
+    const iconShaM = /^\/v1\/tokens\/icon\/([0-9a-f]{64})$/.exec(path);
+    if (method === 'GET' && iconShaM) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/icon/${iconShaM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const ic = (r.body ?? {}) as { mime?: string; bytes_hex?: string };
+      if ((ic.mime !== 'image/png' && ic.mime !== 'image/webp') || typeof ic.bytes_hex !== 'string') {
+        throw new LecError('E-0404', 'ICON_NOT_FOUND: unknown icon hash');
+      }
+      const bytes = fromHex(ic.bytes_hex);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        makeBinaryResponse(
+          200,
+          bytes,
+          {
+            'Content-Type': ic.mime,
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Content-Length': String(bytes.length),
+          },
+          headerCtx,
+        ),
+        headerCtx,
+      );
+    }
+    if (method === 'POST' && path === '/v1/tokens/icon') {
+      const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      if (ct !== 'image/png' && ct !== 'image/webp') {
+        throw new LecError(
+          'E-1103',
+          `UNSUPPORTED_MEDIA_TYPE: icon upload requires Content-Type image/png or image/webp (got ${ct === '' ? 'none' : ct})`,
+          { httpStatus: 415 },
+        );
+      }
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_ICON_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: icon content-length ${declared} exceeds ${MAX_ICON_BYTES} B`);
+        }
+      }
+      const iconBytes = await readBodyCapped(request, MAX_ICON_BYTES);
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(writeLease, headerCtx);
+      }
+      quota.consume('rows_written', 2);
+      const r = await doRpc(env, '/internal/tokens/icon', {
+        method: 'POST',
+        body: { bytes_hex: toHex(iconBytes), declared_mime: ct, nowSec: nowOf(env) },
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+    const balM = /^\/v1\/balances\/([0-9a-f]{40})$/.exec(path);
+    if (method === 'GET' && balM) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const r = await doRpc(env, `/internal/balances/${balM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=5' }), headerCtx);
+    }
+    if (method === 'GET' && path === '/v1/pools') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const q = new URLSearchParams();
+      const limit = url.searchParams.get('limit');
+      const offset = url.searchParams.get('offset');
+      if (limit !== null) {
+        if (!/^\d{1,4}$/.test(limit)) throw new LecError('E-1103', 'limit must be an integer 0..100');
+        q.set('limit', String(Math.min(100, Number(limit))));
+      }
+      if (offset !== null) {
+        if (!/^\d{1,9}$/.test(offset)) throw new LecError('E-1103', 'offset must be a non-negative integer');
+        q.set('offset', offset);
+      }
+      const r = await doRpc(env, `/internal/pools?${q.toString()}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=5' }), headerCtx);
+    }
+    if (method === 'GET' && path === '/v1/pools/quote') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const pairId = (url.searchParams.get('pair_id') ?? '').toLowerCase();
+      const direction = url.searchParams.get('direction') ?? '0';
+      const amountIn = url.searchParams.get('amount_in') ?? '';
+      if (!/^[0-9a-f]{64}$/.test(pairId)) throw new LecError('E-1103', 'pair_id must be 64-hex');
+      if (direction !== '0' && direction !== '1') throw new LecError('E-1103', 'direction must be 0 or 1');
+      if (!/^\d{1,17}$/.test(amountIn)) throw new LecError('E-1103', 'amount_in must be a decimal integer');
+      const r = await doRpc(env, `/internal/pools/quote?pair_id=${pairId}&direction=${direction}&amount_in=${amountIn}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=2' }), headerCtx);
+    }
+    const poolM = /^\/v1\/pools\/([0-9a-f]{64})$/.exec(path);
+    if (method === 'GET' && poolM) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/pools/${poolM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=5' }), headerCtx);
+    }
+    const tokenM = /^\/v1\/tokens\/([0-9a-f]{64})$/.exec(path);
+    if (method === 'GET' && tokenM) {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/tokens/${tokenM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=5' }), headerCtx);
+    }
+
     // ---- POST /v1/submit ----
     if (method === 'POST' && path === '/v1/submit') {
       // Phase 8B Wave 4 (Suçuk #707) — strict media-type gate: only the canonical
@@ -1844,7 +2094,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // Phase 9 Wave 2A (Suçuk #741) — streamed byte cap for Shield BEFORE `arrayBuffer()`
       // / DO hop: `application/lecshield1` ≤ 4 KiB (`413 E-1106`); other media keep
       // the existing 32 KiB cap.
-      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : MAX_TX_BODY_BYTES;
+      const bodyCap =
+        submitCt === LECSHIELD1_MEDIA_TYPE
+          ? LECT1_SHIELD_MAX_TX_BYTES
+          : submitCt === LECTK1_MEDIA_TYPE
+            ? LECTK1_SUBMIT_MAX_BYTES
+            : submitCt === LECAMM1_MEDIA_TYPE
+              ? LECAMM1_SUBMIT_MAX_BYTES
+              : MAX_TX_BODY_BYTES;
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
@@ -1853,6 +2110,74 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         }
       }
       const buf = await readBodyCapped(request, bodyCap);
+      // Phase 10 Wave 2A — `application/lectk1` ⇔ LECTK1 and `application/lecamm1`
+      // ⇔ LECAMM1, strictly (media ↔ magic mismatch is 400, never a fallback).
+      if (hasLectK1Magic(buf)) {
+        if (submitCt !== LECTK1_MEDIA_TYPE) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: LECTK1 token tx requires Content-Type ${LECTK1_MEDIA_TYPE}, got ${submitCt}`,
+          );
+        }
+        const tx = parseLectK1Tx(buf);
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError('E-1103', 'GENESIS_MISMATCH: tx genesis_hash does not match this chain');
+        }
+        if (env.CHAIN_ID && toHex(tx.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+          throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: chain_id_hash does not match this chain');
+        }
+        const sig = await verifyLectK1Signature(tx);
+        if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: ${sig.reason ?? 'LECTK1 Ed25519 signature invalid'}`);
+        const writeLease = await quota.acquire('rows_written');
+        if (!writeLease.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r = await doRpc(env, '/internal/submit-public', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, source: 'asset', nowSec: nowOf(env) },
+        });
+        if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
+      if (hasLecAmm1Magic(buf)) {
+        if (submitCt !== LECAMM1_MEDIA_TYPE) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: LECAMM1 AMM tx requires Content-Type ${LECAMM1_MEDIA_TYPE}, got ${submitCt}`,
+          );
+        }
+        const tx = parseLecAmm1Tx(buf);
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError('E-1103', 'GENESIS_MISMATCH: tx genesis_hash does not match this chain');
+        }
+        if (env.CHAIN_ID && toHex(tx.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+          throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: chain_id_hash does not match this chain');
+        }
+        const sig = await verifyLecAmm1Signature(tx);
+        if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: ${sig.reason ?? 'LECAMM1 Ed25519 signature invalid'}`);
+        const writeLease = await quota.acquire('rows_written');
+        if (!writeLease.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r = await doRpc(env, '/internal/submit-public', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, source: 'amm', nowSec: nowOf(env) },
+        });
+        if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
+      if (submitCt === LECTK1_MEDIA_TYPE || submitCt === LECAMM1_MEDIA_TYPE) {
+        throw new LecError(
+          'E-1103',
+          `MEDIA_MAGIC_MISMATCH: ${submitCt} requires its matching magic (${submitCt === LECTK1_MEDIA_TYPE ? 'LECTK1' : 'LECAMM1'})`,
+        );
+      }
       // Phase 9 Wave 2A — strict media ↔ magic/kind match (D-16). `application/lecshield1`
       // carries ONLY `LECT1` v1 kind=3; `application/lect1` carries kind=1 (kind 3 → 400
       // E-1103); a Shield tx (kind 3) over ANY other media (incl. octet-stream/JSON) is
@@ -2176,7 +2501,24 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         throw new LecError('E-1112', `block carries ${publicTxsRaw.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
       }
       for (let i = 0; i < publicTxsRaw.length; i++) {
-        const tx = parseLect1Tx(publicTxsRaw[i]!);
+        const anyTx = parsePublicTxAny(publicTxsRaw[i]!);
+        if (anyTx.family !== 'lect1') {
+          const tok = anyTx.family === 'lectk1' ? anyTx.lectk1! : anyTx.lecamm1!;
+          if (env.CHAIN_ID && toHex(tok.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+            throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: token tx chain_id_hash does not match this chain');
+          }
+          if (anyTx.family === 'lecamm1') {
+            if (block.header.height > anyTx.expiryHeight) {
+              throw new LecError('E-1103', `LECAMM_EXPIRED: public tx ${i} deadline expired at height ${anyTx.expiryHeight.toString()}`);
+            }
+          } else if (anyTx.expiryHeight !== 0n && block.header.height > anyTx.expiryHeight) {
+            throw new LecError('E-1103', `LECTK1_EXPIRED: public tx ${i} expired at height ${anyTx.expiryHeight.toString()}`);
+          }
+          const sigTok = await verifyPublicTxAny(anyTx);
+          if (!sigTok.ok) throw new LecError('E-1103', `PROOF_INVALID: public tx ${i} ${sigTok.reason ?? 'Ed25519 signature invalid'}`);
+          continue;
+        }
+        const tx = anyTx.lect1!;
         if (tx.kind === LECT1_KIND_MINT && !isFaucetEnabled(env)) {
           throw new LecError('E-1103', 'FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled');
         }

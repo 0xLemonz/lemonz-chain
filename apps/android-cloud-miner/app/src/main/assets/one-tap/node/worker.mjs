@@ -1429,6 +1429,1833 @@ function publicUtxoRoot(entries) {
   return toHex(sha256(concatBytes2([utf8Encode(PUBLIC_UTXO_ROOT_DOMAIN), ...rows])));
 }
 
+// src/tokens.ts
+var LECTK1_MAGIC = "LECTK1";
+var LECTK1_MAGIC_BYTES = 6;
+var TOKEN_TX_VERSION = 1;
+var LECTK1_OP_CREATE = 1;
+var LECTK1_OP_MINT = 2;
+var LECTK1_OP_BURN = 3;
+var LECTK1_OP_TRANSFER = 4;
+var LECTK1_OP_FREEZE = 5;
+var LECTK1_OP_UNFREEZE = 6;
+var LECTK1_OP_UPDATE_METADATA = 7;
+var LECTK1_OP_LOCK_METADATA = 8;
+var LECTK1_OP_TRANSFER_OWNERSHIP = 9;
+var LECTK1_OP_RENOUNCE_AUTHORITY = 10;
+var LECTK1_MAX_TX_BYTES = 8192;
+var LECTK1_SUBMIT_MAX_BYTES = 40 * 1024;
+var LECTK1_MEDIA_TYPE = "application/lectk1";
+var LECAMM1_MAGIC = "LECAMM1";
+var LECAMM1_MAGIC_BYTES = 7;
+var LECAMM1_SUBMIT_MAX_BYTES = 4096;
+var LECAMM1_MEDIA_TYPE = "application/lecamm1";
+var LEC_CHAIN_ID_DOMAIN = "LEC_CHAIN_ID_V1\0";
+var TOKEN_TXID_DOMAIN = "LEC_TXID_V1\0";
+var ASSET_ID_DOMAIN = "LEC_ASSET_V1";
+var POOL_ID_DOMAIN = "LEC_POOL_V1";
+var ASSET_META_DOMAIN = "LEC_ASSET_META_V1\0";
+var LEC_ASSET_ID_HEX = "00".repeat(32);
+var DEAD_PKH_HEX = "00".repeat(20);
+var ASSET_CREATION_FEE_LEM = 500000000n;
+var ASSET_MAX_SUPPLY_BASE = 9000000000000000n;
+var MAX_ASSETS = 128;
+var MAX_POOLS = 64;
+var MAX_ICON_BYTES = 32768;
+var MAX_ICON_STORE_BYTES = 4 * 1024 * 1024;
+var MAX_ICON_DIMENSION = 256;
+var MAX_ICON_CHUNKS_PNG = 64;
+var MAX_ASSET_OP_INPUTS = 8;
+var MAX_ASSET_OP_OUTPUTS = 16;
+var MAX_AMM_DEADLINE_BLOCKS = 720;
+var LECTK1_FLAG_METADATA_MUTABLE = 1 << 0;
+var LECTK1_FLAG_OFFICIAL_TESTNET = 1 << 1;
+var LECTK1_FLAG_FREEZABLE = 1 << 3;
+var RESERVED_SYMBOLS = /* @__PURE__ */ new Set([
+  "LEC",
+  "USDT",
+  "USDC",
+  "ETH",
+  "WETH",
+  "BTC",
+  "WBTC",
+  "SOL",
+  "XMR",
+  "ZEC",
+  "DAI",
+  "USD",
+  "TUSD",
+  "BUSD",
+  "FDUSD",
+  "EUR",
+  // Official testnet demo symbols (mixed case, issuer-only).
+  "tUSDT",
+  "zETH",
+  "zBTC"
+]);
+var OFFICIAL_DEMO_SYMBOLS = /* @__PURE__ */ new Set(["tUSDT", "zETH", "zBTC"]);
+var LECTK1_OP_DOMAINS = {
+  [LECTK1_OP_CREATE]: "LEC_ASSET_CREATE_V1\0",
+  [LECTK1_OP_MINT]: "LEC_ASSET_MINT_V1\0",
+  [LECTK1_OP_BURN]: "LEC_ASSET_BURN_V1\0",
+  [LECTK1_OP_TRANSFER]: "LEC_ASSET_TRANSFER_V1\0",
+  [LECTK1_OP_FREEZE]: "LEC_ASSET_FREEZE_V1\0",
+  [LECTK1_OP_UNFREEZE]: "LEC_ASSET_FREEZE_V1\0",
+  [LECTK1_OP_UPDATE_METADATA]: "LEC_ASSET_META_V1\0",
+  [LECTK1_OP_LOCK_METADATA]: "LEC_ASSET_META_V1\0",
+  [LECTK1_OP_TRANSFER_OWNERSHIP]: "LEC_ASSET_OWNER_V1\0",
+  [LECTK1_OP_RENOUNCE_AUTHORITY]: "LEC_ASSET_RENOUNCE_V1\0"
+};
+function lectK1OpDomain(op) {
+  const d = LECTK1_OP_DOMAINS[op];
+  if (!d) throw new LecError("E-1103", `LECTK1_INVALID: unknown op ${op}`);
+  return d;
+}
+function hasLectK1Magic(bytes) {
+  if (bytes.length < LECTK1_MAGIC_BYTES) return false;
+  for (let i = 0; i < LECTK1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECTK1_MAGIC.charCodeAt(i)) return false;
+  }
+  return true;
+}
+function chainIdHashOf(chainId) {
+  return sha256(utf8Encode(`${LEC_CHAIN_ID_DOMAIN}${chainId}`)).slice(0, 8);
+}
+function deriveAssetId(creatorPkh, creationTxid) {
+  if (creatorPkh.length !== 20 || creationTxid.length !== 32) {
+    throw new LecError("E-1103", "LECTK1_INVALID: deriveAssetId field length mismatch");
+  }
+  const buf = new Uint8Array(ASSET_ID_DOMAIN.length + 20 + 32);
+  buf.set(utf8Encode(ASSET_ID_DOMAIN), 0);
+  buf.set(creatorPkh, ASSET_ID_DOMAIN.length);
+  buf.set(creationTxid, ASSET_ID_DOMAIN.length + 20);
+  return sha256(buf);
+}
+function shortAssetId(assetIdHex) {
+  return `0x${assetIdHex.slice(0, 4)}\u2026${assetIdHex.slice(-4)}`;
+}
+function isZero32(b) {
+  if (b.length !== 32) return false;
+  for (let i = 0; i < 32; i++) if (b[i] !== 0) return false;
+  return true;
+}
+function isZero20(b) {
+  if (b.length !== 20) return false;
+  for (let i = 0; i < 20; i++) if (b[i] !== 0) return false;
+  return true;
+}
+var MAX_SAFE_BIGINT2 = BigInt(Number.MAX_SAFE_INTEGER);
+function isCanonicalEd25519Pubkey(pk) {
+  if (pk.length !== 32) return false;
+  let allZero = true;
+  for (let i = 0; i < 32; i++) if (pk[i] !== 0) allZero = false;
+  if (allZero) return false;
+  const dummySig = new Uint8Array(64);
+  dummySig[32] = 1;
+  return ed25519StrictCheck(pk, dummySig).ok;
+}
+function concatBytes3(parts) {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function readU64LE2(buf, off) {
+  let x = 0n;
+  for (let i = 7; i >= 0; i--) x = x << 8n | BigInt(buf[off + i] ?? 0);
+  return x;
+}
+function readU32LE(buf, off) {
+  return ((buf[off] ?? 0) | (buf[off + 1] ?? 0) << 8 | (buf[off + 2] ?? 0) << 16 | (buf[off + 3] ?? 0) << 24) >>> 0;
+}
+function readU16LE(buf, off) {
+  return ((buf[off] ?? 0) | (buf[off + 1] ?? 0) << 8) & 65535;
+}
+var ByteReader = class {
+  constructor(buf, offset, errPrefix) {
+    this.buf = buf;
+    this.offset = offset;
+    this.errPrefix = errPrefix;
+  }
+  get remaining() {
+    return this.buf.length - this.offset;
+  }
+  need(n, label) {
+    if (this.offset + n > this.buf.length) {
+      throw new LecError("E-1103", `${this.errPrefix}: truncated at ${label}`);
+    }
+  }
+  u8(label) {
+    this.need(1, label);
+    return this.buf[this.offset++];
+  }
+  u16le(label) {
+    this.need(2, label);
+    const v = readU16LE(this.buf, this.offset);
+    this.offset += 2;
+    return v;
+  }
+  u16be(label) {
+    this.need(2, label);
+    const v = (this.buf[this.offset] ?? 0) << 8 | (this.buf[this.offset + 1] ?? 0);
+    this.offset += 2;
+    return v;
+  }
+  u32le(label) {
+    this.need(4, label);
+    const v = readU32LE(this.buf, this.offset);
+    this.offset += 4;
+    return v;
+  }
+  u64le(label) {
+    this.need(8, label);
+    const v = readU64LE2(this.buf, this.offset);
+    this.offset += 8;
+    return v;
+  }
+  bytes(n, label) {
+    this.need(n, label);
+    const out = this.buf.slice(this.offset, this.offset + n);
+    this.offset += n;
+    return out;
+  }
+};
+var NAME_FORBIDDEN_RE = /[\u0000-\u001F\u0080-\u009F\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B-\u200D\uFEFF]/;
+var DESC_FORBIDDEN_RE = /[\u0000-\u001F\u0080-\u009F\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B\u200D\uFEFF]/;
+var utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+function validateAssetNameBytes(raw) {
+  if (raw.length < 1 || raw.length > 32) {
+    throw new LecError("E-1103", `NAME_INVALID: name must be 1..32 UTF-8 bytes (got ${raw.length})`);
+  }
+  let name;
+  try {
+    name = utf8Fatal.decode(raw);
+  } catch {
+    throw new LecError("E-1103", "NAME_INVALID: name is not valid UTF-8");
+  }
+  if (NAME_FORBIDDEN_RE.test(name)) {
+    throw new LecError("E-1103", "NAME_INVALID: bidi/control/zero-width characters are not allowed in name");
+  }
+  const trimmed = name.trim();
+  if (trimmed.length === 0) throw new LecError("E-1103", "NAME_INVALID: name must contain a visible character");
+  return trimmed;
+}
+function validateAssetSymbolBytes(raw, allowOfficialDemo = false) {
+  if (raw.length < 2 || raw.length > 10) {
+    throw new LecError("E-1103", `SYMBOL_INVALID: symbol must be 2..10 ASCII bytes (got ${raw.length})`);
+  }
+  let symbol = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    const isDigit = c >= 48 && c <= 57;
+    const isUpper = c >= 65 && c <= 90;
+    const isLower = c >= 97 && c <= 122;
+    const mixedCaseAllowed = allowOfficialDemo && isLower;
+    if (!isDigit && !isUpper && !mixedCaseAllowed) {
+      throw new LecError("E-1103", "SYMBOL_INVALID: symbol must match ^[A-Z0-9]{2,10}$ (ASCII uppercase/digits only)");
+    }
+    symbol += String.fromCharCode(c);
+  }
+  if (!/^[A-Z0-9]{2,10}$/.test(symbol) && !OFFICIAL_DEMO_SYMBOLS.has(symbol)) {
+    throw new LecError("E-1103", "SYMBOL_INVALID: symbol must match ^[A-Z0-9]{2,10}$ (ASCII uppercase/digits only)");
+  }
+  if (symbol.normalize("NFKC") !== symbol) {
+    throw new LecError("E-1103", "SYMBOL_INVALID: symbol must equal its NFKC form");
+  }
+  return symbol;
+}
+function validateAssetDescriptionBytes(raw) {
+  if (raw.length > 256) {
+    throw new LecError("E-1103", `TEXT_INVALID: description must be \u2264 256 UTF-8 bytes (got ${raw.length})`);
+  }
+  let description;
+  try {
+    description = utf8Fatal.decode(raw);
+  } catch {
+    throw new LecError("E-1103", "TEXT_INVALID: description is not valid UTF-8");
+  }
+  if (DESC_FORBIDDEN_RE.test(description)) {
+    throw new LecError("E-1103", "TEXT_INVALID: control/bidi/zero-width characters are not allowed in description");
+  }
+  return description;
+}
+var PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+var PNG_VALID_PAIRS = {
+  0: [1, 2, 4, 8, 16],
+  2: [8, 16],
+  3: [1, 2, 4, 8],
+  4: [8, 16],
+  6: [8, 16]
+};
+function asciiAt(buf, off, len) {
+  let s = "";
+  for (let i = 0; i < len; i++) s += String.fromCharCode(buf[off + i] ?? 0);
+  return s;
+}
+function u32beAt(buf, off) {
+  return ((buf[off] ?? 0) << 24 | (buf[off + 1] ?? 0) << 16 | (buf[off + 2] ?? 0) << 8 | (buf[off + 3] ?? 0)) >>> 0;
+}
+function u24leAt(buf, off) {
+  return ((buf[off] ?? 0) | (buf[off + 1] ?? 0) << 8 | (buf[off + 2] ?? 0) << 16) >>> 0;
+}
+function validatePng(bytes) {
+  if (bytes.length < 8 + 12 + 13 + 12) {
+    throw new LecError("E-1103", "ICON_TRUNCATED: PNG too short");
+  }
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== PNG_SIG[i]) throw new LecError("E-1103", "ICON_INVALID_MAGIC: not a PNG signature");
+  }
+  let o = 8;
+  let chunks = 0;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  while (o < bytes.length) {
+    if (chunks >= MAX_ICON_CHUNKS_PNG) {
+      throw new LecError("E-1103", "ICON_INVALID_MAGIC: PNG has more than 64 chunks");
+    }
+    if (o + 12 > bytes.length) throw new LecError("E-1103", "ICON_TRUNCATED: PNG chunk header overruns file");
+    const len = u32beAt(bytes, o);
+    const type = asciiAt(bytes, o + 4, 4);
+    const dataOff = o + 8;
+    if (len > bytes.length || dataOff + len + 4 > bytes.length) {
+      throw new LecError("E-1103", "ICON_TRUNCATED: PNG chunk length overruns file");
+    }
+    if (!sawIhdr) {
+      if (type !== "IHDR" || len !== 13) {
+        throw new LecError("E-1103", "ICON_INVALID_MAGIC: first PNG chunk must be IHDR(13)");
+      }
+      width = u32beAt(bytes, dataOff);
+      height = u32beAt(bytes, dataOff + 4);
+      const bitDepth = bytes[dataOff + 8] ?? 0;
+      const colorType = bytes[dataOff + 9] ?? 0;
+      const compression = bytes[dataOff + 10] ?? 0;
+      const filter = bytes[dataOff + 11] ?? 0;
+      const interlace = bytes[dataOff + 12] ?? 0;
+      if (width < 1 || height < 1) throw new LecError("E-1103", "ICON_INVALID_MAGIC: PNG zero dimension");
+      if (width > MAX_ICON_DIMENSION || height > MAX_ICON_DIMENSION) {
+        throw new LecError("E-1103", `ICON_DIMENSIONS: PNG ${width}x${height} exceeds ${MAX_ICON_DIMENSION}x${MAX_ICON_DIMENSION}`);
+      }
+      const allowedDepths = PNG_VALID_PAIRS[colorType];
+      if (!allowedDepths || !allowedDepths.includes(bitDepth)) {
+        throw new LecError("E-1103", "ICON_INVALID_MAGIC: PNG invalid bit depth/color type pair");
+      }
+      if (compression !== 0 || filter !== 0 || interlace > 1) {
+        throw new LecError("E-1103", "ICON_INVALID_MAGIC: PNG invalid IHDR method flags");
+      }
+      sawIhdr = true;
+    }
+    chunks++;
+    const next = dataOff + len + 4;
+    if (type === "IEND") {
+      if (len !== 0) throw new LecError("E-1103", "ICON_INVALID_MAGIC: PNG IEND must be empty");
+      if (next !== bytes.length) {
+        throw new LecError("E-1103", "ICON_TRUNCATED: trailing bytes after PNG IEND");
+      }
+      sawIend = true;
+      o = next;
+      break;
+    }
+    o = next;
+  }
+  if (!sawIhdr || !sawIend) throw new LecError("E-1103", "ICON_TRUNCATED: PNG missing IEND");
+  return { width, height };
+}
+function validateWebp(bytes) {
+  if (bytes.length < 20) throw new LecError("E-1103", "ICON_TRUNCATED: WebP too short");
+  if (asciiAt(bytes, 0, 4) !== "RIFF" || asciiAt(bytes, 8, 4) !== "WEBP") {
+    throw new LecError("E-1103", "ICON_INVALID_MAGIC: not a RIFF/WEBP container");
+  }
+  const riffSize = readU32LE(bytes, 4);
+  if (riffSize + 8 !== bytes.length) {
+    throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP RIFF size mismatch");
+  }
+  const fourcc = asciiAt(bytes, 12, 4);
+  const chunkLen = readU32LE(bytes, 16);
+  if (20 + chunkLen > bytes.length) {
+    throw new LecError("E-1103", "ICON_TRUNCATED: WebP chunk overruns file");
+  }
+  const d = 20;
+  let width = 0;
+  let height = 0;
+  if (fourcc === "VP8 ") {
+    if (chunkLen < 10) throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP VP8 chunk too short");
+    if (bytes[d + 3] !== 157 || bytes[d + 4] !== 1 || bytes[d + 5] !== 42) {
+      throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP VP8 start code missing");
+    }
+    width = readU16LE(bytes, d + 6) & 16383;
+    height = readU16LE(bytes, d + 8) & 16383;
+  } else if (fourcc === "VP8L") {
+    if (chunkLen < 5) throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP VP8L chunk too short");
+    if (bytes[d] !== 47) throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP VP8L signature missing");
+    const bits = readU32LE(bytes, d + 1);
+    width = (bits & 16383) + 1;
+    height = (bits >>> 14 & 16383) + 1;
+  } else if (fourcc === "VP8X") {
+    if (chunkLen < 10) throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP VP8X chunk too short");
+    width = 1 + u24leAt(bytes, d + 4);
+    height = 1 + u24leAt(bytes, d + 7);
+  } else {
+    throw new LecError("E-1103", "ICON_INVALID_MAGIC: unsupported WebP chunk");
+  }
+  if (width < 1 || height < 1) throw new LecError("E-1103", "ICON_INVALID_MAGIC: WebP zero dimension");
+  if (width > MAX_ICON_DIMENSION || height > MAX_ICON_DIMENSION) {
+    throw new LecError("E-1103", `ICON_DIMENSIONS: WebP ${width}x${height} exceeds ${MAX_ICON_DIMENSION}x${MAX_ICON_DIMENSION}`);
+  }
+  return { width, height };
+}
+function validateIconBytes(bytes, declaredMime) {
+  if (bytes.length > MAX_ICON_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: icon ${bytes.length} B exceeds ${MAX_ICON_BYTES} B`);
+  }
+  if (bytes.length === 0) throw new LecError("E-1103", "ICON_INVALID_MAGIC: empty icon body");
+  let mime;
+  let dims;
+  if (bytes.length >= 8 && PNG_SIG.every((b, i) => bytes[i] === b)) {
+    dims = validatePng(bytes);
+    mime = "image/png";
+  } else if (bytes.length >= 12 && asciiAt(bytes, 0, 4) === "RIFF" && asciiAt(bytes, 8, 4) === "WEBP") {
+    dims = validateWebp(bytes);
+    mime = "image/webp";
+  } else {
+    throw new LecError("E-1103", "ICON_INVALID_MAGIC: icon must be a real PNG or WebP binary (SVG/HTML/JPEG rejected)");
+  }
+  if (declaredMime !== void 0 && declaredMime !== null) {
+    const norm = declaredMime.split(";")[0].trim().toLowerCase();
+    if (norm !== mime) {
+      throw new LecError("E-1103", `ICON_MIME_MISMATCH: declared ${norm || "none"} but bytes are ${mime}`);
+    }
+  }
+  return { mime, width: dims.width, height: dims.height, byte_len: bytes.length };
+}
+function iconCodeToMime(code) {
+  if (code === 1) return "image/png";
+  if (code === 2) return "image/webp";
+  return null;
+}
+function computeAssetMetadataHash(p) {
+  const iconSha = p.iconSha256Hex ? fromHex(p.iconSha256Hex) : new Uint8Array(32);
+  const parts = [
+    utf8Encode(ASSET_META_DOMAIN),
+    utf8Encode(p.name),
+    Uint8Array.of(0),
+    utf8Encode(p.description),
+    Uint8Array.of(0),
+    iconSha,
+    Uint8Array.of(p.iconMimeCode & 255)
+  ];
+  return toHex(sha256(concatBytes3(parts)));
+}
+function fixOutpointCheck(txidHex, vout) {
+  return `${txidHex}:${vout}`;
+}
+function readUtxoInputs(r, max, label, seen) {
+  const count = r.u8(`${label}.inputs_count`);
+  if (count > max) throw new LecError("E-1103", `LECTK1_INVALID: ${label} has ${count} inputs > ${max}`);
+  const inputs = [];
+  for (let i = 0; i < count; i++) {
+    const prevTxid = r.bytes(32, `${label}.inputs[${i}].prev_txid`);
+    const prevVout = r.u16le(`${label}.inputs[${i}].prev_vout`);
+    const key = `${toHex(prevTxid)}:${prevVout}`;
+    if (seen.has(key)) {
+      throw new LecError("E-1103", `LECTK1_INVALID: duplicate input outpoint ${key} inside one transaction`);
+    }
+    seen.add(key);
+    inputs.push({ prevTxid, prevVout });
+  }
+  return inputs;
+}
+function readUtxoOutputs(r, max, label) {
+  const count = r.u8(`${label}.outputs_count`);
+  if (count > max) throw new LecError("E-1103", `LECTK1_INVALID: ${label} has ${count} outputs > ${max}`);
+  const outputs = [];
+  let outSum = 0n;
+  for (let i = 0; i < count; i++) {
+    const valueLem = r.u64le(`${label}.outputs[${i}].value`);
+    const accountId = r.bytes(20, `${label}.outputs[${i}].account_id`);
+    if (valueLem <= 0n) throw new LecError("E-1103", `LECTK1_INVALID: output ${i} value_lem must be > 0`);
+    if (valueLem > LECT1_MAX_VALUE_LEM || valueLem > MAX_SAFE_BIGINT2) {
+      throw new LecError("E-1103", `LECTK1_INVALID: output ${i} value_lem exceeds the allowed cap`);
+    }
+    if (isZero20(accountId)) throw new LecError("E-1103", `ACCOUNT_INVALID: output ${i} account_id is zero`);
+    outSum += valueLem;
+    if (outSum > MAX_SUPPLY_LEM) throw new LecError("E-1106", "LECTK1_INVALID: total output value exceeds MAX_SUPPLY");
+    outputs.push({ valueLem, accountId });
+  }
+  return outputs;
+}
+function checkFlags(flags) {
+  const allowed = LECTK1_FLAG_METADATA_MUTABLE | LECTK1_FLAG_OFFICIAL_TESTNET | LECTK1_FLAG_FREEZABLE;
+  if ((flags & ~allowed) !== 0) {
+    throw new LecError("E-1103", `FLAGS_INVALID: reserved flag bits set (flags=0x${flags.toString(16)})`);
+  }
+}
+function checkDecimals(decimals) {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 9) {
+    throw new LecError("E-1103", `DECIMALS_RANGE: decimals ${decimals} outside [0, 9]`);
+  }
+}
+function checkSupply(which, v) {
+  if (v <= 0n || v > ASSET_MAX_SUPPLY_BASE) {
+    throw new LecError("E-1103", `SUPPLY_INVALID: ${which} ${v.toString()} outside (0, ${ASSET_MAX_SUPPLY_BASE.toString()}]`);
+  }
+}
+function checkAmount(v) {
+  if (v === void 0 || v <= 0n || v > ASSET_MAX_SUPPLY_BASE) {
+    throw new LecError("E-1103", `AMOUNT_INVALID: amount ${v === void 0 ? "missing" : v.toString()} outside (0, ${ASSET_MAX_SUPPLY_BASE.toString()}]`);
+  }
+  return v;
+}
+function lectK1TxidFromCanonical(op, canonical) {
+  return sha256(concatBytes3([utf8Encode(TOKEN_TXID_DOMAIN), utf8Encode(lectK1OpDomain(op)), canonical]));
+}
+function parseLectK1Tx(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECTK1_INVALID: tx must be bytes");
+  if (bytes.length > LECTK1_MAX_TX_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECTK1 tx ${bytes.length} B exceeds ${LECTK1_MAX_TX_BYTES} B`);
+  }
+  const OVERHEAD = LECTK1_MAGIC_BYTES + 1 + 1 + 1 + 8 + 32 + 1 + 8 + 32 + 8 + 64 + 4;
+  if (bytes.length < OVERHEAD) {
+    throw new LecError("E-1103", `LECTK1_INVALID: tx truncated (${bytes.length} B < ${OVERHEAD} B)`);
+  }
+  for (let i = 0; i < LECTK1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECTK1_MAGIC.charCodeAt(i)) {
+      throw new LecError("E-1103", "LECTK1_INVALID: bad magic (expected LECTK1)");
+    }
+  }
+  const r = new ByteReader(bytes, LECTK1_MAGIC_BYTES, "LECTK1_INVALID");
+  const version = r.u8("version");
+  if (version !== TOKEN_TX_VERSION) throw new LecError("E-1103", `LECTK1_INVALID: unsupported version ${version}`);
+  const op = r.u8("op");
+  if (!LECTK1_OP_DOMAINS[op]) throw new LecError("E-1103", `LECTK1_INVALID: unknown op ${op}`);
+  const reserved = r.u8("reserved");
+  if (reserved !== 0) throw new LecError("E-1103", "LECTK1_INVALID: reserved byte must be 0");
+  const chainIdHash = r.bytes(8, "chain_id_hash");
+  const genesisHash = r.bytes(32, "genesis_hash");
+  const networkId = r.u8("network_id");
+  if (networkId !== LECT1_NETWORK_ID) {
+    throw new LecError(
+      "E-1103",
+      `LECTK1_INVALID: network_id 0x${networkId.toString(16)} != expected testnet 0x${LECT1_NETWORK_ID.toString(16)}`
+    );
+  }
+  const expiryHeight = r.u64le("expiry_height");
+  if (expiryHeight > MAX_SAFE_BIGINT2) throw new LecError("E-1103", "LECTK1_INVALID: expiry_height outside the safe integer range");
+  const signerPk = r.bytes(32, "signer_pk");
+  if (isZero32(signerPk)) throw new LecError("E-1103", "LECTK1_INVALID: signer_pk must not be zero");
+  const nonce = r.u64le("nonce");
+  const tx = {
+    version,
+    op,
+    chainIdHash,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    signerPk,
+    signerPkh: publicAccountId(signerPk),
+    nonce,
+    signature: new Uint8Array(64),
+    raw: bytes,
+    canonical: new Uint8Array(0),
+    sigHash: new Uint8Array(0),
+    txid: new Uint8Array(0),
+    txidHex: "",
+    inputs: [],
+    outputs: []
+  };
+  const seenOutpoints = /* @__PURE__ */ new Set();
+  switch (op) {
+    case LECTK1_OP_CREATE: {
+      const nameLen = r.u8("name_len");
+      if (nameLen < 1 || nameLen > 32) throw new LecError("E-1103", `NAME_INVALID: name_len ${nameLen} outside 1..32`);
+      const name = validateAssetNameBytes(r.bytes(nameLen, "name"));
+      const symLen = r.u8("symbol_len");
+      if (symLen < 2 || symLen > 10) throw new LecError("E-1103", `SYMBOL_INVALID: symbol_len ${symLen} outside 2..10`);
+      const symbol = validateAssetSymbolBytes(r.bytes(symLen, "symbol"), true);
+      const decimals = r.u8("decimals");
+      checkDecimals(decimals);
+      const initialSupply = r.u64le("initial_supply");
+      const maxSupply = r.u64le("max_supply");
+      checkSupply("initial_supply", initialSupply);
+      checkSupply("max_supply", maxSupply);
+      if (initialSupply > maxSupply) throw new LecError("E-1103", "SUPPLY_INVALID: initial_supply > max_supply");
+      const flags = r.u8("flags");
+      checkFlags(flags);
+      const iconMime = r.u8("icon_mime");
+      if (iconMime !== 0 && iconMime !== 1 && iconMime !== 2) throw new LecError("E-1103", "LECTK1_INVALID: icon_mime must be 0, 1 or 2");
+      const iconSha = r.bytes(32, "icon_sha256");
+      if (iconMime === 0 && !isZero32(iconSha)) throw new LecError("E-1103", "LECTK1_INVALID: icon_sha256 must be zero when icon_mime=0");
+      if (iconMime !== 0 && isZero32(iconSha)) throw new LecError("E-1103", "LECTK1_INVALID: icon_sha256 must be non-zero when icon_mime!=0");
+      const descLen = r.u16le("description_len");
+      if (descLen > 256) throw new LecError("E-1103", `TEXT_INVALID: description_len ${descLen} > 256`);
+      const description = validateAssetDescriptionBytes(r.bytes(descLen, "description"));
+      const creationFeeLem = r.u64le("creation_fee_lem");
+      if (creationFeeLem !== ASSET_CREATION_FEE_LEM) {
+        throw new LecError("E-1103", `FEE_MISMATCH: creation_fee_lem ${creationFeeLem.toString()} != ${ASSET_CREATION_FEE_LEM.toString()}`);
+      }
+      const inputs = readUtxoInputs(r, MAX_ASSET_OP_INPUTS, "CREATE", seenOutpoints);
+      if (inputs.length < 1) throw new LecError("E-1103", "LECTK1_INVALID: CREATE requires 1..8 inputs");
+      const outputs = readUtxoOutputs(r, MAX_ASSET_OP_OUTPUTS, "CREATE");
+      Object.assign(tx, {
+        name,
+        symbol,
+        decimals,
+        initialSupply,
+        maxSupply,
+        flags,
+        iconMimeCode: iconMime,
+        iconSha256: isZero32(iconSha) ? null : iconSha,
+        description,
+        creationFeeLem,
+        inputs,
+        outputs
+      });
+      break;
+    }
+    case LECTK1_OP_MINT: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const toAccount = r.bytes(20, "to_account");
+      if (isZero20(toAccount)) throw new LecError("E-1103", "ACCOUNT_INVALID: to_account is zero");
+      const amount = checkAmount(r.u64le("amount"));
+      Object.assign(tx, { assetId, toAccount, amount });
+      break;
+    }
+    case LECTK1_OP_BURN: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const amount = checkAmount(r.u64le("amount"));
+      Object.assign(tx, { assetId, amount });
+      break;
+    }
+    case LECTK1_OP_TRANSFER: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const toAccount = r.bytes(20, "to_account");
+      if (isZero20(toAccount)) throw new LecError("E-1103", "ACCOUNT_INVALID: to_account is zero");
+      const amount = checkAmount(r.u64le("amount"));
+      Object.assign(tx, { assetId, toAccount, amount });
+      break;
+    }
+    case LECTK1_OP_FREEZE:
+    case LECTK1_OP_UNFREEZE: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const targetAccount = r.bytes(20, "target_account");
+      if (isZero20(targetAccount)) throw new LecError("E-1103", "ACCOUNT_INVALID: target_account is zero");
+      Object.assign(tx, { assetId, targetAccount });
+      break;
+    }
+    case LECTK1_OP_UPDATE_METADATA: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const nameLen = r.u8("name_len");
+      if (nameLen < 1 || nameLen > 32) throw new LecError("E-1103", `NAME_INVALID: name_len ${nameLen} outside 1..32`);
+      const name = validateAssetNameBytes(r.bytes(nameLen, "name"));
+      const descLen = r.u16le("description_len");
+      if (descLen > 256) throw new LecError("E-1103", `TEXT_INVALID: description_len ${descLen} > 256`);
+      const description = validateAssetDescriptionBytes(r.bytes(descLen, "description"));
+      const iconMime = r.u8("icon_mime");
+      if (iconMime !== 0 && iconMime !== 1 && iconMime !== 2) throw new LecError("E-1103", "LECTK1_INVALID: icon_mime must be 0, 1 or 2");
+      const iconSha = r.bytes(32, "icon_sha256");
+      if (iconMime === 0 && !isZero32(iconSha)) throw new LecError("E-1103", "LECTK1_INVALID: icon_sha256 must be zero when icon_mime=0");
+      if (iconMime !== 0 && isZero32(iconSha)) throw new LecError("E-1103", "LECTK1_INVALID: icon_sha256 must be non-zero when icon_mime!=0");
+      Object.assign(tx, { assetId, name, description, iconMimeCode: iconMime, iconSha256: isZero32(iconSha) ? null : iconSha });
+      break;
+    }
+    case LECTK1_OP_LOCK_METADATA: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      Object.assign(tx, { assetId });
+      break;
+    }
+    case LECTK1_OP_TRANSFER_OWNERSHIP: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const newOwnerPk = r.bytes(32, "new_owner_pk");
+      if (!isCanonicalEd25519Pubkey(newOwnerPk)) {
+        throw new LecError("E-1103", "PUBKEY_INVALID: new_owner_pk must be a canonical non-zero Ed25519 public key");
+      }
+      Object.assign(tx, { assetId, newOwnerPk });
+      break;
+    }
+    case LECTK1_OP_RENOUNCE_AUTHORITY: {
+      const assetId = r.bytes(32, "asset_id");
+      if (isZero32(assetId)) throw new LecError("E-1103", "LECTK1_INVALID: asset_id must not be native LEC");
+      const scope = r.u8("scope");
+      if (scope < 1 || scope > 7) throw new LecError("E-1103", `RENOUNCE_SCOPE_INVALID: scope ${scope} outside 1..7`);
+      Object.assign(tx, { assetId, scope });
+      break;
+    }
+    default:
+      throw new LecError("E-1103", `LECTK1_INVALID: unknown op ${op}`);
+  }
+  const canonicalEnd = bytes.length - 68;
+  if (r.offset !== canonicalEnd) {
+    throw new LecError(
+      "E-1103",
+      `LECTK1_INVALID: op body ends at ${r.offset} but canonical prefix must end at ${canonicalEnd} (trailing bytes rejected)`
+    );
+  }
+  const canonical = bytes.slice(0, canonicalEnd);
+  const signature = bytes.slice(canonicalEnd, canonicalEnd + 64);
+  const declared = new DataView(bytes.buffer, bytes.byteOffset + canonicalEnd + 64, 4).getUint32(0, true);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `LECTK1_INVALID: tx_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  tx.canonical = canonical;
+  tx.signature = signature;
+  tx.sigHash = sha256(concatBytes3([utf8Encode(lectK1OpDomain(op)), canonical]));
+  tx.txid = lectK1TxidFromCanonical(op, canonical);
+  tx.txidHex = toHex(tx.txid);
+  return tx;
+}
+async function verifyLectK1Signature(tx) {
+  const strict = ed25519StrictCheck(tx.signerPk, tx.signature);
+  if (!strict.ok) return { ok: false, reason: strict.reason ?? "non-canonical signature" };
+  const ok = await verifyEd25519(tx.signerPk, tx.signature, tx.sigHash);
+  return ok ? { ok: true } : { ok: false, reason: "Ed25519 signature invalid" };
+}
+function requireAsset(port, assetId) {
+  const asset = port.getAsset(toHex(assetId));
+  if (!asset) {
+    throw new LecError("E-0404", `ASSET_NOT_FOUND: asset ${toHex(assetId).slice(0, 16)}\u2026 does not exist`);
+  }
+  return asset;
+}
+function requireSignerPkh(tx) {
+  return toHex(tx.signerPkh);
+}
+function requireOwner(asset, signerPkh, kind) {
+  if (asset.mint_authority_pkh === null) {
+    if (kind === "mint") throw new LecError("E-1103", `MINT_RENOUNCED: mint authority of ${asset.symbol} is renounced (NULL)`, { httpStatus: 403 });
+    if (kind === "meta") throw new LecError("E-1103", `METADATA_LOCKED: owner authority of ${asset.symbol} is renounced`, { httpStatus: 403 });
+    throw new LecError("E-1103", `OWNER_MISMATCH: ${asset.symbol} has no owner authority`, { httpStatus: 403 });
+  }
+  if (asset.mint_authority_pkh !== signerPkh) {
+    if (kind === "mint") throw new LecError("E-1103", `OWNER_MISMATCH: signer is not the mint authority of ${asset.symbol}`, { httpStatus: 403 });
+    throw new LecError("E-1103", `OWNER_MISMATCH: signer is not the owner of ${asset.symbol}`, { httpStatus: 403 });
+  }
+}
+function requireFreezeAuthority(asset, signerPkh) {
+  if (asset.freeze_authority_pkh === null) {
+    throw new LecError("E-1103", `FREEZE_RENOUNCED: freeze authority of ${asset.symbol} is renounced (NULL)`, { httpStatus: 403 });
+  }
+  if (asset.freeze_authority_pkh !== signerPkh) {
+    throw new LecError("E-1103", `AUTHORITY_MISMATCH: signer is not the freeze authority of ${asset.symbol}`, { httpStatus: 403 });
+  }
+}
+function creditBalance(port, assetIdHex, ownerHex, amount, height, asset) {
+  const prev = port.getBalance(assetIdHex, ownerHex);
+  if (prev?.frozen) {
+    throw new LecError("E-1103", `ACCOUNT_FROZEN: account ${ownerHex.slice(0, 12)}\u2026 is frozen for ${asset.symbol}`, { httpStatus: 403 });
+  }
+  const prevAmount = prev?.amount ?? 0n;
+  const nextAmount = prevAmount + amount;
+  if (nextAmount > ASSET_MAX_SUPPLY_BASE) throw new LecError("E-1103", "SUPPLY_INVALID: balance overflow");
+  port.putBalance(assetIdHex, ownerHex, { amount: nextAmount, frozen: prev?.frozen ?? false, updated_height: height });
+  if (prevAmount === 0n && nextAmount > 0n) {
+    port.putAsset({ ...asset, holders: asset.holders + 1 });
+  }
+}
+function debitBalance(port, assetIdHex, ownerHex, amount, height, asset) {
+  const prev = port.getBalance(assetIdHex, ownerHex);
+  if (prev?.frozen) {
+    throw new LecError("E-1103", `ACCOUNT_FROZEN: account ${ownerHex.slice(0, 12)}\u2026 is frozen for ${asset.symbol}`, { httpStatus: 403 });
+  }
+  if (!prev || prev.amount < amount) {
+    throw new LecError(
+      "E-1103",
+      `INSUFFICIENT_ASSET_BALANCE: need ${amount.toString()} ${asset.symbol}, have ${(prev?.amount ?? 0n).toString()}`
+    );
+  }
+  const nextAmount = prev.amount - amount;
+  port.putBalance(assetIdHex, ownerHex, { amount: nextAmount, frozen: prev.frozen, updated_height: height });
+  if (prev.amount > 0n && nextAmount === 0n) {
+    port.putAsset({ ...asset, holders: Math.max(0, asset.holders - 1) });
+  }
+}
+function settleLecInputs(port, inputs, outputs, signerPkhHex, txidHex, ctx) {
+  const seen = /* @__PURE__ */ new Set();
+  let inSum = 0n;
+  const spentKeys = [];
+  for (const inp of inputs) {
+    const txidHexIn = toHex(inp.prevTxid);
+    const key = fixOutpointCheck(txidHexIn, inp.prevVout);
+    if (seen.has(key)) throw new LecError("E-1103", `LECTK1_INVALID: duplicate input outpoint ${key}`);
+    seen.add(key);
+    const utxo = port.getUtxo(txidHexIn, inp.prevVout);
+    if (!utxo) throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+    if (utxo.spent) throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+    if (utxo.accountIdHex !== signerPkhHex) {
+      throw new LecError("E-1103", `INPUT_OWNER_MISMATCH: input ${key} is not owned by the signer`, { httpStatus: 422 });
+    }
+    inSum += utxo.valueLem;
+    spentKeys.push(key);
+  }
+  let outSum = 0n;
+  for (const o of outputs) outSum += o.valueLem;
+  if (inSum > MAX_SUPPLY_LEM) throw new LecError("E-1106", "VALUE_OVERFLOW: input sum exceeds MAX_SUPPLY");
+  for (const inp of inputs) {
+    const utxo = port.getUtxo(toHex(inp.prevTxid), inp.prevVout);
+    void utxo;
+  }
+  for (const inp of inputs) {
+    port.spendUtxo(toHex(inp.prevTxid), inp.prevVout, txidHex, ctx.nowSec);
+  }
+  for (let vout = 0; vout < outputs.length; vout++) {
+    const o = outputs[vout];
+    port.insertUtxo(txidHex, vout, toHex(o.accountId), o.valueLem, ctx.height);
+  }
+  return { inSum, outSum, net: inSum - outSum, spentKeys };
+}
+function checkIconRef(port, iconMimeCode, iconSha) {
+  if (iconMimeCode === 0 || !iconSha) return { shaHex: null, mime: null };
+  const shaHex = toHex(iconSha);
+  const meta = port.getIcon(shaHex);
+  if (!meta) throw new LecError("E-1103", `ICON_NOT_FOUND: icon ${shaHex.slice(0, 16)}\u2026 was never uploaded`);
+  const expectedMime = iconCodeToMime(iconMimeCode);
+  if (meta.mime !== expectedMime) {
+    throw new LecError("E-1103", `ICON_MIME_MISMATCH: tx declares ${expectedMime} but stored icon is ${meta.mime}`);
+  }
+  return { shaHex, mime: meta.mime };
+}
+function applyLectK1Op(port, tx, ctx) {
+  const signerPkh = requireSignerPkh(tx);
+  if (tx.expiryHeight !== 0n && BigInt(ctx.height) > tx.expiryHeight) {
+    throw new LecError("E-1103", `LECTK1_EXPIRED: tx expired at height ${tx.expiryHeight.toString()} (candidate ${ctx.height})`);
+  }
+  switch (tx.op) {
+    case LECTK1_OP_CREATE: {
+      if (port.countAssets() >= MAX_ASSETS) {
+        throw new LecError("E-1107", `ASSET_CAP_REACHED: free-tier cap ${MAX_ASSETS} assets reached`);
+      }
+      const symbol = tx.symbol;
+      const signerPkHex = toHex(tx.signerPk);
+      const isOperator = ctx.operatorPubkeyHex !== null && signerPkHex === ctx.operatorPubkeyHex.toLowerCase();
+      const flags = tx.flags ?? 0;
+      if ((flags & LECTK1_FLAG_OFFICIAL_TESTNET) !== 0 && !isOperator) {
+        throw new LecError("E-1103", "OFFICIAL_FLAG_FORBIDDEN: official_testnet flag is reserved for the pinned testnet issuer key", { httpStatus: 403 });
+      }
+      if (RESERVED_SYMBOLS.has(symbol) && !isOperator) {
+        throw new LecError("E-1103", `SYMBOL_RESERVED: symbol ${symbol} is reserved for the pinned testnet issuer`);
+      }
+      const icon = checkIconRef(port, tx.iconMimeCode ?? 0, tx.iconSha256 ?? null);
+      const settled = settleLecInputs(port, tx.inputs ?? [], tx.outputs ?? [], signerPkh, ctx.txidHex, ctx);
+      if (settled.inSum !== settled.outSum + ASSET_CREATION_FEE_LEM) {
+        throw new LecError(
+          "E-1103",
+          `VALUE_CONSERVATION: \u03A3in ${settled.inSum.toString()} != \u03A3out ${settled.outSum.toString()} + fee ${ASSET_CREATION_FEE_LEM.toString()}`
+        );
+      }
+      const creatorPkhBytes = tx.signerPkh;
+      const assetIdBytes = deriveAssetId(creatorPkhBytes, tx.txid);
+      const assetIdHex = toHex(assetIdBytes);
+      if (port.getAsset(assetIdHex)) {
+        throw new LecError("E-1104", `DUPLICATE_TXID: asset ${assetIdHex.slice(0, 16)}\u2026 already exists`, { httpStatus: 409 });
+      }
+      const metadataHash = computeAssetMetadataHash({
+        name: tx.name,
+        description: tx.description ?? "",
+        iconSha256Hex: icon.shaHex,
+        iconMimeCode: tx.iconMimeCode ?? 0
+      });
+      const initial = tx.initialSupply;
+      const row = {
+        asset_id: assetIdHex,
+        creator_pkh: signerPkh,
+        creator_pk: signerPkHex,
+        creation_txid: ctx.txidHex,
+        symbol,
+        name: tx.name,
+        decimals: tx.decimals,
+        initial_supply: initial,
+        total_supply: initial,
+        max_supply: tx.maxSupply,
+        minted_total: initial,
+        burned_total: 0n,
+        mint_authority_pkh: signerPkh,
+        freeze_authority_pkh: (flags & LECTK1_FLAG_FREEZABLE) !== 0 ? signerPkh : null,
+        metadata_mutable: (flags & LECTK1_FLAG_METADATA_MUTABLE) !== 0,
+        metadata_locked: false,
+        official_testnet: (flags & LECTK1_FLAG_OFFICIAL_TESTNET) !== 0,
+        icon_sha256: icon.shaHex,
+        icon_mime: icon.mime,
+        description: tx.description ?? "",
+        metadata_hash: metadataHash,
+        holders: initial > 0n ? 1 : 0,
+        created_height: ctx.height,
+        updated_height: null,
+        created_at: ctx.nowSec
+      };
+      port.putAsset(row);
+      port.putBalance(assetIdHex, signerPkh, { amount: initial, frozen: false, updated_height: ctx.height });
+      port.recordFee(ctx.txidHex, assetIdHex, signerPkh, ASSET_CREATION_FEE_LEM, ctx.height, ctx.nowSec);
+      return { assetId: assetIdHex, actorPkh: signerPkh, op: tx.op, feeLem: ASSET_CREATION_FEE_LEM };
+    }
+    case LECTK1_OP_MINT: {
+      const asset = requireAsset(port, tx.assetId);
+      requireOwner(asset, signerPkh, "mint");
+      const amount = tx.amount;
+      const nextSupply = asset.total_supply + amount;
+      if (nextSupply > asset.max_supply || nextSupply > ASSET_MAX_SUPPLY_BASE) {
+        throw new LecError(
+          "E-1103",
+          `MAX_SUPPLY_EXCEEDED: total_supply ${asset.total_supply.toString()} + ${amount.toString()} > max_supply ${asset.max_supply.toString()}`
+        );
+      }
+      const toHexAcct = toHex(tx.toAccount);
+      const updated = {
+        ...asset,
+        total_supply: nextSupply,
+        minted_total: asset.minted_total + amount,
+        updated_height: ctx.height
+      };
+      const updatedForCredit = updated;
+      creditBalance(port, asset.asset_id, toHexAcct, amount, ctx.height, updatedForCredit);
+      const after = port.getAsset(asset.asset_id);
+      port.putAsset({
+        ...updatedForCredit,
+        holders: after.holders,
+        total_supply: nextSupply,
+        minted_total: updatedForCredit.minted_total,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_BURN: {
+      const asset = requireAsset(port, tx.assetId);
+      const amount = tx.amount;
+      const bal = port.getBalance(asset.asset_id, signerPkh);
+      if (bal?.frozen) {
+        throw new LecError("E-1103", `ACCOUNT_FROZEN: frozen account cannot burn ${asset.symbol}`, { httpStatus: 403 });
+      }
+      if (!bal || bal.amount < amount) {
+        throw new LecError(
+          "E-1103",
+          `INSUFFICIENT_ASSET_BALANCE: cannot burn ${amount.toString()} ${asset.symbol} with balance ${(bal?.amount ?? 0n).toString()}`
+        );
+      }
+      debitBalance(port, asset.asset_id, signerPkh, amount, ctx.height, asset);
+      const after = port.getAsset(asset.asset_id);
+      port.putAsset({
+        ...after,
+        total_supply: asset.total_supply - amount,
+        burned_total: asset.burned_total + amount,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_TRANSFER: {
+      const asset = requireAsset(port, tx.assetId);
+      const amount = tx.amount;
+      const toHexAcct = toHex(tx.toAccount);
+      if (toHexAcct === signerPkh) {
+        throw new LecError("E-1103", "AMOUNT_INVALID: self-transfer is not allowed");
+      }
+      debitBalance(port, asset.asset_id, signerPkh, amount, ctx.height, asset);
+      const afterDebit = port.getAsset(asset.asset_id);
+      creditBalance(port, asset.asset_id, toHexAcct, amount, ctx.height, afterDebit);
+      const after = port.getAsset(asset.asset_id);
+      port.putAsset({ ...after, updated_height: ctx.height });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_FREEZE: {
+      const asset = requireAsset(port, tx.assetId);
+      requireFreezeAuthority(asset, signerPkh);
+      const target = toHex(tx.targetAccount);
+      const prev = port.getBalance(asset.asset_id, target);
+      port.putBalance(asset.asset_id, target, {
+        amount: prev?.amount ?? 0n,
+        frozen: true,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_UNFREEZE: {
+      const asset = requireAsset(port, tx.assetId);
+      requireFreezeAuthority(asset, signerPkh);
+      const target = toHex(tx.targetAccount);
+      const prev = port.getBalance(asset.asset_id, target);
+      port.putBalance(asset.asset_id, target, {
+        amount: prev?.amount ?? 0n,
+        frozen: false,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_UPDATE_METADATA: {
+      const asset = requireAsset(port, tx.assetId);
+      if (asset.metadata_locked || !asset.metadata_mutable) {
+        throw new LecError("E-1103", `METADATA_LOCKED: metadata of ${asset.symbol} is locked`, { httpStatus: 403 });
+      }
+      requireOwner(asset, signerPkh, "meta");
+      const icon = checkIconRef(port, tx.iconMimeCode ?? 0, tx.iconSha256 ?? null);
+      const metadataHash = computeAssetMetadataHash({
+        name: tx.name,
+        description: tx.description ?? "",
+        iconSha256Hex: icon.shaHex,
+        iconMimeCode: tx.iconMimeCode ?? 0
+      });
+      port.putAsset({
+        ...asset,
+        name: tx.name,
+        description: tx.description ?? "",
+        icon_sha256: icon.shaHex,
+        icon_mime: icon.mime,
+        metadata_hash: metadataHash,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_LOCK_METADATA: {
+      const asset = requireAsset(port, tx.assetId);
+      if (asset.metadata_locked) {
+        throw new LecError("E-1103", `METADATA_LOCKED: metadata of ${asset.symbol} is already locked`, { httpStatus: 403 });
+      }
+      requireOwner(asset, signerPkh, "meta");
+      port.putAsset({ ...asset, metadata_mutable: false, metadata_locked: true, updated_height: ctx.height });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_TRANSFER_OWNERSHIP: {
+      const asset = requireAsset(port, tx.assetId);
+      requireOwner(asset, signerPkh, "owner");
+      const newOwnerPkh = toHex(publicAccountId(tx.newOwnerPk));
+      const freezeAuthority = asset.freeze_authority_pkh === signerPkh ? newOwnerPkh : asset.freeze_authority_pkh;
+      port.putAsset({
+        ...asset,
+        mint_authority_pkh: newOwnerPkh,
+        freeze_authority_pkh: freezeAuthority,
+        updated_height: ctx.height
+      });
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    case LECTK1_OP_RENOUNCE_AUTHORITY: {
+      const asset = requireAsset(port, tx.assetId);
+      requireOwner(asset, signerPkh, "owner");
+      const scope = tx.scope;
+      const next = { ...asset, updated_height: ctx.height };
+      if ((scope & 1) !== 0) next.mint_authority_pkh = null;
+      if ((scope & 2) !== 0) next.freeze_authority_pkh = null;
+      if ((scope & 4) !== 0) {
+        next.metadata_mutable = false;
+        next.metadata_locked = true;
+      }
+      port.putAsset(next);
+      return { assetId: asset.asset_id, actorPkh: signerPkh, op: tx.op };
+    }
+    default:
+      throw new LecError("E-1103", `LECTK1_INVALID: unknown op ${tx.op}`);
+  }
+}
+var TOKEN_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS assets (
+    asset_id BLOB PRIMARY KEY CHECK(length(asset_id) = 32),
+    creator_pkh BLOB NOT NULL CHECK(length(creator_pkh) = 20),
+    creator_pk BLOB NOT NULL CHECK(length(creator_pk) = 32),
+    creation_txid BLOB NOT NULL UNIQUE CHECK(length(creation_txid) = 32),
+    symbol TEXT NOT NULL CHECK(length(symbol) BETWEEN 2 AND 10),
+    name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 32),
+    decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 9),
+    initial_supply INTEGER NOT NULL CHECK(initial_supply >= 0 AND initial_supply <= 9000000000000000),
+    total_supply INTEGER NOT NULL CHECK(total_supply >= 0 AND total_supply <= 9000000000000000),
+    max_supply INTEGER NOT NULL CHECK(max_supply >= 0 AND max_supply <= 9000000000000000),
+    minted_total INTEGER NOT NULL DEFAULT 0,
+    burned_total INTEGER NOT NULL DEFAULT 0,
+    mint_authority_pkh BLOB CHECK(mint_authority_pkh IS NULL OR length(mint_authority_pkh) = 20),
+    freeze_authority_pkh BLOB CHECK(freeze_authority_pkh IS NULL OR length(freeze_authority_pkh) = 20),
+    metadata_mutable INTEGER NOT NULL DEFAULT 1 CHECK(metadata_mutable IN (0,1)),
+    metadata_locked INTEGER NOT NULL DEFAULT 0 CHECK(metadata_locked IN (0,1)),
+    official_testnet INTEGER NOT NULL DEFAULT 0 CHECK(official_testnet IN (0,1)),
+    icon_sha256 BLOB CHECK(icon_sha256 IS NULL OR length(icon_sha256) = 32),
+    icon_mime TEXT CHECK(icon_mime IS NULL OR icon_mime IN ('image/png','image/webp')),
+    description TEXT NOT NULL DEFAULT '',
+    metadata_hash BLOB NOT NULL CHECK(length(metadata_hash) = 32),
+    holders INTEGER NOT NULL DEFAULT 0,
+    created_height INTEGER NOT NULL,
+    updated_height INTEGER,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS assets_creator ON assets(creator_pkh)`,
+  `CREATE INDEX IF NOT EXISTS assets_symbol ON assets(symbol)`,
+  `CREATE TABLE IF NOT EXISTS asset_balances (
+    asset_id BLOB NOT NULL CHECK(length(asset_id) = 32),
+    owner_pkh BLOB NOT NULL CHECK(length(owner_pkh) = 20),
+    amount INTEGER NOT NULL CHECK(amount >= 0 AND amount <= 9000000000000000),
+    frozen INTEGER NOT NULL DEFAULT 0 CHECK(frozen IN (0,1)),
+    updated_height INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, owner_pkh)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS asset_balances_owner ON asset_balances(owner_pkh)`,
+  `CREATE TABLE IF NOT EXISTS asset_icons (
+    sha256 BLOB PRIMARY KEY CHECK(length(sha256) = 32),
+    mime TEXT NOT NULL CHECK(mime IN ('image/png','image/webp')),
+    width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 256),
+    height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 256),
+    byte_len INTEGER NOT NULL CHECK(byte_len > 0 AND byte_len <= 32768),
+    bytes BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS asset_ops (
+    txid BLOB PRIMARY KEY CHECK(length(txid) = 32),
+    op INTEGER NOT NULL,
+    asset_id BLOB,
+    actor_pkh BLOB,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 8192),
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS asset_ops_height ON asset_ops(height)`,
+  `CREATE INDEX IF NOT EXISTS asset_ops_asset ON asset_ops(asset_id, height)`,
+  `CREATE TABLE IF NOT EXISTS asset_fees (
+    txid BLOB PRIMARY KEY CHECK(length(txid) = 32),
+    asset_id BLOB NOT NULL UNIQUE CHECK(length(asset_id) = 32),
+    payer_pkh BLOB NOT NULL CHECK(length(payer_pkh) = 20),
+    fee_lem INTEGER NOT NULL CHECK(fee_lem = 500000000),
+    height INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS asset_fees_height ON asset_fees(height)`,
+  `CREATE TABLE IF NOT EXISTS asset_nonces (
+    signer_pkh BLOB NOT NULL CHECK(length(signer_pkh) = 20),
+    nonce TEXT NOT NULL,
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    height INTEGER NOT NULL,
+    PRIMARY KEY (signer_pkh, nonce)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS asset_undo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    height INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    tbl TEXT NOT NULL,
+    key_a TEXT NOT NULL,
+    key_b TEXT NOT NULL DEFAULT '',
+    prev_row TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS asset_undo_height ON asset_undo(height)`
+];
+
+// src/amm.ts
+var MINIMUM_LIQUIDITY = 1000n;
+var AMM_FEE_BPS = 30;
+var AMM_MAX_RESERVE = ASSET_MAX_SUPPLY_BASE;
+var LECAMM1_OP_ADD_LIQUIDITY = 1;
+var LECAMM1_OP_REMOVE_LIQUIDITY = 2;
+var LECAMM1_OP_SWAP = 3;
+var LECAMM1_OP_DOMAINS = {
+  [LECAMM1_OP_ADD_LIQUIDITY]: "LEC_AMM_ADD_V1\0",
+  [LECAMM1_OP_REMOVE_LIQUIDITY]: "LEC_AMM_REMOVE_V1\0",
+  [LECAMM1_OP_SWAP]: "LEC_AMM_SWAP_V1\0"
+};
+function lecAmm1OpDomain(op) {
+  const d = LECAMM1_OP_DOMAINS[op];
+  if (!d) throw new LecError("E-1103", `LECAMM1_INVALID: unknown op ${op}`);
+  return d;
+}
+function hasLecAmm1Magic(bytes) {
+  if (bytes.length < LECAMM1_MAGIC_BYTES) return false;
+  for (let i = 0; i < LECAMM1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECAMM1_MAGIC.charCodeAt(i)) return false;
+  }
+  return true;
+}
+function isqrt(n) {
+  if (n < 0n) throw new RangeError("isqrt: negative");
+  if (n < 2n) return n;
+  let x = 1n << BigInt(n.toString(2).length + 1 >> 1);
+  for (; ; ) {
+    const y = x + n / x >> 1n;
+    if (y >= x) return x;
+    x = y;
+  }
+}
+function getAmountOut(amountIn, reserveIn, reserveOut) {
+  if (amountIn <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: amount_in must be > 0");
+  if (reserveIn <= 0n || reserveOut <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: reserve must be > 0");
+  const inWithFee = amountIn * 997n;
+  const numerator = inWithFee * reserveOut;
+  const denominator = reserveIn * 1000n + inWithFee;
+  return numerator / denominator;
+}
+function ceilDiv(num2, den) {
+  if (den <= 0n) throw new RangeError("ceilDiv: denominator must be > 0");
+  return (num2 + den - 1n) / den;
+}
+function addLiquidityFirst(amountA, amountB) {
+  if (amountA <= 0n || amountB <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: both deposit amounts must be > 0");
+  if (amountA > AMM_MAX_RESERVE || amountB > AMM_MAX_RESERVE) {
+    throw new LecError("E-1103", "AMOUNT_INVALID: deposit exceeds reserve cap");
+  }
+  const lpUser = isqrt(amountA * amountB) - MINIMUM_LIQUIDITY;
+  if (lpUser <= 0n) {
+    throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: isqrt(a*b) <= MINIMUM_LIQUIDITY(1000)");
+  }
+  return { lpUser, lpSupply: lpUser + MINIMUM_LIQUIDITY, lpLocked: MINIMUM_LIQUIDITY };
+}
+function addLiquidityNext(amountA, amountB, reserveA, reserveB, lpSupply) {
+  if (amountA <= 0n || amountB <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: both deposit amounts must be > 0");
+  if (reserveA <= 0n || reserveB <= 0n || lpSupply <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: empty pool");
+  const lpA = amountA * lpSupply / reserveA;
+  const lpB = amountB * lpSupply / reserveB;
+  const lpUser = lpA < lpB ? lpA : lpB;
+  if (lpUser <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: minted LP would be 0");
+  const usedA = ceilDiv(lpUser * reserveA, lpSupply);
+  const usedB = ceilDiv(lpUser * reserveB, lpSupply);
+  if (usedA > amountA || usedB > amountB) {
+    throw new LecError("E-1103", "SLIPPAGE_EXCEEDED: required deposit exceeds the signed maximum");
+  }
+  return { lpUser, usedA, usedB };
+}
+function removeLiquidityCalc(lpToBurn, reserveA, reserveB, lpSupply) {
+  if (lpToBurn <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: lp_to_burn must be > 0");
+  if (lpSupply <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: empty pool");
+  const outA = lpToBurn * reserveA / lpSupply;
+  const outB = lpToBurn * reserveB / lpSupply;
+  if (outA <= 0n || outB <= 0n) throw new LecError("E-1103", "INSUFFICIENT_OUTPUT: burn output would be 0");
+  if (outA >= reserveA || outB >= reserveB) {
+    throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: cannot drain the entire reserve");
+  }
+  return { outA, outB };
+}
+function assertKInvariant(reserve0Old, reserve1Old, reserve0New, reserve1New, in0, in1) {
+  const lhs = (reserve0New * 1000n - in0 * 3n) * (reserve1New * 1000n - in1 * 3n);
+  const rhs = reserve0Old * reserve1Old * 1000000n;
+  if (lhs < rhs) {
+    throw new LecError(
+      "E-1113",
+      `K_INVARIANT_VIOLATION: (${reserve0New.toString()}*1000-${in0.toString()}*3)*(${reserve1New.toString()}*1000-${in1.toString()}*3) < ${rhs.toString()}`
+    );
+  }
+}
+function priceImpactBps(amountIn, reserveIn, reserveOut, amountOut) {
+  if (amountIn <= 0n || reserveIn <= 0n || reserveOut <= 0n) return 0;
+  const execScaled = amountOut * 10000n * reserveIn / (amountIn * reserveOut);
+  const impact = 10000n - execScaled;
+  if (impact <= 0n) return 0;
+  if (impact > 10000n) return 1e4;
+  return Number(impact);
+}
+function compareAssetIds(a, b) {
+  for (let i = 0; i < 32; i++) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+function pairIdOf(asset0, asset1) {
+  const buf = new Uint8Array(POOL_ID_DOMAIN.length + 64);
+  buf.set(utf8Encode(POOL_ID_DOMAIN), 0);
+  buf.set(asset0, POOL_ID_DOMAIN.length);
+  buf.set(asset1, POOL_ID_DOMAIN.length + 32);
+  return sha256(buf);
+}
+function checkPositive(name, v) {
+  if (v === void 0 || v <= 0n || v > AMM_MAX_RESERVE) {
+    throw new LecError(
+      "E-1103",
+      `AMOUNT_INVALID: ${name} ${v === void 0 ? "missing" : v.toString()} outside (0, ${AMM_MAX_RESERVE.toString()}]`
+    );
+  }
+  return v;
+}
+function readUtxoInputsAmm(r, max) {
+  const count = r.u8("inputs_count");
+  if (count > max) throw new LecError("E-1103", `LECAMM1_INVALID: ${count} inputs > ${max}`);
+  const inputs = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < count; i++) {
+    const prevTxid = r.bytes(32, `inputs[${i}].prev_txid`);
+    const prevVout = r.u16le(`inputs[${i}].prev_vout`);
+    const key = `${toHex(prevTxid)}:${prevVout}`;
+    if (seen.has(key)) throw new LecError("E-1103", `LECAMM1_INVALID: duplicate input outpoint ${key} inside one transaction`);
+    seen.add(key);
+    inputs.push({ prevTxid, prevVout });
+  }
+  return inputs;
+}
+function readUtxoOutputsAmm(r, max) {
+  const count = r.u8("outputs_count");
+  if (count > max) throw new LecError("E-1103", `LECAMM1_INVALID: ${count} outputs > ${max}`);
+  const outputs = [];
+  let outSum = 0n;
+  for (let i = 0; i < count; i++) {
+    const valueLem = r.u64le(`outputs[${i}].value`);
+    const accountId = r.bytes(20, `outputs[${i}].account_id`);
+    if (valueLem <= 0n) throw new LecError("E-1103", `LECAMM1_INVALID: output ${i} value must be > 0`);
+    if (valueLem > MAX_SUPPLY_LEM) throw new LecError("E-1106", "LECAMM1_INVALID: output value exceeds MAX_SUPPLY");
+    if (isZero20(accountId)) throw new LecError("E-1103", "ACCOUNT_INVALID: output account_id is zero");
+    outSum += valueLem;
+    if (outSum > MAX_SUPPLY_LEM) throw new LecError("E-1106", "LECAMM1_INVALID: total output value exceeds MAX_SUPPLY");
+    outputs.push({ valueLem, accountId });
+  }
+  return outputs;
+}
+function checkPairOrder(assetA, assetB) {
+  if (compareAssetIds(assetA, assetB) >= 0) {
+    throw new LecError("E-1103", "PAIR_ORDER_INVALID: asset_a must be bytewise < asset_b (canonical sorted pair)");
+  }
+}
+function lecAmm1TxidFromCanonical(op, canonical) {
+  return sha256(concatBytes3([utf8Encode(TOKEN_TXID_DOMAIN), utf8Encode(lecAmm1OpDomain(op)), canonical]));
+}
+function parseLecAmm1Tx(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECAMM1_INVALID: tx must be bytes");
+  if (bytes.length > 8192) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECAMM1 tx ${bytes.length} B exceeds 8192 B`);
+  }
+  const OVERHEAD = LECAMM1_MAGIC_BYTES + 1 + 1 + 1 + 8 + 32 + 1 + 8 + 32 + 8 + 64 + 4;
+  if (bytes.length < OVERHEAD + 64) {
+    throw new LecError("E-1103", `LECAMM1_INVALID: tx truncated (${bytes.length} B)`);
+  }
+  for (let i = 0; i < LECAMM1_MAGIC_BYTES; i++) {
+    if (bytes[i] !== LECAMM1_MAGIC.charCodeAt(i)) {
+      throw new LecError("E-1103", "LECAMM1_INVALID: bad magic (expected LECAMM1)");
+    }
+  }
+  const r = new ByteReader(bytes, LECAMM1_MAGIC_BYTES, "LECAMM1_INVALID");
+  const version = r.u8("version");
+  if (version !== TOKEN_TX_VERSION) throw new LecError("E-1103", `LECAMM1_INVALID: unsupported version ${version}`);
+  const op = r.u8("op");
+  if (!LECAMM1_OP_DOMAINS[op]) throw new LecError("E-1103", `LECAMM1_INVALID: unknown op ${op}`);
+  const reserved = r.u8("reserved");
+  if (reserved !== 0) throw new LecError("E-1103", "LECAMM1_INVALID: reserved byte must be 0");
+  const chainIdHash = r.bytes(8, "chain_id_hash");
+  const genesisHash = r.bytes(32, "genesis_hash");
+  const networkId = r.u8("network_id");
+  if (networkId !== 84) {
+    throw new LecError("E-1103", `LECAMM1_INVALID: network_id 0x${networkId.toString(16)} != expected testnet 0x54`);
+  }
+  const expiryHeight = r.u64le("expiry_height");
+  if (expiryHeight === 0n) throw new LecError("E-1103", "LECAMM1_INVALID: deadline_height must not be 0 for LECAMM1");
+  if (expiryHeight > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new LecError("E-1103", "LECAMM1_INVALID: deadline_height outside the safe integer range");
+  }
+  const signerPk = r.bytes(32, "signer_pk");
+  if (isZero32(signerPk)) throw new LecError("E-1103", "LECAMM1_INVALID: signer_pk must not be zero");
+  const nonce = r.u64le("nonce");
+  const assetA = r.bytes(32, "asset_a");
+  const assetB = r.bytes(32, "asset_b");
+  checkPairOrder(assetA, assetB);
+  const pairId = pairIdOf(assetA, assetB);
+  const hasLec = toHex(assetA) === LEC_ASSET_ID_HEX;
+  const tx = {
+    version,
+    op,
+    chainIdHash,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    signerPk,
+    signerPkh: publicAccountId(signerPk),
+    nonce,
+    signature: new Uint8Array(64),
+    raw: bytes,
+    canonical: new Uint8Array(0),
+    sigHash: new Uint8Array(0),
+    txid: new Uint8Array(0),
+    txidHex: "",
+    pairId,
+    pairIdHex: toHex(pairId),
+    assetA,
+    assetB,
+    inputs: [],
+    outputs: []
+  };
+  switch (op) {
+    case LECAMM1_OP_ADD_LIQUIDITY: {
+      const maxA = checkPositive("max_a", r.u64le("max_a"));
+      const maxB = checkPositive("max_b", r.u64le("max_b"));
+      const minLp = checkPositive("min_lp", r.u64le("min_lp"));
+      const inputs = readUtxoInputsAmm(r, 8);
+      const outputs = readUtxoOutputsAmm(r, 16);
+      if (hasLec) {
+        if (inputs.length < 1) throw new LecError("E-1103", "LECAMM1_INVALID: LEC-pair ADD_LIQUIDITY requires 1..8 LEC inputs");
+      } else if (inputs.length !== 0 || outputs.length !== 0) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: token-token ADD_LIQUIDITY must carry 0 inputs and 0 outputs");
+      }
+      Object.assign(tx, { maxA, maxB, minLp, inputs, outputs });
+      break;
+    }
+    case LECAMM1_OP_REMOVE_LIQUIDITY: {
+      const lpToBurn = checkPositive("lp_to_burn", r.u64le("lp_to_burn"));
+      const minAOut = checkPositive("min_a_out", r.u64le("min_a_out"));
+      const minBOut = checkPositive("min_b_out", r.u64le("min_b_out"));
+      const inputs = readUtxoInputsAmm(r, 8);
+      const outputs = readUtxoOutputsAmm(r, 16);
+      if (inputs.length !== 0) throw new LecError("E-1103", "LECAMM1_INVALID: REMOVE_LIQUIDITY must not spend inputs");
+      if (hasLec) {
+        if (outputs.length < 1) throw new LecError("E-1103", "LECAMM1_INVALID: LEC-pair REMOVE_LIQUIDITY requires 1..16 payout outputs");
+      } else if (outputs.length !== 0) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: token-token REMOVE_LIQUIDITY must carry 0 outputs");
+      }
+      Object.assign(tx, { lpToBurn, minAOut, minBOut, inputs, outputs });
+      break;
+    }
+    case LECAMM1_OP_SWAP: {
+      const direction = r.u8("direction");
+      if (direction !== 0 && direction !== 1) throw new LecError("E-1103", "LECAMM1_INVALID: direction must be 0 or 1");
+      const amountIn = checkPositive("amount_in", r.u64le("amount_in"));
+      const minAmountOut = checkPositive("min_amount_out", r.u64le("min_amount_out"));
+      const inputs = readUtxoInputsAmm(r, 8);
+      const outputs = readUtxoOutputsAmm(r, 16);
+      const inIsLec = direction === 0 ? hasLec : toHex(assetB) === LEC_ASSET_ID_HEX;
+      const outIsLec = direction === 0 ? toHex(assetB) === LEC_ASSET_ID_HEX : hasLec;
+      if (inIsLec && inputs.length < 1) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: LEC-input SWAP requires 1..8 LEC inputs");
+      }
+      if (!inIsLec && inputs.length !== 0) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: token-input SWAP must carry 0 inputs");
+      }
+      if (outIsLec && outputs.length < 1) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: LEC-output SWAP requires 1..16 payout outputs");
+      }
+      if (!outIsLec && !inIsLec && outputs.length !== 0) {
+        throw new LecError("E-1103", "LECAMM1_INVALID: token-to-token SWAP must carry 0 outputs");
+      }
+      Object.assign(tx, { direction, amountIn, minAmountOut, inputs, outputs });
+      break;
+    }
+    default:
+      throw new LecError("E-1103", `LECAMM1_INVALID: unknown op ${op}`);
+  }
+  const canonicalEnd = bytes.length - 68;
+  if (r.offset !== canonicalEnd) {
+    throw new LecError(
+      "E-1103",
+      `LECAMM1_INVALID: op body ends at ${r.offset} but canonical prefix must end at ${canonicalEnd}`
+    );
+  }
+  const canonical = bytes.slice(0, canonicalEnd);
+  const signature = bytes.slice(canonicalEnd, canonicalEnd + 64);
+  const declared = new DataView(bytes.buffer, bytes.byteOffset + canonicalEnd + 64, 4).getUint32(0, true);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `LECAMM1_INVALID: tx_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  tx.canonical = canonical;
+  tx.signature = signature;
+  tx.sigHash = sha256(concatBytes3([utf8Encode(lecAmm1OpDomain(op)), canonical]));
+  tx.txid = lecAmm1TxidFromCanonical(op, canonical);
+  tx.txidHex = toHex(tx.txid);
+  return tx;
+}
+async function verifyLecAmm1Signature(tx) {
+  const strict = ed25519StrictCheck(tx.signerPk, tx.signature);
+  if (!strict.ok) return { ok: false, reason: strict.reason ?? "non-canonical signature" };
+  const ok = await verifyEd25519(tx.signerPk, tx.signature, tx.sigHash);
+  return ok ? { ok: true } : { ok: false, reason: "Ed25519 signature invalid" };
+}
+function requirePool(port, pairIdHex) {
+  const pool = port.getPool(pairIdHex);
+  if (!pool) throw new LecError("E-0404", `POOL_NOT_FOUND: pool ${pairIdHex.slice(0, 16)}\u2026 does not exist`);
+  return pool;
+}
+function settleLecLeg(port, inputs, outputs, signerPkhHex, txidHex, ctx, expectedNet) {
+  const seen = /* @__PURE__ */ new Set();
+  let inSum = 0n;
+  for (const inp of inputs) {
+    const key = `${toHex(inp.prevTxid)}:${inp.prevVout}`;
+    if (seen.has(key)) throw new LecError("E-1103", "LECAMM1_INVALID: duplicate input outpoint");
+    seen.add(key);
+    const utxo = port.getUtxo(toHex(inp.prevTxid), inp.prevVout);
+    if (!utxo) throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+    if (utxo.spent) throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+    if (utxo.accountIdHex !== signerPkhHex) {
+      throw new LecError("E-1103", `INPUT_OWNER_MISMATCH: input ${key} is not owned by the signer`, { httpStatus: 422 });
+    }
+    inSum += utxo.valueLem;
+  }
+  let outSum = 0n;
+  for (const o of outputs) outSum += o.valueLem;
+  if (inSum > MAX_SUPPLY_LEM) throw new LecError("E-1106", "VALUE_OVERFLOW: input sum exceeds MAX_SUPPLY");
+  const net = inSum - outSum;
+  if (net < 0n) throw new LecError("E-1103", `VALUE_CONSERVATION: \u03A3in ${inSum.toString()} < \u03A3out ${outSum.toString()}`);
+  if (expectedNet !== void 0 && net !== expectedNet) {
+    throw new LecError("E-1103", `VALUE_CONSERVATION: LEC leg net ${net.toString()} != signed amount ${expectedNet.toString()}`);
+  }
+  for (const inp of inputs) port.spendUtxo(toHex(inp.prevTxid), inp.prevVout, txidHex, ctx.nowSec);
+  for (let vout = 0; vout < outputs.length; vout++) {
+    const o = outputs[vout];
+    port.insertUtxo(txidHex, vout, toHex(o.accountId), o.valueLem, ctx.height);
+  }
+  return { net, outSum };
+}
+function tokenDebit(port, assetIdHex, ownerHex, amount, ctx, symbol) {
+  const asset = port.getAsset(assetIdHex);
+  if (!asset) throw new LecError("E-0404", `ASSET_NOT_FOUND: asset ${assetIdHex.slice(0, 16)}\u2026 does not exist`);
+  void symbol;
+  const bal = port.getBalance(assetIdHex, ownerHex);
+  if (bal?.frozen) throw new LecError("E-1103", `ACCOUNT_FROZEN: account is frozen for ${asset.symbol}`, { httpStatus: 403 });
+  if (!bal || bal.amount < amount) {
+    throw new LecError(
+      "E-1103",
+      `INSUFFICIENT_ASSET_BALANCE: need ${amount.toString()} ${asset.symbol}, have ${(bal?.amount ?? 0n).toString()}`
+    );
+  }
+  const next = bal.amount - amount;
+  port.putBalance(assetIdHex, ownerHex, { amount: next, frozen: bal.frozen, updated_height: ctx.height });
+  if (bal.amount > 0n && next === 0n) {
+    port.putAsset({ ...asset, holders: Math.max(0, asset.holders - 1) });
+  }
+  return asset;
+}
+function tokenCredit(port, assetIdHex, ownerHex, amount, ctx) {
+  const asset = port.getAsset(assetIdHex);
+  if (!asset) throw new LecError("E-0404", `ASSET_NOT_FOUND: asset ${assetIdHex.slice(0, 16)}\u2026 does not exist`);
+  const bal = port.getBalance(assetIdHex, ownerHex);
+  if (bal?.frozen) throw new LecError("E-1103", `ACCOUNT_FROZEN: account is frozen for ${asset.symbol}`, { httpStatus: 403 });
+  const prevAmount = bal?.amount ?? 0n;
+  const next = prevAmount + amount;
+  if (next > ASSET_MAX_SUPPLY_BASE) throw new LecError("E-1103", "SUPPLY_INVALID: balance overflow");
+  port.putBalance(assetIdHex, ownerHex, { amount: next, frozen: bal?.frozen ?? false, updated_height: ctx.height });
+  if (prevAmount === 0n && next > 0n) {
+    port.putAsset({ ...asset, holders: asset.holders + 1 });
+  }
+  return asset;
+}
+function applyLecAmm1Op(port, tx, ctx) {
+  const signerPkh = toHex(tx.signerPkh);
+  if (BigInt(ctx.height) > tx.expiryHeight) {
+    throw new LecError("E-1103", `LECAMM_EXPIRED: deadline_height ${tx.expiryHeight.toString()} < candidate height ${ctx.height}`);
+  }
+  const aHex = toHex(tx.assetA);
+  const bHex = toHex(tx.assetB);
+  const aIsLec = aHex === LEC_ASSET_ID_HEX;
+  const pairIdHex = tx.pairIdHex;
+  switch (tx.op) {
+    case LECAMM1_OP_ADD_LIQUIDITY: {
+      const maxA = tx.maxA;
+      const maxB = tx.maxB;
+      const minLp = tx.minLp;
+      const inputs = tx.inputs ?? [];
+      const outputs = tx.outputs ?? [];
+      let lecNet = 0n;
+      if (aIsLec) {
+        const settled = settleLecLeg(port, inputs, outputs, signerPkh, ctx.txidHex, ctx);
+        lecNet = settled.net;
+        if (lecNet <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: LEC deposit amount must be > 0");
+        if (lecNet > maxA) {
+          throw new LecError("E-1103", `SLIPPAGE_EXCEEDED: LEC deposit ${lecNet.toString()} > max_a ${maxA.toString()}`);
+        }
+      }
+      const pool = port.getPool(pairIdHex);
+      if (!pool) {
+        if (port.countPools() >= MAX_POOLS) {
+          throw new LecError("E-1107", `POOL_CAP_REACHED: free-tier cap ${MAX_POOLS} pools reached`);
+        }
+        const amtA2 = aIsLec ? lecNet : maxA;
+        const amtB2 = maxB;
+        if (amtA2 <= 0n || amtB2 <= 0n) throw new LecError("E-1103", "AMOUNT_INVALID: deposit amounts must be > 0");
+        const first = addLiquidityFirst(amtA2, amtB2);
+        if (first.lpUser < minLp) {
+          throw new LecError("E-1103", `SLIPPAGE_EXCEEDED: lp_user ${first.lpUser.toString()} < min_lp ${minLp.toString()}`);
+        }
+        if (!aIsLec) tokenDebit(port, aHex, signerPkh, amtA2, ctx);
+        tokenDebit(port, bHex, signerPkh, amtB2, ctx);
+        const row = {
+          pair_id: pairIdHex,
+          asset_a: aHex,
+          asset_b: bHex,
+          reserve_a: amtA2,
+          reserve_b: amtB2,
+          lp_supply: first.lpSupply,
+          lp_locked: MINIMUM_LIQUIDITY,
+          k_last: (amtA2 * amtB2).toString(),
+          fee_bps: AMM_FEE_BPS,
+          created_height: ctx.height,
+          created_at: ctx.nowSec,
+          last_swap_height: null,
+          swap_count: 0,
+          volume_a: 0n,
+          volume_b: 0n
+        };
+        port.putPool(row);
+        port.putLp(pairIdHex, signerPkh, { lp: first.lpUser, updated_height: ctx.height });
+        return { pairId: pairIdHex, actorPkh: signerPkh, op: tx.op, amountInA: amtA2, amountInB: amtB2, lpDelta: first.lpUser };
+      }
+      if (pool.lp_supply !== port.sumLp(pairIdHex) + MINIMUM_LIQUIDITY) {
+        throw new LecError("E-1113", "LP_SUPPLY_INVARIANT: lp_supply != \u03A3 lp_balances + 1000");
+      }
+      const S = pool.lp_supply;
+      let amtA;
+      let amtB;
+      let lpUser;
+      let depA;
+      let depB;
+      if (aIsLec) {
+        amtA = lecNet;
+        amtB = maxB;
+        const lpA = amtA * S / pool.reserve_a;
+        const lpB = amtB * S / pool.reserve_b;
+        lpUser = lpA < lpB ? lpA : lpB;
+        if (lpUser <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: minted LP would be 0");
+        const usedB = ceilDiv(lpUser * pool.reserve_b, S);
+        if (usedB > maxB) throw new LecError("E-1103", "SLIPPAGE_EXCEEDED: required token deposit exceeds max_b");
+        if (lpUser < minLp) {
+          throw new LecError("E-1103", `SLIPPAGE_EXCEEDED: lp_user ${lpUser.toString()} < min_lp ${minLp.toString()}`);
+        }
+        depA = amtA;
+        depB = usedB;
+        tokenDebit(port, bHex, signerPkh, depB, ctx);
+      } else {
+        amtA = maxA;
+        amtB = maxB;
+        const calc = addLiquidityNext(amtA, amtB, pool.reserve_a, pool.reserve_b, S);
+        lpUser = calc.lpUser;
+        if (lpUser < minLp) {
+          throw new LecError("E-1103", `SLIPPAGE_EXCEEDED: lp_user ${lpUser.toString()} < min_lp ${minLp.toString()}`);
+        }
+        depA = calc.usedA;
+        depB = calc.usedB;
+        tokenDebit(port, aHex, signerPkh, depA, ctx);
+        tokenDebit(port, bHex, signerPkh, depB, ctx);
+      }
+      const newRa = pool.reserve_a + depA;
+      const newRb = pool.reserve_b + depB;
+      if (newRa > AMM_MAX_RESERVE || newRb > AMM_MAX_RESERVE) {
+        throw new LecError("E-1103", "AMOUNT_INVALID: reserve would exceed cap");
+      }
+      const newS = S + lpUser;
+      if (newS > AMM_MAX_RESERVE) throw new LecError("E-1103", "AMOUNT_INVALID: lp_supply would exceed cap");
+      port.putPool({
+        ...pool,
+        reserve_a: newRa,
+        reserve_b: newRb,
+        lp_supply: newS,
+        k_last: (newRa * newRb).toString()
+      });
+      const prevLp = port.getLp(pairIdHex, signerPkh);
+      port.putLp(pairIdHex, signerPkh, { lp: (prevLp?.lp ?? 0n) + lpUser, updated_height: ctx.height });
+      return { pairId: pairIdHex, actorPkh: signerPkh, op: tx.op, amountInA: depA, amountInB: depB, lpDelta: lpUser };
+    }
+    case LECAMM1_OP_REMOVE_LIQUIDITY: {
+      const pool = requirePool(port, pairIdHex);
+      const lpToBurn = tx.lpToBurn;
+      if (pool.lp_supply !== port.sumLp(pairIdHex) + MINIMUM_LIQUIDITY) {
+        throw new LecError("E-1113", "LP_SUPPLY_INVARIANT: lp_supply != \u03A3 lp_balances + 1000");
+      }
+      const ownerLp = port.getLp(pairIdHex, signerPkh);
+      if (!ownerLp || ownerLp.lp < lpToBurn) {
+        throw new LecError(
+          "E-1103",
+          `INSUFFICIENT_LP: cannot burn ${lpToBurn.toString()} LP with balance ${(ownerLp?.lp ?? 0n).toString()}`
+        );
+      }
+      const { outA, outB } = removeLiquidityCalc(lpToBurn, pool.reserve_a, pool.reserve_b, pool.lp_supply);
+      if (outA < tx.minAOut || outB < tx.minBOut) {
+        throw new LecError(
+          "E-1103",
+          `SLIPPAGE_EXCEEDED: out_a ${outA.toString()} / out_b ${outB.toString()} below min ${tx.minAOut.toString()}/${tx.minBOut.toString()}`
+        );
+      }
+      let outputsSum = 0n;
+      for (const o of tx.outputs ?? []) outputsSum += o.valueLem;
+      if (aIsLec) {
+        if (outputsSum !== outA) {
+          throw new LecError("E-1103", `VALUE_CONSERVATION: LEC payout outputs ${outputsSum.toString()} != out_a ${outA.toString()}`);
+        }
+        for (let vout = 0; vout < (tx.outputs ?? []).length; vout++) {
+          const o = tx.outputs[vout];
+          port.insertUtxo(ctx.txidHex, vout, toHex(o.accountId), o.valueLem, ctx.height);
+        }
+        tokenCredit(port, bHex, signerPkh, outB, ctx);
+      } else {
+        tokenCredit(port, aHex, signerPkh, outA, ctx);
+        tokenCredit(port, bHex, signerPkh, outB, ctx);
+      }
+      const newRa = pool.reserve_a - outA;
+      const newRb = pool.reserve_b - outB;
+      const newS = pool.lp_supply - lpToBurn;
+      port.putPool({ ...pool, reserve_a: newRa, reserve_b: newRb, lp_supply: newS, k_last: (newRa * newRb).toString() });
+      const remain = ownerLp.lp - lpToBurn;
+      if (remain === 0n) port.deleteLp(pairIdHex, signerPkh);
+      else port.putLp(pairIdHex, signerPkh, { lp: remain, updated_height: ctx.height });
+      return { pairId: pairIdHex, actorPkh: signerPkh, op: tx.op, amountOutA: outA, amountOutB: outB, lpDelta: -lpToBurn };
+    }
+    case LECAMM1_OP_SWAP: {
+      const pool = requirePool(port, pairIdHex);
+      const direction = tx.direction;
+      const amountIn = tx.amountIn;
+      const minOut = tx.minAmountOut;
+      const inIsA = direction === 0;
+      const inAssetHex = inIsA ? aHex : bHex;
+      const outAssetHex = inIsA ? bHex : aHex;
+      const inIsLec = inAssetHex === LEC_ASSET_ID_HEX;
+      const outIsLec = outAssetHex === LEC_ASSET_ID_HEX;
+      const reserveIn = inIsA ? pool.reserve_a : pool.reserve_b;
+      const reserveOut = inIsA ? pool.reserve_b : pool.reserve_a;
+      if (inIsLec) {
+        settleLecLeg(port, tx.inputs ?? [], tx.outputs ?? [], signerPkh, ctx.txidHex, ctx, amountIn);
+      }
+      const amountOut = getAmountOut(amountIn, reserveIn, reserveOut);
+      if (amountOut <= 0n) throw new LecError("E-1103", "INSUFFICIENT_OUTPUT: amount_out floors to 0");
+      if (amountOut < minOut) {
+        throw new LecError("E-1103", `SLIPPAGE_EXCEEDED: amount_out ${amountOut.toString()} < min_amount_out ${minOut.toString()}`);
+      }
+      if (amountOut >= reserveOut) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: amount_out >= reserve_out");
+      if (outIsLec) {
+        let outSum = 0n;
+        for (const o of tx.outputs ?? []) outSum += o.valueLem;
+        if (outSum !== amountOut) {
+          throw new LecError("E-1103", `VALUE_CONSERVATION: LEC payout outputs ${outSum.toString()} != amount_out ${amountOut.toString()}`);
+        }
+      }
+      const tokenInHex = inIsLec ? null : inAssetHex;
+      const tokenOutHex = outIsLec ? null : outAssetHex;
+      if (tokenInHex) tokenDebit(port, tokenInHex, signerPkh, amountIn, ctx);
+      if (tokenOutHex) tokenCredit(port, tokenOutHex, signerPkh, amountOut, ctx);
+      if (outIsLec) {
+        for (let vout = 0; vout < (tx.outputs ?? []).length; vout++) {
+          const o = tx.outputs[vout];
+          port.insertUtxo(ctx.txidHex, vout, toHex(o.accountId), o.valueLem, ctx.height);
+        }
+      }
+      const newRa = inIsA ? pool.reserve_a + amountIn : pool.reserve_a - amountOut;
+      const newRb = inIsA ? pool.reserve_b - amountOut : pool.reserve_b + amountIn;
+      if (newRa <= 0n || newRb <= 0n) throw new LecError("E-1103", "INSUFFICIENT_LIQUIDITY: reserve would hit zero");
+      if (newRa > AMM_MAX_RESERVE || newRb > AMM_MAX_RESERVE) {
+        throw new LecError("E-1103", "AMOUNT_INVALID: reserve would exceed cap");
+      }
+      const inA = inIsA ? amountIn : 0n;
+      const inB = inIsA ? 0n : amountIn;
+      assertKInvariant(pool.reserve_a, pool.reserve_b, newRa, newRb, inA, inB);
+      port.putPool({
+        ...pool,
+        reserve_a: newRa,
+        reserve_b: newRb,
+        k_last: (newRa * newRb).toString(),
+        swap_count: pool.swap_count + 1,
+        last_swap_height: ctx.height,
+        volume_a: pool.volume_a + inA,
+        volume_b: pool.volume_b + inB
+      });
+      return {
+        pairId: pairIdHex,
+        actorPkh: signerPkh,
+        op: tx.op,
+        amountInA: inA,
+        amountInB: inB,
+        amountOutA: inIsA ? 0n : amountOut,
+        amountOutB: inIsA ? amountOut : 0n
+      };
+    }
+    default:
+      throw new LecError("E-1103", `LECAMM1_INVALID: unknown op ${tx.op}`);
+  }
+}
+var AMM_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS amm_pools (
+    pair_id BLOB PRIMARY KEY CHECK(length(pair_id) = 32),
+    asset_a BLOB NOT NULL CHECK(length(asset_a) = 32),
+    asset_b BLOB NOT NULL CHECK(length(asset_b) = 32),
+    reserve_a INTEGER NOT NULL CHECK(reserve_a > 0 AND reserve_a <= 9000000000000000),
+    reserve_b INTEGER NOT NULL CHECK(reserve_b > 0 AND reserve_b <= 9000000000000000),
+    lp_supply INTEGER NOT NULL CHECK(lp_supply >= 1000 AND lp_supply <= 9000000000000000),
+    lp_locked INTEGER NOT NULL DEFAULT 1000 CHECK(lp_locked = 1000),
+    k_last TEXT NOT NULL,
+    fee_bps INTEGER NOT NULL DEFAULT 30 CHECK(fee_bps = 30),
+    created_height INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_swap_height INTEGER,
+    swap_count INTEGER NOT NULL DEFAULT 0,
+    volume_a TEXT NOT NULL DEFAULT '0',
+    volume_b TEXT NOT NULL DEFAULT '0',
+    UNIQUE(asset_a, asset_b),
+    CHECK(asset_a < asset_b)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS amm_lp_balances (
+    pair_id BLOB NOT NULL CHECK(length(pair_id) = 32),
+    owner_pkh BLOB NOT NULL CHECK(length(owner_pkh) = 20),
+    lp INTEGER NOT NULL CHECK(lp > 0 AND lp <= 9000000000000000),
+    updated_height INTEGER NOT NULL,
+    PRIMARY KEY (pair_id, owner_pkh)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS amm_lp_balances_owner ON amm_lp_balances(owner_pkh)`,
+  `CREATE TABLE IF NOT EXISTS amm_ops (
+    txid BLOB PRIMARY KEY CHECK(length(txid) = 32),
+    op INTEGER NOT NULL,
+    pair_id BLOB NOT NULL CHECK(length(pair_id) = 32),
+    actor_pkh BLOB NOT NULL CHECK(length(actor_pkh) = 20),
+    height INTEGER NOT NULL,
+    amount_in_a INTEGER NOT NULL DEFAULT 0,
+    amount_in_b INTEGER NOT NULL DEFAULT 0,
+    amount_out_a INTEGER NOT NULL DEFAULT 0,
+    amount_out_b INTEGER NOT NULL DEFAULT 0,
+    lp_delta INTEGER NOT NULL DEFAULT 0,
+    raw BLOB NOT NULL CHECK(length(raw) <= 8192),
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS amm_ops_height ON amm_ops(height)`,
+  `CREATE INDEX IF NOT EXISTS amm_ops_pair ON amm_ops(pair_id, height)`,
+  `CREATE TABLE IF NOT EXISTS amm_undo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    height INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    tbl TEXT NOT NULL,
+    key_a TEXT NOT NULL,
+    key_b TEXT NOT NULL DEFAULT '',
+    prev_row TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS amm_undo_height ON amm_undo(height)`
+];
+
+// src/public-tx.ts
+function parsePublicTxAny(bytes) {
+  if (hasLectK1Magic(bytes)) {
+    const tx2 = parseLectK1Tx(bytes);
+    return {
+      family: "lectk1",
+      publicKind: 4,
+      raw: bytes,
+      txid: tx2.txid,
+      txidHex: tx2.txidHex,
+      inputs: tx2.inputs ?? [],
+      genesisHash: tx2.genesisHash,
+      expiryHeight: tx2.expiryHeight,
+      lectk1: tx2
+    };
+  }
+  if (hasLecAmm1Magic(bytes)) {
+    const tx2 = parseLecAmm1Tx(bytes);
+    return {
+      family: "lecamm1",
+      publicKind: 5,
+      raw: bytes,
+      txid: tx2.txid,
+      txidHex: tx2.txidHex,
+      inputs: tx2.inputs ?? [],
+      genesisHash: tx2.genesisHash,
+      expiryHeight: tx2.expiryHeight,
+      lecamm1: tx2
+    };
+  }
+  const tx = parseLect1Tx(bytes);
+  const txid = lect1Txid(tx);
+  const txidHex = Array.from(txid, (b) => b.toString(16).padStart(2, "0")).join("");
+  return {
+    family: "lect1",
+    publicKind: tx.kind,
+    raw: bytes,
+    txid,
+    txidHex,
+    inputs: tx.inputs.map((i) => ({ prevTxid: i.prevTxid, prevVout: i.prevVout })),
+    genesisHash: tx.genesisHash,
+    expiryHeight: tx.expiryHeight,
+    lect1: tx
+  };
+}
+async function verifyPublicTxAny(any) {
+  if (any.family === "lectk1") return verifyLectK1Signature(any.lectk1);
+  if (any.family === "lecamm1") return verifyLecAmm1Signature(any.lecamm1);
+  return verifyLect1Signatures(any.lect1);
+}
+
 // src/blake3.ts
 var IV = new Uint32Array([
   1779033703,
@@ -2215,7 +4042,7 @@ async function buildSelfCard(params, seed) {
 }
 
 // src/finality.ts
-function concatBytes3(parts) {
+function concatBytes4(parts) {
   let len = 0;
   for (const p of parts) len += p.length;
   const out = new Uint8Array(len);
@@ -2267,7 +4094,7 @@ function deriveValidatorSeeds(env) {
     }
     const seeds = [];
     for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
-      seeds.push(sha256(concatBytes3([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
+      seeds.push(sha256(concatBytes4([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
     }
     return seeds;
   }
@@ -2329,7 +4156,7 @@ function qcMessageDigest(p) {
     throw new LecError("E-1103", "QC_INVALID: qc.roots must be 32-byte hex");
   }
   return sha256(
-    concatBytes3([
+    concatBytes4([
       utf8Encode(roots === null ? QC_SIGNING_DOMAIN : QC_ROOTS_SIGNING_DOMAIN),
       utf8Encode(p.chainId),
       Uint8Array.from([p.networkId & 255]),
@@ -2472,7 +4299,7 @@ function resolveFaucetSeed(env) {
   const nodeSeedRaw = env.NODE_SIGNING_KEY?.trim();
   if (nodeSeedRaw) {
     const nodeSeed = parseNodeSigningKey(nodeSeedRaw);
-    return sha256(concatBytes3([utf8Encode("LEC_FAUCET_KEY_V1"), nodeSeed]));
+    return sha256(concatBytes4([utf8Encode("LEC_FAUCET_KEY_V1"), nodeSeed]));
   }
   return null;
 }
@@ -2958,12 +4785,12 @@ function hasShieldedMagic(bytes) {
   }
   return true;
 }
-function readU64LE2(bytes, off) {
+function readU64LE3(bytes, off) {
   let v = 0n;
   for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
   return v;
 }
-function readU32LE(bytes, off) {
+function readU32LE2(bytes, off) {
   return (bytes[off] | bytes[off + 1] << 8 | bytes[off + 2] << 16 | bytes[off + 3] << 24) >>> 0;
 }
 function parseFieldCanonical(bytes, label) {
@@ -3009,11 +4836,11 @@ function parseShieldedBundle(bytes) {
       `SHIELDED_WIRE: bundle length ${bytes.length} B != ${expectedLen} B for kind ${kind}`
     );
   }
-  const declared = readU32LE(bytes, bytes.length - 4);
+  const declared = readU32LE2(bytes, bytes.length - 4);
   if (declared !== bytes.length) {
     throw new LecError("E-1103", `SHIELDED_WIRE: total_len trailer ${declared} != byte length ${bytes.length}`);
   }
-  const feeLem = readU64LE2(bytes, 8);
+  const feeLem = readU64LE3(bytes, 8);
   if (feeLem >= BN254_FR_MODULUS) {
     throw new LecError("E-1103", "SHIELDED_WIRE: fee_lem must be < BN254 Fr modulus");
   }
@@ -3259,7 +5086,7 @@ var SHIELDED_PENDING_UNSIGNED_TTL_SECONDS = 600;
 var SHIELDED_LEAVES_DEFAULT_LIMIT = 128;
 var SHIELDED_LEAVES_MAX_LIMIT = 512;
 var SHIELDED_MINT_LABEL = "Public Mint \u2192 Private Spend (testnet only)";
-function readU64LE3(bytes, off) {
+function readU64LE4(bytes, off) {
   let v = 0n;
   for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
   return v;
@@ -3294,14 +5121,14 @@ function parseShieldedMintRecord(bytes) {
   if (cmFr === null || cmFr === 0n) {
     throw new LecError("E-1103", "SHIELDED_MINT: cm must be a non-zero canonical BN254 Fr element (< q)");
   }
-  const valueLem = readU64LE3(bytes, 32);
+  const valueLem = readU64LE4(bytes, 32);
   if (valueLem !== SHIELDED_FAUCET_DRIP_LEM) {
     throw new LecError(
       "E-1103",
       `SHIELDED_MINT_VALUE_INVALID: record value_lem ${valueLem.toString()} != fixed drip ${SHIELDED_FAUCET_DRIP_LEM.toString()}`
     );
   }
-  const nonce = readU64LE3(bytes, 40);
+  const nonce = readU64LE4(bytes, 40);
   if (nonce === 0n) {
     throw new LecError("E-1103", "SHIELDED_MINT: nonce must be > 0");
   }
@@ -3450,7 +5277,7 @@ function writeU64LE3(dv, off, v) {
   dv.setUint32(off, Number(v & 0xffffffffn), true);
   dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
 }
-function readU64LE4(dv, off) {
+function readU64LE5(dv, off) {
   const lo = BigInt(dv.getUint32(off, true));
   const hi = BigInt(dv.getUint32(off + 4, true));
   return lo | hi << 32n;
@@ -3536,11 +5363,11 @@ function decodeLightPowHeader(bytes) {
     throw new LecError("E-1103", `CANONICAL_HEADER: unsupported version ${version} (expected ${CLOUD_HEADER_VERSION})`);
   }
   const networkId = bytes[o++];
-  const height = readU64LE4(dv, o);
+  const height = readU64LE5(dv, o);
   o += 8;
   const prevHash = bytes.slice(o, o + 32);
   o += 32;
-  const timestamp = readU64LE4(dv, o);
+  const timestamp = readU64LE5(dv, o);
   o += 8;
   const noteRoot = bytes.slice(o, o + 32);
   o += 32;
@@ -3552,11 +5379,11 @@ function decodeLightPowHeader(bytes) {
   o += 32;
   const validatorSetRoot = bytes.slice(o, o + 32);
   o += 32;
-  const noteTreeSize = readU64LE4(dv, o);
+  const noteTreeSize = readU64LE5(dv, o);
   o += 8;
-  const nullifierTreeSize = readU64LE4(dv, o);
+  const nullifierTreeSize = readU64LE5(dv, o);
   o += 8;
-  const feeStep = readU64LE4(dv, o);
+  const feeStep = readU64LE5(dv, o);
   o += 8;
   const circuitVersion = dv.getUint16(o, true);
   o += 2;
@@ -3564,9 +5391,9 @@ function decodeLightPowHeader(bytes) {
   o += 32;
   const payoutAddrHash = bytes.slice(o, o + 32);
   o += 32;
-  const target = readU64LE4(dv, o);
+  const target = readU64LE5(dv, o);
   o += 8;
-  const nonce = readU64LE4(dv, o);
+  const nonce = readU64LE5(dv, o);
   o += 8;
   if (o !== CLOUD_HEADER_BYTES) throw new LecError("E-1103", "CANONICAL_HEADER: decode drift");
   return {
@@ -4961,6 +6788,730 @@ function deriveValuePools(tipHeight, bootstrapEndHeight) {
     cumulative_issuance: issued.toString(),
     cumulative_fees: "0"
   };
+}
+
+// src/ledger-snapshot.ts
+var B = (name) => ({ name, type: "blob" });
+var G = (name) => ({ name, type: "big" });
+var N = (name) => ({ name, type: "num" });
+var T = (name) => ({ name, type: "text" });
+var BT = (name) => ({ name, type: "bigtext" });
+var LEDGER_TABLE_SPECS = {
+  assets: {
+    journal: "asset_undo",
+    keyA: "asset_id",
+    keyB: null,
+    cols: [
+      B("asset_id"),
+      B("creator_pkh"),
+      B("creator_pk"),
+      B("creation_txid"),
+      T("symbol"),
+      T("name"),
+      N("decimals"),
+      G("initial_supply"),
+      G("total_supply"),
+      G("max_supply"),
+      G("minted_total"),
+      G("burned_total"),
+      B("mint_authority_pkh"),
+      B("freeze_authority_pkh"),
+      N("metadata_mutable"),
+      N("metadata_locked"),
+      N("official_testnet"),
+      B("icon_sha256"),
+      T("icon_mime"),
+      T("description"),
+      B("metadata_hash"),
+      N("holders"),
+      N("created_height"),
+      N("updated_height"),
+      N("created_at")
+    ]
+  },
+  asset_balances: {
+    journal: "asset_undo",
+    keyA: "asset_id",
+    keyB: "owner_pkh",
+    cols: [B("asset_id"), B("owner_pkh"), G("amount"), N("frozen"), N("updated_height")]
+  },
+  amm_pools: {
+    journal: "amm_undo",
+    keyA: "pair_id",
+    keyB: null,
+    cols: [
+      B("pair_id"),
+      B("asset_a"),
+      B("asset_b"),
+      G("reserve_a"),
+      G("reserve_b"),
+      G("lp_supply"),
+      G("lp_locked"),
+      T("k_last"),
+      N("fee_bps"),
+      N("created_height"),
+      N("created_at"),
+      N("last_swap_height"),
+      N("swap_count"),
+      BT("volume_a"),
+      BT("volume_b")
+    ]
+  },
+  amm_lp_balances: {
+    journal: "amm_undo",
+    keyA: "pair_id",
+    keyB: "owner_pkh",
+    cols: [B("pair_id"), B("owner_pkh"), G("lp"), N("updated_height")]
+  }
+};
+function cellToJson(type, value) {
+  if (value === null || value === void 0) return null;
+  switch (type) {
+    case "blob":
+      return toHex(toBytes(value));
+    case "big":
+      return BigInt(typeof value === "number" ? Math.trunc(value) : String(value)).toString(10);
+    case "num":
+      return Number(value);
+    case "text":
+      return String(value);
+    case "bigtext":
+      return String(value);
+  }
+}
+function serializeRow(kind, row) {
+  const spec = LEDGER_TABLE_SPECS[kind];
+  const obj = {};
+  for (const c of spec.cols) {
+    obj[c.name] = cellToJson(c.type, row[c.name]);
+  }
+  return JSON.stringify(obj);
+}
+function cellFromJson(type, value) {
+  if (value === null || value === void 0) return null;
+  switch (type) {
+    case "blob":
+      return toBlob(fromHex(String(value)));
+    case "big":
+      return Number(String(value));
+    case "num":
+      return Number(value);
+    case "text":
+      return String(value);
+    case "bigtext":
+      return String(value);
+  }
+}
+function restoreRowFromSnapshot(sql, kind, json) {
+  const spec = LEDGER_TABLE_SPECS[kind];
+  const obj = JSON.parse(json);
+  const vals = [];
+  for (const c of spec.cols) vals.push(cellFromJson(c.type, obj[c.name]));
+  const cols = spec.cols.map((c) => c.name).join(", ");
+  const placeholders = spec.cols.map((_, i) => `?${i + 1}`).join(", ");
+  sql.exec(`INSERT OR REPLACE INTO ${kind} (${cols}) VALUES (${placeholders})`, ...vals);
+}
+function deleteRowByKey(sql, kind, keyA, keyB) {
+  const spec = LEDGER_TABLE_SPECS[kind];
+  const a = toBlob(fromHex(keyA));
+  if (spec.keyB) {
+    sql.exec(`DELETE FROM ${kind} WHERE ${spec.keyA} = ?1 AND ${spec.keyB} = ?2`, a, toBlob(fromHex(keyB)));
+  } else {
+    sql.exec(`DELETE FROM ${kind} WHERE ${spec.keyA} = ?1`, a);
+  }
+}
+function snapshotCurrentRow(sql, kind, keyA, keyB) {
+  const spec = LEDGER_TABLE_SPECS[kind];
+  const a = toBlob(fromHex(keyA));
+  const row = spec.keyB ? queryOne(
+    sql,
+    `SELECT * FROM ${kind} WHERE ${spec.keyA} = ?1 AND ${spec.keyB} = ?2`,
+    a,
+    toBlob(fromHex(keyB))
+  ) : queryOne(sql, `SELECT * FROM ${kind} WHERE ${spec.keyA} = ?1`, a);
+  return row ? serializeRow(kind, row) : null;
+}
+
+// src/sql-ledger.ts
+function hexOf(v) {
+  return toHex(toBytes(v));
+}
+function hexOrNull(v) {
+  return v === null || v === void 0 ? null : toHex(toBytes(v));
+}
+function bigOf(v) {
+  return BigInt(typeof v === "number" ? Math.trunc(v) : String(v));
+}
+function assetRowFromSql(r) {
+  return {
+    asset_id: hexOf(r.asset_id),
+    creator_pkh: hexOf(r.creator_pkh),
+    creator_pk: hexOf(r.creator_pk),
+    creation_txid: hexOf(r.creation_txid),
+    symbol: String(r.symbol),
+    name: String(r.name),
+    decimals: Number(r.decimals),
+    initial_supply: bigOf(r.initial_supply),
+    total_supply: bigOf(r.total_supply),
+    max_supply: bigOf(r.max_supply),
+    minted_total: bigOf(r.minted_total),
+    burned_total: bigOf(r.burned_total),
+    mint_authority_pkh: hexOrNull(r.mint_authority_pkh),
+    freeze_authority_pkh: hexOrNull(r.freeze_authority_pkh),
+    metadata_mutable: Number(r.metadata_mutable) === 1,
+    metadata_locked: Number(r.metadata_locked) === 1,
+    official_testnet: Number(r.official_testnet) === 1,
+    icon_sha256: hexOrNull(r.icon_sha256),
+    icon_mime: r.icon_mime === null || r.icon_mime === void 0 ? null : String(r.icon_mime),
+    description: String(r.description ?? ""),
+    metadata_hash: hexOf(r.metadata_hash),
+    holders: Number(r.holders),
+    created_height: Number(r.created_height),
+    updated_height: r.updated_height === null || r.updated_height === void 0 ? null : Number(r.updated_height),
+    created_at: Number(r.created_at)
+  };
+}
+function poolRowFromSql(r) {
+  return {
+    pair_id: hexOf(r.pair_id),
+    asset_a: hexOf(r.asset_a),
+    asset_b: hexOf(r.asset_b),
+    reserve_a: bigOf(r.reserve_a),
+    reserve_b: bigOf(r.reserve_b),
+    lp_supply: bigOf(r.lp_supply),
+    lp_locked: bigOf(r.lp_locked),
+    k_last: String(r.k_last),
+    fee_bps: Number(r.fee_bps),
+    created_height: Number(r.created_height),
+    created_at: Number(r.created_at),
+    last_swap_height: r.last_swap_height === null || r.last_swap_height === void 0 ? null : Number(r.last_swap_height),
+    swap_count: Number(r.swap_count),
+    volume_a: bigOf(r.volume_a ?? "0"),
+    volume_b: bigOf(r.volume_b ?? "0")
+  };
+}
+function balanceRowFromSql(r) {
+  return {
+    amount: bigOf(r.amount),
+    frozen: Number(r.frozen) === 1,
+    updated_height: Number(r.updated_height)
+  };
+}
+var ASSET_COLS = "asset_id, creator_pkh, creator_pk, creation_txid, symbol, name, decimals, initial_supply, total_supply, max_supply, minted_total, burned_total, mint_authority_pkh, freeze_authority_pkh, metadata_mutable, metadata_locked, official_testnet, icon_sha256, icon_mime, description, metadata_hash, holders, created_height, updated_height, created_at";
+var POOL_COLS = "pair_id, asset_a, asset_b, reserve_a, reserve_b, lp_supply, lp_locked, k_last, fee_bps, created_height, created_at, last_swap_height, swap_count, volume_a, volume_b";
+var SqlLedgerPort = class {
+  constructor(sql, height) {
+    this.sql = sql;
+    this.height = height;
+  }
+  seq = 0;
+  journal(kind, keyA, keyB) {
+    const spec = LEDGER_TABLE_SPECS[kind];
+    const prev = snapshotCurrentRow(this.sql, kind, keyA, keyB);
+    this.sql.exec(
+      `INSERT INTO ${spec.journal} (height, seq, tbl, key_a, key_b, prev_row) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+      this.height,
+      this.seq++,
+      kind,
+      keyA,
+      keyB,
+      prev
+    );
+  }
+  getAsset(assetIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT * FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex))
+    );
+    return r ? assetRowFromSql(r) : null;
+  }
+  countAssets() {
+    return Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0);
+  }
+  putAsset(row) {
+    this.journal("assets", row.asset_id, "");
+    this.sql.exec(
+      `INSERT OR REPLACE INTO assets (${ASSET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)`,
+      toBlob(fromHex(row.asset_id)),
+      toBlob(fromHex(row.creator_pkh)),
+      toBlob(fromHex(row.creator_pk)),
+      toBlob(fromHex(row.creation_txid)),
+      row.symbol,
+      row.name,
+      row.decimals,
+      Number(row.initial_supply),
+      Number(row.total_supply),
+      Number(row.max_supply),
+      Number(row.minted_total),
+      Number(row.burned_total),
+      row.mint_authority_pkh ? toBlob(fromHex(row.mint_authority_pkh)) : null,
+      row.freeze_authority_pkh ? toBlob(fromHex(row.freeze_authority_pkh)) : null,
+      row.metadata_mutable ? 1 : 0,
+      row.metadata_locked ? 1 : 0,
+      row.official_testnet ? 1 : 0,
+      row.icon_sha256 ? toBlob(fromHex(row.icon_sha256)) : null,
+      row.icon_mime,
+      row.description,
+      toBlob(fromHex(row.metadata_hash)),
+      row.holders,
+      row.created_height,
+      row.updated_height,
+      row.created_at
+    );
+  }
+  getBalance(assetIdHex, ownerHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT amount, frozen, updated_height FROM asset_balances WHERE asset_id = ?1 AND owner_pkh = ?2`,
+      toBlob(fromHex(assetIdHex)),
+      toBlob(fromHex(ownerHex))
+    );
+    return r ? balanceRowFromSql(r) : null;
+  }
+  putBalance(assetIdHex, ownerHex, row) {
+    this.journal("asset_balances", assetIdHex, ownerHex);
+    this.sql.exec(
+      `INSERT OR REPLACE INTO asset_balances (asset_id, owner_pkh, amount, frozen, updated_height) VALUES (?1, ?2, ?3, ?4, ?5)`,
+      toBlob(fromHex(assetIdHex)),
+      toBlob(fromHex(ownerHex)),
+      Number(row.amount),
+      row.frozen ? 1 : 0,
+      row.updated_height
+    );
+  }
+  deleteBalance(assetIdHex, ownerHex) {
+    this.journal("asset_balances", assetIdHex, ownerHex);
+    this.sql.exec(
+      `DELETE FROM asset_balances WHERE asset_id = ?1 AND owner_pkh = ?2`,
+      toBlob(fromHex(assetIdHex)),
+      toBlob(fromHex(ownerHex))
+    );
+  }
+  getIcon(sha256Hex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT sha256, mime, width, height, byte_len FROM asset_icons WHERE sha256 = ?1`,
+      toBlob(fromHex(sha256Hex))
+    );
+    if (!r) return null;
+    return {
+      sha256: hexOf(r.sha256),
+      mime: String(r.mime),
+      width: Number(r.width),
+      height: Number(r.height),
+      byte_len: Number(r.byte_len)
+    };
+  }
+  countIcons() {
+    return Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM asset_icons`)?.c ?? 0);
+  }
+  iconStoreBytes() {
+    return Number(queryOne(this.sql, `SELECT COALESCE(SUM(byte_len), 0) AS s FROM asset_icons`)?.s ?? 0);
+  }
+  putIcon(meta, bytes, createdAt) {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO asset_icons (sha256, mime, width, height, byte_len, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      toBlob(fromHex(meta.sha256)),
+      meta.mime,
+      meta.width,
+      meta.height,
+      meta.byte_len,
+      toBlob(bytes),
+      createdAt
+    );
+  }
+  getPool(pairIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT * FROM amm_pools WHERE pair_id = ?1`,
+      toBlob(fromHex(pairIdHex))
+    );
+    return r ? poolRowFromSql(r) : null;
+  }
+  countPools() {
+    return Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0);
+  }
+  putPool(row) {
+    this.journal("amm_pools", row.pair_id, "");
+    this.sql.exec(
+      `INSERT OR REPLACE INTO amm_pools (${POOL_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+      toBlob(fromHex(row.pair_id)),
+      toBlob(fromHex(row.asset_a)),
+      toBlob(fromHex(row.asset_b)),
+      Number(row.reserve_a),
+      Number(row.reserve_b),
+      Number(row.lp_supply),
+      Number(row.lp_locked),
+      row.k_last,
+      row.fee_bps,
+      row.created_height,
+      row.created_at,
+      row.last_swap_height,
+      row.swap_count,
+      row.volume_a.toString(),
+      row.volume_b.toString()
+    );
+  }
+  deletePool(pairIdHex) {
+    this.journal("amm_pools", pairIdHex, "");
+    this.sql.exec(`DELETE FROM amm_pools WHERE pair_id = ?1`, toBlob(fromHex(pairIdHex)));
+  }
+  getLp(pairIdHex, ownerHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT lp, updated_height FROM amm_lp_balances WHERE pair_id = ?1 AND owner_pkh = ?2`,
+      toBlob(fromHex(pairIdHex)),
+      toBlob(fromHex(ownerHex))
+    );
+    if (!r) return null;
+    return { lp: bigOf(r.lp), updated_height: Number(r.updated_height) };
+  }
+  putLp(pairIdHex, ownerHex, row) {
+    this.journal("amm_lp_balances", pairIdHex, ownerHex);
+    this.sql.exec(
+      `INSERT OR REPLACE INTO amm_lp_balances (pair_id, owner_pkh, lp, updated_height) VALUES (?1, ?2, ?3, ?4)`,
+      toBlob(fromHex(pairIdHex)),
+      toBlob(fromHex(ownerHex)),
+      Number(row.lp),
+      row.updated_height
+    );
+  }
+  deleteLp(pairIdHex, ownerHex) {
+    this.journal("amm_lp_balances", pairIdHex, ownerHex);
+    this.sql.exec(
+      `DELETE FROM amm_lp_balances WHERE pair_id = ?1 AND owner_pkh = ?2`,
+      toBlob(fromHex(pairIdHex)),
+      toBlob(fromHex(ownerHex))
+    );
+  }
+  sumLp(pairIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(lp), 0) AS s FROM amm_lp_balances WHERE pair_id = ?1`,
+      toBlob(fromHex(pairIdHex))
+    );
+    return bigOf(r?.s ?? 0);
+  }
+  getUtxo(txidHex, vout) {
+    const r = queryOne(
+      this.sql,
+      `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+      toBlob(fromHex(txidHex)),
+      vout
+    );
+    if (!r) return null;
+    return {
+      accountIdHex: hexOf(r.account_id),
+      valueLem: bigOf(r.value_lem),
+      spent: r.spent_at !== null && r.spent_at !== void 0
+    };
+  }
+  spendUtxo(txidHex, vout, spentByTxidHex, nowSec) {
+    this.sql.exec(
+      `UPDATE public_utxos SET spent_at = ?1, spent_txid = ?2 WHERE txid = ?3 AND vout = ?4 AND spent_at IS NULL`,
+      nowSec,
+      toBlob(fromHex(spentByTxidHex)),
+      toBlob(fromHex(txidHex)),
+      vout
+    );
+  }
+  insertUtxo(txidHex, vout, accountIdHex, valueLem, height) {
+    this.sql.exec(
+      `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)`,
+      toBlob(fromHex(txidHex)),
+      vout,
+      toBlob(fromHex(accountIdHex)),
+      Number(valueLem),
+      height
+    );
+  }
+  recordFee(txidHex, assetIdHex, payerPkhHex, feeLem, height, nowSec) {
+    this.sql.exec(
+      `INSERT INTO asset_fees (txid, asset_id, payer_pkh, fee_lem, height, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+      toBlob(fromHex(txidHex)),
+      toBlob(fromHex(assetIdHex)),
+      toBlob(fromHex(payerPkhHex)),
+      Number(feeLem),
+      height,
+      nowSec
+    );
+  }
+  totalBurnedLem() {
+    const r = queryOne(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
+    return bigOf(r?.t ?? 0);
+  }
+  ammLecReserveLem() {
+    const r = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(reserve_a), 0) AS t FROM amm_pools WHERE asset_a = ?1`,
+      toBlob(fromHex(LEC_ASSET_ID_HEX))
+    );
+    return bigOf(r?.t ?? 0);
+  }
+};
+function readLedgerTablesFromSql(sql) {
+  const assets = queryAll(sql, `SELECT * FROM assets`).map(assetRowFromSql);
+  const balances = queryAll(sql, `SELECT * FROM asset_balances`).map((r) => ({
+    assetIdHex: hexOf(r.asset_id),
+    ownerHex: hexOf(r.owner_pkh),
+    row: balanceRowFromSql(r)
+  }));
+  const icons = queryAll(
+    sql,
+    `SELECT sha256, mime, width, height, byte_len FROM asset_icons`
+  ).map((r) => ({
+    sha256: hexOf(r.sha256),
+    mime: String(r.mime),
+    width: Number(r.width),
+    height: Number(r.height),
+    byte_len: Number(r.byte_len)
+  }));
+  const pools = queryAll(sql, `SELECT * FROM amm_pools`).map(poolRowFromSql);
+  const lps = queryAll(sql, `SELECT * FROM amm_lp_balances`).map((r) => ({
+    pairIdHex: hexOf(r.pair_id),
+    ownerHex: hexOf(r.owner_pkh),
+    row: { lp: bigOf(r.lp), updated_height: Number(r.updated_height) }
+  }));
+  const burned = queryOne(sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
+  return { assets, balances, icons, pools, lps, burnedLem: bigOf(burned?.t ?? 0) };
+}
+
+// src/memory-ledger.ts
+var OverlayUtxoAccess = class {
+  constructor(base) {
+    this.base = base;
+  }
+  overrides = /* @__PURE__ */ new Map();
+  get(txidHex, vout) {
+    const key = `${txidHex.toLowerCase()}:${vout}`;
+    if (this.overrides.has(key)) return this.overrides.get(key);
+    return this.base(txidHex, vout);
+  }
+  spend(txidHex, vout) {
+    const key = `${txidHex.toLowerCase()}:${vout}`;
+    const prev = this.get(txidHex, vout);
+    if (prev) this.overrides.set(key, { ...prev, spent: true });
+  }
+  insert(txidHex, vout, accountIdHex, valueLem) {
+    this.overrides.set(`${txidHex.toLowerCase()}:${vout}`, {
+      accountIdHex: accountIdHex.toLowerCase(),
+      valueLem,
+      spent: false
+    });
+  }
+};
+var balKey = (assetIdHex, ownerHex) => `${assetIdHex}:${ownerHex}`;
+var lpKey = (pairIdHex, ownerHex) => `${pairIdHex}:${ownerHex}`;
+var MemoryLedgerPort = class {
+  constructor(utxos, opts = {}) {
+    this.utxos = utxos;
+    this.burnedLem = opts.burnedLem ?? 0n;
+  }
+  assets = /* @__PURE__ */ new Map();
+  balances = /* @__PURE__ */ new Map();
+  icons = /* @__PURE__ */ new Map();
+  pools = /* @__PURE__ */ new Map();
+  lp = /* @__PURE__ */ new Map();
+  burnedLem;
+  getAsset(assetIdHex) {
+    return this.assets.get(assetIdHex) ?? null;
+  }
+  countAssets() {
+    return this.assets.size;
+  }
+  putAsset(row) {
+    this.assets.set(row.asset_id, { ...row });
+  }
+  getBalance(assetIdHex, ownerHex) {
+    return this.balances.get(balKey(assetIdHex, ownerHex)) ?? null;
+  }
+  putBalance(assetIdHex, ownerHex, row) {
+    this.balances.set(balKey(assetIdHex, ownerHex), { ...row });
+  }
+  deleteBalance(assetIdHex, ownerHex) {
+    this.balances.delete(balKey(assetIdHex, ownerHex));
+  }
+  getIcon(sha256Hex) {
+    return this.icons.get(sha256Hex) ?? null;
+  }
+  countIcons() {
+    return this.icons.size;
+  }
+  iconStoreBytes() {
+    let s = 0;
+    for (const i of this.icons.values()) s += i.byte_len;
+    return s;
+  }
+  putIcon(meta) {
+    this.icons.set(meta.sha256, { ...meta });
+  }
+  getPool(pairIdHex) {
+    return this.pools.get(pairIdHex) ?? null;
+  }
+  countPools() {
+    return this.pools.size;
+  }
+  putPool(row) {
+    this.pools.set(row.pair_id, { ...row });
+  }
+  deletePool(pairIdHex) {
+    this.pools.delete(pairIdHex);
+  }
+  getLp(pairIdHex, ownerHex) {
+    return this.lp.get(lpKey(pairIdHex, ownerHex)) ?? null;
+  }
+  putLp(pairIdHex, ownerHex, row) {
+    this.lp.set(lpKey(pairIdHex, ownerHex), { ...row });
+  }
+  deleteLp(pairIdHex, ownerHex) {
+    this.lp.delete(lpKey(pairIdHex, ownerHex));
+  }
+  sumLp(pairIdHex) {
+    let s = 0n;
+    for (const [k, v] of this.lp) {
+      if (k.startsWith(`${pairIdHex}:`)) s += v.lp;
+    }
+    return s;
+  }
+  getUtxo(txidHex, vout) {
+    return this.utxos.get(txidHex, vout);
+  }
+  spendUtxo(txidHex, vout, spentByTxidHex, nowSec) {
+    this.utxos.spend(txidHex, vout, spentByTxidHex, nowSec);
+  }
+  insertUtxo(txidHex, vout, accountIdHex, valueLem, height) {
+    this.utxos.insert(txidHex, vout, accountIdHex, valueLem, height);
+  }
+  recordFee(_txidHex, _assetIdHex, _payerPkhHex, feeLem) {
+    this.burnedLem += feeLem;
+  }
+  totalBurnedLem() {
+    return this.burnedLem;
+  }
+  ammLecReserveLem() {
+    let s = 0n;
+    for (const p of this.pools.values()) {
+      if (p.asset_a === LEC_ASSET_ID_HEX) s += p.reserve_a;
+    }
+    return s;
+  }
+};
+function bigFromJson(v) {
+  return BigInt(v === null || v === void 0 ? "0" : String(v));
+}
+function strOrNull(v) {
+  return v === null || v === void 0 ? null : String(v);
+}
+function assetFromSnapshot(json) {
+  const o = JSON.parse(json);
+  return {
+    asset_id: String(o.asset_id),
+    creator_pkh: String(o.creator_pkh),
+    creator_pk: String(o.creator_pk),
+    creation_txid: String(o.creation_txid),
+    symbol: String(o.symbol),
+    name: String(o.name),
+    decimals: Number(o.decimals),
+    initial_supply: bigFromJson(o.initial_supply),
+    total_supply: bigFromJson(o.total_supply),
+    max_supply: bigFromJson(o.max_supply),
+    minted_total: bigFromJson(o.minted_total),
+    burned_total: bigFromJson(o.burned_total),
+    mint_authority_pkh: strOrNull(o.mint_authority_pkh),
+    freeze_authority_pkh: strOrNull(o.freeze_authority_pkh),
+    metadata_mutable: Number(o.metadata_mutable) === 1,
+    metadata_locked: Number(o.metadata_locked) === 1,
+    official_testnet: Number(o.official_testnet) === 1,
+    icon_sha256: strOrNull(o.icon_sha256),
+    icon_mime: o.icon_mime === null || o.icon_mime === void 0 ? null : String(o.icon_mime),
+    description: String(o.description ?? ""),
+    metadata_hash: String(o.metadata_hash),
+    holders: Number(o.holders),
+    created_height: Number(o.created_height),
+    updated_height: o.updated_height === null || o.updated_height === void 0 ? null : Number(o.updated_height),
+    created_at: Number(o.created_at)
+  };
+}
+function balanceFromSnapshot(json) {
+  const o = JSON.parse(json);
+  return { amount: bigFromJson(o.amount), frozen: Number(o.frozen) === 1, updated_height: Number(o.updated_height) };
+}
+function poolFromSnapshot(json) {
+  const o = JSON.parse(json);
+  return {
+    pair_id: String(o.pair_id),
+    asset_a: String(o.asset_a),
+    asset_b: String(o.asset_b),
+    reserve_a: bigFromJson(o.reserve_a),
+    reserve_b: bigFromJson(o.reserve_b),
+    lp_supply: bigFromJson(o.lp_supply),
+    lp_locked: bigFromJson(o.lp_locked),
+    k_last: String(o.k_last),
+    fee_bps: Number(o.fee_bps),
+    created_height: Number(o.created_height),
+    created_at: Number(o.created_at),
+    last_swap_height: o.last_swap_height === null || o.last_swap_height === void 0 ? null : Number(o.last_swap_height),
+    swap_count: Number(o.swap_count),
+    volume_a: bigFromJson(o.volume_a),
+    volume_b: bigFromJson(o.volume_b)
+  };
+}
+function lpFromSnapshot(json) {
+  const o = JSON.parse(json);
+  return { lp: bigFromJson(o.lp), updated_height: Number(o.updated_height) };
+}
+function memoryLedgerFromSql(sql, utxos, opts = {}) {
+  const tables = readLedgerTablesFromSql(sql);
+  let burnedLem = tables.burnedLem;
+  const port = new MemoryLedgerPort(utxos, { burnedLem });
+  for (const a of tables.assets) port.assets.set(a.asset_id, { ...a });
+  for (const b of tables.balances) port.balances.set(balKey(b.assetIdHex, b.ownerHex), { ...b.row });
+  for (const i of tables.icons) port.icons.set(i.sha256, { ...i });
+  for (const p of tables.pools) port.pools.set(p.pair_id, { ...p });
+  for (const l of tables.lps) port.lp.set(lpKey(l.pairIdHex, l.ownerHex), { ...l.row });
+  if (opts.forkHeight !== void 0) {
+    const fork = opts.forkHeight;
+    const assetUndo = queryAll(
+      sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM asset_undo WHERE height > ?1 ORDER BY id DESC`,
+      fork
+    );
+    for (const u of assetUndo) {
+      if (u.tbl === "assets") {
+        if (u.prev_row === null) port.assets.delete(String(u.key_a));
+        else port.assets.set(String(u.key_a), assetFromSnapshot(String(u.prev_row)));
+      } else if (u.tbl === "asset_balances") {
+        const k = balKey(String(u.key_a), String(u.key_b));
+        if (u.prev_row === null) port.balances.delete(k);
+        else port.balances.set(k, balanceFromSnapshot(String(u.prev_row)));
+      }
+    }
+    const ammUndo = queryAll(
+      sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM amm_undo WHERE height > ?1 ORDER BY id DESC`,
+      fork
+    );
+    for (const u of ammUndo) {
+      if (u.tbl === "amm_pools") {
+        if (u.prev_row === null) port.pools.delete(String(u.key_a));
+        else port.pools.set(String(u.key_a), poolFromSnapshot(String(u.prev_row)));
+      } else if (u.tbl === "amm_lp_balances") {
+        const k = lpKey(String(u.key_a), String(u.key_b));
+        if (u.prev_row === null) port.lp.delete(k);
+        else port.lp.set(k, lpFromSnapshot(String(u.prev_row)));
+      }
+    }
+    const burnRow = queryAll(
+      sql,
+      `SELECT fee_lem FROM asset_fees WHERE height <= ?1`,
+      fork
+    );
+    burnedLem = 0n;
+    for (const r of burnRow) burnedLem += BigInt(Number(r.fee_lem));
+    port.burnedLem = burnedLem;
+  }
+  return port;
 }
 
 // src/archive-receipt.ts
@@ -6587,7 +9138,10 @@ var CHAIN_SCHEMA_STATEMENTS = [
     value_lem INTEGER NOT NULL CHECK(value_lem > 0),
     received_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
-  `CREATE INDEX IF NOT EXISTS shield_txs_height ON shield_txs(height)`
+  `CREATE INDEX IF NOT EXISTS shield_txs_height ON shield_txs(height)`,
+  // ── Phase 10 Wave 2A — LECTK1 token factory + LECAMM1 AMM tables (additive) ──
+  ...TOKEN_SCHEMA_STATEMENTS,
+  ...AMM_SCHEMA_STATEMENTS
 ];
 function metaToCborObject(m) {
   return {
@@ -6633,7 +9187,10 @@ function metaToCborObject(m) {
     public_utxo_supply_lem: m.public_utxo_supply_lem ?? "0",
     faucet_minted_lem: m.faucet_minted_lem ?? "0",
     shielded_pool_supply_lem: m.shielded_pool_supply_lem ?? "0",
-    value_pools_v2: m.value_pools_v2 === true
+    value_pools_v2: m.value_pools_v2 === true,
+    value_pools_v3: m.value_pools_v3 === true,
+    amm_lec_reserve_lem: m.amm_lec_reserve_lem ?? "0",
+    total_burned_lem: m.total_burned_lem ?? "0"
   };
 }
 function cborStrOpt(o, k, dflt) {
@@ -6722,12 +9279,36 @@ function decodeChainMeta(bytes) {
     public_utxo_supply_lem: cborStrOpt(o, "public_utxo_supply_lem", "0"),
     faucet_minted_lem: cborStrOpt(o, "faucet_minted_lem", "0"),
     shielded_pool_supply_lem: cborStrOpt(o, "shielded_pool_supply_lem", "0"),
-    value_pools_v2: cborBoolOpt(o, "value_pools_v2", false)
+    value_pools_v2: cborBoolOpt(o, "value_pools_v2", false),
+    value_pools_v3: cborBoolOpt(o, "value_pools_v3", false),
+    amm_lec_reserve_lem: cborStrOpt(o, "amm_lec_reserve_lem", "0"),
+    total_burned_lem: cborStrOpt(o, "total_burned_lem", "0")
   };
 }
 function computeValuePoolsRootV2(utxoSetRootHex, transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut) {
   const parts = [utf8Encode(VALUE_POOLS_ROOT_V2_DOMAIN), fromHex(utxoSetRootHex)];
   for (const v of [transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut]) {
+    const b = new Uint8Array(8);
+    let x = BigInt.asUintN(64, v);
+    for (let i = 0; i < 8; i++) {
+      b[i] = Number(x & 0xffn);
+      x >>= 8n;
+    }
+    parts.push(b);
+  }
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const buf = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    buf.set(p, off);
+    off += p.length;
+  }
+  return toHex(sha256(buf));
+}
+function computeValuePoolsRootV3(utxoSetRootHex, transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut, ammLecReserve, totalBurned) {
+  const parts = [utf8Encode("LEC_VALUE_POOLS_V3\0"), fromHex(utxoSetRootHex)];
+  for (const v of [transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut, ammLecReserve, totalBurned]) {
     const b = new Uint8Array(8);
     let x = BigInt.asUintN(64, v);
     for (let i = 0; i < 8; i++) {
@@ -7115,6 +9696,32 @@ var ChainDO = class {
     const unshieldOut = totalUnshieldedOut ?? this.unshieldedOutLem();
     return computeValuePoolsRootV2(utxoRoot, transparent, pool, shieldIn, unshieldOut);
   }
+  /** Phase 10 Wave 2A — Σ LEC-side AMM reserves (pools always store native LEC as asset_a). */
+  ammLecReserveLem() {
+    const row = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(reserve_a), 0) AS t FROM amm_pools WHERE asset_a = ?1`,
+      toBlob(fromHex(LEC_ASSET_ID_HEX))
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`). */
+  totalBurnedLem() {
+    const row = queryOne(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
+    return BigInt(Number(row?.t ?? 0));
+  }
+  /** Phase 10 Wave 2A (D-13) — V3 `value_pools_root` (active from the first token/AMM block). */
+  valuePoolsRootV3Hex(utxoSetRootHex, transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut, ammLecReserve, totalBurned) {
+    return computeValuePoolsRootV3(
+      utxoSetRootHex ?? this.publicUtxoRootHex(),
+      transparentSupply ?? this.publicUtxoSupplyLem(),
+      shieldedPool ?? this.shieldedPoolSupplyLem(),
+      totalShieldedIn ?? this.shieldedInLem(),
+      totalUnshieldedOut ?? this.unshieldedOutLem(),
+      ammLecReserve ?? this.ammLecReserveLem(),
+      totalBurned ?? this.totalBurnedLem()
+    );
+  }
   /**
    * Phase 9 Wave 2A — honest Turnstile view derived ONLY from real tracked tables
    * (never from the height-schedule projection):
@@ -7129,8 +9736,10 @@ var ChainDO = class {
     const shieldIn = this.shieldedInLem();
     const unshieldOut = this.unshieldedOutLem();
     const pool = shieldedFaucetMinted + shieldIn - unshieldOut;
+    const ammLecReserve = this.ammLecReserveLem();
+    const totalBurned = this.totalBurnedLem();
     const trackedIssuance = faucetMinted + shieldedFaucetMinted;
-    const publicPlusShielded = publicSupply + pool;
+    const publicPlusShielded = publicSupply + pool + ammLecReserve + totalBurned;
     const violation = pool < 0n;
     const ok = !violation && publicPlusShielded === trackedIssuance;
     const parts = [utf8Encode(TURNSTILE_ROOT_V1_DOMAIN)];
@@ -7158,6 +9767,8 @@ var ChainDO = class {
       total_shielded_in_lem: shieldIn,
       total_unshielded_out_lem: unshieldOut,
       shielded_pool_balance_lem: pool,
+      amm_lec_reserve_lem: ammLecReserve,
+      total_burned_lem: totalBurned,
       tracked_issuance_lem: trackedIssuance,
       public_plus_shielded_lem: publicPlusShielded,
       turnstile_ok: ok,
@@ -7318,6 +9929,14 @@ var ChainDO = class {
     }
     return out;
   }
+  /** Raw payload bytes of verified pending public txs (seed idempotency / introspection). */
+  listPendingPublicPayloads(limit = 256) {
+    return queryAll(
+      this.sql,
+      `SELECT payload FROM pending_public_txs WHERE verified = 1 ORDER BY received_at ASC, txid ASC LIMIT ?1`,
+      Math.max(1, Math.min(256, limit))
+    ).map((r) => toBytes(r.payload));
+  }
   /**
    * Real confirmed + pending public balance for one 20-byte account id.
    * Transparent coins are public data; no key or address is stored here.
@@ -7398,6 +10017,22 @@ var ChainDO = class {
    * All lem conservation math is bigint; value conservation needs the spent UTXOs.
    */
   submitPublicTx(bytes, opts = {}) {
+    if (hasLectK1Magic(bytes)) {
+      return this.submitTokenTx(bytes, {
+        family: "lectk1",
+        nowSec: opts.nowSec,
+        verified: opts.verified,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey
+      });
+    }
+    if (hasLecAmm1Magic(bytes)) {
+      return this.submitTokenTx(bytes, {
+        family: "lecamm1",
+        nowSec: opts.nowSec,
+        verified: opts.verified,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey
+      });
+    }
     const now = opts.nowSec ?? this.nowSec();
     const tx = parseLect1Tx(bytes);
     const meta = this.readMeta();
@@ -7576,6 +10211,604 @@ var ChainDO = class {
       return { ok: true, txid: txidHex, state: "accepted", kind: kindName };
     });
   }
+  // ─────────── Phase 10 Wave 2A — token factory + AMM intake / views / icons ───────────
+  /**
+   * Validate and enqueue one `LECTK1` (kind 4) or `LECAMM1` (kind 5) tx. The
+   * full stateful rules are dry-run against an in-memory overlay of the live
+   * ledger; only the pending row + outpoint reservations are written.
+   */
+  submitTokenTx(bytes, opts) {
+    const now = opts.nowSec ?? this.nowSec();
+    const any = parsePublicTxAny(bytes);
+    if (any.family !== opts.family) {
+      throw new LecError("E-1103", "MEDIA_MAGIC_MISMATCH: declared media type does not match tx magic");
+    }
+    const meta = this.readMeta();
+    if (toHex(any.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+      throw new LecError("E-1103", "GENESIS_MISMATCH: tx genesis_hash does not match this chain");
+    }
+    const tokenTx = any.family === "lectk1" ? any.lectk1 : any.lecamm1;
+    if (toHex(tokenTx.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+      throw new LecError("E-1103", "CHAIN_ID_MISMATCH: chain_id_hash does not match this chain");
+    }
+    if (opts.verified !== true) {
+      throw new LecError("E-1103", "PROOF_NOT_VERIFIED: token tx requires edge Ed25519 verification");
+    }
+    if (any.family === "lecamm1") {
+      const exp = any.expiryHeight;
+      if (exp < BigInt(meta.tip_height + 1)) {
+        throw new LecError("E-1103", `LECAMM_EXPIRED: deadline_height ${exp.toString()} < next height ${meta.tip_height + 1}`);
+      }
+      if (exp > BigInt(meta.tip_height + MAX_AMM_DEADLINE_BLOCKS)) {
+        throw new LecError(
+          "E-1103",
+          `LECAMM1_INVALID: deadline_height ${exp.toString()} > tip ${meta.tip_height} + ${MAX_AMM_DEADLINE_BLOCKS}`
+        );
+      }
+    } else if (any.expiryHeight !== 0n && BigInt(meta.tip_height) > any.expiryHeight) {
+      throw new LecError("E-1103", `LECTK1_EXPIRED: tx expired at height ${any.expiryHeight.toString()}`);
+    }
+    const txidBytes = any.txid;
+    const txidHex = any.txidHex;
+    const kindName = any.family === "lectk1" ? "asset" : "amm";
+    const signerPkhBytes = publicAccountId(tokenTx.signerPk);
+    const signerAccountHex = toHex(signerPkhBytes);
+    return this.ctx.storage.transactionSync(() => {
+      const mined = queryOne(
+        this.sql,
+        `SELECT txid FROM public_txs WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (mined) return { ok: true, txid: txidHex, state: "accepted", kind: kindName, duplicate: true };
+      const pendingSame = queryOne(
+        this.sql,
+        `SELECT txid FROM pending_public_txs WHERE txid = ?1`,
+        toBlob(txidBytes)
+      );
+      if (pendingSame) return { ok: true, txid: txidHex, state: "accepted", kind: kindName, duplicate: true };
+      this.purgeExpiredPublicPending(meta.tip_height, now);
+      if (this.verifiedPublicPendingCount(meta.tip_height) >= PUBLIC_MEMPOOL_CAP) {
+        throw new LecError("E-1107", `NODE_PAUSED: public mempool full (${PUBLIC_MEMPOOL_CAP} pending txs)`);
+      }
+      if (tokenTx.nonce !== 0n) {
+        const nonceKey = tokenTx.nonce.toString();
+        const used = queryOne(
+          this.sql,
+          `SELECT txid FROM asset_nonces WHERE signer_pkh = ?1 AND nonce = ?2`,
+          toBlob(signerPkhBytes),
+          nonceKey
+        );
+        if (used && toHex(toBytes(used.txid)) !== txidHex) {
+          throw new LecError("E-1104", `DUPLICATE_NONCE: (signer, nonce ${nonceKey}) is already bound to another tx`, {
+            httpStatus: 409
+          });
+        }
+        const pendRows = queryAll(
+          this.sql,
+          `SELECT txid, payload FROM pending_public_txs WHERE kind IN (4,5)`
+        );
+        for (const pr of pendRows) {
+          if (toHex(toBytes(pr.txid)) === txidHex) continue;
+          try {
+            const other = parsePublicTxAny(toBytes(pr.payload));
+            if (other.family === "lect1") continue;
+            const otherTx = other.family === "lectk1" ? other.lectk1 : other.lecamm1;
+            if (otherTx.nonce === tokenTx.nonce && toHex(otherTx.signerPkh) === signerAccountHex) {
+              throw new LecError("E-1104", `DUPLICATE_NONCE: (signer, nonce ${nonceKey}) is already pending`, {
+                httpStatus: 409
+              });
+            }
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+          }
+        }
+      }
+      const keys = [];
+      for (const inp of any.inputs) {
+        const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+        const utxo = queryOne(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(inp.prevTxid),
+          inp.prevVout
+        );
+        if (!utxo) throw new LecError("E-1104", `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+        if (utxo.spent_at !== null) throw new LecError("E-1104", `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+        if (toHex(toBytes(utxo.account_id)).toLowerCase() !== signerAccountHex) {
+          throw new LecError("E-1103", `INPUT_OWNER_MISMATCH: input ${key} is not owned by the signer`, { httpStatus: 422 });
+        }
+        const reserved = queryOne(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+          key
+        );
+        if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+          throw new LecError("E-1104", `OUTPOINT_RESERVED: ${key} is reserved by another pending tx`, { httpStatus: 409 });
+        }
+        keys.push(key);
+      }
+      const baseUtxo = (qTxid, qVout) => {
+        const r = queryOne(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(fromHex(qTxid)),
+          qVout
+        );
+        if (!r) return null;
+        return { accountIdHex: toHex(toBytes(r.account_id)), valueLem: BigInt(Number(r.value_lem)), spent: r.spent_at !== null };
+      };
+      const dryPort = memoryLedgerFromSql(this.sql, new OverlayUtxoAccess(baseUtxo));
+      const dryCtx = {
+        height: meta.tip_height + 1,
+        nowSec: now,
+        operatorPubkeyHex: opts.faucetOperatorPubkey ? opts.faucetOperatorPubkey.toLowerCase() : null,
+        txidHex
+      };
+      if (any.family === "lectk1") applyLectK1Op(dryPort, any.lectk1, dryCtx);
+      else applyLecAmm1Op(dryPort, any.lecamm1, dryCtx);
+      this.sql.exec(
+        `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+        toBlob(txidBytes),
+        any.publicKind,
+        now,
+        Number(any.expiryHeight),
+        toBlob(bytes)
+      );
+      for (const key of keys) {
+        this.sql.exec(
+          `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          key,
+          toBlob(txidBytes),
+          now + 3600
+        );
+      }
+      this.dataWrites += 2 + keys.length;
+      return { ok: true, txid: txidHex, state: "accepted", kind: kindName };
+    });
+  }
+  /** Validate + store a PNG/WebP icon (content-addressed, ≤ 32 KiB, ≤ 256×256). */
+  uploadAssetIcon(bytes, declaredMime, nowSec) {
+    if (bytes.length > MAX_ICON_BYTES) {
+      throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: icon ${bytes.length} B exceeds ${MAX_ICON_BYTES} B`);
+    }
+    const v = validateIconBytes(bytes, declaredMime);
+    const sha = toHex(sha256(bytes));
+    const port = new SqlLedgerPort(this.sql, 0);
+    const existing = port.getIcon(sha);
+    const iconOut = (m) => ({
+      sha256: m.sha256,
+      mime: m.mime,
+      width: m.width,
+      height: m.height,
+      byte_len: m.byte_len,
+      url: `/v1/tokens/icon/${m.sha256}`
+    });
+    if (existing) return { ok: true, icon: iconOut(existing), duplicate: true };
+    if (port.countIcons() >= 1024 || port.iconStoreBytes() + v.byte_len > MAX_ICON_STORE_BYTES) {
+      throw new LecError("E-1107", "ICON_STORE_FULL: free-tier icon store cap reached");
+    }
+    const now = nowSec ?? this.nowSec();
+    const meta = { sha256: sha, mime: v.mime, width: v.width, height: v.height, byte_len: v.byte_len };
+    this.ctx.storage.transactionSync(() => {
+      port.putIcon(meta, bytes, now);
+    });
+    this.dataWrites += 1;
+    return { ok: true, icon: iconOut(meta) };
+  }
+  /** Raw icon bytes by content hash (for `GET /v1/tokens/icon/:sha`). */
+  getIconBySha(shaHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT mime, bytes, byte_len FROM asset_icons WHERE sha256 = ?1`,
+      toBlob(fromHex(shaHex))
+    );
+    if (!r) return null;
+    const bytes = toBytes(r.bytes);
+    return { mime: String(r.mime), bytes_hex: toHex(bytes), byte_len: Number(r.byte_len) };
+  }
+  /** Raw icon bytes for an asset (for `GET /v1/tokens/:asset_id/icon`). */
+  getTokenIconByAsset(assetIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT icon_sha256, icon_mime FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex))
+    );
+    if (!r || r.icon_sha256 === null || r.icon_sha256 === void 0) return null;
+    return this.getIconBySha(toHex(toBytes(r.icon_sha256)));
+  }
+  iconMetaFor(shaHex) {
+    if (!shaHex) return null;
+    const r = queryOne(
+      this.sql,
+      `SELECT sha256, mime, width, height, byte_len FROM asset_icons WHERE sha256 = ?1`,
+      toBlob(fromHex(shaHex))
+    );
+    if (!r) return null;
+    return {
+      sha256: toHex(toBytes(r.sha256)),
+      mime: String(r.mime),
+      width: Number(r.width),
+      height: Number(r.height),
+      byte_len: Number(r.byte_len)
+    };
+  }
+  /** Token descriptor view (amounts as decimal strings; anti-spoof badges keyed by asset_id). */
+  tokenView(asset) {
+    const iconMeta = this.iconMetaFor(asset.icon_sha256);
+    return {
+      asset_id: asset.asset_id,
+      asset_id_short: shortAssetId(asset.asset_id),
+      symbol: asset.symbol,
+      name: asset.name,
+      decimals: asset.decimals,
+      total_supply: asset.total_supply.toString(),
+      max_supply: asset.max_supply.toString(),
+      initial_supply: asset.initial_supply.toString(),
+      minted_total: asset.minted_total.toString(),
+      burned_total: asset.burned_total.toString(),
+      mint_authority_pkh: asset.mint_authority_pkh,
+      freeze_authority_pkh: asset.freeze_authority_pkh,
+      metadata_mutable: asset.metadata_mutable,
+      metadata_locked: asset.metadata_locked,
+      official_testnet: asset.official_testnet,
+      testnet_demo: asset.official_testnet,
+      unverified: !asset.official_testnet,
+      verified: asset.official_testnet ? "testnet_demo" : "unverified",
+      has_icon: asset.icon_sha256 !== null,
+      icon_sha256: asset.icon_sha256,
+      icon_mime: asset.icon_mime,
+      icon: asset.icon_sha256 && iconMeta ? {
+        sha256: asset.icon_sha256,
+        mime: iconMeta.mime,
+        width: iconMeta.width,
+        height: iconMeta.height,
+        byte_len: iconMeta.byte_len,
+        url: `/v1/tokens/${asset.asset_id}/icon`
+      } : null,
+      description: asset.description,
+      metadata_hash: asset.metadata_hash,
+      creator_pkh: asset.creator_pkh,
+      creator_pk: asset.creator_pk,
+      creation_txid: asset.creation_txid,
+      created_height: asset.created_height,
+      holders: asset.holders,
+      labels: asset.official_testnet ? ["TESTNET DEMO \u2014 not real USD/ETH/BTC"] : []
+    };
+  }
+  poolAssetDescriptor(assetIdHex) {
+    if (assetIdHex === LEC_ASSET_ID_HEX) {
+      return {
+        asset_id: LEC_ASSET_ID_HEX,
+        symbol: "LEC",
+        name: "Lemonz Chain",
+        decimals: 8,
+        native: true,
+        official_testnet: false,
+        unverified: false,
+        icon_url: null
+      };
+    }
+    const r = queryOne(
+      this.sql,
+      `SELECT * FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex))
+    );
+    if (!r) {
+      return {
+        asset_id: assetIdHex,
+        symbol: "?",
+        name: "unknown asset",
+        decimals: 0,
+        native: false,
+        official_testnet: false,
+        unverified: true,
+        icon_url: null
+      };
+    }
+    const a = assetRowFromSql(r);
+    return {
+      asset_id: a.asset_id,
+      symbol: a.symbol,
+      name: a.name,
+      decimals: a.decimals,
+      native: false,
+      official_testnet: a.official_testnet,
+      unverified: !a.official_testnet,
+      icon_url: a.icon_sha256 ? `/v1/tokens/${a.asset_id}/icon` : null
+    };
+  }
+  ratioDecimal(num2, numDec, den, denDec) {
+    if (den === 0n) return "0";
+    const SCALE = 12n;
+    const shift = denDec - numDec + Number(SCALE);
+    const scaled = shift >= 0 ? num2 * 10n ** BigInt(shift) / den : num2 / (den * 10n ** BigInt(-shift));
+    const intPart = scaled / 10n ** SCALE;
+    const frac = (scaled % 10n ** SCALE).toString().padStart(Number(SCALE), "0").replace(/0+$/, "");
+    return frac.length > 0 ? `${intPart.toString()}.${frac}` : intPart.toString();
+  }
+  poolView(pool) {
+    const assetA = this.poolAssetDescriptor(pool.asset_a);
+    const assetB = this.poolAssetDescriptor(pool.asset_b);
+    const official = pool.asset_a === LEC_ASSET_ID_HEX && assetB.official_testnet;
+    return {
+      pair_id: pool.pair_id,
+      asset_a: assetA,
+      asset_b: assetB,
+      reserve_a: pool.reserve_a.toString(),
+      reserve_b: pool.reserve_b.toString(),
+      spot: {
+        asset_b_per_asset_a: this.ratioDecimal(pool.reserve_b, assetB.decimals, pool.reserve_a, assetA.decimals),
+        asset_a_per_asset_b: this.ratioDecimal(pool.reserve_a, assetA.decimals, pool.reserve_b, assetB.decimals)
+      },
+      lp_supply: pool.lp_supply.toString(),
+      lp_locked: pool.lp_locked.toString(),
+      lp_locked_pkh: `0x${DEAD_PKH_HEX}`,
+      fee_bps: pool.fee_bps,
+      swap_count: pool.swap_count,
+      created_height: pool.created_height,
+      last_swap_height: pool.last_swap_height,
+      volume_a: pool.volume_a.toString(),
+      volume_b: pool.volume_b.toString(),
+      k_last: pool.k_last,
+      seed: official ? "official_testnet" : null,
+      labels: official ? ["TESTNET LIQUIDITY", "TESTNET ONLY \u2014 not real USD/ETH/BTC"] : []
+    };
+  }
+  getTokensView(opts = {}) {
+    const lim = Math.max(1, Math.min(100, Math.floor(Number.isFinite(opts.limit) ? opts.limit : 50)));
+    const off = Math.max(0, Math.floor(Number.isFinite(opts.offset) ? opts.offset : 0));
+    const where = [];
+    const params = [];
+    if (opts.creator) {
+      params.push(toBlob(fromHex(opts.creator)));
+      where.push(`creator_pkh = ?${params.length}`);
+    }
+    if (opts.owner) {
+      params.push(toBlob(fromHex(opts.owner)));
+      const n = params.length;
+      params.push(toBlob(fromHex(opts.owner)));
+      const n2 = params.length;
+      where.push(`(mint_authority_pkh = ?${n} OR asset_id IN (SELECT asset_id FROM asset_balances WHERE owner_pkh = ?${n2} AND amount > 0))`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const total = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM assets ${whereSql}`, ...params)?.c ?? 0
+    );
+    const rows = queryAll(
+      this.sql,
+      `SELECT * FROM assets ${whereSql} ORDER BY created_height ASC, asset_id ASC LIMIT ?${params.length + 1} OFFSET ?${params.length + 2}`,
+      ...params,
+      lim,
+      off
+    );
+    return {
+      ok: true,
+      total,
+      limit: lim,
+      offset: off,
+      tokens: rows.map((r) => this.tokenView(assetRowFromSql(r)))
+    };
+  }
+  getTokenDetailView(assetIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT * FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex))
+    );
+    if (!r) throw new LecError("E-0404", `ASSET_NOT_FOUND: asset ${assetIdHex.slice(0, 16)}\u2026 does not exist`);
+    const pool = queryOne(
+      this.sql,
+      `SELECT * FROM amm_pools WHERE asset_a = ?1 OR asset_b = ?1`,
+      toBlob(fromHex(assetIdHex))
+    );
+    return {
+      ok: true,
+      asset: this.tokenView(assetRowFromSql(r)),
+      pool: pool ? this.poolView(poolRowFromSql(pool)) : null
+    };
+  }
+  getBalancesView(accountIdHex) {
+    const acct = accountIdHex.toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(acct)) {
+      throw new LecError("E-1103", "INVALID_ACCOUNT_ID: account_id must be 20-byte (40 hex)");
+    }
+    const rows = queryAll(
+      this.sql,
+      `SELECT b.amount AS b_amount, b.frozen AS b_frozen, b.updated_height AS b_updated_height, a.*
+         FROM asset_balances b JOIN assets a ON a.asset_id = b.asset_id
+        WHERE b.owner_pkh = ?1 ORDER BY a.created_height ASC, a.asset_id ASC LIMIT 256`,
+      toBlob(fromHex(acct))
+    );
+    const balances = rows.map((row) => {
+      const a = assetRowFromSql(row);
+      const iconMeta = this.iconMetaFor(a.icon_sha256);
+      return {
+        asset_id: a.asset_id,
+        asset_id_short: shortAssetId(a.asset_id),
+        symbol: a.symbol,
+        name: a.name,
+        decimals: a.decimals,
+        balance: BigInt(Number(row.b_amount)).toString(),
+        frozen: Number(row.b_frozen) === 1,
+        updated_height: Number(row.b_updated_height),
+        official_testnet: a.official_testnet,
+        unverified: !a.official_testnet,
+        icon: a.icon_sha256 && iconMeta ? {
+          sha256: a.icon_sha256,
+          mime: iconMeta.mime,
+          width: iconMeta.width,
+          height: iconMeta.height,
+          byte_len: iconMeta.byte_len,
+          url: `/v1/tokens/${a.asset_id}/icon`
+        } : null
+      };
+    });
+    return { ok: true, account_id: acct, balances };
+  }
+  getPoolsView(opts = {}) {
+    const lim = Math.max(1, Math.min(100, Math.floor(Number.isFinite(opts.limit) ? opts.limit : 50)));
+    const off = Math.max(0, Math.floor(Number.isFinite(opts.offset) ? opts.offset : 0));
+    const total = Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0);
+    const rows = queryAll(
+      this.sql,
+      `SELECT * FROM amm_pools ORDER BY created_height ASC, pair_id ASC LIMIT ?1 OFFSET ?2`,
+      lim,
+      off
+    );
+    return { ok: true, total, limit: lim, offset: off, pools: rows.map((r) => this.poolView(poolRowFromSql(r))) };
+  }
+  getPoolDetailView(pairIdHex, assetIdHex) {
+    let row = null;
+    if (pairIdHex) {
+      row = queryOne(
+        this.sql,
+        `SELECT * FROM amm_pools WHERE pair_id = ?1`,
+        toBlob(fromHex(pairIdHex))
+      );
+    } else if (assetIdHex) {
+      row = queryOne(
+        this.sql,
+        `SELECT * FROM amm_pools WHERE asset_a = ?1 OR asset_b = ?1`,
+        toBlob(fromHex(assetIdHex))
+      );
+    }
+    if (!row) throw new LecError("E-0404", "POOL_NOT_FOUND: pool does not exist");
+    return { ok: true, pool: this.poolView(poolRowFromSql(row)) };
+  }
+  quoteView(pairIdHex, direction, amountInStr) {
+    if (!/^\d{1,17}$/.test(amountInStr)) throw new LecError("E-1103", "AMOUNT_INVALID: amount_in must be a decimal integer");
+    const amountIn = BigInt(amountInStr);
+    if (amountIn <= 0n || amountIn > ASSET_MAX_SUPPLY_BASE) {
+      throw new LecError("E-1103", `AMOUNT_INVALID: amount_in outside (0, ${ASSET_MAX_SUPPLY_BASE.toString()}]`);
+    }
+    const row = queryOne(
+      this.sql,
+      `SELECT * FROM amm_pools WHERE pair_id = ?1`,
+      toBlob(fromHex(pairIdHex))
+    );
+    if (!row) throw new LecError("E-0404", "POOL_NOT_FOUND: pool does not exist");
+    const pool = poolRowFromSql(row);
+    if (direction !== 0 && direction !== 1) throw new LecError("E-1103", "LECAMM1_INVALID: direction must be 0 or 1");
+    const descA = this.poolAssetDescriptor(pool.asset_a);
+    const descB = this.poolAssetDescriptor(pool.asset_b);
+    const reserveIn = direction === 0 ? pool.reserve_a : pool.reserve_b;
+    const reserveOut = direction === 0 ? pool.reserve_b : pool.reserve_a;
+    const decIn = direction === 0 ? descA.decimals : descB.decimals;
+    const decOut = direction === 0 ? descB.decimals : descA.decimals;
+    const amountOut = getAmountOut(amountIn, reserveIn, reserveOut);
+    const impact = priceImpactBps(amountIn, reserveIn, reserveOut, amountOut);
+    return {
+      ok: true,
+      pair_id: pool.pair_id,
+      direction,
+      asset_in: direction === 0 ? descA.asset_id : descB.asset_id,
+      asset_out: direction === 0 ? descB.asset_id : descA.asset_id,
+      amount_in: amountIn.toString(),
+      amount_out: amountOut.toString(),
+      fee_bps: AMM_FEE_BPS,
+      reserve_in: reserveIn.toString(),
+      reserve_out: reserveOut.toString(),
+      spot_price: this.ratioDecimal(reserveOut, decOut, reserveIn, decIn),
+      price_impact_bps: impact,
+      note: "pool reserve ratio only \u2014 no USD oracle"
+    };
+  }
+  /** Reverse-replay `asset_undo` / `amm_undo` above `forkHeight` and drop token index rows > fork. */
+  rollbackTokenLedger(forkHeight) {
+    const assetUndo = queryAll(
+      this.sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM asset_undo WHERE height > ?1 ORDER BY id DESC`,
+      forkHeight
+    );
+    for (const u of assetUndo) {
+      const kind = String(u.tbl);
+      if (u.prev_row === null) deleteRowByKey(this.sql, kind, String(u.key_a), String(u.key_b));
+      else restoreRowFromSnapshot(this.sql, kind, String(u.prev_row));
+    }
+    const ammUndo = queryAll(
+      this.sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM amm_undo WHERE height > ?1 ORDER BY id DESC`,
+      forkHeight
+    );
+    for (const u of ammUndo) {
+      const kind = String(u.tbl);
+      if (u.prev_row === null) deleteRowByKey(this.sql, kind, String(u.key_a), String(u.key_b));
+      else restoreRowFromSnapshot(this.sql, kind, String(u.prev_row));
+    }
+    this.sql.exec(`DELETE FROM asset_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM amm_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_ops WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM amm_ops WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_fees WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_nonces WHERE height > ?1`, forkHeight);
+  }
+  /**
+   * Reorg requeue for orphaned token/AMM txs: dry-run the op against the restored
+   * fork state; requeue into `pending_public_txs` only if it still validates.
+   */
+  requeueOrphanTokenTx(any, forkHeight, now, operatorPubkeyHex) {
+    const txidBlob = toBlob(any.txid);
+    if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, txidBlob)) return false;
+    if (queryOne(this.sql, `SELECT txid FROM pending_public_txs WHERE txid = ?1`, txidBlob)) return false;
+    if (any.family === "lecamm1") {
+      if (any.expiryHeight < BigInt(forkHeight + 1)) return false;
+      if (any.expiryHeight > BigInt(forkHeight + MAX_AMM_DEADLINE_BLOCKS)) return false;
+    } else if (any.expiryHeight !== 0n && BigInt(forkHeight) > any.expiryHeight) {
+      return false;
+    }
+    const tokenTx = any.family === "lectk1" ? any.lectk1 : any.lecamm1;
+    if (tokenTx.nonce !== 0n) {
+      const used = queryOne(
+        this.sql,
+        `SELECT txid FROM asset_nonces WHERE signer_pkh = ?1 AND nonce = ?2`,
+        toBlob(tokenTx.signerPkh),
+        tokenTx.nonce.toString()
+      );
+      if (used && toHex(toBytes(used.txid)) !== any.txidHex) return false;
+    }
+    const baseUtxo = (qTxid, qVout) => {
+      const r = queryOne(
+        this.sql,
+        `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+        toBlob(fromHex(qTxid)),
+        qVout
+      );
+      if (!r) return null;
+      return { accountIdHex: toHex(toBytes(r.account_id)), valueLem: BigInt(Number(r.value_lem)), spent: r.spent_at !== null };
+    };
+    const dryPort = memoryLedgerFromSql(this.sql, new OverlayUtxoAccess(baseUtxo));
+    const dryCtx = { height: forkHeight + 1, nowSec: now, operatorPubkeyHex, txidHex: any.txidHex };
+    try {
+      if (any.family === "lectk1") applyLectK1Op(dryPort, any.lectk1, dryCtx);
+      else applyLecAmm1Op(dryPort, any.lecamm1, dryCtx);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.log(JSON.stringify({ event: "asset_requeue_dropped", txid: any.txidHex, reason }));
+      return false;
+    }
+    this.sql.exec(
+      `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+       VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+      txidBlob,
+      any.publicKind,
+      now,
+      Number(any.expiryHeight),
+      toBlob(any.raw)
+    );
+    for (const inp of any.inputs) {
+      const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+      this.sql.exec(
+        `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+        key,
+        txidBlob,
+        now + 3600
+      );
+    }
+    return true;
+  }
   /** Chain state needed by the worker finalizer to build a real 5/7 QC. */
   getFinalityState() {
     const m = this.readMeta();
@@ -7693,6 +10926,10 @@ var ChainDO = class {
       public_utxo_supply_lem: m.public_utxo_supply_lem ?? "0",
       faucet_minted_lem: m.faucet_minted_lem ?? "0",
       public_tx_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0),
+      asset_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0),
+      pool_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0),
+      amm_lec_reserve_lem: this.ammLecReserveLem().toString(),
+      total_burned_lem: this.totalBurnedLem().toString(),
       ...this.getShieldedStateView(),
       ts: now
     };
@@ -8895,17 +12132,23 @@ var ChainDO = class {
         if (!pi.sigVerified) {
           throw new LecError("E-1103", `PUBLIC_TX_NOT_VERIFIED: public tx ${i} has no edge Ed25519 attestation`);
         }
-        const tx = parseLect1Tx(pi.bytes);
-        if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+        const any = parsePublicTxAny(pi.bytes);
+        if (toHex(any.genesisHash) !== meta.genesis_hash.toLowerCase()) {
           throw new LecError("E-1103", `GENESIS_MISMATCH: public tx ${i} genesis_hash does not match this chain`);
         }
-        const txid = lect1Txid(tx);
-        const txidHex = toHex(txid);
+        if (any.family !== "lect1") {
+          const tokenTx = any.family === "lectk1" ? any.lectk1 : any.lecamm1;
+          if (toHex(tokenTx.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+            throw new LecError("E-1103", "CHAIN_ID_MISMATCH: token tx chain_id_hash does not match this chain");
+          }
+        }
+        const txid = any.txid;
+        const txidHex = any.txidHex;
         if (seenTxids.has(txidHex)) {
           throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} appears twice in one block`, { httpStatus: 409 });
         }
         seenTxids.add(txidHex);
-        for (const inp of tx.inputs) {
+        for (const inp of any.inputs) {
           const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
           if (seenBlockOutpoints.has(key)) {
             throw new LecError(
@@ -8916,10 +12159,14 @@ var ChainDO = class {
           }
           seenBlockOutpoints.add(key);
         }
-        parsedPublic.push({ tx, raw: pi.bytes, txid, txidHex });
+        parsedPublic.push({ any, tx: any.lect1 ?? null, raw: pi.bytes, txid, txidHex });
       }
     }
-    const parsedShieldTxs = parsedPublic.filter((p) => p.tx.kind === LECT1_KIND_SHIELD);
+    const parsedTokenCount = parsedPublic.filter((p) => p.any.family !== "lect1").length;
+    const parsedShieldTxs = [];
+    for (const p of parsedPublic) {
+      if (p.tx && p.tx.kind === LECT1_KIND_SHIELD) parsedShieldTxs.push({ tx: p.tx, txid: p.txid, txidHex: p.txidHex });
+    }
     if (parsedShieldTxs.length > 0) {
       const blockLeafCms = /* @__PURE__ */ new Set();
       for (const sb of parsedShielded) {
@@ -9185,7 +12432,7 @@ var ChainDO = class {
         // empty-block streak resets on a mint block; legacy blocks keep the exact
         // pre-Wave-3 numbers.
         parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
-        actionWeight + shieldedWeight + parsedMints.length + parsedShieldTxs.length,
+        actionWeight + shieldedWeight + parsedMints.length + parsedShieldTxs.length + parsedTokenCount,
         toBlob(cumBytes),
         finality,
         blockQcPhase,
@@ -9208,6 +12455,91 @@ var ChainDO = class {
           );
           if (existing) {
             throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${pt.txidHex} already mined`, { httpStatus: 409 });
+          }
+          if (pt.any.family !== "lect1") {
+            const anyTok = pt.any;
+            const tokCtx = {
+              height: candidate.height,
+              nowSec: now,
+              operatorPubkeyHex: expectedFaucet ? expectedFaucet.toLowerCase() : null,
+              txidHex: pt.txidHex
+            };
+            const ledger = new SqlLedgerPort(this.sql, candidate.height);
+            if (anyTok.family === "lectk1") {
+              const txK = anyTok.lectk1;
+              if (txK.expiryHeight !== 0n && BigInt(candidate.height) > txK.expiryHeight) {
+                throw new LecError(
+                  "E-1103",
+                  `LECTK1_EXPIRED: token tx ${pt.txidHex} expired at height ${txK.expiryHeight.toString()}`
+                );
+              }
+              const res = applyLectK1Op(ledger, txK, tokCtx);
+              this.sql.exec(
+                `INSERT INTO asset_ops (txid, op, asset_id, actor_pkh, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+                toBlob(pt.txid),
+                txK.op,
+                toBlob(fromHex(res.assetId)),
+                toBlob(fromHex(res.actorPkh)),
+                candidate.height,
+                toBlob(pt.raw),
+                now
+              );
+              if (txK.nonce !== 0n) {
+                this.sql.exec(
+                  `INSERT OR REPLACE INTO asset_nonces (signer_pkh, nonce, txid, height) VALUES (?1, ?2, ?3, ?4)`,
+                  toBlob(publicAccountId(txK.signerPk)),
+                  txK.nonce.toString(),
+                  toBlob(pt.txid),
+                  candidate.height
+                );
+              }
+            } else {
+              const txA = anyTok.lecamm1;
+              if (BigInt(candidate.height) > txA.expiryHeight) {
+                throw new LecError(
+                  "E-1103",
+                  `LECAMM_EXPIRED: AMM tx ${pt.txidHex} deadline ${txA.expiryHeight.toString()} < height ${candidate.height}`
+                );
+              }
+              const res = applyLecAmm1Op(ledger, txA, tokCtx);
+              this.sql.exec(
+                `INSERT INTO amm_ops (txid, op, pair_id, actor_pkh, height, amount_in_a, amount_in_b, amount_out_a, amount_out_b, lp_delta, raw, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+                toBlob(pt.txid),
+                txA.op,
+                toBlob(fromHex(res.pairId)),
+                toBlob(fromHex(res.actorPkh)),
+                candidate.height,
+                Number(res.amountInA ?? 0n),
+                Number(res.amountInB ?? 0n),
+                Number(res.amountOutA ?? 0n),
+                Number(res.amountOutB ?? 0n),
+                Number(res.lpDelta ?? 0n),
+                toBlob(pt.raw),
+                now
+              );
+              if (txA.nonce !== 0n) {
+                this.sql.exec(
+                  `INSERT OR REPLACE INTO asset_nonces (signer_pkh, nonce, txid, height) VALUES (?1, ?2, ?3, ?4)`,
+                  toBlob(txA.signerPkh),
+                  txA.nonce.toString(),
+                  toBlob(pt.txid),
+                  candidate.height
+                );
+              }
+            }
+            this.sql.exec(
+              `INSERT INTO public_txs (txid, kind, height, raw, fee_lem, received_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)`,
+              toBlob(pt.txid),
+              anyTok.publicKind,
+              candidate.height,
+              toBlob(pt.raw),
+              now
+            );
+            for (const inp of anyTok.inputs) spentOutpoints.push(outpointKey(toHex(inp.prevTxid), inp.prevVout));
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(pt.txid));
+            this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(pt.txid));
+            continue;
           }
           const tx = pt.tx;
           if (tx.expiryHeight !== 0n && BigInt(candidate.height) > tx.expiryHeight) {
@@ -9602,7 +12934,20 @@ var ChainDO = class {
       const poolSupplyNow = this.shieldedPoolSupplyLem();
       const shieldInNow = this.shieldedInLem();
       const unshieldOutNow = this.unshieldedOutLem();
-      if (meta.value_pools_v2 === true || parsedShieldTxs.length > 0) {
+      const ammLecReserveNow = this.ammLecReserveLem();
+      const totalBurnedNow = this.totalBurnedLem();
+      if (meta.value_pools_v3 === true || parsedTokenCount > 0) {
+        nextMeta.value_pools_v3 = true;
+        nextMeta.value_pools_root = this.valuePoolsRootV3Hex(
+          utxoRootHexNow,
+          transparentSupplyNow,
+          poolSupplyNow,
+          shieldInNow,
+          unshieldOutNow,
+          ammLecReserveNow,
+          totalBurnedNow
+        );
+      } else if (meta.value_pools_v2 === true || parsedShieldTxs.length > 0) {
         nextMeta.value_pools_v2 = true;
         nextMeta.value_pools_root = this.valuePoolsRootV2Hex(
           utxoRootHexNow,
@@ -9617,9 +12962,11 @@ var ChainDO = class {
       nextMeta.public_utxo_supply_lem = transparentSupplyNow.toString();
       nextMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       nextMeta.shielded_pool_supply_lem = poolSupplyNow.toString();
+      nextMeta.amm_lec_reserve_lem = ammLecReserveNow.toString();
+      nextMeta.total_burned_lem = totalBurnedNow.toString();
       this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
-      this.dataWrites += 6 + actionWeight + parsedPublic.length + (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0) + (parsedMints.length > 0 ? 4 + parsedMints.length : 0) + (parsedShieldTxs.length > 0 ? 4 + parsedShieldTxs.length : 0);
+      this.dataWrites += 6 + actionWeight + parsedPublic.length + (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0) + (parsedMints.length > 0 ? 4 + parsedMints.length : 0) + (parsedShieldTxs.length > 0 ? 4 + parsedShieldTxs.length : 0) + (parsedTokenCount > 0 ? 4 + parsedTokenCount * 6 : 0);
       return {
         ok: true,
         height: candidate.height,
@@ -10326,6 +13673,47 @@ var ChainDO = class {
       NETWORK_ID: this.env.NETWORK_ID
     });
     const expectedFaucet = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+    const simTokenTxAtFork = queryOne(
+      this.sql,
+      `SELECT COUNT(*) AS c FROM public_txs WHERE kind IN (4,5) AND height <= ?1`,
+      forkHeight
+    );
+    let simValuePoolsV3 = Number(simTokenTxAtFork?.c ?? 0) > 0;
+    simMeta.value_pools_v3 = simValuePoolsV3;
+    const simUtxoAccess = {
+      get: (qTxid, qVout) => {
+        const key = outpointKey(qTxid, qVout);
+        const u = simPublicUtxos.get(key);
+        if (u) return { accountIdHex: toHex(u.accountId), valueLem: u.valueLem, spent: false };
+        if (simSpentPublicKeys.has(key)) return { accountIdHex: DEAD_PKH_HEX, valueLem: 0n, spent: true };
+        return null;
+      },
+      spend: (qTxid, qVout) => {
+        const key = outpointKey(qTxid, qVout);
+        simPublicUtxos.delete(key);
+        simSpentPublicKeys.add(key);
+      },
+      insert: (qTxid, qVout, accountIdHex, valueLem) => {
+        simPublicUtxos.set(outpointKey(qTxid, qVout), {
+          txid: fromHex(qTxid),
+          vout: qVout,
+          valueLem,
+          accountId: fromHex(accountIdHex)
+        });
+      }
+    };
+    const simLedger = memoryLedgerFromSql(this.sql, simUtxoAccess, { forkHeight });
+    forkMeta.value_pools_v3 = simValuePoolsV3;
+    forkMeta.amm_lec_reserve_lem = simLedger.ammLecReserveLem().toString();
+    forkMeta.total_burned_lem = simLedger.totalBurnedLem().toString();
+    const simTokenNonces = /* @__PURE__ */ new Map();
+    for (const r of queryAll(
+      this.sql,
+      `SELECT signer_pkh, nonce, txid FROM asset_nonces WHERE height <= ?1`,
+      forkHeight
+    )) {
+      simTokenNonces.set(`${toHex(toBytes(r.signer_pkh))}:${String(r.nonce)}`, toHex(toBytes(r.txid)));
+    }
     const plan = [];
     const lastNonEmptyRow = queryOne(
       this.sql,
@@ -10436,6 +13824,7 @@ var ChainDO = class {
       }
       const publicBytes = branchPublicBytes[i - 1];
       const parsedPublic = [];
+      let blockTokenTxCount = 0;
       const parsedShieldTxsLocal = [];
       const blockShieldCms = /* @__PURE__ */ new Set();
       const blockBundleCms = /* @__PURE__ */ new Set();
@@ -10444,18 +13833,51 @@ var ChainDO = class {
       for (const rec of parsedMints) blockMintCms.add(rec.cmHex);
       for (let pi = 0; pi < publicBytes.length; pi++) {
         const rawPt = publicBytes[pi];
-        const tx = parseLect1Tx(rawPt);
-        if (toHex(tx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
+        const anyTx = parsePublicTxAny(rawPt);
+        const txid = anyTx.txid;
+        const txidHex = anyTx.txidHex;
+        if (toHex(anyTx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
           throw new LecError("E-1103", `GENESIS_MISMATCH: branch block ${i} public tx ${pi} genesis_hash does not match this chain`);
         }
-        const txid = lect1Txid(tx);
-        const txidHex = toHex(txid);
         if (parsedPublic.some((p) => p.txidHex === txidHex)) {
           throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} appears twice in branch block ${i}`, { httpStatus: 409 });
         }
         if (simMinedPublicTxids.has(txidHex)) {
           throw new LecError("E-1104", `DUPLICATE_TXID: public tx ${txidHex} already mined on the surviving chain`, { httpStatus: 409 });
         }
+        if (anyTx.family !== "lect1") {
+          const tok = anyTx.family === "lectk1" ? anyTx.lectk1 : anyTx.lecamm1;
+          if (toHex(tok.chainIdHash) !== toHex(chainIdHashOf(simMeta.chain_id))) {
+            throw new LecError("E-1103", "CHAIN_ID_MISMATCH: branch token tx chain_id_hash does not match this chain");
+          }
+          if (anyTx.family === "lecamm1") {
+            if (anyTx.expiryHeight < BigInt(i)) {
+              throw new LecError("E-1103", `LECAMM_EXPIRED: branch block ${i} AMM tx deadline ${anyTx.expiryHeight.toString()} expired`);
+            }
+          } else if (anyTx.expiryHeight !== 0n && BigInt(i) > anyTx.expiryHeight) {
+            throw new LecError("E-1103", `LECTK1_EXPIRED: branch block ${i} token tx expired at height ${anyTx.expiryHeight.toString()}`);
+          }
+          if (tok.nonce !== 0n) {
+            const nonceKey = `${toHex(tok.signerPkh)}:${tok.nonce.toString()}`;
+            const bound = simTokenNonces.get(nonceKey);
+            if (bound !== void 0 && bound !== txidHex) {
+              throw new LecError("E-1104", `DUPLICATE_NONCE: branch block ${i} reuses a mined (signer, nonce) pair`, { httpStatus: 409 });
+            }
+          }
+          const dryCtx = {
+            height: i,
+            nowSec: now,
+            operatorPubkeyHex: expectedFaucet ? expectedFaucet.toLowerCase() : null,
+            txidHex
+          };
+          if (anyTx.family === "lectk1") applyLectK1Op(simLedger, anyTx.lectk1, dryCtx);
+          else applyLecAmm1Op(simLedger, anyTx.lecamm1, dryCtx);
+          if (tok.nonce !== 0n) simTokenNonces.set(`${toHex(tok.signerPkh)}:${tok.nonce.toString()}`, txidHex);
+          blockTokenTxCount++;
+          parsedPublic.push({ tx: null, raw: rawPt, txid, txidHex });
+          continue;
+        }
+        const tx = anyTx.lect1;
         if (tx.expiryHeight !== 0n && BigInt(i) > tx.expiryHeight) {
           throw new LecError(
             "E-1103",
@@ -10661,7 +14083,23 @@ var ChainDO = class {
           );
         }
       }
-      if (simValuePoolsV2 || parsedShieldTxsLocal.length > 0) {
+      if (simValuePoolsV3 || blockTokenTxCount > 0) {
+        simValuePoolsV3 = true;
+        const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
+        let transparentNow = 0n;
+        for (const u of simPublicUtxos.values()) transparentNow += u.valueLem;
+        const poolNow = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
+        nextMeta.value_pools_v3 = true;
+        nextMeta.value_pools_root = computeValuePoolsRootV3(
+          utxoRootNow,
+          transparentNow,
+          poolNow,
+          simShieldedIn,
+          simUnshieldedOut,
+          simLedger.ammLecReserveLem(),
+          simLedger.totalBurnedLem()
+        );
+      } else if (simValuePoolsV2 || parsedShieldTxsLocal.length > 0) {
         simValuePoolsV2 = true;
         const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
         let transparentNow = 0n;
@@ -10805,6 +14243,7 @@ var ChainDO = class {
       this.sql.exec(`DELETE FROM public_utxos WHERE height > ?1`, forkHeight);
       this.sql.exec(`DELETE FROM public_txs WHERE height > ?1`, forkHeight);
       this.sql.exec(`DELETE FROM shield_txs WHERE height > ?1`, forkHeight);
+      this.rollbackTokenLedger(forkHeight);
       this.sql.exec(`DELETE FROM finality_checkpoints WHERE height > ?1`, forkHeight);
       this.sql.exec(`DELETE FROM note_roots_seen WHERE height > ?1`, forkHeight);
       this.sql.exec(`DELETE FROM pending_public_inputs`);
@@ -10814,13 +14253,50 @@ var ChainDO = class {
       );
       for (const row of survivingPending) {
         const txidBlob = toBlob(toBytes(row.txid));
-        let t;
+        let anySurv;
         try {
-          t = parseLect1Tx(toBytes(row.payload));
+          anySurv = parsePublicTxAny(toBytes(row.payload));
         } catch {
           this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
           continue;
         }
+        if (anySurv.family !== "lect1") {
+          if (anySurv.expiryHeight !== 0n && BigInt(forkHeight) > anySurv.expiryHeight) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+            continue;
+          }
+          let validTok = true;
+          const keysTok = [];
+          for (const inp of anySurv.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const u = queryOne(
+              this.sql,
+              `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+              toBlob(inp.prevTxid),
+              inp.prevVout
+            );
+            if (!u || u.spent_at !== null) {
+              validTok = false;
+              break;
+            }
+            keysTok.push(key);
+          }
+          if (!validTok) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+            continue;
+          }
+          for (const key of keysTok) {
+            this.sql.exec(
+              `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              key,
+              txidBlob,
+              now + 3600
+            );
+          }
+          continue;
+        }
+        const t = anySurv.lect1;
         if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) {
           this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
           continue;
@@ -10863,12 +14339,20 @@ var ChainDO = class {
         }
       }
       for (const row of orphanPublicRows) {
-        let t;
+        const rawOrphan = toBytes(row.raw);
+        let anyOrphan;
         try {
-          t = parseLect1Tx(toBytes(row.raw));
+          anyOrphan = parsePublicTxAny(rawOrphan);
         } catch {
           continue;
         }
+        if (anyOrphan.family !== "lect1") {
+          if (this.requeueOrphanTokenTx(anyOrphan, forkHeight, now, expectedFaucet ? expectedFaucet.toLowerCase() : null)) {
+            requeuedTxs += 1;
+          }
+          continue;
+        }
+        const t = anyOrphan.lect1;
         const txidBytes = toBytes(row.txid);
         const txidHex = toHex(txidBytes);
         if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
@@ -11410,6 +14894,12 @@ var ChainDO = class {
       turnstile_root_v1: ts.turnstile_root_v1,
       value_pools_v2_active: m.value_pools_v2 === true,
       value_pools_root_v2: this.valuePoolsRootV2Hex(),
+      value_pools_v3_active: m.value_pools_v3 === true,
+      value_pools_root_v3: m.value_pools_v3 === true ? this.valuePoolsRootV3Hex() : null,
+      amm_lec_reserve_lem: this.ammLecReserveLem().toString(),
+      total_burned_lem: this.totalBurnedLem().toString(),
+      asset_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0),
+      pool_count: Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0),
       public_tx_count: publicTxCount,
       public_utxo_count: this.publicUtxoEntries().length,
       turnstile_root: m.turnstile_root,
@@ -12229,8 +15719,8 @@ var ChainDO = class {
           } catch {
             throw new LecError("E-1103", `LECT1_INVALID: public_txs[${i}].bytes_hex is not valid hex`);
           }
-          const tx = parseLect1Tx(rawTx);
-          const sig = await verifyLect1Signatures(tx);
+          const anyTx = parsePublicTxAny(rawTx);
+          const sig = await verifyPublicTxAny(anyTx);
           if (!sig.ok) {
             throw new LecError("E-1103", `PROOF_INVALID: public tx ${i} ${sig.reason ?? "Ed25519 signature invalid"}`);
           }
@@ -12429,8 +15919,8 @@ var ChainDO = class {
             } catch {
               throw new LecError("E-1103", `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex is not valid hex`);
             }
-            const tx = parseLect1Tx(rawTx);
-            const sig = await verifyLect1Signatures(tx);
+            const anyTx = parsePublicTxAny(rawTx);
+            const sig = await verifyPublicTxAny(anyTx);
             if (!sig.ok) {
               throw new LecError(
                 "E-1103",
@@ -12549,8 +16039,33 @@ var ChainDO = class {
         } catch {
           throw new LecError("E-1103", "LECT1_INVALID: bytes_hex is not valid hex");
         }
-        if (raw.length > 8192) throw new LecError("E-1106", "PAYLOAD_TOO_LARGE: LECT1 tx exceeds 8192 B");
-        const tx = parseLect1Tx(raw);
+        if (raw.length > 8192) throw new LecError("E-1106", "PAYLOAD_TOO_LARGE: public tx exceeds 8192 B");
+        const anySub = parsePublicTxAny(raw);
+        if (anySub.family !== "lect1") {
+          const sigAny = await verifyPublicTxAny(anySub);
+          if (!sigAny.ok) throw new LecError("E-1103", `PROOF_INVALID: ${sigAny.reason ?? "Ed25519 signature invalid"}`);
+          if (body.source === "asset" && anySub.family !== "lectk1") {
+            throw new LecError("E-1103", "MEDIA_MAGIC_MISMATCH: application/lectk1 requires magic LECTK1");
+          }
+          if (body.source === "amm" && anySub.family !== "lecamm1") {
+            throw new LecError("E-1103", "MEDIA_MAGIC_MISMATCH: application/lecamm1 requires magic LECAMM1");
+          }
+          let opPk = null;
+          try {
+            opPk = await resolveFaucetOperatorPubkey(this.env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          const resTok = this.submitTokenTx(raw, {
+            family: anySub.family,
+            nowSec: body.nowSec,
+            verified: body.verified === true,
+            faucetOperatorPubkey: opPk
+          });
+          return jsonResponse(resTok, 202);
+        }
+        const tx = anySub.lect1;
         const source = body.source === "faucet" ? "faucet" : "public";
         if (tx.kind === LECT1_KIND_MINT && source !== "faucet") {
           throw new LecError("E-1103", "MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)", {
@@ -12597,6 +16112,76 @@ var ChainDO = class {
       }
       if (request.method === "GET" && path === "/internal/fee-schedule") {
         return jsonResponse(this.getFeeScheduleView());
+      }
+      if (request.method === "GET" && path === "/internal/tokens") {
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const creator = url.searchParams.get("creator");
+        const owner = url.searchParams.get("owner");
+        if (creator && !/^[0-9a-f]{40}$/i.test(creator)) throw new LecError("E-1103", "creator must be 40-hex account id");
+        if (owner && !/^[0-9a-f]{40}$/i.test(owner)) throw new LecError("E-1103", "owner must be 40-hex account id");
+        if (!Number.isFinite(limit) || !Number.isFinite(offset) || limit < 0 || offset < 0) {
+          throw new LecError("E-1103", "limit/offset must be non-negative numbers");
+        }
+        return jsonResponse(
+          this.getTokensView({
+            limit,
+            offset,
+            creator: creator ? creator.toLowerCase() : null,
+            owner: owner ? owner.toLowerCase() : null
+          })
+        );
+      }
+      const tokenDetailM = /^\/internal\/tokens\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === "GET" && tokenDetailM) {
+        return jsonResponse(this.getTokenDetailView(tokenDetailM[1].toLowerCase()));
+      }
+      const tokenIconM = /^\/internal\/tokens\/([0-9a-fA-F]{64})\/icon$/.exec(path);
+      if (request.method === "GET" && tokenIconM) {
+        const ic = this.getTokenIconByAsset(tokenIconM[1].toLowerCase());
+        if (!ic) throw new LecError("E-0404", "ICON_NOT_FOUND: asset has no icon");
+        return jsonResponse({ ok: true, ...ic });
+      }
+      const iconByShaM = /^\/internal\/icon\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === "GET" && iconByShaM) {
+        const ic = this.getIconBySha(iconByShaM[1].toLowerCase());
+        if (!ic) throw new LecError("E-0404", "ICON_NOT_FOUND: unknown icon hash");
+        return jsonResponse({ ok: true, ...ic });
+      }
+      if (request.method === "POST" && path === "/internal/tokens/icon") {
+        const body = await request.json();
+        if (typeof body.bytes_hex !== "string") throw new LecError("E-1103", "bytes_hex required");
+        let iconBytes;
+        try {
+          iconBytes = fromHex(body.bytes_hex);
+        } catch {
+          throw new LecError("E-1103", "ICON_INVALID_MAGIC: bytes_hex is not valid hex");
+        }
+        const resIcon = this.uploadAssetIcon(iconBytes, typeof body.declared_mime === "string" ? body.declared_mime : null, body.nowSec);
+        return jsonResponse(resIcon, 200);
+      }
+      const balM = /^\/internal\/balances\/([0-9a-fA-F]{40})$/.exec(path);
+      if (request.method === "GET" && balM) {
+        return jsonResponse(this.getBalancesView(balM[1].toLowerCase()));
+      }
+      if (request.method === "GET" && path === "/internal/pools") {
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        if (!Number.isFinite(limit) || !Number.isFinite(offset) || limit < 0 || offset < 0) {
+          throw new LecError("E-1103", "limit/offset must be non-negative numbers");
+        }
+        return jsonResponse(this.getPoolsView({ limit, offset }));
+      }
+      if (request.method === "GET" && path === "/internal/pools/quote") {
+        const pairId = (url.searchParams.get("pair_id") ?? "").toLowerCase();
+        const direction = Number(url.searchParams.get("direction") ?? "0");
+        const amountIn = url.searchParams.get("amount_in") ?? "";
+        if (!/^[0-9a-f]{64}$/.test(pairId)) throw new LecError("E-1103", "pair_id must be 64-hex");
+        return jsonResponse(this.quoteView(pairId, direction, amountIn));
+      }
+      const poolM = /^\/internal\/pools\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === "GET" && poolM) {
+        return jsonResponse(this.getPoolDetailView(poolM[1].toLowerCase(), null));
       }
       return jsonResponse({ ok: false, error: { lec_code: "E-0404", message: `unknown DO route ${request.method} ${path}` } }, 404);
     } catch (err) {
@@ -12684,6 +16269,9 @@ var SUBMIT_ALLOWED_CONTENT_TYPES = [
   "application/lect1",
   // Phase 9 Wave 2A (D-16) — dedicated media type for `LECT1` v1 kind=3 (Shield).
   "application/lecshield1",
+  // Phase 10 Wave 2A — token factory (`LECTK1`) and AMM (`LECAMM1`) public txs.
+  "application/lectk1",
+  "application/lecamm1",
   "application/lecb1",
   "application/lec-action-bundle",
   "application/octet-stream"
@@ -13039,6 +16627,13 @@ function makeResponse(status, body, headers, ctx, extraHeaders = {}) {
 function jsonResponse2(status, payload, ctx, headers = {}, extra = {}) {
   return makeResponse(status, JSON.stringify(payload), { "Content-Type": "application/json; charset=utf-8", ...headers }, ctx, extra);
 }
+function makeBinaryResponse(status, bytes, headers, ctx) {
+  const h = new Headers(headers);
+  applyCommonHeaders(h, ctx);
+  if (!h.has("Content-Type")) h.set("Content-Type", "application/octet-stream");
+  if (!h.has("Cache-Control")) h.set("Cache-Control", "no-store");
+  return new Response(bytes, { status, headers: h });
+}
 function breakerResponse(acquire, ctx) {
   const code = quotaFailureCode(acquire.load);
   const err = new LecError(
@@ -13311,7 +16906,7 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/public/account" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/shielded" || path === "/v1/checkpoint" || path === "/v1/sync");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/public/account" || path === "/v1/tokens" || path === "/v1/pools" || path === "/v1/pools/quote" || /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) || /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) || /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) || /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/shielded" || path === "/v1/tokens/icon" || path === "/v1/checkpoint" || path === "/v1/sync");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
@@ -13795,6 +17390,212 @@ async function handleRequest(request, env, ctx = {}) {
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
+    if (method === "GET" && path === "/v1/tokens") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 4);
+      const q2 = new URLSearchParams();
+      const limit = url.searchParams.get("limit");
+      const offset = url.searchParams.get("offset");
+      const creator = url.searchParams.get("creator");
+      const owner = url.searchParams.get("owner");
+      if (limit !== null) {
+        if (!/^\d{1,4}$/.test(limit)) throw new LecError("E-1103", "limit must be an integer 0..100");
+        q2.set("limit", String(Math.min(100, Number(limit))));
+      }
+      if (offset !== null) {
+        if (!/^\d{1,9}$/.test(offset)) throw new LecError("E-1103", "offset must be a non-negative integer");
+        q2.set("offset", offset);
+      }
+      if (creator !== null) {
+        if (!/^[0-9a-fA-F]{40}$/.test(creator)) throw new LecError("E-1103", "creator must be 40-hex account id");
+        q2.set("creator", creator.toLowerCase());
+      }
+      if (owner !== null) {
+        if (!/^[0-9a-fA-F]{40}$/.test(owner)) throw new LecError("E-1103", "owner must be 40-hex account id");
+        q2.set("owner", owner.toLowerCase());
+      }
+      const r = await doRpc(env, `/internal/tokens?${q2.toString()}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=5" }), headerCtx);
+    }
+    const tokenIconM = /^\/v1\/tokens\/([0-9a-f]{64})\/icon$/.exec(path);
+    if (method === "GET" && tokenIconM) {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/tokens/${tokenIconM[1]}/icon`);
+      if (r.status !== 200) throw mapDoError(r);
+      const ic = r.body ?? {};
+      if (ic.mime !== "image/png" && ic.mime !== "image/webp" || typeof ic.bytes_hex !== "string") {
+        throw new LecError("E-0404", "ICON_NOT_FOUND: asset has no icon");
+      }
+      const bytes = fromHex(ic.bytes_hex);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        makeBinaryResponse(
+          200,
+          bytes,
+          {
+            "Content-Type": ic.mime,
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Content-Length": String(bytes.length)
+          },
+          headerCtx
+        ),
+        headerCtx
+      );
+    }
+    const iconShaM = /^\/v1\/tokens\/icon\/([0-9a-f]{64})$/.exec(path);
+    if (method === "GET" && iconShaM) {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/icon/${iconShaM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const ic = r.body ?? {};
+      if (ic.mime !== "image/png" && ic.mime !== "image/webp" || typeof ic.bytes_hex !== "string") {
+        throw new LecError("E-0404", "ICON_NOT_FOUND: unknown icon hash");
+      }
+      const bytes = fromHex(ic.bytes_hex);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        makeBinaryResponse(
+          200,
+          bytes,
+          {
+            "Content-Type": ic.mime,
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Content-Length": String(bytes.length)
+          },
+          headerCtx
+        ),
+        headerCtx
+      );
+    }
+    if (method === "POST" && path === "/v1/tokens/icon") {
+      const ct = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      if (ct !== "image/png" && ct !== "image/webp") {
+        throw new LecError(
+          "E-1103",
+          `UNSUPPORTED_MEDIA_TYPE: icon upload requires Content-Type image/png or image/webp (got ${ct === "" ? "none" : ct})`,
+          { httpStatus: 415 }
+        );
+      }
+      const declared = request.headers.get("content-length");
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_ICON_BYTES) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: icon content-length ${declared} exceeds ${MAX_ICON_BYTES} B`);
+        }
+      }
+      const iconBytes = await readBodyCapped(request, MAX_ICON_BYTES);
+      const writeLease = await quota.acquire("rows_written");
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(writeLease, headerCtx);
+      }
+      quota.consume("rows_written", 2);
+      const r = await doRpc(env, "/internal/tokens/icon", {
+        method: "POST",
+        body: { bytes_hex: toHex(iconBytes), declared_mime: ct, nowSec: nowOf(env) }
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    const balM = /^\/v1\/balances\/([0-9a-f]{40})$/.exec(path);
+    if (method === "GET" && balM) {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 4);
+      const r = await doRpc(env, `/internal/balances/${balM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=5" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/pools") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 4);
+      const q2 = new URLSearchParams();
+      const limit = url.searchParams.get("limit");
+      const offset = url.searchParams.get("offset");
+      if (limit !== null) {
+        if (!/^\d{1,4}$/.test(limit)) throw new LecError("E-1103", "limit must be an integer 0..100");
+        q2.set("limit", String(Math.min(100, Number(limit))));
+      }
+      if (offset !== null) {
+        if (!/^\d{1,9}$/.test(offset)) throw new LecError("E-1103", "offset must be a non-negative integer");
+        q2.set("offset", offset);
+      }
+      const r = await doRpc(env, `/internal/pools?${q2.toString()}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=5" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/pools/quote") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const pairId = (url.searchParams.get("pair_id") ?? "").toLowerCase();
+      const direction = url.searchParams.get("direction") ?? "0";
+      const amountIn = url.searchParams.get("amount_in") ?? "";
+      if (!/^[0-9a-f]{64}$/.test(pairId)) throw new LecError("E-1103", "pair_id must be 64-hex");
+      if (direction !== "0" && direction !== "1") throw new LecError("E-1103", "direction must be 0 or 1");
+      if (!/^\d{1,17}$/.test(amountIn)) throw new LecError("E-1103", "amount_in must be a decimal integer");
+      const r = await doRpc(env, `/internal/pools/quote?pair_id=${pairId}&direction=${direction}&amount_in=${amountIn}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=2" }), headerCtx);
+    }
+    const poolM = /^\/v1\/pools\/([0-9a-f]{64})$/.exec(path);
+    if (method === "GET" && poolM) {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/pools/${poolM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=5" }), headerCtx);
+    }
+    const tokenM = /^\/v1\/tokens\/([0-9a-f]{64})$/.exec(path);
+    if (method === "GET" && tokenM) {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/tokens/${tokenM[1]}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=5" }), headerCtx);
+    }
     if (method === "POST" && path === "/v1/submit") {
       const submitCt = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
       if (submitCt === LECUNSHIELD1_MEDIA_TYPE) {
@@ -13811,7 +17612,7 @@ async function handleRequest(request, env, ctx = {}) {
           { httpStatus: 415 }
         );
       }
-      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : MAX_TX_BODY_BYTES;
+      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : submitCt === LECTK1_MEDIA_TYPE ? LECTK1_SUBMIT_MAX_BYTES : submitCt === LECAMM1_MEDIA_TYPE ? LECAMM1_SUBMIT_MAX_BYTES : MAX_TX_BODY_BYTES;
       const declared = request.headers.get("content-length");
       if (declared !== null) {
         const n = Number(declared);
@@ -13820,6 +17621,72 @@ async function handleRequest(request, env, ctx = {}) {
         }
       }
       const buf = await readBodyCapped(request, bodyCap);
+      if (hasLectK1Magic(buf)) {
+        if (submitCt !== LECTK1_MEDIA_TYPE) {
+          throw new LecError(
+            "E-1103",
+            `MEDIA_MAGIC_MISMATCH: LECTK1 token tx requires Content-Type ${LECTK1_MEDIA_TYPE}, got ${submitCt}`
+          );
+        }
+        const tx = parseLectK1Tx(buf);
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError("E-1103", "GENESIS_MISMATCH: tx genesis_hash does not match this chain");
+        }
+        if (env.CHAIN_ID && toHex(tx.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+          throw new LecError("E-1103", "CHAIN_ID_MISMATCH: chain_id_hash does not match this chain");
+        }
+        const sig = await verifyLectK1Signature(tx);
+        if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: ${sig.reason ?? "LECTK1 Ed25519 signature invalid"}`);
+        const writeLease2 = await quota.acquire("rows_written");
+        if (!writeLease2.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease2, headerCtx), headerCtx);
+        }
+        quota.consume("rows_written", 2);
+        const r2 = await doRpc(env, "/internal/submit-public", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf), verified: true, source: "asset", nowSec: nowOf(env) }
+        });
+        if (r2.status !== 202 && r2.status !== 200) throw mapDoError(r2);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse2(202, r2.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+      }
+      if (hasLecAmm1Magic(buf)) {
+        if (submitCt !== LECAMM1_MEDIA_TYPE) {
+          throw new LecError(
+            "E-1103",
+            `MEDIA_MAGIC_MISMATCH: LECAMM1 AMM tx requires Content-Type ${LECAMM1_MEDIA_TYPE}, got ${submitCt}`
+          );
+        }
+        const tx = parseLecAmm1Tx(buf);
+        if (env.GENESIS_HASH && toHex(tx.genesisHash) !== env.GENESIS_HASH.toLowerCase()) {
+          throw new LecError("E-1103", "GENESIS_MISMATCH: tx genesis_hash does not match this chain");
+        }
+        if (env.CHAIN_ID && toHex(tx.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+          throw new LecError("E-1103", "CHAIN_ID_MISMATCH: chain_id_hash does not match this chain");
+        }
+        const sig = await verifyLecAmm1Signature(tx);
+        if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: ${sig.reason ?? "LECAMM1 Ed25519 signature invalid"}`);
+        const writeLease2 = await quota.acquire("rows_written");
+        if (!writeLease2.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease2, headerCtx), headerCtx);
+        }
+        quota.consume("rows_written", 2);
+        const r2 = await doRpc(env, "/internal/submit-public", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf), verified: true, source: "amm", nowSec: nowOf(env) }
+        });
+        if (r2.status !== 202 && r2.status !== 200) throw mapDoError(r2);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse2(202, r2.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+      }
+      if (submitCt === LECTK1_MEDIA_TYPE || submitCt === LECAMM1_MEDIA_TYPE) {
+        throw new LecError(
+          "E-1103",
+          `MEDIA_MAGIC_MISMATCH: ${submitCt} requires its matching magic (${submitCt === LECTK1_MEDIA_TYPE ? "LECTK1" : "LECAMM1"})`
+        );
+      }
       if (hasLect1Magic(buf) && buf.length > 6 && buf[6] === LECT1_KIND_SHIELD && submitCt !== LECSHIELD1_MEDIA_TYPE) {
         throw new LecError(
           "E-1103",
@@ -14113,7 +17980,24 @@ async function handleRequest(request, env, ctx = {}) {
         throw new LecError("E-1112", `block carries ${publicTxsRaw.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
       }
       for (let i = 0; i < publicTxsRaw.length; i++) {
-        const tx = parseLect1Tx(publicTxsRaw[i]);
+        const anyTx = parsePublicTxAny(publicTxsRaw[i]);
+        if (anyTx.family !== "lect1") {
+          const tok = anyTx.family === "lectk1" ? anyTx.lectk1 : anyTx.lecamm1;
+          if (env.CHAIN_ID && toHex(tok.chainIdHash) !== toHex(chainIdHashOf(env.CHAIN_ID))) {
+            throw new LecError("E-1103", "CHAIN_ID_MISMATCH: token tx chain_id_hash does not match this chain");
+          }
+          if (anyTx.family === "lecamm1") {
+            if (block.header.height > anyTx.expiryHeight) {
+              throw new LecError("E-1103", `LECAMM_EXPIRED: public tx ${i} deadline expired at height ${anyTx.expiryHeight.toString()}`);
+            }
+          } else if (anyTx.expiryHeight !== 0n && block.header.height > anyTx.expiryHeight) {
+            throw new LecError("E-1103", `LECTK1_EXPIRED: public tx ${i} expired at height ${anyTx.expiryHeight.toString()}`);
+          }
+          const sigTok = await verifyPublicTxAny(anyTx);
+          if (!sigTok.ok) throw new LecError("E-1103", `PROOF_INVALID: public tx ${i} ${sigTok.reason ?? "Ed25519 signature invalid"}`);
+          continue;
+        }
+        const tx = anyTx.lect1;
         if (tx.kind === LECT1_KIND_MINT && !isFaucetEnabled(env)) {
           throw new LecError("E-1103", "FAUCET_DISABLED: mint tx in block but the testnet faucet is disabled");
         }

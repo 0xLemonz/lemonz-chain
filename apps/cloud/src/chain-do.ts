@@ -103,6 +103,60 @@ import {
 import { deriveValuePools } from './tokenomics';
 import { emptyRootsLeHex, le32ToFrCanonical } from './poseidon-bn254';
 import {
+  ASSET_MAX_SUPPLY_BASE,
+  ASSET_CREATION_FEE_LEM,
+  DEAD_PKH_HEX,
+  LEC_ASSET_ID_HEX,
+  MAX_AMM_DEADLINE_BLOCKS,
+  MAX_ASSETS,
+  MAX_ICON_BYTES,
+  MAX_ICON_STORE_BYTES,
+  MAX_POOLS,
+  TOKEN_SCHEMA_STATEMENTS,
+  applyLectK1Op,
+  chainIdHashOf,
+  hasLectK1Magic,
+  iconMimeToCode,
+  shortAssetId,
+  validateIconBytes,
+  type AssetIconMeta,
+  type AssetRow,
+  type ParsedLectK1Tx,
+} from './tokens';
+import {
+  AMM_FEE_BPS,
+  AMM_SCHEMA_STATEMENTS,
+  LECAMM1_OP_NAMES,
+  applyLecAmm1Op,
+  getAmountOut,
+  hasLecAmm1Magic,
+  isNativeLec,
+  pairIdOf,
+  priceImpactBps,
+  type ParsedLecAmm1Tx,
+} from './amm';
+import {
+  parsePublicTxAny,
+  verifyPublicTxAny,
+  type AnyPublicTx,
+} from './public-tx';
+import {
+  SqlLedgerPort,
+  assetRowFromSql,
+  poolRowFromSql,
+  readLedgerTablesFromSql,
+} from './sql-ledger';
+import {
+  MemoryLedgerPort,
+  OverlayUtxoAccess,
+  memoryLedgerFromSql,
+} from './memory-ledger';
+import {
+  deleteRowByKey,
+  restoreRowFromSnapshot,
+  type JournalKind,
+} from './ledger-snapshot';
+import {
   hasLect1Magic,
   lect1KindName,
   lect1Txid,
@@ -549,6 +603,9 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     received_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS shield_txs_height ON shield_txs(height)`,
+  // ── Phase 10 Wave 2A — LECTK1 token factory + LECAMM1 AMM tables (additive) ──
+  ...TOKEN_SCHEMA_STATEMENTS,
+  ...AMM_SCHEMA_STATEMENTS,
 ];
 
 // ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
@@ -608,6 +665,12 @@ export interface ChainMeta {
    * root + transparent supply + shielded pool supply + total_shielded_in + total_unshielded_out.
    */
   value_pools_v2?: boolean;
+  /** Phase 10 Wave 2A: true once any LECTK1 / LECAMM1 tx was admitted (V3 composite root). */
+  value_pools_v3?: boolean;
+  /** Phase 10 Wave 2A (decimal string): Σ LEC-side AMM reserves held by pools. */
+  amm_lec_reserve_lem?: string;
+  /** Phase 10 Wave 2A (decimal string): Σ burned token creation fees (`asset_fees`). */
+  total_burned_lem?: string;
 }
 
 function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
@@ -657,6 +720,9 @@ function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
     faucet_minted_lem: m.faucet_minted_lem ?? '0',
     shielded_pool_supply_lem: m.shielded_pool_supply_lem ?? '0',
     value_pools_v2: m.value_pools_v2 === true,
+    value_pools_v3: m.value_pools_v3 === true,
+    amm_lec_reserve_lem: m.amm_lec_reserve_lem ?? '0',
+    total_burned_lem: m.total_burned_lem ?? '0',
   };
 }
 
@@ -750,6 +816,9 @@ export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
     faucet_minted_lem: cborStrOpt(o, 'faucet_minted_lem', '0'),
     shielded_pool_supply_lem: cborStrOpt(o, 'shielded_pool_supply_lem', '0'),
     value_pools_v2: cborBoolOpt(o, 'value_pools_v2', false),
+    value_pools_v3: cborBoolOpt(o, 'value_pools_v3', false),
+    amm_lec_reserve_lem: cborStrOpt(o, 'amm_lec_reserve_lem', '0'),
+    total_burned_lem: cborStrOpt(o, 'total_burned_lem', '0'),
   };
 }
 
@@ -769,6 +838,42 @@ export function computeValuePoolsRootV2(
   for (const v of [transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut]) {
     const b = new Uint8Array(8);
     // BigInt.asUintN(64, v) = u64 two's complement (negatives become distinct words).
+    let x = BigInt.asUintN(64, v);
+    for (let i = 0; i < 8; i++) {
+      b[i] = Number(x & 0xffn);
+      x >>= 8n;
+    }
+    parts.push(b);
+  }
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const buf = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    buf.set(p, off);
+    off += p.length;
+  }
+  return toHex(sha256(buf));
+}
+
+/**
+ * Phase 10 Wave 2A (D-13) — pure `value_pools_root` V3 composite commitment:
+ * `SHA-256("LEC_VALUE_POOLS_V3\0" || utxo_set_root[32] || u64le(transparent) ||
+ *  u64le(shielded_pool) || u64le(shield_in) || u64le(unshield_out) ||
+ *  u64le(amm_lec_reserve) || u64le(total_burned))`.
+ */
+export function computeValuePoolsRootV3(
+  utxoSetRootHex: string,
+  transparentSupply: bigint,
+  shieldedPool: bigint,
+  totalShieldedIn: bigint,
+  totalUnshieldedOut: bigint,
+  ammLecReserve: bigint,
+  totalBurned: bigint,
+): string {
+  const parts: Uint8Array[] = [utf8Encode('LEC_VALUE_POOLS_V3\0'), fromHex(utxoSetRootHex)];
+  for (const v of [transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut, ammLecReserve, totalBurned]) {
+    const b = new Uint8Array(8);
     let x = BigInt.asUintN(64, v);
     for (let i = 0; i < 8; i++) {
       b[i] = Number(x & 0xffn);
@@ -1083,7 +1188,7 @@ export interface SubmitPublicTxResult {
   ok: true;
   txid: string;
   state: 'accepted';
-  kind: 'public' | 'mint' | 'shield';
+  kind: 'public' | 'mint' | 'shield' | 'asset' | 'amm';
   duplicate?: boolean;
 }
 
@@ -1486,6 +1591,43 @@ export class ChainDO {
     return computeValuePoolsRootV2(utxoRoot, transparent, pool, shieldIn, unshieldOut);
   }
 
+  /** Phase 10 Wave 2A — Σ LEC-side AMM reserves (pools always store native LEC as asset_a). */
+  ammLecReserveLem(): bigint {
+    const row = queryOne<{ t: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(reserve_a), 0) AS t FROM amm_pools WHERE asset_a = ?1`,
+      toBlob(fromHex(LEC_ASSET_ID_HEX)),
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+
+  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`). */
+  totalBurnedLem(): bigint {
+    const row = queryOne<{ t: number | null }>(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
+    return BigInt(Number(row?.t ?? 0));
+  }
+
+  /** Phase 10 Wave 2A (D-13) — V3 `value_pools_root` (active from the first token/AMM block). */
+  valuePoolsRootV3Hex(
+    utxoSetRootHex?: string,
+    transparentSupply?: bigint,
+    shieldedPool?: bigint,
+    totalShieldedIn?: bigint,
+    totalUnshieldedOut?: bigint,
+    ammLecReserve?: bigint,
+    totalBurned?: bigint,
+  ): string {
+    return computeValuePoolsRootV3(
+      utxoSetRootHex ?? this.publicUtxoRootHex(),
+      transparentSupply ?? this.publicUtxoSupplyLem(),
+      shieldedPool ?? this.shieldedPoolSupplyLem(),
+      totalShieldedIn ?? this.shieldedInLem(),
+      totalUnshieldedOut ?? this.unshieldedOutLem(),
+      ammLecReserve ?? this.ammLecReserveLem(),
+      totalBurned ?? this.totalBurnedLem(),
+    );
+  }
+
   /**
    * Phase 9 Wave 2A — honest Turnstile view derived ONLY from real tracked tables
    * (never from the height-schedule projection):
@@ -1500,6 +1642,8 @@ export class ChainDO {
     total_shielded_in_lem: bigint;
     total_unshielded_out_lem: bigint;
     shielded_pool_balance_lem: bigint;
+    amm_lec_reserve_lem: bigint;
+    total_burned_lem: bigint;
     tracked_issuance_lem: bigint;
     public_plus_shielded_lem: bigint;
     turnstile_ok: boolean;
@@ -1512,8 +1656,10 @@ export class ChainDO {
     const shieldIn = this.shieldedInLem();
     const unshieldOut = this.unshieldedOutLem();
     const pool = shieldedFaucetMinted + shieldIn - unshieldOut;
+    const ammLecReserve = this.ammLecReserveLem();
+    const totalBurned = this.totalBurnedLem();
     const trackedIssuance = faucetMinted + shieldedFaucetMinted;
-    const publicPlusShielded = publicSupply + pool;
+    const publicPlusShielded = publicSupply + pool + ammLecReserve + totalBurned;
     const violation = pool < 0n;
     const ok = !violation && publicPlusShielded === trackedIssuance;
     const parts: Uint8Array[] = [utf8Encode(TURNSTILE_ROOT_V1_DOMAIN)];
@@ -1541,6 +1687,8 @@ export class ChainDO {
       total_shielded_in_lem: shieldIn,
       total_unshielded_out_lem: unshieldOut,
       shielded_pool_balance_lem: pool,
+      amm_lec_reserve_lem: ammLecReserve,
+      total_burned_lem: totalBurned,
       tracked_issuance_lem: trackedIssuance,
       public_plus_shielded_lem: publicPlusShielded,
       turnstile_ok: ok,
@@ -1721,6 +1869,15 @@ export class ChainDO {
     return out;
   }
 
+  /** Raw payload bytes of verified pending public txs (seed idempotency / introspection). */
+  listPendingPublicPayloads(limit = 256): Uint8Array[] {
+    return queryAll<{ payload: unknown }>(
+      this.sql,
+      `SELECT payload FROM pending_public_txs WHERE verified = 1 ORDER BY received_at ASC, txid ASC LIMIT ?1`,
+      Math.max(1, Math.min(256, limit)),
+    ).map((r) => toBytes(r.payload));
+  }
+
   /**
    * Real confirmed + pending public balance for one 20-byte account id.
    * Transparent coins are public data; no key or address is stored here.
@@ -1812,6 +1969,23 @@ export class ChainDO {
       faucetOperatorPubkey?: string | null;
     } = {},
   ): SubmitPublicTxResult {
+    // Phase 10 Wave 2A — token/AMM families ride the same public section.
+    if (hasLectK1Magic(bytes)) {
+      return this.submitTokenTx(bytes, {
+        family: 'lectk1',
+        nowSec: opts.nowSec,
+        verified: opts.verified,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey,
+      });
+    }
+    if (hasLecAmm1Magic(bytes)) {
+      return this.submitTokenTx(bytes, {
+        family: 'lecamm1',
+        nowSec: opts.nowSec,
+        verified: opts.verified,
+        faucetOperatorPubkey: opts.faucetOperatorPubkey,
+      });
+    }
     const now = opts.nowSec ?? this.nowSec();
     const tx = parseLect1Tx(bytes);
     const meta = this.readMeta();
@@ -1998,6 +2172,636 @@ export class ChainDO {
     });
   }
 
+  // ─────────── Phase 10 Wave 2A — token factory + AMM intake / views / icons ───────────
+
+  /**
+   * Validate and enqueue one `LECTK1` (kind 4) or `LECAMM1` (kind 5) tx. The
+   * full stateful rules are dry-run against an in-memory overlay of the live
+   * ledger; only the pending row + outpoint reservations are written.
+   */
+  private submitTokenTx(
+    bytes: Uint8Array,
+    opts: {
+      family: 'lectk1' | 'lecamm1';
+      nowSec?: number;
+      verified?: boolean;
+      faucetOperatorPubkey?: string | null;
+    },
+  ): SubmitPublicTxResult {
+    const now = opts.nowSec ?? this.nowSec();
+    const any = parsePublicTxAny(bytes);
+    if (any.family !== opts.family) {
+      throw new LecError('E-1103', 'MEDIA_MAGIC_MISMATCH: declared media type does not match tx magic');
+    }
+    const meta = this.readMeta();
+    if (toHex(any.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+      throw new LecError('E-1103', 'GENESIS_MISMATCH: tx genesis_hash does not match this chain');
+    }
+    const tokenTx = any.family === 'lectk1' ? any.lectk1! : any.lecamm1!;
+    if (toHex(tokenTx.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+      throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: chain_id_hash does not match this chain');
+    }
+    if (opts.verified !== true) {
+      throw new LecError('E-1103', 'PROOF_NOT_VERIFIED: token tx requires edge Ed25519 verification');
+    }
+    if (any.family === 'lecamm1') {
+      const exp = any.expiryHeight;
+      if (exp < BigInt(meta.tip_height + 1)) {
+        throw new LecError('E-1103', `LECAMM_EXPIRED: deadline_height ${exp.toString()} < next height ${meta.tip_height + 1}`);
+      }
+      if (exp > BigInt(meta.tip_height + MAX_AMM_DEADLINE_BLOCKS)) {
+        throw new LecError(
+          'E-1103',
+          `LECAMM1_INVALID: deadline_height ${exp.toString()} > tip ${meta.tip_height} + ${MAX_AMM_DEADLINE_BLOCKS}`,
+        );
+      }
+    } else if (any.expiryHeight !== 0n && BigInt(meta.tip_height) > any.expiryHeight) {
+      throw new LecError('E-1103', `LECTK1_EXPIRED: tx expired at height ${any.expiryHeight.toString()}`);
+    }
+    const txidBytes = any.txid;
+    const txidHex = any.txidHex;
+    const kindName: 'asset' | 'amm' = any.family === 'lectk1' ? 'asset' : 'amm';
+    const signerPkhBytes = publicAccountId(tokenTx.signerPk);
+    const signerAccountHex = toHex(signerPkhBytes);
+    return this.ctx.storage.transactionSync(() => {
+      const mined = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM public_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (mined) return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName, duplicate: true };
+      const pendingSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM pending_public_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (pendingSame) return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName, duplicate: true };
+      this.purgeExpiredPublicPending(meta.tip_height, now);
+      if (this.verifiedPublicPendingCount(meta.tip_height) >= PUBLIC_MEMPOOL_CAP) {
+        throw new LecError('E-1107', `NODE_PAUSED: public mempool full (${PUBLIC_MEMPOOL_CAP} pending txs)`);
+      }
+      if (tokenTx.nonce !== 0n) {
+        const nonceKey = tokenTx.nonce.toString();
+        const used = queryOne<{ txid: unknown }>(
+          this.sql,
+          `SELECT txid FROM asset_nonces WHERE signer_pkh = ?1 AND nonce = ?2`,
+          toBlob(signerPkhBytes),
+          nonceKey,
+        );
+        if (used && toHex(toBytes(used.txid)) !== txidHex) {
+          throw new LecError('E-1104', `DUPLICATE_NONCE: (signer, nonce ${nonceKey}) is already bound to another tx`, {
+            httpStatus: 409,
+          });
+        }
+        const pendRows = queryAll<{ txid: unknown; payload: unknown }>(
+          this.sql,
+          `SELECT txid, payload FROM pending_public_txs WHERE kind IN (4,5)`,
+        );
+        for (const pr of pendRows) {
+          if (toHex(toBytes(pr.txid)) === txidHex) continue;
+          try {
+            const other = parsePublicTxAny(toBytes(pr.payload));
+            if (other.family === 'lect1') continue;
+            const otherTx = other.family === 'lectk1' ? other.lectk1! : other.lecamm1!;
+            if (otherTx.nonce === tokenTx.nonce && toHex(otherTx.signerPkh) === signerAccountHex) {
+              throw new LecError('E-1104', `DUPLICATE_NONCE: (signer, nonce ${nonceKey}) is already pending`, {
+                httpStatus: 409,
+              });
+            }
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+          }
+        }
+      }
+      const keys: string[] = [];
+      for (const inp of any.inputs) {
+        const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+        const utxo = queryOne<{ account_id: unknown; value_lem: number; spent_at: number | null }>(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(inp.prevTxid),
+          inp.prevVout,
+        );
+        if (!utxo) throw new LecError('E-1104', `UNKNOWN_OUTPOINT: ${key} is not in the public UTXO set`, { httpStatus: 409 });
+        if (utxo.spent_at !== null) throw new LecError('E-1104', `NULLIFIER_SPENT: outpoint ${key} is already spent`, { httpStatus: 409 });
+        if (toHex(toBytes(utxo.account_id)).toLowerCase() !== signerAccountHex) {
+          throw new LecError('E-1103', `INPUT_OWNER_MISMATCH: input ${key} is not owned by the signer`, { httpStatus: 422 });
+        }
+        const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_public_inputs WHERE outpoint = ?1`,
+          key,
+        );
+        if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+          throw new LecError('E-1104', `OUTPOINT_RESERVED: ${key} is reserved by another pending tx`, { httpStatus: 409 });
+        }
+        keys.push(key);
+      }
+      const baseUtxo = (qTxid: string, qVout: number) => {
+        const r = queryOne<{ account_id: unknown; value_lem: number; spent_at: number | null }>(
+          this.sql,
+          `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+          toBlob(fromHex(qTxid)),
+          qVout,
+        );
+        if (!r) return null;
+        return { accountIdHex: toHex(toBytes(r.account_id)), valueLem: BigInt(Number(r.value_lem)), spent: r.spent_at !== null };
+      };
+      const dryPort = memoryLedgerFromSql(this.sql, new OverlayUtxoAccess(baseUtxo));
+      const dryCtx = {
+        height: meta.tip_height + 1,
+        nowSec: now,
+        operatorPubkeyHex: opts.faucetOperatorPubkey ? opts.faucetOperatorPubkey.toLowerCase() : null,
+        txidHex,
+      };
+      if (any.family === 'lectk1') applyLectK1Op(dryPort, any.lectk1!, dryCtx);
+      else applyLecAmm1Op(dryPort, any.lecamm1!, dryCtx);
+      this.sql.exec(
+        `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+        toBlob(txidBytes),
+        any.publicKind,
+        now,
+        Number(any.expiryHeight),
+        toBlob(bytes),
+      );
+      for (const key of keys) {
+        this.sql.exec(
+          `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          key,
+          toBlob(txidBytes),
+          now + 3600,
+        );
+      }
+      this.dataWrites += 2 + keys.length;
+      return { ok: true as const, txid: txidHex, state: 'accepted' as const, kind: kindName };
+    });
+  }
+
+  /** Validate + store a PNG/WebP icon (content-addressed, ≤ 32 KiB, ≤ 256×256). */
+  uploadAssetIcon(bytes: Uint8Array, declaredMime: string | null, nowSec?: number) {
+    if (bytes.length > MAX_ICON_BYTES) {
+      throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: icon ${bytes.length} B exceeds ${MAX_ICON_BYTES} B`);
+    }
+    const v = validateIconBytes(bytes, declaredMime);
+    const sha = toHex(sha256(bytes));
+    const port = new SqlLedgerPort(this.sql, 0);
+    const existing = port.getIcon(sha);
+    const iconOut = (m: AssetIconMeta) => ({
+      sha256: m.sha256,
+      mime: m.mime,
+      width: m.width,
+      height: m.height,
+      byte_len: m.byte_len,
+      url: `/v1/tokens/icon/${m.sha256}`,
+    });
+    if (existing) return { ok: true as const, icon: iconOut(existing), duplicate: true };
+    if (port.countIcons() >= 1024 || port.iconStoreBytes() + v.byte_len > MAX_ICON_STORE_BYTES) {
+      throw new LecError('E-1107', 'ICON_STORE_FULL: free-tier icon store cap reached');
+    }
+    const now = nowSec ?? this.nowSec();
+    const meta: AssetIconMeta = { sha256: sha, mime: v.mime, width: v.width, height: v.height, byte_len: v.byte_len };
+    this.ctx.storage.transactionSync(() => {
+      port.putIcon(meta, bytes, now);
+    });
+    this.dataWrites += 1;
+    return { ok: true as const, icon: iconOut(meta) };
+  }
+
+  /** Raw icon bytes by content hash (for `GET /v1/tokens/icon/:sha`). */
+  getIconBySha(shaHex: string): { mime: string; bytes_hex: string; byte_len: number } | null {
+    const r = queryOne<{ mime: string; bytes: unknown; byte_len: number }>(
+      this.sql,
+      `SELECT mime, bytes, byte_len FROM asset_icons WHERE sha256 = ?1`,
+      toBlob(fromHex(shaHex)),
+    );
+    if (!r) return null;
+    const bytes = toBytes(r.bytes);
+    return { mime: String(r.mime), bytes_hex: toHex(bytes), byte_len: Number(r.byte_len) };
+  }
+
+  /** Raw icon bytes for an asset (for `GET /v1/tokens/:asset_id/icon`). */
+  getTokenIconByAsset(assetIdHex: string): { mime: string; bytes_hex: string; byte_len: number } | null {
+    const r = queryOne<{ icon_sha256: unknown; icon_mime: string | null }>(
+      this.sql,
+      `SELECT icon_sha256, icon_mime FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex)),
+    );
+    if (!r || r.icon_sha256 === null || r.icon_sha256 === undefined) return null;
+    return this.getIconBySha(toHex(toBytes(r.icon_sha256)));
+  }
+
+  private iconMetaFor(shaHex: string | null): AssetIconMeta | null {
+    if (!shaHex) return null;
+    const r = queryOne<{ sha256: unknown; mime: string; width: number; height: number; byte_len: number }>(
+      this.sql,
+      `SELECT sha256, mime, width, height, byte_len FROM asset_icons WHERE sha256 = ?1`,
+      toBlob(fromHex(shaHex)),
+    );
+    if (!r) return null;
+    return {
+      sha256: toHex(toBytes(r.sha256)),
+      mime: String(r.mime) as AssetIconMeta['mime'],
+      width: Number(r.width),
+      height: Number(r.height),
+      byte_len: Number(r.byte_len),
+    };
+  }
+
+  /** Token descriptor view (amounts as decimal strings; anti-spoof badges keyed by asset_id). */
+  tokenView(asset: AssetRow) {
+    const iconMeta = this.iconMetaFor(asset.icon_sha256);
+    return {
+      asset_id: asset.asset_id,
+      asset_id_short: shortAssetId(asset.asset_id),
+      symbol: asset.symbol,
+      name: asset.name,
+      decimals: asset.decimals,
+      total_supply: asset.total_supply.toString(),
+      max_supply: asset.max_supply.toString(),
+      initial_supply: asset.initial_supply.toString(),
+      minted_total: asset.minted_total.toString(),
+      burned_total: asset.burned_total.toString(),
+      mint_authority_pkh: asset.mint_authority_pkh,
+      freeze_authority_pkh: asset.freeze_authority_pkh,
+      metadata_mutable: asset.metadata_mutable,
+      metadata_locked: asset.metadata_locked,
+      official_testnet: asset.official_testnet,
+      testnet_demo: asset.official_testnet,
+      unverified: !asset.official_testnet,
+      verified: asset.official_testnet ? 'testnet_demo' : 'unverified',
+      has_icon: asset.icon_sha256 !== null,
+      icon_sha256: asset.icon_sha256,
+      icon_mime: asset.icon_mime,
+      icon:
+        asset.icon_sha256 && iconMeta
+          ? {
+              sha256: asset.icon_sha256,
+              mime: iconMeta.mime,
+              width: iconMeta.width,
+              height: iconMeta.height,
+              byte_len: iconMeta.byte_len,
+              url: `/v1/tokens/${asset.asset_id}/icon`,
+            }
+          : null,
+      description: asset.description,
+      metadata_hash: asset.metadata_hash,
+      creator_pkh: asset.creator_pkh,
+      creator_pk: asset.creator_pk,
+      creation_txid: asset.creation_txid,
+      created_height: asset.created_height,
+      holders: asset.holders,
+      labels: asset.official_testnet ? ['TESTNET DEMO — not real USD/ETH/BTC'] : [],
+    };
+  }
+
+  private poolAssetDescriptor(assetIdHex: string) {
+    if (assetIdHex === LEC_ASSET_ID_HEX) {
+      return {
+        asset_id: LEC_ASSET_ID_HEX,
+        symbol: 'LEC',
+        name: 'Lemonz Chain',
+        decimals: 8,
+        native: true,
+        official_testnet: false,
+        unverified: false,
+        icon_url: null as string | null,
+      };
+    }
+    const r = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex)),
+    );
+    if (!r) {
+      return {
+        asset_id: assetIdHex,
+        symbol: '?',
+        name: 'unknown asset',
+        decimals: 0,
+        native: false,
+        official_testnet: false,
+        unverified: true,
+        icon_url: null as string | null,
+      };
+    }
+    const a = assetRowFromSql(r);
+    return {
+      asset_id: a.asset_id,
+      symbol: a.symbol,
+      name: a.name,
+      decimals: a.decimals,
+      native: false,
+      official_testnet: a.official_testnet,
+      unverified: !a.official_testnet,
+      icon_url: a.icon_sha256 ? `/v1/tokens/${a.asset_id}/icon` : (null as string | null),
+    };
+  }
+
+  private ratioDecimal(num: bigint, numDec: number, den: bigint, denDec: number): string {
+    if (den === 0n) return '0';
+    const SCALE = 12n;
+    const shift = denDec - numDec + Number(SCALE);
+    const scaled = shift >= 0 ? (num * 10n ** BigInt(shift)) / den : num / (den * 10n ** BigInt(-shift));
+    const intPart = scaled / 10n ** SCALE;
+    const frac = (scaled % 10n ** SCALE).toString().padStart(Number(SCALE), '0').replace(/0+$/, '');
+    return frac.length > 0 ? `${intPart.toString()}.${frac}` : intPart.toString();
+  }
+
+  poolView(pool: ReturnType<typeof poolRowFromSql>) {
+    const assetA = this.poolAssetDescriptor(pool.asset_a);
+    const assetB = this.poolAssetDescriptor(pool.asset_b);
+    const official = pool.asset_a === LEC_ASSET_ID_HEX && assetB.official_testnet;
+    return {
+      pair_id: pool.pair_id,
+      asset_a: assetA,
+      asset_b: assetB,
+      reserve_a: pool.reserve_a.toString(),
+      reserve_b: pool.reserve_b.toString(),
+      spot: {
+        asset_b_per_asset_a: this.ratioDecimal(pool.reserve_b, assetB.decimals, pool.reserve_a, assetA.decimals),
+        asset_a_per_asset_b: this.ratioDecimal(pool.reserve_a, assetA.decimals, pool.reserve_b, assetB.decimals),
+      },
+      lp_supply: pool.lp_supply.toString(),
+      lp_locked: pool.lp_locked.toString(),
+      lp_locked_pkh: `0x${DEAD_PKH_HEX}`,
+      fee_bps: pool.fee_bps,
+      swap_count: pool.swap_count,
+      created_height: pool.created_height,
+      last_swap_height: pool.last_swap_height,
+      volume_a: pool.volume_a.toString(),
+      volume_b: pool.volume_b.toString(),
+      k_last: pool.k_last,
+      seed: official ? 'official_testnet' : null,
+      labels: official ? ['TESTNET LIQUIDITY', 'TESTNET ONLY — not real USD/ETH/BTC'] : [],
+    };
+  }
+
+  getTokensView(opts: { limit?: number; offset?: number; creator?: string | null; owner?: string | null } = {}) {
+    const lim = Math.max(1, Math.min(100, Math.floor(Number.isFinite(opts.limit) ? (opts.limit as number) : 50)));
+    const off = Math.max(0, Math.floor(Number.isFinite(opts.offset) ? (opts.offset as number) : 0));
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (opts.creator) {
+      params.push(toBlob(fromHex(opts.creator)));
+      where.push(`creator_pkh = ?${params.length}`);
+    }
+    if (opts.owner) {
+      params.push(toBlob(fromHex(opts.owner)));
+      const n = params.length;
+      params.push(toBlob(fromHex(opts.owner)));
+      const n2 = params.length;
+      where.push(`(mint_authority_pkh = ?${n} OR asset_id IN (SELECT asset_id FROM asset_balances WHERE owner_pkh = ?${n2} AND amount > 0))`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const total = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM assets ${whereSql}`, ...(params as never[]))?.c ?? 0,
+    );
+    const rows = queryAll<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM assets ${whereSql} ORDER BY created_height ASC, asset_id ASC LIMIT ?${params.length + 1} OFFSET ?${params.length + 2}`,
+      ...(params as never[]),
+      lim,
+      off,
+    );
+    return {
+      ok: true as const,
+      total,
+      limit: lim,
+      offset: off,
+      tokens: rows.map((r) => this.tokenView(assetRowFromSql(r))),
+    };
+  }
+
+  getTokenDetailView(assetIdHex: string) {
+    const r = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM assets WHERE asset_id = ?1`,
+      toBlob(fromHex(assetIdHex)),
+    );
+    if (!r) throw new LecError('E-0404', `ASSET_NOT_FOUND: asset ${assetIdHex.slice(0, 16)}… does not exist`);
+    const pool = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM amm_pools WHERE asset_a = ?1 OR asset_b = ?1`,
+      toBlob(fromHex(assetIdHex)),
+    );
+    return {
+      ok: true as const,
+      asset: this.tokenView(assetRowFromSql(r)),
+      pool: pool ? this.poolView(poolRowFromSql(pool)) : null,
+    };
+  }
+
+  getBalancesView(accountIdHex: string) {
+    const acct = accountIdHex.toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(acct)) {
+      throw new LecError('E-1103', 'INVALID_ACCOUNT_ID: account_id must be 20-byte (40 hex)');
+    }
+    const rows = queryAll<Record<string, unknown>>(
+      this.sql,
+      `SELECT b.amount AS b_amount, b.frozen AS b_frozen, b.updated_height AS b_updated_height, a.*
+         FROM asset_balances b JOIN assets a ON a.asset_id = b.asset_id
+        WHERE b.owner_pkh = ?1 ORDER BY a.created_height ASC, a.asset_id ASC LIMIT 256`,
+      toBlob(fromHex(acct)),
+    );
+    const balances = rows.map((row) => {
+      const a = assetRowFromSql(row);
+      const iconMeta = this.iconMetaFor(a.icon_sha256);
+      return {
+        asset_id: a.asset_id,
+        asset_id_short: shortAssetId(a.asset_id),
+        symbol: a.symbol,
+        name: a.name,
+        decimals: a.decimals,
+        balance: BigInt(Number(row.b_amount)).toString(),
+        frozen: Number(row.b_frozen) === 1,
+        updated_height: Number(row.b_updated_height),
+        official_testnet: a.official_testnet,
+        unverified: !a.official_testnet,
+        icon:
+          a.icon_sha256 && iconMeta
+            ? {
+                sha256: a.icon_sha256,
+                mime: iconMeta.mime,
+                width: iconMeta.width,
+                height: iconMeta.height,
+                byte_len: iconMeta.byte_len,
+                url: `/v1/tokens/${a.asset_id}/icon`,
+              }
+            : null,
+      };
+    });
+    return { ok: true as const, account_id: acct, balances };
+  }
+
+  getPoolsView(opts: { limit?: number; offset?: number } = {}) {
+    const lim = Math.max(1, Math.min(100, Math.floor(Number.isFinite(opts.limit) ? (opts.limit as number) : 50)));
+    const off = Math.max(0, Math.floor(Number.isFinite(opts.offset) ? (opts.offset as number) : 0));
+    const total = Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0);
+    const rows = queryAll<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM amm_pools ORDER BY created_height ASC, pair_id ASC LIMIT ?1 OFFSET ?2`,
+      lim,
+      off,
+    );
+    return { ok: true as const, total, limit: lim, offset: off, pools: rows.map((r) => this.poolView(poolRowFromSql(r))) };
+  }
+
+  getPoolDetailView(pairIdHex: string | null, assetIdHex: string | null) {
+    let row: Record<string, unknown> | null = null;
+    if (pairIdHex) {
+      row = queryOne<Record<string, unknown>>(
+        this.sql,
+        `SELECT * FROM amm_pools WHERE pair_id = ?1`,
+        toBlob(fromHex(pairIdHex)),
+      );
+    } else if (assetIdHex) {
+      row = queryOne<Record<string, unknown>>(
+        this.sql,
+        `SELECT * FROM amm_pools WHERE asset_a = ?1 OR asset_b = ?1`,
+        toBlob(fromHex(assetIdHex)),
+      );
+    }
+    if (!row) throw new LecError('E-0404', 'POOL_NOT_FOUND: pool does not exist');
+    return { ok: true as const, pool: this.poolView(poolRowFromSql(row)) };
+  }
+
+  quoteView(pairIdHex: string, direction: number, amountInStr: string) {
+    if (!/^\d{1,17}$/.test(amountInStr)) throw new LecError('E-1103', 'AMOUNT_INVALID: amount_in must be a decimal integer');
+    const amountIn = BigInt(amountInStr);
+    if (amountIn <= 0n || amountIn > ASSET_MAX_SUPPLY_BASE) {
+      throw new LecError('E-1103', `AMOUNT_INVALID: amount_in outside (0, ${ASSET_MAX_SUPPLY_BASE.toString()}]`);
+    }
+    const row = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT * FROM amm_pools WHERE pair_id = ?1`,
+      toBlob(fromHex(pairIdHex)),
+    );
+    if (!row) throw new LecError('E-0404', 'POOL_NOT_FOUND: pool does not exist');
+    const pool = poolRowFromSql(row);
+    if (direction !== 0 && direction !== 1) throw new LecError('E-1103', 'LECAMM1_INVALID: direction must be 0 or 1');
+    const descA = this.poolAssetDescriptor(pool.asset_a);
+    const descB = this.poolAssetDescriptor(pool.asset_b);
+    const reserveIn = direction === 0 ? pool.reserve_a : pool.reserve_b;
+    const reserveOut = direction === 0 ? pool.reserve_b : pool.reserve_a;
+    const decIn = direction === 0 ? descA.decimals : descB.decimals;
+    const decOut = direction === 0 ? descB.decimals : descA.decimals;
+    const amountOut = getAmountOut(amountIn, reserveIn, reserveOut);
+    const impact = priceImpactBps(amountIn, reserveIn, reserveOut, amountOut);
+    return {
+      ok: true as const,
+      pair_id: pool.pair_id,
+      direction,
+      asset_in: direction === 0 ? descA.asset_id : descB.asset_id,
+      asset_out: direction === 0 ? descB.asset_id : descA.asset_id,
+      amount_in: amountIn.toString(),
+      amount_out: amountOut.toString(),
+      fee_bps: AMM_FEE_BPS,
+      reserve_in: reserveIn.toString(),
+      reserve_out: reserveOut.toString(),
+      spot_price: this.ratioDecimal(reserveOut, decOut, reserveIn, decIn),
+      price_impact_bps: impact,
+      note: 'pool reserve ratio only — no USD oracle',
+    };
+  }
+
+  /** Reverse-replay `asset_undo` / `amm_undo` above `forkHeight` and drop token index rows > fork. */
+  rollbackTokenLedger(forkHeight: number): void {
+    const assetUndo = queryAll<{ tbl: string; key_a: string; key_b: string; prev_row: string | null }>(
+      this.sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM asset_undo WHERE height > ?1 ORDER BY id DESC`,
+      forkHeight,
+    );
+    for (const u of assetUndo) {
+      const kind = String(u.tbl) as JournalKind;
+      if (u.prev_row === null) deleteRowByKey(this.sql, kind, String(u.key_a), String(u.key_b));
+      else restoreRowFromSnapshot(this.sql, kind, String(u.prev_row));
+    }
+    const ammUndo = queryAll<{ tbl: string; key_a: string; key_b: string; prev_row: string | null }>(
+      this.sql,
+      `SELECT tbl, key_a, key_b, prev_row FROM amm_undo WHERE height > ?1 ORDER BY id DESC`,
+      forkHeight,
+    );
+    for (const u of ammUndo) {
+      const kind = String(u.tbl) as JournalKind;
+      if (u.prev_row === null) deleteRowByKey(this.sql, kind, String(u.key_a), String(u.key_b));
+      else restoreRowFromSnapshot(this.sql, kind, String(u.prev_row));
+    }
+    this.sql.exec(`DELETE FROM asset_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM amm_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_ops WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM amm_ops WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_fees WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM asset_nonces WHERE height > ?1`, forkHeight);
+  }
+
+  /**
+   * Reorg requeue for orphaned token/AMM txs: dry-run the op against the restored
+   * fork state; requeue into `pending_public_txs` only if it still validates.
+   */
+  private requeueOrphanTokenTx(any: AnyPublicTx, forkHeight: number, now: number, operatorPubkeyHex: string | null): boolean {
+    const txidBlob = toBlob(any.txid);
+    if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, txidBlob)) return false;
+    if (queryOne(this.sql, `SELECT txid FROM pending_public_txs WHERE txid = ?1`, txidBlob)) return false;
+    if (any.family === 'lecamm1') {
+      if (any.expiryHeight < BigInt(forkHeight + 1)) return false;
+      if (any.expiryHeight > BigInt(forkHeight + MAX_AMM_DEADLINE_BLOCKS)) return false;
+    } else if (any.expiryHeight !== 0n && BigInt(forkHeight) > any.expiryHeight) {
+      return false;
+    }
+    const tokenTx = any.family === 'lectk1' ? any.lectk1! : any.lecamm1!;
+    if (tokenTx.nonce !== 0n) {
+      const used = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM asset_nonces WHERE signer_pkh = ?1 AND nonce = ?2`,
+        toBlob(tokenTx.signerPkh),
+        tokenTx.nonce.toString(),
+      );
+      if (used && toHex(toBytes(used.txid)) !== any.txidHex) return false;
+    }
+    const baseUtxo = (qTxid: string, qVout: number) => {
+      const r = queryOne<{ account_id: unknown; value_lem: number; spent_at: number | null }>(
+        this.sql,
+        `SELECT account_id, value_lem, spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+        toBlob(fromHex(qTxid)),
+        qVout,
+      );
+      if (!r) return null;
+      return { accountIdHex: toHex(toBytes(r.account_id)), valueLem: BigInt(Number(r.value_lem)), spent: r.spent_at !== null };
+    };
+    const dryPort = memoryLedgerFromSql(this.sql, new OverlayUtxoAccess(baseUtxo));
+    const dryCtx = { height: forkHeight + 1, nowSec: now, operatorPubkeyHex, txidHex: any.txidHex };
+    try {
+      if (any.family === 'lectk1') applyLectK1Op(dryPort, any.lectk1!, dryCtx);
+      else applyLecAmm1Op(dryPort, any.lecamm1!, dryCtx);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.log(JSON.stringify({ event: 'asset_requeue_dropped', txid: any.txidHex, reason }));
+      return false;
+    }
+    this.sql.exec(
+      `INSERT INTO pending_public_txs (txid, kind, received_at, expiry_height, payload, verified, mint_nonce)
+       VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)`,
+      txidBlob,
+      any.publicKind,
+      now,
+      Number(any.expiryHeight),
+      toBlob(any.raw),
+    );
+    for (const inp of any.inputs) {
+      const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+      this.sql.exec(
+        `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+        key,
+        txidBlob,
+        now + 3600,
+      );
+    }
+    return true;
+  }
+
   /** Chain state needed by the worker finalizer to build a real 5/7 QC. */
   getFinalityState() {
     const m = this.readMeta();
@@ -2124,6 +2928,10 @@ export class ChainDO {
       public_utxo_supply_lem: m.public_utxo_supply_lem ?? '0',
       faucet_minted_lem: m.faucet_minted_lem ?? '0',
       public_tx_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0),
+      asset_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0),
+      pool_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0),
+      amm_lec_reserve_lem: this.ammLecReserveLem().toString(),
+      total_burned_lem: this.totalBurnedLem().toString(),
       ...this.getShieldedStateView(),
       ts: now,
     };
@@ -3455,7 +4263,13 @@ export class ChainDO {
     if (publicInputs.length > PUBLIC_BLOCK_MAX_TXS) {
       throw new LecError('E-1112', `block carries ${publicInputs.length} public txs > ${PUBLIC_BLOCK_MAX_TXS}`);
     }
-    const parsedPublic: Array<{ tx: Lect1Tx; raw: Uint8Array; txid: Uint8Array; txidHex: string }> = [];
+    const parsedPublic: Array<{
+      any: AnyPublicTx;
+      tx: Lect1Tx | null;
+      raw: Uint8Array;
+      txid: Uint8Array;
+      txidHex: string;
+    }> = [];
     {
       const seenBlockOutpoints = new Set<string>();
       const seenTxids = new Set<string>();
@@ -3464,17 +4278,23 @@ export class ChainDO {
         if (!pi.sigVerified) {
           throw new LecError('E-1103', `PUBLIC_TX_NOT_VERIFIED: public tx ${i} has no edge Ed25519 attestation`);
         }
-        const tx = parseLect1Tx(pi.bytes);
-        if (toHex(tx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+        const any = parsePublicTxAny(pi.bytes);
+        if (toHex(any.genesisHash) !== meta.genesis_hash.toLowerCase()) {
           throw new LecError('E-1103', `GENESIS_MISMATCH: public tx ${i} genesis_hash does not match this chain`);
         }
-        const txid = lect1Txid(tx);
-        const txidHex = toHex(txid);
+        if (any.family !== 'lect1') {
+          const tokenTx = any.family === 'lectk1' ? any.lectk1! : any.lecamm1!;
+          if (toHex(tokenTx.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+            throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: token tx chain_id_hash does not match this chain');
+          }
+        }
+        const txid = any.txid;
+        const txidHex = any.txidHex;
         if (seenTxids.has(txidHex)) {
           throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} appears twice in one block`, { httpStatus: 409 });
         }
         seenTxids.add(txidHex);
-        for (const inp of tx.inputs) {
+        for (const inp of any.inputs) {
           const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
           if (seenBlockOutpoints.has(key)) {
             throw new LecError(
@@ -3485,13 +4305,17 @@ export class ChainDO {
           }
           seenBlockOutpoints.add(key);
         }
-        parsedPublic.push({ tx, raw: pi.bytes, txid, txidHex });
+        parsedPublic.push({ any, tx: any.lect1 ?? null, raw: pi.bytes, txid, txidHex });
       }
     }
+    const parsedTokenCount = parsedPublic.filter((p) => p.any.family !== 'lect1').length;
     // Phase 9 Wave 2A — `Shield` (`LECT1 kind=3`) block-local pre-checks: three-layer
     // UNIQUE(cm) (in-block Set + mined `nct_leaves` + `shield_txs`/`shielded_minted`/
     // pending mint). Any collision rejects the WHOLE block with 409 DUPLICATE_CM.
-    const parsedShieldTxs = parsedPublic.filter((p) => p.tx.kind === LECT1_KIND_SHIELD);
+    const parsedShieldTxs: Array<{ tx: Lect1Tx; txid: Uint8Array; txidHex: string }> = [];
+    for (const p of parsedPublic) {
+      if (p.tx && p.tx.kind === LECT1_KIND_SHIELD) parsedShieldTxs.push({ tx: p.tx, txid: p.txid, txidHex: p.txidHex });
+    }
     if (parsedShieldTxs.length > 0) {
       const blockLeafCms = new Set<string>();
       for (const sb of parsedShielded) {
@@ -3792,7 +4616,7 @@ export class ChainDO {
         // empty-block streak resets on a mint block; legacy blocks keep the exact
         // pre-Wave-3 numbers.
         parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
-        actionWeight + shieldedWeight + parsedMints.length + parsedShieldTxs.length,
+        actionWeight + shieldedWeight + parsedMints.length + parsedShieldTxs.length + parsedTokenCount,
         toBlob(cumBytes),
         finality,
         blockQcPhase,
@@ -3819,7 +4643,94 @@ export class ChainDO {
           if (existing) {
             throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${pt.txidHex} already mined`, { httpStatus: 409 });
           }
-          const tx = pt.tx;
+          // Phase 10 Wave 2A — LECTK1 (kind 4) / LECAMM1 (kind 5): apply through the
+          // shared LedgerPort inside this same transaction (any throw rolls back).
+          if (pt.any.family !== 'lect1') {
+            const anyTok = pt.any;
+            const tokCtx = {
+              height: candidate.height,
+              nowSec: now,
+              operatorPubkeyHex: expectedFaucet ? expectedFaucet.toLowerCase() : null,
+              txidHex: pt.txidHex,
+            };
+            const ledger = new SqlLedgerPort(this.sql, candidate.height);
+            if (anyTok.family === 'lectk1') {
+              const txK = anyTok.lectk1!;
+              if (txK.expiryHeight !== 0n && BigInt(candidate.height) > txK.expiryHeight) {
+                throw new LecError(
+                  'E-1103',
+                  `LECTK1_EXPIRED: token tx ${pt.txidHex} expired at height ${txK.expiryHeight.toString()}`,
+                );
+              }
+              const res = applyLectK1Op(ledger, txK, tokCtx);
+              this.sql.exec(
+                `INSERT INTO asset_ops (txid, op, asset_id, actor_pkh, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+                toBlob(pt.txid),
+                txK.op,
+                toBlob(fromHex(res.assetId)),
+                toBlob(fromHex(res.actorPkh)),
+                candidate.height,
+                toBlob(pt.raw),
+                now,
+              );
+              if (txK.nonce !== 0n) {
+                this.sql.exec(
+                  `INSERT OR REPLACE INTO asset_nonces (signer_pkh, nonce, txid, height) VALUES (?1, ?2, ?3, ?4)`,
+                  toBlob(publicAccountId(txK.signerPk)),
+                  txK.nonce.toString(),
+                  toBlob(pt.txid),
+                  candidate.height,
+                );
+              }
+            } else {
+              const txA = anyTok.lecamm1!;
+              if (BigInt(candidate.height) > txA.expiryHeight) {
+                throw new LecError(
+                  'E-1103',
+                  `LECAMM_EXPIRED: AMM tx ${pt.txidHex} deadline ${txA.expiryHeight.toString()} < height ${candidate.height}`,
+                );
+              }
+              const res = applyLecAmm1Op(ledger, txA, tokCtx);
+              this.sql.exec(
+                `INSERT INTO amm_ops (txid, op, pair_id, actor_pkh, height, amount_in_a, amount_in_b, amount_out_a, amount_out_b, lp_delta, raw, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+                toBlob(pt.txid),
+                txA.op,
+                toBlob(fromHex(res.pairId)),
+                toBlob(fromHex(res.actorPkh)),
+                candidate.height,
+                Number(res.amountInA ?? 0n),
+                Number(res.amountInB ?? 0n),
+                Number(res.amountOutA ?? 0n),
+                Number(res.amountOutB ?? 0n),
+                Number(res.lpDelta ?? 0n),
+                toBlob(pt.raw),
+                now,
+              );
+              if (txA.nonce !== 0n) {
+                this.sql.exec(
+                  `INSERT OR REPLACE INTO asset_nonces (signer_pkh, nonce, txid, height) VALUES (?1, ?2, ?3, ?4)`,
+                  toBlob(txA.signerPkh),
+                  txA.nonce.toString(),
+                  toBlob(pt.txid),
+                  candidate.height,
+                );
+              }
+            }
+            this.sql.exec(
+              `INSERT INTO public_txs (txid, kind, height, raw, fee_lem, received_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)`,
+              toBlob(pt.txid),
+              anyTok.publicKind,
+              candidate.height,
+              toBlob(pt.raw),
+              now,
+            );
+            for (const inp of anyTok.inputs) spentOutpoints.push(outpointKey(toHex(inp.prevTxid), inp.prevVout));
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, toBlob(pt.txid));
+            this.sql.exec(`DELETE FROM pending_public_inputs WHERE txid = ?1`, toBlob(pt.txid));
+            continue;
+          }
+          const tx = pt.tx!;
           if (tx.expiryHeight !== 0n && BigInt(candidate.height) > tx.expiryHeight) {
             throw new LecError(
               'E-1103',
@@ -4250,7 +5161,20 @@ export class ChainDO {
       const poolSupplyNow = this.shieldedPoolSupplyLem();
       const shieldInNow = this.shieldedInLem();
       const unshieldOutNow = this.unshieldedOutLem();
-      if (meta.value_pools_v2 === true || parsedShieldTxs.length > 0) {
+      const ammLecReserveNow = this.ammLecReserveLem();
+      const totalBurnedNow = this.totalBurnedLem();
+      if (meta.value_pools_v3 === true || parsedTokenCount > 0) {
+        nextMeta.value_pools_v3 = true;
+        nextMeta.value_pools_root = this.valuePoolsRootV3Hex(
+          utxoRootHexNow,
+          transparentSupplyNow,
+          poolSupplyNow,
+          shieldInNow,
+          unshieldOutNow,
+          ammLecReserveNow,
+          totalBurnedNow,
+        );
+      } else if (meta.value_pools_v2 === true || parsedShieldTxs.length > 0) {
         nextMeta.value_pools_v2 = true;
         nextMeta.value_pools_root = this.valuePoolsRootV2Hex(
           utxoRootHexNow,
@@ -4265,6 +5189,8 @@ export class ChainDO {
       nextMeta.public_utxo_supply_lem = transparentSupplyNow.toString();
       nextMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       nextMeta.shielded_pool_supply_lem = poolSupplyNow.toString();
+      nextMeta.amm_lec_reserve_lem = ammLecReserveNow.toString();
+      nextMeta.total_burned_lem = totalBurnedNow.toString();
       this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
 
@@ -4274,7 +5200,8 @@ export class ChainDO {
         parsedPublic.length +
         (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0) +
         (parsedMints.length > 0 ? 4 + parsedMints.length : 0) +
-        (parsedShieldTxs.length > 0 ? 4 + parsedShieldTxs.length : 0);
+        (parsedShieldTxs.length > 0 ? 4 + parsedShieldTxs.length : 0) +
+        (parsedTokenCount > 0 ? 4 + parsedTokenCount * 6 : 0);
       return {
         ok: true as const,
         height: candidate.height,
@@ -5131,6 +6058,50 @@ export class ChainDO {
       NETWORK_ID: this.env.NETWORK_ID,
     });
     const expectedFaucet = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+    // Phase 10 Wave 2A — token/AMM dry-run ledger at forkHeight (undo-replayed in memory).
+    const simTokenTxAtFork = queryOne<{ c: number }>(
+      this.sql,
+      `SELECT COUNT(*) AS c FROM public_txs WHERE kind IN (4,5) AND height <= ?1`,
+      forkHeight,
+    );
+    let simValuePoolsV3 = Number(simTokenTxAtFork?.c ?? 0) > 0;
+    simMeta.value_pools_v3 = simValuePoolsV3;
+    const simUtxoAccess = {
+      get: (qTxid: string, qVout: number) => {
+        const key = outpointKey(qTxid, qVout);
+        const u = simPublicUtxos.get(key);
+        if (u) return { accountIdHex: toHex(u.accountId), valueLem: u.valueLem, spent: false };
+        if (simSpentPublicKeys.has(key)) return { accountIdHex: DEAD_PKH_HEX, valueLem: 0n, spent: true };
+        return null;
+      },
+      spend: (qTxid: string, qVout: number) => {
+        const key = outpointKey(qTxid, qVout);
+        simPublicUtxos.delete(key);
+        simSpentPublicKeys.add(key);
+      },
+      insert: (qTxid: string, qVout: number, accountIdHex: string, valueLem: bigint) => {
+        simPublicUtxos.set(outpointKey(qTxid, qVout), {
+          txid: fromHex(qTxid),
+          vout: qVout,
+          valueLem,
+          accountId: fromHex(accountIdHex),
+        });
+      },
+    };
+    const simLedger = memoryLedgerFromSql(this.sql, simUtxoAccess, { forkHeight });
+    // forkMeta was captured before the token journals were replayed — align its V3 fields
+    // with the actual fork-height state so a post-rollback admit replay matches headers.
+    forkMeta.value_pools_v3 = simValuePoolsV3;
+    forkMeta.amm_lec_reserve_lem = simLedger.ammLecReserveLem().toString();
+    forkMeta.total_burned_lem = simLedger.totalBurnedLem().toString();
+    const simTokenNonces = new Map<string, string>();
+    for (const r of queryAll<{ signer_pkh: unknown; nonce: string; txid: unknown }>(
+      this.sql,
+      `SELECT signer_pkh, nonce, txid FROM asset_nonces WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simTokenNonces.set(`${toHex(toBytes(r.signer_pkh))}:${String(r.nonce)}`, toHex(toBytes(r.txid)));
+    }
     interface PlanEntry {
       height: number;
       header: LightPowHeader;
@@ -5266,7 +6237,8 @@ export class ChainDO {
       // fork-height UTXO overlay (mirrors `admitBlock`; signatures were verified by the
       // DO `/internal/sync` handler before `syncBranch` was called).
       const publicBytes: Uint8Array[] = branchPublicBytes[i - 1]!;
-      const parsedPublic: Array<{ tx: Lect1Tx; raw: Uint8Array; txid: Uint8Array; txidHex: string }> = [];
+      const parsedPublic: Array<{ tx: Lect1Tx | null; raw: Uint8Array; txid: Uint8Array; txidHex: string }> = [];
+      let blockTokenTxCount = 0;
       // Phase 9 Wave 2A — `Shield` (kind 3) dry-run state for this block.
       const parsedShieldTxsLocal: Array<{
         tx: Lect1Tx;
@@ -5283,18 +6255,51 @@ export class ChainDO {
       for (const rec of parsedMints) blockMintCms.add(rec.cmHex);
       for (let pi = 0; pi < publicBytes.length; pi++) {
         const rawPt = publicBytes[pi]!;
-        const tx = parseLect1Tx(rawPt);
-        if (toHex(tx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
+        const anyTx = parsePublicTxAny(rawPt);
+        const txid = anyTx.txid;
+        const txidHex = anyTx.txidHex;
+        if (toHex(anyTx.genesisHash) !== simMeta.genesis_hash.toLowerCase()) {
           throw new LecError('E-1103', `GENESIS_MISMATCH: branch block ${i} public tx ${pi} genesis_hash does not match this chain`);
         }
-        const txid = lect1Txid(tx);
-        const txidHex = toHex(txid);
         if (parsedPublic.some((p) => p.txidHex === txidHex)) {
           throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} appears twice in branch block ${i}`, { httpStatus: 409 });
         }
         if (simMinedPublicTxids.has(txidHex)) {
           throw new LecError('E-1104', `DUPLICATE_TXID: public tx ${txidHex} already mined on the surviving chain`, { httpStatus: 409 });
         }
+        if (anyTx.family !== 'lect1') {
+          const tok = anyTx.family === 'lectk1' ? anyTx.lectk1! : anyTx.lecamm1!;
+          if (toHex(tok.chainIdHash) !== toHex(chainIdHashOf(simMeta.chain_id))) {
+            throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: branch token tx chain_id_hash does not match this chain');
+          }
+          if (anyTx.family === 'lecamm1') {
+            if (anyTx.expiryHeight < BigInt(i)) {
+              throw new LecError('E-1103', `LECAMM_EXPIRED: branch block ${i} AMM tx deadline ${anyTx.expiryHeight.toString()} expired`);
+            }
+          } else if (anyTx.expiryHeight !== 0n && BigInt(i) > anyTx.expiryHeight) {
+            throw new LecError('E-1103', `LECTK1_EXPIRED: branch block ${i} token tx expired at height ${anyTx.expiryHeight.toString()}`);
+          }
+          if (tok.nonce !== 0n) {
+            const nonceKey = `${toHex(tok.signerPkh)}:${tok.nonce.toString()}`;
+            const bound = simTokenNonces.get(nonceKey);
+            if (bound !== undefined && bound !== txidHex) {
+              throw new LecError('E-1104', `DUPLICATE_NONCE: branch block ${i} reuses a mined (signer, nonce) pair`, { httpStatus: 409 });
+            }
+          }
+          const dryCtx = {
+            height: i,
+            nowSec: now,
+            operatorPubkeyHex: expectedFaucet ? expectedFaucet.toLowerCase() : null,
+            txidHex,
+          };
+          if (anyTx.family === 'lectk1') applyLectK1Op(simLedger, anyTx.lectk1!, dryCtx);
+          else applyLecAmm1Op(simLedger, anyTx.lecamm1!, dryCtx);
+          if (tok.nonce !== 0n) simTokenNonces.set(`${toHex(tok.signerPkh)}:${tok.nonce.toString()}`, txidHex);
+          blockTokenTxCount++;
+          parsedPublic.push({ tx: null, raw: rawPt, txid, txidHex });
+          continue;
+        }
+        const tx = anyTx.lect1!;
         if (tx.expiryHeight !== 0n && BigInt(i) > tx.expiryHeight) {
           throw new LecError(
             'E-1103',
@@ -5513,7 +6518,23 @@ export class ChainDO {
       // Phase 8B Wave 4 + Phase 9 Wave 2A — value-pool commitment after this block's
       // LECT1 txs: V1 UTXO-set root until the first shield block, then the V2 composite
       // (mirrors `admitBlock`).
-      if (simValuePoolsV2 || parsedShieldTxsLocal.length > 0) {
+      if (simValuePoolsV3 || blockTokenTxCount > 0) {
+        simValuePoolsV3 = true;
+        const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
+        let transparentNow = 0n;
+        for (const u of simPublicUtxos.values()) transparentNow += u.valueLem;
+        const poolNow = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
+        nextMeta.value_pools_v3 = true;
+        nextMeta.value_pools_root = computeValuePoolsRootV3(
+          utxoRootNow,
+          transparentNow,
+          poolNow,
+          simShieldedIn,
+          simUnshieldedOut,
+          simLedger.ammLecReserveLem(),
+          simLedger.totalBurnedLem(),
+        );
+      } else if (simValuePoolsV2 || parsedShieldTxsLocal.length > 0) {
         simValuePoolsV2 = true;
         const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
         let transparentNow = 0n;
@@ -5671,6 +6692,9 @@ export class ChainDO {
       // Phase 9 Wave 2A — orphaned `Shield` accounting rows are rolled back with the
       // public UTXOs (re-inserted by `admitBlock` replay if the surviving branch wins).
       this.sql.exec(`DELETE FROM shield_txs WHERE height > ?1`, forkHeight);
+      // Phase 10 Wave 2A — reverse-replay asset_undo / amm_undo above the fork and drop
+      // token index rows > fork (assets/balances/pools/LPs restored to fork state).
+      this.rollbackTokenLedger(forkHeight);
       this.sql.exec(`DELETE FROM finality_checkpoints WHERE height > ?1`, forkHeight);
       this.sql.exec(`DELETE FROM note_roots_seen WHERE height > ?1`, forkHeight);
       // Rebuild mempool reservations from surviving pending public txs.
@@ -5681,13 +6705,50 @@ export class ChainDO {
       );
       for (const row of survivingPending) {
         const txidBlob = toBlob(toBytes(row.txid));
-        let t: Lect1Tx;
+        let anySurv: AnyPublicTx;
         try {
-          t = parseLect1Tx(toBytes(row.payload));
+          anySurv = parsePublicTxAny(toBytes(row.payload));
         } catch {
           this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
           continue;
         }
+        if (anySurv.family !== 'lect1') {
+          if (anySurv.expiryHeight !== 0n && BigInt(forkHeight) > anySurv.expiryHeight) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+            continue;
+          }
+          let validTok = true;
+          const keysTok: string[] = [];
+          for (const inp of anySurv.inputs) {
+            const key = outpointKey(toHex(inp.prevTxid), inp.prevVout);
+            const u = queryOne<{ spent_at: number | null }>(
+              this.sql,
+              `SELECT spent_at FROM public_utxos WHERE txid = ?1 AND vout = ?2`,
+              toBlob(inp.prevTxid),
+              inp.prevVout,
+            );
+            if (!u || u.spent_at !== null) {
+              validTok = false;
+              break;
+            }
+            keysTok.push(key);
+          }
+          if (!validTok) {
+            this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
+            continue;
+          }
+          for (const key of keysTok) {
+            this.sql.exec(
+              `INSERT INTO pending_public_inputs (outpoint, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(outpoint) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              key,
+              txidBlob,
+              now + 3600,
+            );
+          }
+          continue;
+        }
+        const t = anySurv.lect1!;
         if (t.expiryHeight !== 0n && BigInt(forkHeight) > t.expiryHeight) {
           this.sql.exec(`DELETE FROM pending_public_txs WHERE txid = ?1`, txidBlob);
           continue;
@@ -5731,12 +6792,20 @@ export class ChainDO {
       }
       // Requeue orphaned public txs that are valid on the surviving state.
       for (const row of orphanPublicRows) {
-        let t: Lect1Tx;
+        const rawOrphan = toBytes(row.raw);
+        let anyOrphan: AnyPublicTx;
         try {
-          t = parseLect1Tx(toBytes(row.raw));
+          anyOrphan = parsePublicTxAny(rawOrphan);
         } catch {
           continue;
         }
+        if (anyOrphan.family !== 'lect1') {
+          if (this.requeueOrphanTokenTx(anyOrphan, forkHeight, now, expectedFaucet ? expectedFaucet.toLowerCase() : null)) {
+            requeuedTxs += 1;
+          }
+          continue;
+        }
+        const t = anyOrphan.lect1!;
         const txidBytes = toBytes(row.txid);
         const txidHex = toHex(txidBytes);
         if (queryOne(this.sql, `SELECT txid FROM public_txs WHERE txid = ?1`, toBlob(txidBytes))) continue;
@@ -6327,6 +7396,12 @@ export class ChainDO {
       turnstile_root_v1: ts.turnstile_root_v1,
       value_pools_v2_active: m.value_pools_v2 === true,
       value_pools_root_v2: this.valuePoolsRootV2Hex(),
+      value_pools_v3_active: m.value_pools_v3 === true,
+      value_pools_root_v3: m.value_pools_v3 === true ? this.valuePoolsRootV3Hex() : null,
+      amm_lec_reserve_lem: this.ammLecReserveLem().toString(),
+      total_burned_lem: this.totalBurnedLem().toString(),
+      asset_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0),
+      pool_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0),
       public_tx_count: publicTxCount,
       public_utxo_count: this.publicUtxoEntries().length,
       turnstile_root: m.turnstile_root,
@@ -7274,8 +8349,8 @@ export class ChainDO {
           } catch {
             throw new LecError('E-1103', `LECT1_INVALID: public_txs[${i}].bytes_hex is not valid hex`);
           }
-          const tx = parseLect1Tx(rawTx);
-          const sig = await verifyLect1Signatures(tx);
+          const anyTx = parsePublicTxAny(rawTx);
+          const sig = await verifyPublicTxAny(anyTx);
           if (!sig.ok) {
             throw new LecError('E-1103', `PROOF_INVALID: public tx ${i} ${sig.reason ?? 'Ed25519 signature invalid'}`);
           }
@@ -7498,8 +8573,8 @@ export class ChainDO {
             } catch {
               throw new LecError('E-1103', `LECT1_INVALID: branch block ${bi + 1} public_txs[${i}].bytes_hex is not valid hex`);
             }
-            const tx = parseLect1Tx(rawTx);
-            const sig = await verifyLect1Signatures(tx);
+            const anyTx = parsePublicTxAny(rawTx);
+            const sig = await verifyPublicTxAny(anyTx);
             if (!sig.ok) {
               throw new LecError(
                 'E-1103',
@@ -7626,8 +8701,33 @@ export class ChainDO {
         } catch {
           throw new LecError('E-1103', 'LECT1_INVALID: bytes_hex is not valid hex');
         }
-        if (raw.length > 8192) throw new LecError('E-1106', 'PAYLOAD_TOO_LARGE: LECT1 tx exceeds 8192 B');
-        const tx = parseLect1Tx(raw);
+        if (raw.length > 8192) throw new LecError('E-1106', 'PAYLOAD_TOO_LARGE: public tx exceeds 8192 B');
+        const anySub = parsePublicTxAny(raw);
+        if (anySub.family !== 'lect1') {
+          const sigAny = await verifyPublicTxAny(anySub);
+          if (!sigAny.ok) throw new LecError('E-1103', `PROOF_INVALID: ${sigAny.reason ?? 'Ed25519 signature invalid'}`);
+          if (body.source === 'asset' && anySub.family !== 'lectk1') {
+            throw new LecError('E-1103', 'MEDIA_MAGIC_MISMATCH: application/lectk1 requires magic LECTK1');
+          }
+          if (body.source === 'amm' && anySub.family !== 'lecamm1') {
+            throw new LecError('E-1103', 'MEDIA_MAGIC_MISMATCH: application/lecamm1 requires magic LECAMM1');
+          }
+          let opPk: string | null = null;
+          try {
+            opPk = await resolveFaucetOperatorPubkey(this.env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          const resTok = this.submitTokenTx(raw, {
+            family: anySub.family,
+            nowSec: body.nowSec,
+            verified: body.verified === true,
+            faucetOperatorPubkey: opPk,
+          });
+          return jsonResponse(resTok, 202);
+        }
+        const tx = anySub.lect1!;
         const source = body.source === 'faucet' ? 'faucet' : 'public';
         if (tx.kind === LECT1_KIND_MINT && source !== 'faucet') {
           throw new LecError('E-1103', 'MINT_NOT_ALLOWED: mints are only created by the faucet flow (POST /v1/faucet)', {
@@ -7674,6 +8774,77 @@ export class ChainDO {
       }
       if (request.method === 'GET' && path === '/internal/fee-schedule') {
         return jsonResponse(this.getFeeScheduleView());
+      }
+      // Phase 10 Wave 2A — token / pool / balance / icon read routes + icon upload.
+      if (request.method === 'GET' && path === '/internal/tokens') {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const creator = url.searchParams.get('creator');
+        const owner = url.searchParams.get('owner');
+        if (creator && !/^[0-9a-f]{40}$/i.test(creator)) throw new LecError('E-1103', 'creator must be 40-hex account id');
+        if (owner && !/^[0-9a-f]{40}$/i.test(owner)) throw new LecError('E-1103', 'owner must be 40-hex account id');
+        if (!Number.isFinite(limit) || !Number.isFinite(offset) || limit < 0 || offset < 0) {
+          throw new LecError('E-1103', 'limit/offset must be non-negative numbers');
+        }
+        return jsonResponse(
+          this.getTokensView({
+            limit,
+            offset,
+            creator: creator ? creator.toLowerCase() : null,
+            owner: owner ? owner.toLowerCase() : null,
+          }),
+        );
+      }
+      const tokenDetailM = /^\/internal\/tokens\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === 'GET' && tokenDetailM) {
+        return jsonResponse(this.getTokenDetailView(tokenDetailM[1]!.toLowerCase()));
+      }
+      const tokenIconM = /^\/internal\/tokens\/([0-9a-fA-F]{64})\/icon$/.exec(path);
+      if (request.method === 'GET' && tokenIconM) {
+        const ic = this.getTokenIconByAsset(tokenIconM[1]!.toLowerCase());
+        if (!ic) throw new LecError('E-0404', 'ICON_NOT_FOUND: asset has no icon');
+        return jsonResponse({ ok: true, ...ic });
+      }
+      const iconByShaM = /^\/internal\/icon\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === 'GET' && iconByShaM) {
+        const ic = this.getIconBySha(iconByShaM[1]!.toLowerCase());
+        if (!ic) throw new LecError('E-0404', 'ICON_NOT_FOUND: unknown icon hash');
+        return jsonResponse({ ok: true, ...ic });
+      }
+      if (request.method === 'POST' && path === '/internal/tokens/icon') {
+        const body = (await request.json()) as { bytes_hex?: unknown; declared_mime?: unknown; nowSec?: number };
+        if (typeof body.bytes_hex !== 'string') throw new LecError('E-1103', 'bytes_hex required');
+        let iconBytes: Uint8Array;
+        try {
+          iconBytes = fromHex(body.bytes_hex);
+        } catch {
+          throw new LecError('E-1103', 'ICON_INVALID_MAGIC: bytes_hex is not valid hex');
+        }
+        const resIcon = this.uploadAssetIcon(iconBytes, typeof body.declared_mime === 'string' ? body.declared_mime : null, body.nowSec);
+        return jsonResponse(resIcon, 200);
+      }
+      const balM = /^\/internal\/balances\/([0-9a-fA-F]{40})$/.exec(path);
+      if (request.method === 'GET' && balM) {
+        return jsonResponse(this.getBalancesView(balM[1]!.toLowerCase()));
+      }
+      if (request.method === 'GET' && path === '/internal/pools') {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (!Number.isFinite(limit) || !Number.isFinite(offset) || limit < 0 || offset < 0) {
+          throw new LecError('E-1103', 'limit/offset must be non-negative numbers');
+        }
+        return jsonResponse(this.getPoolsView({ limit, offset }));
+      }
+      if (request.method === 'GET' && path === '/internal/pools/quote') {
+        const pairId = (url.searchParams.get('pair_id') ?? '').toLowerCase();
+        const direction = Number(url.searchParams.get('direction') ?? '0');
+        const amountIn = url.searchParams.get('amount_in') ?? '';
+        if (!/^[0-9a-f]{64}$/.test(pairId)) throw new LecError('E-1103', 'pair_id must be 64-hex');
+        return jsonResponse(this.quoteView(pairId, direction, amountIn));
+      }
+      const poolM = /^\/internal\/pools\/([0-9a-fA-F]{64})$/.exec(path);
+      if (request.method === 'GET' && poolM) {
+        return jsonResponse(this.getPoolDetailView(poolM[1]!.toLowerCase(), null));
       }
       return jsonResponse({ ok: false, error: { lec_code: 'E-0404', message: `unknown DO route ${request.method} ${path}` } }, 404);
     } catch (err) {

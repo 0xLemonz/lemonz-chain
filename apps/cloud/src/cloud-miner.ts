@@ -39,6 +39,7 @@ import {
   CPU_GUARD_MS,
   HASHES_PER_INVOCATION,
   MINER_NONCE_DOMAIN,
+  PEER_CARD_MAX_FUTURE_SKEW_SECONDS,
   PROBE_TIMEOUT_MS,
   type LoadState,
 } from './types';
@@ -50,7 +51,7 @@ import {
   type ProbeResult,
   type SelectorPins,
 } from './peer-selector';
-import type { PeerCard } from './peer-card';
+import { validatePeerCard, type PeerCard } from './peer-card';
 
 // ───────────────────────────── Errors ─────────────────────────────
 
@@ -723,6 +724,8 @@ export interface MinerEnvLike {
   MINER_PAYOUT_ADDRESS?: string;
   MINER_SECRET_SEED?: string;
   MINER_ID?: string;
+  /** Wave 5: optional comma-separated 64-hex node_id pubkeys allowed from the registry. */
+  PINNED_PUBKEYS?: string;
   FETCH?: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
@@ -743,12 +746,23 @@ export function pinsFromEnv(env: MinerEnvLike): SelectorPins {
   if (!isHexOfLength(env.EXPECTED_PVK_SHA256, 32)) {
     throw new MinerError('MISSING_PINS', 'EXPECTED_PVK_SHA256 (64-hex) is required');
   }
+  let pinnedPubkeys: string[] | undefined;
+  if (env.PINNED_PUBKEYS !== undefined && env.PINNED_PUBKEYS.trim() !== '') {
+    const parts = env.PINNED_PUBKEYS.split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0);
+    if (parts.length === 0 || parts.some((p) => !isHexOfLength(p, 32))) {
+      throw new MinerError('MISSING_PINS', 'PINNED_PUBKEYS must be comma-separated 64-hex node ids');
+    }
+    pinnedPubkeys = parts;
+  }
   return {
     genesisHash: genesisHash.toLowerCase(),
     chainId: env.CHAIN_ID ?? 'lec-cloud-1',
     ...(env.NETWORK_ID !== undefined ? { networkId: Number(env.NETWORK_ID) } : {}),
     pvkSha256: env.EXPECTED_PVK_SHA256.toLowerCase(),
     circuitVersion: env.CIRCUIT_VERSION ? Number(env.CIRCUIT_VERSION) : 3,
+    ...(pinnedPubkeys ? { pinnedPubkeys } : {}),
   };
 }
 
@@ -797,6 +811,298 @@ export async function loadPeerCards(
   } catch {
     return envCards;
   }
+}
+
+// ───────────────────────────── Wave 5 — self-refreshing registry ─────────────────────────────
+
+export const REGISTRY_REFRESH_INTERVAL_S = 300;
+export const REGISTRY_RETRY_BACKOFF_S = 60;
+export const REGISTRY_EXPIRY_MARGIN_S = 300;
+
+export interface RegistryCacheState {
+  key: string;
+  cards: unknown[];
+  fetchedAtSec: number;
+  freshUntilSec: number;
+  minValidUntilSec: number | null;
+  lastRefreshAtSec: number | null;
+  lastAttemptAtSec: number | null;
+  ok: boolean | null;
+  error: string | null;
+  seenTs: Map<string, number>;
+  lastRejectedRollback: number;
+}
+
+/**
+ * Per-isolate registry cache (plain module-level variable — NEVER `WeakMap(env)`;
+ * workerd hands each invocation a fresh env proxy). Survives across cron ticks in
+ * the same isolate and is cleared by `resetMinerRegistryState()` in tests.
+ */
+let registryState: RegistryCacheState | null = null;
+
+/** Test helper: drop the cached registry cards + anti-rollback high-water marks. */
+export function resetMinerRegistryState(): void {
+  registryState = null;
+}
+
+function registryKey(env: MinerEnvLike, pins: SelectorPins): string {
+  return [
+    (env.PEERS_REGISTRY_URL ?? '').trim(),
+    pins.genesisHash.toLowerCase(),
+    pins.chainId,
+    pins.networkId ?? '',
+    pins.pvkSha256.toLowerCase(),
+    (pins.pinnedPubkeys ?? []).join(','),
+  ].join('|');
+}
+
+/** Structural + pin validation of one registry card (signature verified later in rankCandidates). */
+export function isUsableRegistryCard(raw: unknown, pins: SelectorPins, nowSec: number): boolean {
+  try {
+    const card = validatePeerCard(raw, {
+      now: nowSec,
+      genesisHash: pins.genesisHash,
+      chainId: pins.chainId,
+      ...(pins.networkId !== undefined ? { expectedNetworkId: pins.networkId } : {}),
+    });
+    if (!isHexOfLength(card.pvk_sha256, 32) || card.pvk_sha256.toLowerCase() !== pins.pvkSha256.toLowerCase()) return false;
+    if (card.solo_admission?.enabled !== true) return false;
+    if (pins.pinnedPubkeys && pins.pinnedPubkeys.length > 0 && !pins.pinnedPubkeys.includes(card.node_id.toLowerCase())) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ResolvePeerCardsOptions {
+  nowSec: number;
+  pins?: SelectorPins;
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+/**
+ * Auto-fetch, validate, cache and refresh PeerCards from `PEERS_REGISTRY_URL`.
+ *  - refreshes when the cache is older than 5 min, empty/expired, or within 5 min
+ *    of the nearest card expiry;
+ *  - validates every card (structure, chain/genesis/network, pvk_sha256, solo opt-in,
+ *    optional PINNED_PUBKEYS) before caching — a broken/expired registry response
+ *    never replaces still-valid cached cards;
+ *  - monotonic anti-rollback: a node's card with `ts` lower than a previously
+ *    accepted card for the same node_id is rejected as a stale replay;
+ *  - transient fetch failure retries on the next tick (60 s backoff), keeping any
+ *    still-valid cached cards, and finally falls back to `PEERS_JSON` if configured.
+ */
+export async function resolvePeerCards(env: MinerEnvLike, opts: ResolvePeerCardsOptions): Promise<unknown[]> {
+  const pins = opts.pins ?? pinsFromEnv(env);
+  const now = opts.nowSec;
+  const envCards = parsePeersJson(env.PEERS_JSON);
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim();
+  if (!urlRaw) {
+    registryState = null;
+    return envCards;
+  }
+  const key = registryKey(env, pins);
+  if (!registryState || registryState.key !== key) {
+    registryState = {
+      key,
+      cards: [],
+      fetchedAtSec: 0,
+      freshUntilSec: 0,
+      minValidUntilSec: null,
+      lastRefreshAtSec: null,
+      lastAttemptAtSec: null,
+      ok: null,
+      error: null,
+      seenTs: new Map(),
+      lastRejectedRollback: 0,
+    };
+  }
+  const state = registryState;
+  const usableNow = (): unknown[] => state.cards.filter((c) => isUsableRegistryCard(c, pins, now));
+  const currentUsable = usableNow();
+  const nearExpiry = state.minValidUntilSec !== null && now >= state.minValidUntilSec - REGISTRY_EXPIRY_MARGIN_S;
+  const due =
+    state.lastAttemptAtSec === null ||
+    now >= state.freshUntilSec ||
+    currentUsable.length === 0 ||
+    nearExpiry;
+  if (due) {
+    state.lastAttemptAtSec = now;
+    try {
+      const registryUrl = assertAllowedRegistryUrl(urlRaw);
+      const fetchImpl = opts.fetchImpl ?? env.FETCH ?? ((input: string, init?: RequestInit) => fetch(input, init));
+      const res = await fetchImpl(registryUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        credentials: 'omit',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      });
+      if (res.status !== 200) throw new Error(`registry HTTP ${res.status}`);
+      const text = await readCapped(res, 64 * 1024);
+      const parsed = JSON.parse(text) as unknown;
+      const rawCards = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { cards?: unknown[] }).cards)
+          ? (parsed as { cards: unknown[] }).cards
+          : null;
+      if (!rawCards) throw new Error('registry JSON has no cards array');
+      const accepted: unknown[] = [];
+      let rollbackRejected = 0;
+      for (const raw of rawCards) {
+        if (!isUsableRegistryCard(raw, pins, now)) continue;
+        const meta = raw as { node_id: string; ts: number };
+        const nodeId = meta.node_id.toLowerCase();
+        const prevTs = state.seenTs.get(nodeId);
+        if (prevTs !== undefined && meta.ts < prevTs) {
+          rollbackRejected += 1;
+          continue;
+        }
+        state.seenTs.set(nodeId, Math.max(prevTs ?? meta.ts, meta.ts));
+        accepted.push(raw);
+      }
+      state.lastRejectedRollback = rollbackRejected;
+      if (accepted.length === 0) {
+        throw new Error(rollbackRejected > 0 ? 'registry cards rejected by anti-rollback' : 'registry returned no usable cards');
+      }
+      let minVu: number | null = null;
+      for (const raw of accepted) {
+        const vu = (raw as { valid_until?: number }).valid_until;
+        if (typeof vu === 'number' && Number.isFinite(vu) && (minVu === null || vu < minVu)) minVu = vu;
+      }
+      state.cards = accepted;
+      state.fetchedAtSec = now;
+      state.freshUntilSec = now + REGISTRY_REFRESH_INTERVAL_S;
+      state.minValidUntilSec = minVu;
+      state.lastRefreshAtSec = now;
+      state.ok = true;
+      state.error = null;
+    } catch (err) {
+      state.ok = false;
+      state.error = err instanceof Error ? err.message : String(err);
+      state.freshUntilSec = now + REGISTRY_RETRY_BACKOFF_S;
+    }
+  }
+  const usable = usableNow();
+  if (usable.length > 0) return usable;
+  return envCards;
+}
+
+export interface MinerRegistryStatus {
+  configured: boolean;
+  url_valid: boolean;
+  ok: boolean | null;
+  last_refresh_at: number | null;
+  last_attempt_at: number | null;
+  last_error: string | null;
+  cached_cards: number;
+  refresh_due: boolean;
+  rollback_rejected: number;
+}
+
+/** Honest registry state snapshot for `GET /status` (no network I/O). */
+export function minerRegistryStatus(env: MinerEnvLike, nowSec: number, pins: SelectorPins | null): MinerRegistryStatus {
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim() ?? '';
+  const configured = urlRaw.length > 0;
+  let urlValid = false;
+  if (configured) {
+    try {
+      assertAllowedRegistryUrl(urlRaw);
+      urlValid = true;
+    } catch {
+      urlValid = false;
+    }
+  }
+  const state = configured && pins && registryState && registryState.key === registryKey(env, pins) ? registryState : null;
+  const usable = state && pins ? state.cards.filter((c) => isUsableRegistryCard(c, pins, nowSec)).length : 0;
+  return {
+    configured,
+    url_valid: urlValid,
+    ok: state ? state.ok : null,
+    last_refresh_at: state ? state.lastRefreshAtSec : null,
+    last_attempt_at: state ? state.lastAttemptAtSec : null,
+    last_error: state ? state.error : null,
+    cached_cards: usable,
+    refresh_due: configured && (!state || usable === 0 || nowSec >= state.freshUntilSec),
+    rollback_rejected: state ? state.lastRejectedRollback : 0,
+  };
+}
+
+/** Which card set the miner would use right now (registry cache > PEERS_JSON). */
+export function selectCardsForStatus(
+  env: MinerEnvLike,
+  nowSec: number,
+  pins: SelectorPins | null,
+): { cards: unknown[]; source: 'registry' | 'peers_json' | 'none' } {
+  const envCards = parsePeersJson(env.PEERS_JSON);
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim();
+  if (urlRaw && pins && registryState && registryState.key === registryKey(env, pins)) {
+    const usable = registryState.cards.filter((c) => isUsableRegistryCard(c, pins, nowSec));
+    if (usable.length > 0) return { cards: usable, source: 'registry' };
+  }
+  if (envCards.length > 0) return { cards: envCards, source: 'peers_json' };
+  return { cards: [], source: 'none' };
+}
+
+export interface PeerCardHealth {
+  total_cards: number;
+  valid_cards: number;
+  expired_cards: number;
+  invalid_cards: number;
+  nearest_card_valid_until: number | null;
+  card_valid_until: number | null;
+  next_expiry_ts: number | null;
+  cards_expired: boolean;
+}
+
+/** Structural + expiry health of the active card set (no network I/O, no signature math). */
+export function inspectPeerCardsHealth(
+  cards: readonly unknown[],
+  nowSec: number,
+  pins: SelectorPins | null,
+): PeerCardHealth {
+  let valid = 0;
+  let expired = 0;
+  let invalid = 0;
+  let nearest: number | null = null;
+  let maxVu: number | null = null;
+  for (const raw of cards) {
+    const obj = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    const vu = obj && typeof obj.valid_until === 'number' && Number.isFinite(obj.valid_until) ? obj.valid_until : null;
+    if (obj && vu !== null && vu < nowSec) {
+      expired += 1;
+      continue;
+    }
+    const ok = pins
+      ? isUsableRegistryCard(raw, pins, nowSec)
+      : obj !== null &&
+        vu !== null &&
+        typeof obj.ts === 'number' &&
+        obj.ts <= nowSec + PEER_CARD_MAX_FUTURE_SKEW_SECONDS &&
+        typeof obj.node_id === 'string' &&
+        typeof obj.sig === 'string';
+    if (!ok) {
+      invalid += 1;
+      continue;
+    }
+    valid += 1;
+    if (vu !== null) {
+      if (nearest === null || vu < nearest) nearest = vu;
+      if (maxVu === null || vu > maxVu) maxVu = vu;
+    }
+  }
+  return {
+    total_cards: cards.length,
+    valid_cards: valid,
+    expired_cards: expired,
+    invalid_cards: invalid,
+    nearest_card_valid_until: nearest,
+    card_valid_until: maxVu,
+    next_expiry_ts: nearest,
+    cards_expired: valid === 0 && expired > 0,
+  };
 }
 
 /** Additive EWMA update used by `MinerDO` health state. */

@@ -78,6 +78,7 @@ class OneTapBundlesTest {
     fun buildNodeMetadataResolvesPlaceholdersAndIncludesObjectMigrationsAndWasmRule() {
         val fx = CloudTestSupport.BundleFixture()
         val values = mapOf(
+            "CHAIN_DO_NAME" to "lec-cloud-2",
             "LEC_STORAGE" to "do",
             "NODE_PUBLIC_URL" to "https://lec-node.lec-abcd.workers.dev",
             "LEASE_CEILING_RATIO" to "0.65",
@@ -92,6 +93,7 @@ class OneTapBundlesTest {
         val rules = (metadata.fieldOrNull("rules") as JsonVal.Arr).items
         assertEquals("CompiledWasm", (rules[0] as JsonVal.Obj).strOrNull("type"))
         assertEquals("https://lec-node.lec-abcd.workers.dev", CloudTestSupport.bindingText(metadata, "NODE_PUBLIC_URL"))
+        assertEquals("lec-cloud-2", CloudTestSupport.bindingText(metadata, "CHAIN_DO_NAME"))
         assertEquals("do", CloudTestSupport.bindingText(metadata, "LEC_STORAGE"))
         assertEquals("https://ref.supabase.co", CloudTestSupport.bindingText(metadata, "SUPABASE_URL"))
         assertEquals(false, (metadata.fieldOrNull("observability") as JsonVal.Obj).let { (it.fieldOrNull("enabled") as JsonVal.Bool).value })
@@ -144,6 +146,7 @@ class OneTapBundlesTest {
             assertTrue(e.message!!.contains("raw shielded address"))
         }
         val nodeValues = mapOf(
+            "CHAIN_DO_NAME" to "lec-cloud-2",
             "LEC_STORAGE" to "do",
             "NODE_PUBLIC_URL" to "https://lec-node.lec-abcd.workers.dev",
             "LEASE_CEILING_RATIO" to "0.65",

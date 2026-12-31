@@ -1342,6 +1342,18 @@ describe('Phase 4 · Double-spend across 2 nodes + real BN254 bundle23/bundle71 
     const h3 = await httpJson(n, 'GET', '/v1/headers/3');
     expect(h3.status).toBe(200);
     expect(h3.body!.hash).toBe(tip.hash);
+    // Wave 5 (Jack #665 P1): header state commitment AT height must match /v1/tip and
+    // /v1/compact post-block state — never the pre-block (parent) zeros from the header.
+    expect(h3.body!.nullifier_root).toBe(tip.nullifier_root);
+    expect(h3.body!.nullifier_root).toBe(compact.body!.blocks[3].metadata.nullifier_root);
+    expect(h3.body!.nullifier_root).not.toBe('00'.repeat(32));
+    expect(h3.body!.note_root).toBe(tip.note_root);
+    expect(h3.body!.note_root).toBe(compact.body!.blocks[3].metadata.note_root);
+    expect(h3.body!.note_tree_size).toBe(compact.body!.blocks[3].metadata.note_tree_size);
+    const h1 = await httpJson(n, 'GET', '/v1/headers/1');
+    expect(h1.status).toBe(200);
+    expect(h1.body!.nullifier_root).toBe(compact.body!.blocks[1].metadata.nullifier_root);
+    expect(h1.body!.nullifier_root).not.toBe('00'.repeat(32));
     const h404 = await httpJson(n, 'GET', '/v1/headers/99');
     expect(h404.status).toBe(404);
     expect(h404.body!.error.lec_code).toBe('E-0404');

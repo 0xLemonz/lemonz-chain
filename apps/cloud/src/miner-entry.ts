@@ -26,17 +26,24 @@ import {
 } from './types';
 import { utcDay } from './quota-lease';
 import {
-  loadPeerCards,
+  inspectPeerCardsHealth,
+  minerRegistryStatus,
   parsePeersJson,
   parseSeedFromEnv,
   pinsFromEnv,
+  resolvePeerCards,
   runMinerTick,
+  selectCardsForStatus,
   type MinerEnvLike,
   type MinerTickResult,
 } from './cloud-miner';
 import { deriveMinerId } from './peer-card-signer';
+import type { SelectorPins } from './peer-selector';
 
 export { MinerDO } from './miner-do';
+
+/** Placeholder payout values that must never silently receive real rewards. */
+export const PAYOUT_PLACEHOLDER_VALUES: ReadonlySet<string> = new Set(['', 'cloud-miner']);
 
 export interface MinerDoStubLike {
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;
@@ -92,8 +99,10 @@ function nowMsOf(env: MinerEntryEnv): number {
 
 export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
   let pins: Record<string, unknown> | null = null;
+  let parsedPins: SelectorPins | null = null;
   try {
     const p = pinsFromEnv(env);
+    parsedPins = p;
     pins = {
       chain_id: p.chainId,
       network_id: p.networkId ?? 1,
@@ -103,11 +112,18 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
     };
   } catch {
     pins = null;
+    parsedPins = null;
   }
   const eco = env.ECO === '1';
   const boost = env.ALARM_BOOST === '1' && Boolean(env.MINER_DO);
   const ticksPerDay = boost ? ALARM_BOOST_MAX_PER_DAY : eco ? 720 : 1_440;
-  const cards = parsePeersJson(env.PEERS_JSON).length;
+  const nowSec = nowSecOf(env);
+  const peersJsonCards = parsePeersJson(env.PEERS_JSON).length;
+  const registry = minerRegistryStatus(env, nowSec, parsedPins);
+  const active = selectCardsForStatus(env, nowSec, parsedPins);
+  const health = inspectPeerCardsHealth(active.cards, nowSec, parsedPins);
+  const payoutAddress = env.MINER_PAYOUT_ADDRESS ?? '';
+  const payoutPlaceholder = PAYOUT_PLACEHOLDER_VALUES.has(payoutAddress.trim());
   return {
     ok: true,
     role: 'cloud-miner',
@@ -117,8 +133,30 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
     pins,
     pins_configured: pins !== null,
     seed_configured: Boolean(env.MINER_SECRET_SEED),
-    peers_json_cards: cards,
-    peers_registry_configured: Boolean(env.PEERS_REGISTRY_URL),
+    payout_address_configured: !payoutPlaceholder,
+    payout_is_placeholder: payoutPlaceholder,
+    peers_json_cards: peersJsonCards,
+    peers_registry_configured: registry.configured,
+    registry_url_valid: registry.url_valid,
+    registry_ok: registry.ok,
+    registry_last_refresh_at: registry.last_refresh_at,
+    registry_last_attempt_at: registry.last_attempt_at,
+    registry_last_error: registry.last_error,
+    registry_cached_cards: registry.cached_cards,
+    registry_refresh_due: registry.refresh_due,
+    registry_rollback_rejected: registry.rollback_rejected,
+    card_source: active.source,
+    total_peer_cards: health.total_cards,
+    valid_peer_cards: health.valid_cards,
+    expired_peer_cards: health.expired_cards,
+    invalid_peer_cards: health.invalid_cards,
+    valid_cards: health.valid_cards,
+    expired_cards: health.expired_cards,
+    nearest_card_valid_until: health.nearest_card_valid_until,
+    card_valid_until: health.card_valid_until,
+    next_expiry_ts: health.next_expiry_ts,
+    cards_expired: health.cards_expired,
+    ts: nowSec,
     budget: {
       hashes_per_invocation: HASHES_PER_INVOCATION,
       cpu_guard_ms: CPU_GUARD_MS,
@@ -138,6 +176,20 @@ export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Pr
     return minerJson(405, { ok: false, error: { lec_code: 'E-0404', message: 'CORS preflight not supported (same-origin only)' } });
   }
   if (method === 'GET' && (url.pathname === '/status' || url.pathname === '/health')) {
+    // `?refresh=1` performs one bounded registry refresh first so an operator can get
+    // a truthful card-health snapshot on a cold isolate. Default /status stays light.
+    if (url.searchParams.get('refresh') === '1' && env.PEERS_REGISTRY_URL) {
+      try {
+        const p = pinsFromEnv(env);
+        await resolvePeerCards(env, {
+          nowSec: nowSecOf(env),
+          pins: p,
+          ...(env.FETCH ? { fetchImpl: env.FETCH } : {}),
+        });
+      } catch {
+        /* report errors via registry_ok/registry_last_error in the status body */
+      }
+    }
     return minerJson(200, buildMinerStatus(env));
   }
   return minerJson(404, { ok: false, error: { lec_code: 'E-0404', message: `unknown route ${method} ${url.pathname}` } });
@@ -198,10 +250,9 @@ export async function handleMinerScheduled(env: MinerEntryEnv): Promise<MinerSch
   try {
     const seed = parseSeedFromEnv(env.MINER_SECRET_SEED);
     const pins = pinsFromEnv(env);
-    const minute = Math.floor(nowSec / 60);
-    const refresh = Boolean(env.PEERS_REGISTRY_URL) && minute % 5 === 0;
-    const cards = await loadPeerCards(env, {
-      refresh,
+    const cards = await resolvePeerCards(env, {
+      nowSec,
+      pins,
       ...(env.FETCH ? { fetchImpl: env.FETCH } : {}),
     });
     const minerId =

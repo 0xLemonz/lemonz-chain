@@ -907,6 +907,12 @@ describe('shared components (SSR render)', () => {
     expect(graft).toContain('VERIFY_EVERY = 16');
     expect(graft).toContain('1');
     expect(graft).toContain('/ 2');
+    // Wave 5: idle (sync not started) is a clean honest state — never 0/0 or E-0402.
+    const idle = renderToStaticMarkup(<GraftingStatus size={0} completeSubtrees={0} grafted={0} verified={0} idle />);
+    expect(idle).toContain('data-state="idle"');
+    expect(idle).toContain('No subtree roots applied yet');
+    expect(idle).not.toContain('0/0');
+    expect(idle).not.toContain('E-0402');
   });
   it('ErrorCard and AppShell render (RTL + skip link)', () => {
     const err = renderToStaticMarkup(<ErrorCard code="E-0402" onRetry={() => {}} />);

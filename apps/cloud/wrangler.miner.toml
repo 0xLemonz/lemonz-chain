@@ -7,8 +7,10 @@
 # Secrets (set with `wrangler secret put <NAME>` — never in vars):
 #   MINER_SECRET_SEED  (optional, 32-byte secret_text; derives nonceBase)
 # Vars: EXPECTED_GENESIS_HASH, EXPECTED_PVK_SHA256, CHAIN_ID, NETWORK_ID,
-#       CIRCUIT_VERSION, MINER_PAYOUT_ADDRESS, PEERS_JSON (≤5KB),
-#       PEERS_REGISTRY_URL (optional static registry on Pages).
+#       CIRCUIT_VERSION, MINER_PAYOUT_ADDRESS, PEERS_REGISTRY_URL (default: live
+#       lec-edge /v1/peers — auto-signed, self-refreshing PeerCard registry),
+#       PEERS_JSON (optional bootstrap/fallback override only), PINNED_PUBKEYS
+#       (optional comma-separated 64-hex allowlist of node_id pubkeys).
 
 name = "lec-cloud-miner"
 main = "src/miner-entry.ts"
@@ -23,7 +25,17 @@ enabled = true
 CHAIN_ID = "lec-cloud-1"
 NETWORK_ID = "1"
 CIRCUIT_VERSION = "3"
+# Pins must equal the live lec-edge genesis / PVK pin (chain_meta).
+# EXPECTED_PVK_SHA256 below is the honest pre-ceremony default (sha256 of
+# "LEC_CLOUD_PVK_PIN_PENDING_CEREMONY_V1"); replace it when pinned keys change.
+EXPECTED_GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
+EXPECTED_PVK_SHA256 = "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
+# NOTE: "cloud-miner" is a PLACEHOLDER payout label for local/dev — `/status`
+# reports `payout_is_placeholder: true` until you set a real payout address.
 MINER_PAYOUT_ADDRESS = "cloud-miner"
+# Wave 5: automatic self-signed PeerCard registry on the live edge (zero manual renewal).
+PEERS_REGISTRY_URL = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
+# Optional bootstrap/fallback only — leave empty when the registry is reachable.
 PEERS_JSON = ""
 
 [triggers]

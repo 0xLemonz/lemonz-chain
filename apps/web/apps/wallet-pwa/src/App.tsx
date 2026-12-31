@@ -72,8 +72,10 @@ import {
 import { DEFAULT_WALLET_NETWORK_ID } from './network';
 
 export const WALLET_WALLET_URL = '/';
-export const WALLET_EXPLORER_URL = 'https://explorer.lemonz.example';
-export const WALLET_PORTAL_URL = 'https://lemonz.example';
+const WALLET_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+// Wave 5 (Agent #662): real deployed Pages origins (dead *.lemonz.example removed).
+export const WALLET_EXPLORER_URL = WALLET_VITE_ENV.VITE_EXPLORER_URL || 'https://lemonz-explorer-6zt.pages.dev';
+export const WALLET_PORTAL_URL = WALLET_VITE_ENV.VITE_PORTAL_URL || 'https://lemonz-portal-quu.pages.dev';
 
 type Tab = 'home' | 'receive' | 'send' | 'vault' | 'settings';
 type WasmLecWallet = InstanceType<LecWasm['LecWallet']>;
@@ -434,10 +436,21 @@ export default function App() {
         const nextSub = typeof fs0.next_subtree_index === 'number' ? fs0.next_subtree_index : 0;
         const subtrees = await client.subtrees(1, nextSub, 4);
         if (subtrees.entries.length > 0) {
-          wallet.apply_subtrees_json(JSON.stringify(subtrees), '[]', '{}');
+          const graftRep = parseJson<Record<string, unknown>>(wallet.apply_subtrees_json(JSON.stringify(subtrees), '[]', '{}'));
+          if (graftRep.ok !== true) {
+            // Only a real subtree-root mismatch from the WASM frontier is E-0402.
+            const graftCode = typeof graftRep.code === 'string' ? graftRep.code : 'E-0404';
+            setSyncErrorCode(graftCode);
+          }
         }
       } catch (e) {
-        if (!isAbortError(e)) setSyncErrorCode(extractCode(e, 'E-0402'));
+        if (!isAbortError(e)) {
+          const code = extractCode(e, 'E-0404');
+          // Wave 5: a missing/404 route or network hiccup is NEVER a grafting mismatch;
+          // only an explicit real E-0402 (VERIFY_EVERY root mismatch) is surfaced as one.
+          if (code === 'E-0402') setSyncErrorCode('E-0402');
+          else if (code !== 'E-0404') setSyncErrorCode(code);
+        }
       }
       const fs = parseJson<Record<string, unknown>>(wallet.frontier_status_json());
       setGrafting({
@@ -906,6 +919,7 @@ export default function App() {
             balance={balance}
             progress={progress}
             grafting={grafting}
+            kickingIdle={progress === null && lastHeight === null}
             trustState={trustState}
             syncing={syncing}
             syncErrorCode={syncErrorCode}
@@ -1119,7 +1133,7 @@ export default function App() {
                     <input
                       className={inputClass}
                       dir="ltr"
-                      placeholder="https://gw.lemonz.example"
+                      placeholder="https://gw.example.workers.dev"
                       value={draftTransport.ohttpGateway ?? ''}
                       onChange={(e) => setDraftTransport({ ...draftTransport, ohttpGateway: e.target.value })}
                       data-testid="ohttp-gateway"
@@ -1131,7 +1145,7 @@ export default function App() {
                     <input
                       className={inputClass}
                       dir="ltr"
-                      placeholder="https://relay.lemonz.example"
+                      placeholder="https://relay.example.workers.dev"
                       value={draftTransport.ohttpRelay ?? ''}
                       onChange={(e) => setDraftTransport({ ...draftTransport, ohttpRelay: e.target.value })}
                       data-testid="ohttp-relay"

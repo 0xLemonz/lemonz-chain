@@ -2564,6 +2564,194 @@ async function validatePeerCardWithSignature(card, opts) {
   return valid;
 }
 
+// src/peer-card-signer.ts
+var PKCS8_ED25519_PREFIX = new Uint8Array([
+  48,
+  46,
+  2,
+  1,
+  0,
+  48,
+  5,
+  6,
+  3,
+  43,
+  101,
+  112,
+  4,
+  34,
+  4,
+  32
+]);
+var ED25519_SEED_BYTES = 32;
+var PeerCardSignerError = class extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+    this.name = "PeerCardSignerError";
+  }
+};
+function parseSeed(seed) {
+  let bytes;
+  if (typeof seed === "string") {
+    const s = seed.trim();
+    if (/^[0-9a-fA-F]{64}$/.test(s)) bytes = fromHex(s);
+    else if (s.length === ED25519_SEED_BYTES) bytes = utf8Encode(s);
+    else throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be 32 bytes (64 hex chars or 32-char text)");
+  } else if (seed instanceof Uint8Array) {
+    bytes = seed;
+  } else {
+    throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be a Uint8Array or string");
+  }
+  if (bytes.length !== ED25519_SEED_BYTES) {
+    throw new PeerCardSignerError("BAD_SEED", `NODE_KEY seed must be exactly ${ED25519_SEED_BYTES} bytes`);
+  }
+  return bytes;
+}
+function pkcs8FromSeed(seed) {
+  const out = new Uint8Array(PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES);
+  out.set(PKCS8_ED25519_PREFIX, 0);
+  out.set(seed, PKCS8_ED25519_PREFIX.length);
+  return out;
+}
+function base64ToBytes(s) {
+  try {
+    const norm = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    const b64 = norm + "=".repeat((4 - norm.length % 4) % 4);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+function base64UrlDecode(s) {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function parseNodeSigningKey(raw) {
+  if (typeof raw !== "string") throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be a string");
+  const s = raw.trim();
+  if (s.length === 0) throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY is empty");
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return fromHex(s);
+  const pem = /^-----BEGIN PRIVATE KEY-----([\s\S]+)-----END PRIVATE KEY-----$/.exec(s);
+  if (pem) {
+    const der = base64ToBytes(pem[1]);
+    if (der) return seedFromPkcs8(der);
+    throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY PEM is not valid base64");
+  }
+  const decoded = base64ToBytes(s);
+  if (decoded) {
+    if (decoded.length === ED25519_SEED_BYTES) return decoded;
+    if (decoded.length === PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) return seedFromPkcs8(decoded);
+  }
+  if (s.length === ED25519_SEED_BYTES) return utf8Encode(s);
+  throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be 32-byte hex, base64 seed, base64/PEM PKCS#8 Ed25519 key, or 32-char text");
+}
+function seedFromPkcs8(der) {
+  if (der.length !== PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) {
+    throw new PeerCardSignerError("BAD_SEED", `PKCS#8 Ed25519 key must be ${PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES} bytes`);
+  }
+  for (let i = 0; i < PKCS8_ED25519_PREFIX.length; i++) {
+    if (der[i] !== PKCS8_ED25519_PREFIX[i]) {
+      throw new PeerCardSignerError("BAD_SEED", "PKCS#8 key is not an Ed25519 private key");
+    }
+  }
+  return der.slice(PKCS8_ED25519_PREFIX.length);
+}
+async function importSigningKey(seed, extractable = true) {
+  const raw = parseSeed(seed);
+  try {
+    return await crypto.subtle.importKey("pkcs8", pkcs8FromSeed(raw), { name: "Ed25519" }, extractable, ["sign"]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PeerCardSignerError("BAD_SEED", `Ed25519 pkcs8 import failed: ${msg}`);
+  }
+}
+var SIGNING_KEY_CACHE_MAX = 8;
+var signingKeyCache = /* @__PURE__ */ new Map();
+function seedFingerprint(seed) {
+  return toHex(sha256(seed));
+}
+async function getCachedSigningKey(seed) {
+  const raw = parseSeed(seed);
+  const id = seedFingerprint(raw);
+  let pending = signingKeyCache.get(id);
+  if (!pending) {
+    if (signingKeyCache.size >= SIGNING_KEY_CACHE_MAX) {
+      const oldest = signingKeyCache.keys().next().value;
+      if (oldest !== void 0) signingKeyCache.delete(oldest);
+    }
+    pending = (async () => {
+      const key = await importSigningKey(raw, true);
+      const jwk = await crypto.subtle.exportKey("jwk", key);
+      if (!jwk.x) throw new PeerCardSignerError("SIGN_FAILED", "Ed25519 private key JWK has no public x member");
+      return { key, publicKeyHex: toHex(base64UrlDecode(jwk.x)) };
+    })();
+    signingKeyCache.set(id, pending);
+    pending.catch(() => {
+      if (signingKeyCache.get(id) === pending) signingKeyCache.delete(id);
+    });
+  }
+  return pending;
+}
+async function deriveEd25519PublicKey(seed) {
+  const cached = await getCachedSigningKey(seed);
+  return cached.publicKeyHex;
+}
+async function signPeerCard(card, seed) {
+  const { sig: _drop, ...unsigned } = card;
+  void _drop;
+  const { key } = await getCachedSigningKey(seed);
+  try {
+    const sigBytes = new Uint8Array(
+      await crypto.subtle.sign({ name: "Ed25519" }, key, peerCardSigningBytes(unsigned))
+    );
+    return { ...unsigned, sig: toHex(sigBytes) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PeerCardSignerError("SIGN_FAILED", `PeerCard sign failed: ${msg}`);
+  }
+}
+async function buildSelfCard(params, seed) {
+  validatePeerUrl(params.url);
+  const node_id = await deriveEd25519PublicKey(seed);
+  const ttl = Math.min(Math.max(60, params.ttlSeconds ?? PEER_CARD_MAX_TTL_SECONDS), PEER_CARD_MAX_TTL_SECONDS);
+  const ts = params.nowSec;
+  const solo_admission = params.soloEnabled === true ? {
+    enabled: true,
+    req_per_day: Math.min(params.soloReqPerDay ?? SOLO_REQ_CAP, SOLO_REQ_CAP),
+    max_clients: Math.min(params.soloMaxClients ?? SOLO_MAX_CLIENTS, 32),
+    min_interval_s: Math.max(params.soloMinIntervalS ?? SOLO_MIN_INTERVAL_S, SOLO_MIN_INTERVAL_S)
+  } : void 0;
+  const unsigned = {
+    node_id,
+    url: params.url,
+    genesis_hash: params.genesis_hash.toLowerCase(),
+    chain_id: params.chain_id,
+    network_id: params.network_id,
+    operator_id: params.operator_id,
+    ...params.operator_tag !== void 0 ? { operator_tag: params.operator_tag } : {},
+    storage_backend: params.storage_backend,
+    capabilities: params.capabilities,
+    height: params.height,
+    finalized_height: params.finalized_height,
+    head_root: params.head_root.toLowerCase(),
+    checkpoint_hash: params.checkpoint_hash.toLowerCase(),
+    pvk_sha256: params.pvk_sha256.toLowerCase(),
+    ...solo_admission ? { solo_admission } : {},
+    ts,
+    valid_until: ts + ttl
+  };
+  const signed = await signPeerCard(unsigned, seed);
+  return signed;
+}
+
 // src/usage-watchdog.ts
 var CF_GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
 var WATCHDOG_TIMEOUT_MS = 3e3;
@@ -6041,6 +6229,7 @@ var ChainDO = class {
     const row = this.blockRow(height);
     if (!row) return null;
     const h = decodeLightPowHeader(row.header);
+    const post = this.stateAt(height, m);
     const finality = height <= m.finalized_height ? "FINALIZED_QC" : "POW_UNFINALIZED";
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: "state" },
@@ -6049,13 +6238,13 @@ var ChainDO = class {
       prev_hash: toHex(row.prev_hash),
       timestamp: row.ts,
       epoch: Math.floor(height / EPOCH_BLOCKS),
-      note_root: toHex(h.noteRoot),
-      nullifier_root: toHex(h.nullifierRoot),
-      value_pools_root: toHex(h.valuePoolsRoot),
-      turnstile_root: toHex(h.turnstileRoot),
-      validator_set_root: toHex(h.validatorSetRoot),
-      note_tree_size: Number(h.noteTreeSize),
-      nullifier_tree_size: Number(h.nullifierTreeSize),
+      note_root: post.note_root,
+      nullifier_root: post.nullifier_root,
+      value_pools_root: post.value_pools_root,
+      turnstile_root: post.turnstile_root,
+      validator_set_root: post.validator_set_root,
+      note_tree_size: post.note_tree_size,
+      nullifier_tree_size: post.nullifier_tree_size,
       finalized_epoch: m.finalized_epoch,
       finalized_hash: m.finalized_hash,
       finality_state: finality,
@@ -6089,6 +6278,48 @@ var ChainDO = class {
       step: m.fee_step,
       marginal_fee_lem: m.marginal_fee_lem,
       blocks_in_interval: m.blocks_in_interval
+    };
+  }
+  /**
+   * Wave 5: `/v1/subtrees` page for wallet Subtree Grafting (`VERIFY_EVERY=16`).
+   * Reads only the persisted `subtree_roots` table — an empty tree (tree_size 0)
+   * honestly returns `entries: []`, never invented roots. `start`/`count` are
+   * clamped to [0, ∞) / [1, 64].
+   */
+  getSubtreesPage(poolId, start, count) {
+    const m = this.readMeta();
+    const pool = Number.isSafeInteger(poolId) && poolId >= 0 ? poolId : 1;
+    const from = Number.isSafeInteger(start) && start >= 0 ? start : 0;
+    const lim = Number.isSafeInteger(count) ? Math.min(Math.max(1, count), 64) : 4;
+    const rows = queryAll(
+      this.sql,
+      `SELECT pool_id, subtree_index, root, completing_height, completing_hash, leaf_count FROM subtree_roots
+       WHERE pool_id = ?1 AND subtree_index >= ?2 AND subtree_index < ?3 ORDER BY subtree_index ASC LIMIT ?4`,
+      pool,
+      from,
+      from + lim,
+      lim
+    );
+    const entries = rows.map((r) => ({
+      pool_id: Number(r.pool_id),
+      subtree_index: Number(r.subtree_index),
+      root: toHex(toBytes(r.root)),
+      completing_height: Number(r.completing_height),
+      completing_hash: toHex(toBytes(r.completing_hash)),
+      leaf_count: Number(r.leaf_count)
+    }));
+    return {
+      snapshot: {
+        height: m.tip_height,
+        hash: m.tip_hash,
+        tree_size: m.note_tree_size,
+        checkpoint_epoch: m.finalized_epoch,
+        provenance: "state"
+      },
+      pool_id: pool,
+      start: from,
+      count: entries.length,
+      entries
     };
   }
   medianTimePast11() {
@@ -6433,6 +6664,25 @@ var ChainDO = class {
       verifiedOperators: this.env.VERIFIED_OPERATORS ? this.env.VERIFIED_OPERATORS.split(",").map((s) => s.trim()).filter(Boolean) : void 0
     };
   }
+  /**
+   * Wave 5: live chain state needed by the edge to auto-sign this node's fresh
+   * `PeerCard` on `GET /v1/peers` (never fabricated: read straight from chain_meta).
+   */
+  getPeerSigningState() {
+    const m = this.readMeta();
+    return {
+      height: m.tip_height,
+      finalized_height: m.finalized_height,
+      finalized_hash: m.finalized_hash,
+      head_hash: m.tip_hash,
+      pvk_sha256: m.pvk_sha256,
+      genesis_hash: m.genesis_hash,
+      chain_id: m.chain_id,
+      network_id: m.network_id,
+      circuit_version: m.circuit_version,
+      storage_backend: this.env.LEC_STORAGE ?? "do"
+    };
+  }
   // ─────────── Safe alarm handler ───────────
   async alarm() {
     const now = this.nowSec();
@@ -6585,6 +6835,13 @@ var ChainDO = class {
         const now = Number(url.searchParams.get("now") ?? this.nowSec());
         return jsonResponse({ cards: this.listPeerCards(now) });
       }
+      if (request.method === "GET" && path === "/internal/peers/state") {
+        return jsonResponse(this.getPeerSigningState());
+      }
+      if (request.method === "GET" && path === "/internal/peers/sign") {
+        const now = Number(url.searchParams.get("now") ?? this.nowSec());
+        return jsonResponse({ state: this.getPeerSigningState(), cards: this.listPeerCards(now) });
+      }
       if (request.method === "POST" && path === "/internal/peers") {
         const body = await request.json();
         const card = await this.storePeerCard(body.card, body.nowSec);
@@ -6662,6 +6919,12 @@ var ChainDO = class {
         const start = Number(url.searchParams.get("start") ?? "0");
         const count = Number(url.searchParams.get("count") ?? "20");
         return jsonResponse(this.getCompactPage(start, count));
+      }
+      if (request.method === "GET" && path === "/internal/subtrees") {
+        const pool = Number(url.searchParams.get("pool") ?? "1");
+        const start = Number(url.searchParams.get("start") ?? "0");
+        const count = Number(url.searchParams.get("count") ?? "4");
+        return jsonResponse(this.getSubtreesPage(pool, start, count));
       }
       const headerM = /^\/internal\/headers\/(\d+)$/.exec(path);
       if (request.method === "GET" && headerM) {
@@ -6790,12 +7053,62 @@ function probePqCapability() {
   return pqProbePromise;
 }
 function isolateKeyOf(env) {
-  return `${env.CHAIN_ID ?? "lec-cloud-1"}|${env.NETWORK_ID ?? "1"}|${env.CHAIN_DO_NAME ?? "lec-cloud-1"}`;
+  return `${env.CHAIN_ID ?? "lec-cloud-1"}|${env.NETWORK_ID ?? "1"}|${env.CHAIN_DO_NAME ?? "lec-cloud-2"}`;
 }
 var quotaClients = /* @__PURE__ */ new Map();
-var currentQuotaEnv = null;
+var currentQuotaEnvs = /* @__PURE__ */ new Map();
 function nowOf(env) {
   return env.NOW ? Math.floor(env.NOW()) : Math.floor(Date.now() / 1e3);
+}
+var SELF_CARD_CACHE_TTL_SECONDS = 600;
+var PEERS_HTTP_CACHE_SECONDS = 600;
+var selfRegistryCache = null;
+var HEX64_RE = /^[0-9a-f]{64}$/;
+var PEER_BACKENDS = /* @__PURE__ */ new Set(["neon", "supabase", "do", "purecf"]);
+function parsePeerSigningState(raw) {
+  if (raw === null || typeof raw !== "object") return null;
+  const s = raw;
+  const hex = (v) => typeof v === "string" && HEX64_RE.test(v.toLowerCase());
+  if (!hex(s.genesis_hash) || !hex(s.finalized_hash) || !hex(s.head_hash) || !hex(s.pvk_sha256)) return null;
+  if (typeof s.chain_id !== "string" || s.chain_id.length === 0) return null;
+  if (typeof s.height !== "number" || !Number.isSafeInteger(s.height) || s.height < 0) return null;
+  if (typeof s.finalized_height !== "number" || !Number.isSafeInteger(s.finalized_height) || s.finalized_height < 0) return null;
+  if (typeof s.network_id !== "number" || !Number.isSafeInteger(s.network_id)) return null;
+  const backend = typeof s.storage_backend === "string" && PEER_BACKENDS.has(s.storage_backend) ? s.storage_backend : "do";
+  return {
+    height: s.height,
+    finalized_height: s.finalized_height,
+    finalized_hash: s.finalized_hash.toLowerCase(),
+    head_hash: s.head_hash.toLowerCase(),
+    pvk_sha256: s.pvk_sha256.toLowerCase(),
+    genesis_hash: s.genesis_hash.toLowerCase(),
+    chain_id: s.chain_id,
+    network_id: s.network_id,
+    storage_backend: backend
+  };
+}
+function intEnv(raw, fallback) {
+  if (raw === void 0 || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : fallback;
+}
+function selfCardCapabilities(env) {
+  const fallback = ["edge", "data"];
+  if (env.NODE_CAPABILITIES === void 0) return fallback;
+  try {
+    const parsed = validateCapabilities(
+      env.NODE_CAPABILITIES.split(",").map((c) => c.trim()).filter((c) => c.length > 0)
+    );
+    return parsed.length > 0 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+function logPeersSignError(env, err) {
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : "unknown";
+  const line = JSON.stringify({ event: "peers_self_sign_failed", reason: msg });
+  if (env.LOGGER) env.LOGGER.log(line);
+  else console.log(line);
 }
 function safeFailoverUrl(env) {
   const raw = env.FAILOVER_URL;
@@ -6808,7 +7121,7 @@ function safeFailoverUrl(env) {
   }
 }
 function doStub(env) {
-  const id = env.CHAIN_DO.idFromName(env.CHAIN_DO_NAME ?? "lec-cloud-1");
+  const id = env.CHAIN_DO.idFromName(env.CHAIN_DO_NAME ?? "lec-cloud-2");
   return env.CHAIN_DO.get(id);
 }
 async function doRpc(env, path, init = {}) {
@@ -6828,13 +7141,13 @@ async function doRpc(env, path, init = {}) {
   return { status: res.status, body };
 }
 function quotaClientFor(env) {
-  currentQuotaEnv = env;
   const key = isolateKeyOf(env);
+  currentQuotaEnvs.set(key, env);
   let client = quotaClients.get(key);
   if (!client) {
     client = new EdgeQuotaClient({
       grant: async (resource, quantum, nowSec) => {
-        const activeEnv = currentQuotaEnv ?? env;
+        const activeEnv = currentQuotaEnvs.get(key) ?? env;
         const r = await doRpc(activeEnv, "/internal/quota/grant", {
           method: "POST",
           body: { resource, quantum, nowSec }
@@ -6850,7 +7163,7 @@ function quotaClientFor(env) {
           ledger: b.ledger ?? null
         };
       },
-      now: () => nowOf(currentQuotaEnv ?? env),
+      now: () => nowOf(currentQuotaEnvs.get(key) ?? env),
       failoverUrl: safeFailoverUrl(env)
     });
     quotaClients.set(key, client);
@@ -7252,7 +7565,7 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
@@ -7806,22 +8119,183 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
     if (method === "GET" && path === "/v1/peers") {
+      const now = nowOf(env);
+      const rawKey = env.NODE_SIGNING_KEY?.trim();
+      let seed = null;
+      let nodeId = null;
+      if (rawKey) {
+        try {
+          seed = parseNodeSigningKey(rawKey);
+          nodeId = await deriveEd25519PublicKey(seed);
+        } catch (err) {
+          logPeersSignError(env, err);
+          seed = null;
+          nodeId = null;
+        }
+      }
+      const serveStoredOnly = async () => {
+        const readLease2 = await quota.acquire("rows_read");
+        if (!readLease2.ok) {
+          headerCtx = baseCtx();
+          return breakerResponse(readLease2, headerCtx);
+        }
+        quota.consume("rows_read", 2);
+        const r2 = await doRpc(env, `/internal/peers?now=${now}`);
+        if (r2.status !== 200) throw mapDoError(r2);
+        const cards = (r2.body?.cards ?? []).slice(0, PEERS_MAX);
+        const body2 = JSON.stringify({ cards, self_signed: false, node_id: null });
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers2 = {
+          "Cache-Control": `public, max-age=${PEERS_HTTP_CACHE_SECONDS}`,
+          ETag: etagFor(body2)
+        };
+        if (request.headers.get("if-none-match") === headers2.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers2, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, body2, headers2, headerCtx), headerCtx);
+      };
+      if (!seed || !nodeId) return serveStoredOnly();
+      const cacheTtl = Math.min(
+        PEERS_HTTP_CACHE_SECONDS,
+        Math.max(30, intEnv(env.PEERS_CACHE_TTL_SECONDS, SELF_CARD_CACHE_TTL_SECONDS))
+      );
+      const publicUrl = (env.NODE_PUBLIC_URL?.trim() || url.origin).replace(/\/+$/, "");
+      const capabilities = selfCardCapabilities(env);
+      const soloEnabled = env.NODE_SOLO_ENABLED !== "0";
+      const soloReqPerDay = Math.min(
+        SOLO_REQ_CAP,
+        Math.max(0, intEnv(env.NODE_SOLO_REQ_PER_DAY, SOLO_REQ_CAP))
+      );
+      const soloMaxClients = Math.min(
+        32,
+        Math.max(1, intEnv(env.NODE_SOLO_MAX_CLIENTS, SOLO_MAX_CLIENTS))
+      );
+      const soloMinIntervalS = Math.min(
+        3600,
+        Math.max(SOLO_MIN_INTERVAL_S, intEnv(env.NODE_SOLO_MIN_INTERVAL_S, SOLO_MIN_INTERVAL_S))
+      );
+      const operatorId = env.NODE_OPERATOR_ID?.trim() || `ed25519:${nodeId}`;
+      const cacheKey2 = [
+        nodeId,
+        publicUrl,
+        env.CHAIN_ID ?? "",
+        env.NETWORK_ID ?? "",
+        env.GENESIS_HASH ?? "",
+        capabilities.join(","),
+        soloEnabled ? `solo:${soloReqPerDay}:${soloMaxClients}:${soloMinIntervalS}` : "solo:off",
+        operatorId
+      ].join("|");
+      if (selfRegistryCache && selfRegistryCache.cacheKey === cacheKey2 && now < selfRegistryCache.expiresAtSec) {
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers2 = {
+          "Cache-Control": `public, max-age=${cacheTtl}`,
+          ETag: selfRegistryCache.etag
+        };
+        if (request.headers.get("if-none-match") === headers2.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers2, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, selfRegistryCache.body, headers2, headerCtx), headerCtx);
+      }
       const readLease = await quota.acquire("rows_read");
       if (!readLease.ok) {
         headerCtx = baseCtx();
         return breakerResponse(readLease, headerCtx);
       }
       quota.consume("rows_read", 2);
-      const r = await doRpc(env, `/internal/peers?now=${nowOf(env)}`);
+      const r = await doRpc(env, `/internal/peers/sign?now=${now}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const payload = r.body ?? {};
+      const stored = Array.isArray(payload.cards) ? payload.cards : [];
+      const state = parsePeerSigningState(payload.state);
+      if (!state) {
+        const err = new LecError("E-1102", "peer signing state unavailable from DO");
+        return finalize(errorResponse(err, buildHeaderContext(env, quota, headerCtx.genesisHash)), headerCtx);
+      }
+      let selfCard = null;
+      try {
+        selfCard = await buildSelfCard(
+          {
+            url: publicUrl,
+            genesis_hash: state.genesis_hash,
+            chain_id: state.chain_id,
+            network_id: state.network_id,
+            operator_id: operatorId,
+            storage_backend: state.storage_backend,
+            capabilities,
+            height: state.height,
+            finalized_height: state.finalized_height,
+            head_root: state.head_hash,
+            checkpoint_hash: state.finalized_hash,
+            pvk_sha256: state.pvk_sha256,
+            soloEnabled,
+            soloReqPerDay,
+            soloMaxClients,
+            soloMinIntervalS,
+            nowSec: now,
+            ttlSeconds: PEER_CARD_MAX_TTL_SECONDS
+          },
+          seed
+        );
+      } catch (err) {
+        logPeersSignError(env, err);
+        const body2 = JSON.stringify({ cards: stored.slice(0, PEERS_MAX), self_signed: false, node_id: null });
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers2 = {
+          "Cache-Control": `public, max-age=${cacheTtl}`,
+          ETag: etagFor(body2)
+        };
+        if (request.headers.get("if-none-match") === headers2.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers2, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, body2, headers2, headerCtx), headerCtx);
+      }
+      const merged = [selfCard, ...stored.filter((c) => c?.node_id?.toLowerCase() !== nodeId)].slice(
+        0,
+        PEERS_MAX
+      );
+      const body = JSON.stringify({ cards: merged, self_signed: true, node_id: nodeId });
+      const etag = etagFor(body);
+      const expiresAtSec = Math.min(now + cacheTtl, selfCard.valid_until - 60);
+      selfRegistryCache = { cacheKey: cacheKey2, body, etag, signedAtSec: now, expiresAtSec, nodeId };
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers = {
+        "Cache-Control": `public, max-age=${cacheTtl}`,
+        ETag: etag
+      };
+      if (request.headers.get("if-none-match") === etag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/subtrees") {
+      const poolRaw = url.searchParams.get("pool");
+      const startRaw = url.searchParams.get("start");
+      const countRaw = url.searchParams.get("count");
+      const pool = poolRaw === null ? 1 : Number(poolRaw);
+      const start = startRaw === null ? 0 : Number(startRaw);
+      const count = countRaw === null ? 4 : Number(countRaw);
+      if (!Number.isSafeInteger(pool) || pool < 0 || pool > 255) {
+        throw new LecError("E-1103", `subtrees: pool must be an integer in [0, 255] (got ${String(poolRaw)})`);
+      }
+      if (!Number.isSafeInteger(start) || start < 0) {
+        throw new LecError("E-1103", `subtrees: start must be a non-negative safe integer (got ${String(startRaw)})`);
+      }
+      if (!Number.isSafeInteger(count) || count < 1 || count > 64) {
+        throw new LecError("E-1103", `subtrees: count must be in [1, 64] (got ${String(countRaw)})`);
+      }
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/subtrees?pool=${pool}&start=${start}&count=${count}`);
       if (r.status !== 200) throw mapDoError(r);
       const body = JSON.stringify(r.body);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
-      const headers = { "Cache-Control": "public, max-age=60", ETag: etagFor(body) };
+      const headers = { "Cache-Control": "public, max-age=15", ETag: etagFor(body) };
       if (request.headers.get("if-none-match") === headers.ETag) {
-        return finalize(
-          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
-          headerCtx
-        );
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
       }
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }

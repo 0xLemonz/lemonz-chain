@@ -137,6 +137,7 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
           'x-lec-failover': 'https://node2.example.org',
           'etag': '"abcdef0123"',
           'retry-after': '42',
+          'x-robots-tag': 'noindex, nofollow',
           'x-lec-evil': 'must-not-pass',
         },
       })) as typeof fetch;
@@ -149,6 +150,8 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(res.headers.get('x-lec-failover')).toBe('https://node2.example.org');
     expect(res.headers.get('etag')).toBe('"abcdef0123"');
     expect(res.headers.get('retry-after')).toBe('42');
+    // Wave 5 (Suçuk #641 / Agent #667): proxied JSON responses keep x-robots-tag.
+    expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
     expect(res.headers.get('x-lec-evil')).toBeNull();
     // The proxy keeps its own no-store (live breaker state is never cached).
     expect(res.headers.get('cache-control')).toBe('no-store');
@@ -160,6 +163,8 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(isSafeUpstreamHeaderValue('x-lec-quota', 'read=1\r\nset-cookie: x')).toBe(false);
     expect(isSafeUpstreamHeaderValue('x-lec-genesis', 'zz'.repeat(32))).toBe(false);
     expect(isSafeUpstreamHeaderValue('x-lec-node', 'a'.repeat(100))).toBe(false);
+    expect(isSafeUpstreamHeaderValue('x-robots-tag', 'noindex, nofollow')).toBe(true);
+    expect(isSafeUpstreamHeaderValue('x-robots-tag', 'index, follow')).toBe(false);
 
     const evilImpl = (async () =>
       new Response('{}', {
@@ -169,6 +174,7 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
           'x-lec-load': 'not-a-level',
           'x-lec-failover': 'http://insecure.example',
           'x-lec-genesis': 'not-hex',
+          'x-robots-tag': 'index, follow',
           'etag': 'bad etag"',
         },
       })) as typeof fetch;
@@ -177,6 +183,7 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(evil.headers.get('x-lec-failover')).toBeNull();
     expect(evil.headers.get('x-lec-genesis')).toBeNull();
     expect(evil.headers.get('etag')).toBeNull();
+    expect(evil.headers.get('x-robots-tag')).toBeNull();
   });
 
   it('exported onRequest wires Cloudflare Pages context and env override to the handler', async () => {

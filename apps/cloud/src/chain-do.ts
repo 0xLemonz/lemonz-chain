@@ -2545,6 +2545,10 @@ export class ChainDO {
     const row = this.blockRow(height);
     if (!row) return null;
     const h = decodeLightPowHeader(row.header);
+    // Wave 5 (Jack #665 P1): the canonical header encodes the PRE-block state (parent
+    // commitment); `/v1/headers/:height` promises the state commitment AT height, so it
+    // must match `/v1/tip` and `/v1/compact` (post-block state from stateAt(height)).
+    const post = this.stateAt(height, m);
     const finality = height <= m.finalized_height ? 'FINALIZED_QC' : 'POW_UNFINALIZED';
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
@@ -2553,13 +2557,13 @@ export class ChainDO {
       prev_hash: toHex(row.prev_hash),
       timestamp: row.ts,
       epoch: Math.floor(height / EPOCH_BLOCKS),
-      note_root: toHex(h.noteRoot),
-      nullifier_root: toHex(h.nullifierRoot),
-      value_pools_root: toHex(h.valuePoolsRoot),
-      turnstile_root: toHex(h.turnstileRoot),
-      validator_set_root: toHex(h.validatorSetRoot),
-      note_tree_size: Number(h.noteTreeSize),
-      nullifier_tree_size: Number(h.nullifierTreeSize),
+      note_root: post.note_root,
+      nullifier_root: post.nullifier_root,
+      value_pools_root: post.value_pools_root,
+      turnstile_root: post.turnstile_root,
+      validator_set_root: post.validator_set_root,
+      note_tree_size: post.note_tree_size,
+      nullifier_tree_size: post.nullifier_tree_size,
       finalized_epoch: m.finalized_epoch,
       finalized_hash: m.finalized_hash,
       finality_state: finality,
@@ -2595,6 +2599,56 @@ export class ChainDO {
       step: m.fee_step,
       marginal_fee_lem: m.marginal_fee_lem,
       blocks_in_interval: m.blocks_in_interval,
+    };
+  }
+
+  /**
+   * Wave 5: `/v1/subtrees` page for wallet Subtree Grafting (`VERIFY_EVERY=16`).
+   * Reads only the persisted `subtree_roots` table — an empty tree (tree_size 0)
+   * honestly returns `entries: []`, never invented roots. `start`/`count` are
+   * clamped to [0, ∞) / [1, 64].
+   */
+  getSubtreesPage(poolId: number, start: number, count: number) {
+    const m = this.readMeta();
+    const pool = Number.isSafeInteger(poolId) && poolId >= 0 ? poolId : 1;
+    const from = Number.isSafeInteger(start) && start >= 0 ? start : 0;
+    const lim = Number.isSafeInteger(count) ? Math.min(Math.max(1, count), 64) : 4;
+    const rows = queryAll<{
+      pool_id: number;
+      subtree_index: number;
+      root: unknown;
+      completing_height: number;
+      completing_hash: unknown;
+      leaf_count: number;
+    }>(
+      this.sql,
+      `SELECT pool_id, subtree_index, root, completing_height, completing_hash, leaf_count FROM subtree_roots
+       WHERE pool_id = ?1 AND subtree_index >= ?2 AND subtree_index < ?3 ORDER BY subtree_index ASC LIMIT ?4`,
+      pool,
+      from,
+      from + lim,
+      lim,
+    );
+    const entries = rows.map((r) => ({
+      pool_id: Number(r.pool_id),
+      subtree_index: Number(r.subtree_index),
+      root: toHex(toBytes(r.root)),
+      completing_height: Number(r.completing_height),
+      completing_hash: toHex(toBytes(r.completing_hash)),
+      leaf_count: Number(r.leaf_count),
+    }));
+    return {
+      snapshot: {
+        height: m.tip_height,
+        hash: m.tip_hash,
+        tree_size: m.note_tree_size,
+        checkpoint_epoch: m.finalized_epoch,
+        provenance: 'state',
+      },
+      pool_id: pool,
+      start: from,
+      count: entries.length,
+      entries,
     };
   }
 
@@ -2990,6 +3044,26 @@ export class ChainDO {
     };
   }
 
+  /**
+   * Wave 5: live chain state needed by the edge to auto-sign this node's fresh
+   * `PeerCard` on `GET /v1/peers` (never fabricated: read straight from chain_meta).
+   */
+  getPeerSigningState() {
+    const m = this.readMeta();
+    return {
+      height: m.tip_height,
+      finalized_height: m.finalized_height,
+      finalized_hash: m.finalized_hash,
+      head_hash: m.tip_hash,
+      pvk_sha256: m.pvk_sha256,
+      genesis_hash: m.genesis_hash,
+      chain_id: m.chain_id,
+      network_id: m.network_id,
+      circuit_version: m.circuit_version,
+      storage_backend: (this.env.LEC_STORAGE as StorageKind) ?? 'do',
+    };
+  }
+
   // ─────────── Safe alarm handler ───────────
 
   async alarm(): Promise<void> {
@@ -3157,6 +3231,14 @@ export class ChainDO {
         const now = Number(url.searchParams.get('now') ?? this.nowSec());
         return jsonResponse({ cards: this.listPeerCards(now) });
       }
+      if (request.method === 'GET' && path === '/internal/peers/state') {
+        return jsonResponse(this.getPeerSigningState());
+      }
+      if (request.method === 'GET' && path === '/internal/peers/sign') {
+        // Live state + active stored cards for the edge self-signer in one DO RPC.
+        const now = Number(url.searchParams.get('now') ?? this.nowSec());
+        return jsonResponse({ state: this.getPeerSigningState(), cards: this.listPeerCards(now) });
+      }
       if (request.method === 'POST' && path === '/internal/peers') {
         const body = (await request.json()) as { card: unknown; nowSec?: number };
         const card = await this.storePeerCard(body.card, body.nowSec);
@@ -3264,6 +3346,12 @@ export class ChainDO {
         const start = Number(url.searchParams.get('start') ?? '0');
         const count = Number(url.searchParams.get('count') ?? '20');
         return jsonResponse(this.getCompactPage(start, count));
+      }
+      if (request.method === 'GET' && path === '/internal/subtrees') {
+        const pool = Number(url.searchParams.get('pool') ?? '1');
+        const start = Number(url.searchParams.get('start') ?? '0');
+        const count = Number(url.searchParams.get('count') ?? '4');
+        return jsonResponse(this.getSubtreesPage(pool, start, count));
       }
       const headerM = /^\/internal\/headers\/(\d+)$/.exec(path);
       if (request.method === 'GET' && headerM) {

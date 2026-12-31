@@ -119,6 +119,7 @@ object CloudTestSupport {
                     textBinding("PVK_SHA256", PVK),
                     textBinding("EXPECTED_PVK_SHA256", PVK),
                     textBinding("CIRCUIT_VERSION", "3"),
+                    textBinding("CHAIN_DO_NAME", "\${CHAIN_DO_NAME}"),
                     textBinding("LEC_STORAGE", "\${LEC_STORAGE}"),
                     textBinding("NODE_PUBLIC_URL", "\${NODE_PUBLIC_URL}"),
                     textBinding("LEASE_CEILING_RATIO", "\${LEASE_CEILING_RATIO}"),

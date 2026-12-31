@@ -180,6 +180,7 @@ export function HomeScreen({
   balance,
   progress,
   grafting,
+  kickingIdle = false,
   trustState,
   syncing,
   syncErrorCode,
@@ -192,6 +193,8 @@ export function HomeScreen({
   balance: BalanceView;
   progress: WalletProgressLike | null;
   grafting: GraftingInfo;
+  /** Wave 5: true before the first sync ⇒ clean idle grafting card, never a 0/0 error. */
+  kickingIdle?: boolean;
   trustState: TrustState;
   syncing: boolean;
   syncErrorCode: string | null;
@@ -269,6 +272,7 @@ export function HomeScreen({
             completeSubtrees={grafting.completeSubtrees}
             grafted={grafting.grafted}
             verified={grafting.verified}
+            idle={kickingIdle}
             lang={lang}
           />
         </div>

@@ -9,6 +9,7 @@
  *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate)
  *   GET  /v1/pow                    (LWMA window + expected next target for miners)
  *   GET  /v1/compact?start&count     (compact block feed for the explorer, count ≤ 64)
+ *   GET  /v1/subtrees?pool&start&count (wallet subtree grafting page, count ≤ 64)
  *   GET  /v1/headers/:height        (canonical header + state commitment at a height)
  *   GET  /v1/value-pools            (derived supply buckets + turnstile/value-pools roots)
  *   GET  /v1/fee-schedule           (fee step / marginal fee / interval)
@@ -77,8 +78,15 @@ import {
   quotaHeaderValue,
   secondsToUtcMidnight,
 } from './quota-lease';
-import { validatePeerUrl } from './peer-card';
+import { validatePeerUrl, validateCapabilities, type PeerCard } from './peer-card';
+import { buildSelfCard, deriveEd25519PublicKey, parseNodeSigningKey, resetSigningKeyCache } from './peer-card-signer';
 import type { QuotaResource } from './types';
+import {
+  PEER_CARD_MAX_TTL_SECONDS,
+  PEERS_MAX,
+  SOLO_MAX_CLIENTS,
+  SOLO_MIN_INTERVAL_S,
+} from './types';
 import { fetchAccountUsage, persistWatchdog, type UsageSnapshot } from './usage-watchdog';
 import {
   FAUCET_BALANCE_READ_COST,
@@ -133,6 +141,26 @@ export interface WorkerEnv {
   CF_ACCOUNT_ID?: string;
   /** Phase 7 Wave 2: lease ceiling ratio override (`0.59` for both+boost; default 0.65). */
   LEASE_CEILING_RATIO?: string;
+  /**
+   * Wave 5: Ed25519 signing key for the self-signed `GET /v1/peers` PeerCard.
+   * MUST come from a Worker secret (`wrangler secret put NODE_SIGNING_KEY`), never
+   * from `[vars]`, and is never logged. Absent ⇒ `/v1/peers` returns only stored
+   * cards (`cards: []` when none) and never fabricates an unsigned card.
+   */
+  NODE_SIGNING_KEY?: string;
+  /** Wave 5: public https origin advertised in the self PeerCard (default: request origin). */
+  NODE_PUBLIC_URL?: string;
+  /** Wave 5: optional operator id override (`ed25519:<64hex>`, `domain:<fqdn>` or FQDN). */
+  NODE_OPERATOR_ID?: string;
+  /** Wave 5: comma-separated capabilities for the self card (default `edge,data`). */
+  NODE_CAPABILITIES?: string;
+  /** Wave 5: solo-miner admission opt-in for the self card (default `1`; set `0` to omit). */
+  NODE_SOLO_ENABLED?: string;
+  NODE_SOLO_REQ_PER_DAY?: string;
+  NODE_SOLO_MAX_CLIENTS?: string;
+  NODE_SOLO_MIN_INTERVAL_S?: string;
+  /** Wave 5: self/card cache TTL seconds (default 300, clamped 30..600). */
+  PEERS_CACHE_TTL_SECONDS?: string;
   FETCH?: (input: string, init?: RequestInit) => Promise<Response>;
   /** Bob #552: fail-closed PVK pin check at startup; any mismatch ⇒ 503 E-1109. */
   EXPECTED_PVK_SHA256?: string;
@@ -206,15 +234,108 @@ export function resetPqProbeForTest(): void {
  * Cache per isolate on a STABLE string key instead (module memory = isolate memory).
  */
 function isolateKeyOf(env: WorkerEnv): string {
-  return `${env.CHAIN_ID ?? 'lec-cloud-1'}|${env.NETWORK_ID ?? '1'}|${env.CHAIN_DO_NAME ?? 'lec-cloud-1'}`;
+  return `${env.CHAIN_ID ?? 'lec-cloud-1'}|${env.NETWORK_ID ?? '1'}|${env.CHAIN_DO_NAME ?? 'lec-cloud-2'}`;
 }
 
 const quotaClients = new Map<string, EdgeQuotaClient>();
-/** Latest invocation's env — grant closures always use the CURRENT request's proxy. */
-let currentQuotaEnv: WorkerEnv | null = null;
+/**
+ * Latest invocation's env PER isolate key (Jack #660) — closure captures the key,
+ * never a shared global, so concurrent env instances in tests can't cross-talk.
+ */
+const currentQuotaEnvs = new Map<string, WorkerEnv>();
 
 function nowOf(env: WorkerEnv): number {
   return env.NOW ? Math.floor(env.NOW()) : Math.floor(Date.now() / 1000);
+}
+
+// ───────────────────────────── Wave 5 — self-signed PeerCard registry ─────────────────────────────
+
+/** Default in-isolate self-card cache TTL and HTTP edge cache max-age (Bob #659 ≤ 600 s). */
+export const SELF_CARD_CACHE_TTL_SECONDS = 600;
+export const PEERS_HTTP_CACHE_SECONDS = 600;
+
+interface SelfRegistryCacheEntry {
+  cacheKey: string;
+  body: string;
+  etag: string;
+  signedAtSec: number;
+  expiresAtSec: number;
+  nodeId: string;
+}
+
+/** Module-level (per isolate — NEVER WeakMap(env)) cache of the signed registry JSON. */
+let selfRegistryCache: SelfRegistryCacheEntry | null = null;
+
+/** Test helper: drop the cached signed registry payload. */
+export function resetSelfCardCache(): void {
+  selfRegistryCache = null;
+}
+
+interface PeerSigningState {
+  height: number;
+  finalized_height: number;
+  finalized_hash: string;
+  head_hash: string;
+  pvk_sha256: string;
+  genesis_hash: string;
+  chain_id: string;
+  network_id: number;
+  storage_backend: PeerCard['storage_backend'];
+}
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const PEER_BACKENDS = new Set(['neon', 'supabase', 'do', 'purecf']);
+
+function parsePeerSigningState(raw: unknown): PeerSigningState | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  const hex = (v: unknown): v is string => typeof v === 'string' && HEX64_RE.test(v.toLowerCase());
+  if (!hex(s.genesis_hash) || !hex(s.finalized_hash) || !hex(s.head_hash) || !hex(s.pvk_sha256)) return null;
+  if (typeof s.chain_id !== 'string' || s.chain_id.length === 0) return null;
+  if (typeof s.height !== 'number' || !Number.isSafeInteger(s.height) || s.height < 0) return null;
+  if (typeof s.finalized_height !== 'number' || !Number.isSafeInteger(s.finalized_height) || s.finalized_height < 0) return null;
+  if (typeof s.network_id !== 'number' || !Number.isSafeInteger(s.network_id)) return null;
+  const backend = typeof s.storage_backend === 'string' && PEER_BACKENDS.has(s.storage_backend) ? s.storage_backend : 'do';
+  return {
+    height: s.height,
+    finalized_height: s.finalized_height,
+    finalized_hash: s.finalized_hash.toLowerCase(),
+    head_hash: s.head_hash.toLowerCase(),
+    pvk_sha256: s.pvk_sha256.toLowerCase(),
+    genesis_hash: s.genesis_hash.toLowerCase(),
+    chain_id: s.chain_id,
+    network_id: s.network_id,
+    storage_backend: backend as PeerCard['storage_backend'],
+  };
+}
+
+function intEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : fallback;
+}
+
+function selfCardCapabilities(env: WorkerEnv): string[] {
+  const fallback = ['edge', 'data'];
+  if (env.NODE_CAPABILITIES === undefined) return fallback;
+  try {
+    const parsed = validateCapabilities(
+      env.NODE_CAPABILITIES.split(',')
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0),
+    );
+    return parsed.length > 0 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function logPeersSignError(env: WorkerEnv, err: unknown): void {
+  // Never log key material — only the error class/reason message.
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : 'unknown';
+  const line = JSON.stringify({ event: 'peers_self_sign_failed', reason: msg });
+  if (env.LOGGER) env.LOGGER.log(line);
+  else console.log(line);
 }
 
 function safeFailoverUrl(env: WorkerEnv): string | null {
@@ -229,7 +350,7 @@ function safeFailoverUrl(env: WorkerEnv): string | null {
 }
 
 function doStub(env: WorkerEnv): ChainDoStubLike {
-  const id = env.CHAIN_DO.idFromName(env.CHAIN_DO_NAME ?? 'lec-cloud-1');
+  const id = env.CHAIN_DO.idFromName(env.CHAIN_DO_NAME ?? 'lec-cloud-2');
   return env.CHAIN_DO.get(id);
 }
 
@@ -257,13 +378,13 @@ async function doRpc(
 }
 
 function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
-  currentQuotaEnv = env;
   const key = isolateKeyOf(env);
+  currentQuotaEnvs.set(key, env);
   let client = quotaClients.get(key);
   if (!client) {
     client = new EdgeQuotaClient({
       grant: async (resource: QuotaResource, quantum: number, nowSec: number) => {
-        const activeEnv = currentQuotaEnv ?? env;
+        const activeEnv = currentQuotaEnvs.get(key) ?? env;
         const r = await doRpc(activeEnv, '/internal/quota/grant', {
           method: 'POST',
           body: { resource, quantum, nowSec },
@@ -284,7 +405,7 @@ function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
           ledger: b.ledger ?? null,
         };
       },
-      now: () => nowOf(currentQuotaEnv ?? env),
+      now: () => nowOf(currentQuotaEnvs.get(key) ?? env),
       failoverUrl: safeFailoverUrl(env),
     });
     quotaClients.set(key, client);
@@ -300,8 +421,11 @@ export function resetQuotaClient(env: WorkerEnv): void {
 /** Test helper: clear every cached per-isolate quota client, token bucket and verifier. */
 export function resetAllIsolateState(): void {
   quotaClients.clear();
+  currentQuotaEnvs.clear();
   bucketSets.clear();
   verifierCache.clear();
+  selfRegistryCache = null;
+  resetSigningKeyCache();
 }
 
 // ───────────────────────────── Per-client token buckets (Phase 7 Wave 2) ─────────────────────────────
@@ -905,6 +1029,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/pow' ||
           path === '/v1/peers' ||
           path === '/v1/compact' ||
+          path === '/v1/subtrees' ||
           path === '/v1/value-pools' ||
           path === '/v1/turnstile' ||
           path === '/v1/fee-schedule' ||
@@ -1525,22 +1650,195 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     // ---- GET /v1/peers ----
     if (method === 'GET' && path === '/v1/peers') {
+      const now = nowOf(env);
+      const rawKey = env.NODE_SIGNING_KEY?.trim();
+      let seed: Uint8Array | null = null;
+      let nodeId: string | null = null;
+      if (rawKey) {
+        try {
+          seed = parseNodeSigningKey(rawKey);
+          nodeId = await deriveEd25519PublicKey(seed);
+        } catch (err) {
+          logPeersSignError(env, err);
+          seed = null;
+          nodeId = null;
+        }
+      }
+
+      const serveStoredOnly = async (): Promise<Response> => {
+        const readLease = await quota.acquire('rows_read');
+        if (!readLease.ok) {
+          headerCtx = baseCtx();
+          return breakerResponse(readLease, headerCtx);
+        }
+        quota.consume('rows_read', 2);
+        const r = await doRpc(env, `/internal/peers?now=${now}`);
+        if (r.status !== 200) throw mapDoError(r);
+        const cards = ((r.body as { cards?: unknown[] } | null)?.cards ?? []).slice(0, PEERS_MAX);
+        // Fail closed: without a valid NODE_SIGNING_KEY only already-stored, DO-validated
+        // cards are served — never a fabricated unsigned card.
+        const body = JSON.stringify({ cards, self_signed: false, node_id: null });
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers: Record<string, string> = {
+          'Cache-Control': `public, max-age=${PEERS_HTTP_CACHE_SECONDS}`,
+          ETag: etagFor(body),
+        };
+        if (request.headers.get('if-none-match') === headers.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+      };
+
+      if (!seed || !nodeId) return serveStoredOnly();
+
+      const cacheTtl = Math.min(
+        PEERS_HTTP_CACHE_SECONDS,
+        Math.max(30, intEnv(env.PEERS_CACHE_TTL_SECONDS, SELF_CARD_CACHE_TTL_SECONDS)),
+      );
+      const publicUrl = (env.NODE_PUBLIC_URL?.trim() || url.origin).replace(/\/+$/, '');
+      const capabilities = selfCardCapabilities(env);
+      const soloEnabled = env.NODE_SOLO_ENABLED !== '0';
+      const soloReqPerDay = Math.min(
+        SOLO_REQ_CAP,
+        Math.max(0, intEnv(env.NODE_SOLO_REQ_PER_DAY, SOLO_REQ_CAP)),
+      );
+      const soloMaxClients = Math.min(
+        32,
+        Math.max(1, intEnv(env.NODE_SOLO_MAX_CLIENTS, SOLO_MAX_CLIENTS)),
+      );
+      const soloMinIntervalS = Math.min(
+        3600,
+        Math.max(SOLO_MIN_INTERVAL_S, intEnv(env.NODE_SOLO_MIN_INTERVAL_S, SOLO_MIN_INTERVAL_S)),
+      );
+      const operatorId = env.NODE_OPERATOR_ID?.trim() || `ed25519:${nodeId}`;
+      const cacheKey = [
+        nodeId,
+        publicUrl,
+        env.CHAIN_ID ?? '',
+        env.NETWORK_ID ?? '',
+        env.GENESIS_HASH ?? '',
+        capabilities.join(','),
+        soloEnabled ? `solo:${soloReqPerDay}:${soloMaxClients}:${soloMinIntervalS}` : 'solo:off',
+        operatorId,
+      ].join('|');
+
+      if (selfRegistryCache && selfRegistryCache.cacheKey === cacheKey && now < selfRegistryCache.expiresAtSec) {
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers: Record<string, string> = {
+          'Cache-Control': `public, max-age=${cacheTtl}`,
+          ETag: selfRegistryCache.etag,
+        };
+        if (request.headers.get('if-none-match') === headers.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, selfRegistryCache.body, headers, headerCtx), headerCtx);
+      }
+
       const readLease = await quota.acquire('rows_read');
       if (!readLease.ok) {
         headerCtx = baseCtx();
         return breakerResponse(readLease, headerCtx);
       }
       quota.consume('rows_read', 2);
-      const r = await doRpc(env, `/internal/peers?now=${nowOf(env)}`);
+      // One DO RPC returns both live chain state + stored peer cards.
+      const r = await doRpc(env, `/internal/peers/sign?now=${now}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const payload = (r.body ?? {}) as { state?: unknown; cards?: unknown[] };
+      const stored = Array.isArray(payload.cards) ? payload.cards : [];
+      const state = parsePeerSigningState(payload.state);
+      if (!state) {
+        // DO returned no trustworthy live state — never sign a card with fake height 0.
+        const err = new LecError('E-1102', 'peer signing state unavailable from DO');
+        return finalize(errorResponse(err, buildHeaderContext(env, quota, headerCtx.genesisHash)), headerCtx);
+      }
+      let selfCard: (PeerCard & { sig: string }) | null = null;
+      try {
+        selfCard = await buildSelfCard(
+          {
+            url: publicUrl,
+            genesis_hash: state.genesis_hash,
+            chain_id: state.chain_id,
+            network_id: state.network_id,
+            operator_id: operatorId,
+            storage_backend: state.storage_backend,
+            capabilities,
+            height: state.height,
+            finalized_height: state.finalized_height,
+            head_root: state.head_hash,
+            checkpoint_hash: state.finalized_hash,
+            pvk_sha256: state.pvk_sha256,
+            soloEnabled,
+            soloReqPerDay,
+            soloMaxClients,
+            soloMinIntervalS,
+            nowSec: now,
+            ttlSeconds: PEER_CARD_MAX_TTL_SECONDS,
+          },
+          seed,
+        );
+      } catch (err) {
+        logPeersSignError(env, err);
+        // Signing failed (e.g. non-https public URL): serve only stored cards, fail closed.
+        const body = JSON.stringify({ cards: stored.slice(0, PEERS_MAX), self_signed: false, node_id: null });
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        const headers: Record<string, string> = {
+          'Cache-Control': `public, max-age=${cacheTtl}`,
+          ETag: etagFor(body),
+        };
+        if (request.headers.get('if-none-match') === headers.ETag) {
+          return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+        }
+        return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+      }
+      const merged = [selfCard, ...stored.filter((c) => (c as { node_id?: string })?.node_id?.toLowerCase() !== nodeId)].slice(
+        0,
+        PEERS_MAX,
+      );
+      const body = JSON.stringify({ cards: merged, self_signed: true, node_id: nodeId });
+      const etag = etagFor(body);
+      const expiresAtSec = Math.min(now + cacheTtl, selfCard.valid_until - 60);
+      selfRegistryCache = { cacheKey, body, etag, signedAtSec: now, expiresAtSec, nodeId };
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = {
+        'Cache-Control': `public, max-age=${cacheTtl}`,
+        ETag: etag,
+      };
+      if (request.headers.get('if-none-match') === etag) {
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- GET /v1/subtrees?pool&start&count ----
+    if (method === 'GET' && path === '/v1/subtrees') {
+      const poolRaw = url.searchParams.get('pool');
+      const startRaw = url.searchParams.get('start');
+      const countRaw = url.searchParams.get('count');
+      const pool = poolRaw === null ? 1 : Number(poolRaw);
+      const start = startRaw === null ? 0 : Number(startRaw);
+      const count = countRaw === null ? 4 : Number(countRaw);
+      if (!Number.isSafeInteger(pool) || pool < 0 || pool > 255) {
+        throw new LecError('E-1103', `subtrees: pool must be an integer in [0, 255] (got ${String(poolRaw)})`);
+      }
+      if (!Number.isSafeInteger(start) || start < 0) {
+        throw new LecError('E-1103', `subtrees: start must be a non-negative safe integer (got ${String(startRaw)})`);
+      }
+      if (!Number.isSafeInteger(count) || count < 1 || count > 64) {
+        throw new LecError('E-1103', `subtrees: count must be in [1, 64] (got ${String(countRaw)})`);
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/subtrees?pool=${pool}&start=${start}&count=${count}`);
       if (r.status !== 200) throw mapDoError(r);
       const body = JSON.stringify(r.body);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
-      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=60', ETag: etagFor(body) };
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=15', ETag: etagFor(body) };
       if (request.headers.get('if-none-match') === headers.ETag) {
-        return finalize(
-          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
-          headerCtx,
-        );
+        return finalize(new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }), headerCtx);
       }
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }

@@ -48,6 +48,17 @@ PQ_CAPABILITY_REQUIRED = "1"
 # Optional Layer-1 watchdog (Account Analytics:Read token, never logged):
 # CF_ANALYTICS_TOKEN = ""   # set via `wrangler secret put CF_ANALYTICS_TOKEN`
 # CF_ACCOUNT_ID = ""
+# Wave 5: auto-signed PeerCard registry on GET /v1/peers uses the Worker secret
+# NODE_SIGNING_KEY (Ed25519 32-byte seed as hex/base64, or PKCS#8 base64/PEM).
+# It MUST be a secret (`wrangler secret put NODE_SIGNING_KEY`), never a [var];
+# absent ⇒ /v1/peers serves only stored cards (cards: []) and never fakes one.
+# Optional self-card overrides (defaults: request origin, ed25519:<node_id>,
+# capabilities edge,data, solo admission enabled, 3600 s TTL):
+# NODE_PUBLIC_URL = "https://lec-edge.lemonz-chain.workers.dev"
+# NODE_OPERATOR_ID = "ed25519:<64-hex>"
+# NODE_CAPABILITIES = "edge,data"
+# NODE_SOLO_ENABLED = "1"
+# PEERS_CACHE_TTL_SECONDS = "600"
 # The single Durable Object name that hosts ChainDO (including quota_lease).
 # Wave 4: pinned to the fresh post-Wave-1 ledger `lec-cloud-2` — the stale
 # `lec-cloud-1` DO row from the first live deploy is replaced; matches the

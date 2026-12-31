@@ -53,6 +53,8 @@ export interface SelectorPins {
   networkId?: number;
   pvkSha256: string;
   circuitVersion?: number;
+  /** Wave 5: optional allowlist of 64-hex node_id pubkeys (comma list from `PINNED_PUBKEYS`). */
+  pinnedPubkeys?: readonly string[];
 }
 
 export interface QuotaHeaderParse {
@@ -384,6 +386,10 @@ export async function rankCandidates(
       });
       if (!isHexOfLength(card.pvk_sha256, 32) || card.pvk_sha256.toLowerCase() !== pins.pvkSha256.toLowerCase()) {
         rejected.push({ node_id: card.node_id, url: card.url, reason: 'pvk_sha256_mismatch' });
+        continue;
+      }
+      if (pins.pinnedPubkeys && pins.pinnedPubkeys.length > 0 && !pins.pinnedPubkeys.includes(card.node_id.toLowerCase())) {
+        rejected.push({ node_id: card.node_id, url: card.url, reason: 'pubkey_not_pinned' });
         continue;
       }
       if (card.solo_admission?.enabled !== true) {

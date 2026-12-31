@@ -10,7 +10,9 @@
   "compatibility_flags": [
     "webcrypto_ed25519_spec_verify",
     "webcrypto_modern_algorithms",
-    "wasm_source_url_support"
+    "wasm_source_url_support",
+    "fetch_redirect_error",
+    "global_fetch_strictly_public"
   ],
   "node": {
     "main_module": "worker.mjs",
@@ -20,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "b997da09d226bf1d9e066c4ca8130d82f5b81e5d3c2be731fe68e3db240a2e03",
-        "size": 315312
+        "sha256": "4c4c26f8ed647c8c47106663175e6934e40b0b763b50ed8d00ac69ca1300605c",
+        "size": 334845
       },
       {
         "name": "node/gate.wasm",
@@ -55,7 +57,7 @@
       {
         "type": "plain_text",
         "name": "CHAIN_DO_NAME",
-        "text": "lec-cloud-1"
+        "text": "${CHAIN_DO_NAME}"
       },
       {
         "type": "plain_text",
@@ -143,8 +145,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "93cb1c29422ba063d0f7fabeec95910a33be5e584cfb0c16a5b8551222e5aa5d",
-        "size": 85471
+        "sha256": "1e83585ef092d694e6d899df04e1c6c6983601bc6e526b45cda655654d06a205",
+        "size": 94211
       }
     ],
     "bindings": [

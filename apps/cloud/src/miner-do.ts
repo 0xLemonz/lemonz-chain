@@ -18,9 +18,9 @@ import { utcDay } from './quota-lease';
 import { queryOne, type SqlStorageLike } from './sql';
 import {
   ewmaUpdate,
-  loadPeerCards,
   parseSeedFromEnv,
   pinsFromEnv,
+  resolvePeerCards,
   runMinerTick,
   type MinerEnvLike,
 } from './cloud-miner';
@@ -288,7 +288,11 @@ export class MinerDO {
     try {
       const seed = parseSeedFromEnv(this.env.MINER_SECRET_SEED);
       const pins = pinsFromEnv(this.env);
-      const cards = await loadPeerCards(this.env, { refresh: false });
+      const cards = await resolvePeerCards(this.env, {
+        nowSec,
+        pins,
+        ...(this.env.FETCH ? { fetchImpl: this.env.FETCH } : {}),
+      });
       const minerId =
         this.env.MINER_ID && /^[0-9a-f]{16,32}$/.test(this.env.MINER_ID)
           ? this.env.MINER_ID

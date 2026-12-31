@@ -164,6 +164,28 @@ describe('wallet home (4-state Observed balance, sync, grafting)', () => {
     expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="sync-button"/);
     expect(html).toContain('Remote protected server (OHTTP)');
   });
+  it('brand-new wallet before Sync now: honest idle grafting state, no false E-0402', () => {
+    const html = renderToStaticMarkup(
+      <HomeScreen
+        lang="en"
+        balance={unknownAll}
+        progress={null}
+        grafting={{ size: 0, completeSubtrees: 0, grafted: 0, verified: 0 }}
+        kickingIdle
+        trustState="local"
+        syncing={false}
+        syncErrorCode={null}
+        lastHeight={null}
+        anchorNote={null}
+        onSync={noop}
+        onRetryTransport={noop}
+      />,
+    );
+    expect(html).toContain('Sync has not started yet.');
+    expect(html).toContain('data-state="idle"');
+    expect(html).not.toContain('E-0402');
+    expect(html).not.toContain('0/0');
+  });
   it('surfaces sync errors with an actionable code', () => {
     const html = renderToStaticMarkup(
       <HomeScreen

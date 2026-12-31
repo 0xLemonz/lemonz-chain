@@ -358,7 +358,7 @@ class DeployService(
         if (ctx.role.hasMiner) {
             val metadata = bundle.buildMetadata(
                 bundle.miner,
-                minerBindingValues(ctx),
+                minerBindingValues(ctx, nodeUrl),
                 extraPlainText = emptyMap(),
                 alarmBoost = ctx.alarmBoost,
             )
@@ -378,6 +378,8 @@ class DeployService(
                 ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "node key seed missing — re-run step 3")
             val secrets = LinkedHashMap<String, String>()
             secrets["NODE_KEY"] = Blake3.hex(seed)
+            // Wave 5: auto-signed GET /v1/peers registry uses the same Ed25519 seed.
+            secrets["NODE_SIGNING_KEY"] = Blake3.hex(seed)
             ctx.supabaseServiceRoleKey?.let { secrets["SUPABASE_SERVICE_ROLE_KEY"] = String(it) }
             cf.patchSecretsBulk(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, secrets)
             secrets.clear()
@@ -534,13 +536,14 @@ class DeployService(
         map["LEASE_CEILING_RATIO"] = lease
         map["SOLO_BUDGET_ENABLED"] = "1"
         map["PQ_CAPABILITY_REQUIRED"] = "1"
-        map["CHAIN_DO_NAME"] = bundle.chainId
+        // Wave 4/5: fresh DO ledger name matching wrangler.toml (not the stale ledger = chain id).
+        map["CHAIN_DO_NAME"] = "lec-cloud-2"
         map["PEERS_JSON"] = ctx.peersJson
-        map["PEERS_REGISTRY_URL"] = ctx.peersRegistryUrl ?: ""
+        map["PEERS_REGISTRY_URL"] = registryUrlFor(ctx, nodeUrl)
         return map
     }
 
-    private fun minerBindingValues(ctx: DeployContext): Map<String, String> {
+    private fun minerBindingValues(ctx: DeployContext, nodeUrl: String?): Map<String, String> {
         val map = HashMap<String, String>()
         map["CHAIN_ID"] = bundle.chainId
         map["NETWORK_ID"] = bundle.networkId
@@ -554,8 +557,19 @@ class DeployService(
         map["CPU_GUARD_MS"] = CloudBudget.CPU_GUARD_MS.toString()
         map["ALARM_BOOST"] = if (ctx.alarmBoost) "1" else "0"
         map["PEERS_JSON"] = ctx.peersJson
-        map["PEERS_REGISTRY_URL"] = ctx.peersRegistryUrl ?: ""
+        map["PEERS_REGISTRY_URL"] = registryUrlFor(ctx, nodeUrl)
         return map
+    }
+
+    /**
+     * Wave 5: an explicit PEERS_REGISTRY_URL wins; otherwise a BOTH deploy points the
+     * miner at the node's own auto-signed `/v1/peers` registry (zero manual PEERS_JSON).
+     */
+    private fun registryUrlFor(ctx: DeployContext, nodeUrl: String?): String {
+        val explicit = ctx.peersRegistryUrl?.trim().orEmpty()
+        if (explicit.isNotEmpty()) return explicit
+        if (ctx.role.hasNode && !nodeUrl.isNullOrBlank()) return "${nodeUrl.trimEnd('/')}/v1/peers"
+        return ""
     }
 
     // ---- helpers --------------------------------------------------------------------

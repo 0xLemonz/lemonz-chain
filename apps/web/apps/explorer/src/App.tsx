@@ -74,8 +74,10 @@ import { EXPLORER_NAV, parseExplorerRoute } from './routing';
 
 export const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
-export const WALLET_URL = 'https://wallet.lemonz.example';
-export const PORTAL_URL = 'https://lemonz.example';
+const EXPLORER_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+// Wave 5 (Agent #662): real deployed Pages origins (dead *.lemonz.example removed).
+export const WALLET_URL = EXPLORER_VITE_ENV.VITE_WALLET_URL || 'https://lemonz-wallet-3kz.pages.dev';
+export const PORTAL_URL = EXPLORER_VITE_ENV.VITE_PORTAL_URL || 'https://lemonz-portal-quu.pages.dev';
 
 const POLL_BASE_MS = 15_000;
 
@@ -688,7 +690,7 @@ export default function App() {
                   <input
                     className={inputClass}
                     dir="ltr"
-                    placeholder="https://gw.lemonz.example"
+                    placeholder="https://gw.example.workers.dev"
                     value={draft.ohttpGateway ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpGateway: e.target.value })}
                     data-testid="explorer-ohttp-gateway"
@@ -701,7 +703,7 @@ export default function App() {
                   <input
                     className={inputClass}
                     dir="ltr"
-                    placeholder="https://relay.lemonz.example"
+                    placeholder="https://relay.example.workers.dev"
                     value={draft.ohttpRelay ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpRelay: e.target.value })}
                     data-testid="explorer-ohttp-relay"

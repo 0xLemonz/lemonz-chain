@@ -10,7 +10,7 @@
 name = "lec-cloud-miner"
 main = "src/miner-entry.ts"
 compatibility_date = "2026-12-01"
-compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms"]
+compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms", "fetch_redirect_error", "global_fetch_strictly_public"]
 workers_dev = true
 
 [observability]
@@ -20,8 +20,12 @@ enabled = true
 CHAIN_ID = "lec-cloud-1"
 NETWORK_ID = "1"
 CIRCUIT_VERSION = "3"
+EXPECTED_GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
+EXPECTED_PVK_SHA256 = "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
+# Placeholder payout label — `/status` reports payout_is_placeholder: true until set.
 MINER_PAYOUT_ADDRESS = "cloud-miner"
 ALARM_BOOST = "1"
+PEERS_REGISTRY_URL = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
 PEERS_JSON = ""
 
 [[durable_objects.bindings]]

@@ -40,8 +40,11 @@ const COMPATIBILITY_FLAGS = [
   'webcrypto_ed25519_spec_verify',
   'webcrypto_modern_algorithms',
   'wasm_source_url_support',
+  // Required for the miner's redirect:'error' fetch guard to be accepted by workerd.
+  'fetch_redirect_error',
+  'global_fetch_strictly_public',
 ];
-const PEERS_REGISTRY_URL_PLACEHOLDER = 'https://<pages-subdomain>.pages.dev/peers.json';
+const PEERS_REGISTRY_URL_PLACEHOLDER = 'https://lec-edge.lemonz-chain.workers.dev/v1/peers';
 
 const MIGRATIONS = [
   'migrations/001_archive_schema.sql',
@@ -128,9 +131,9 @@ function workerDescriptor(kind, files) {
         'LEC_STORAGE',
         'NODE_ID',
       ],
-      vars_optional: ['LEASE_CEILING_RATIO', 'CF_ACCOUNT_ID', 'FAILOVER_URL', 'PVK_SHA256', 'EXPECTED_PVK_SHA256'],
+      vars_optional: ['LEASE_CEILING_RATIO', 'CF_ACCOUNT_ID', 'FAILOVER_URL', 'PVK_SHA256', 'EXPECTED_PVK_SHA256', 'NODE_PUBLIC_URL', 'NODE_OPERATOR_ID', 'NODE_CAPABILITIES', 'NODE_SOLO_ENABLED', 'PEERS_CACHE_TTL_SECONDS'],
       secrets_required: [],
-      secrets_optional: ['NODE_KEY', 'CF_ANALYTICS_TOKEN', 'DATABASE_URL', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'],
+      secrets_optional: ['NODE_KEY', 'NODE_SIGNING_KEY', 'CF_ANALYTICS_TOKEN', 'DATABASE_URL', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'],
     };
   }
   return {
@@ -141,7 +144,7 @@ function workerDescriptor(kind, files) {
     durable_objects: [],
     crons: ['* * * * *'],
     vars_required: ['EXPECTED_GENESIS_HASH', 'EXPECTED_PVK_SHA256', 'CHAIN_ID', 'NETWORK_ID', 'CIRCUIT_VERSION', 'MINER_PAYOUT_ADDRESS'],
-    vars_optional: ['PEERS_JSON', 'PEERS_REGISTRY_URL', 'ECO', 'ALARM_BOOST'],
+    vars_optional: ['PEERS_JSON', 'PEERS_REGISTRY_URL', 'PINNED_PUBKEYS', 'ECO', 'ALARM_BOOST'],
     secrets_optional: ['MINER_SECRET_SEED'],
     files,
   };
@@ -213,7 +216,7 @@ async function buildInto(outDir) {
         CHAIN_ID,
         NETWORK_ID: String(NETWORK_ID),
         CIRCUIT_VERSION: String(CIRCUIT_VERSION),
-        CHAIN_DO_NAME: 'lec-cloud-1',
+        CHAIN_DO_NAME: 'lec-cloud-2',
         LEC_STORAGE: 'do',
         NODE_ID: '<8-char node id>',
         EXPECTED_PVK_SHA256: '<64-hex pinned verifier-key sha256>',
@@ -225,7 +228,7 @@ async function buildInto(outDir) {
         NETWORK_ID: String(NETWORK_ID),
         CIRCUIT_VERSION: String(CIRCUIT_VERSION),
         MINER_PAYOUT_ADDRESS: '<payout address hash input>',
-        PEERS_JSON: '<≤5KB signed PeerCard JSON snapshot>',
+        PEERS_JSON: '',
         PEERS_REGISTRY_URL: PEERS_REGISTRY_URL_PLACEHOLDER,
       },
     },

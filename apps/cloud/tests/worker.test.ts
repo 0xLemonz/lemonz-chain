@@ -453,7 +453,8 @@ describe('GET /v1/archive/receipt/:epoch & GET /v1/peers', () => {
     const { env, doObj } = await makeWorker();
     const empty = await handleRequest(get('/v1/peers'), env);
     expect(empty.status).toBe(200);
-    expect(await empty.json()).toEqual({ cards: [] });
+    // Wave 5: without NODE_SIGNING_KEY the registry fails closed (no fabricated card).
+    expect(await empty.json()).toEqual({ cards: [], self_signed: false, node_id: null });
     const genesis = doObj.readMeta().genesis_hash;
     const card = await signPeerCard({ genesis_hash: genesis });
     await doObj.storePeerCard(card, NOW);

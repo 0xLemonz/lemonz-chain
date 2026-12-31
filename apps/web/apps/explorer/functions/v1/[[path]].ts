@@ -42,6 +42,7 @@ const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-finality-state',
   'retry-after',
   'etag',
+  'x-robots-tag',
 ] as const;
 
 /** Strict https origin check for `X-LEC-Failover` (no credentials, path or query). */
@@ -83,6 +84,8 @@ export function isSafeUpstreamHeaderValue(name: string, value: string): boolean 
       return /^\d{1,9}$/.test(v);
     case 'etag':
       return /^"?[A-Za-z0-9._:-]{1,80}"?$/.test(v);
+    case 'x-robots-tag':
+      return /^noindex,\s*nofollow$/i.test(v);
     default:
       return false;
   }

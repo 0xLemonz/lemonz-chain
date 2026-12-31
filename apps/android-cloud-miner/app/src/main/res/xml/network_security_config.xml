@@ -4,7 +4,11 @@
   * Cleartext traffic is forbidden everywhere (https only; remote http is never allowed).
   * Loopback http (127.0.0.1 / localhost) is only ever permitted in a debug build via a
     debug-only override that this release config intentionally does NOT contain.
-  * Pool gateway keeps its bootstrap SPKI pin-set (rotated via signed /v1/pool/pins).
+  * Wave 5 (Suçuk #661): the fake `gw1.pool.lemonz.example` domain + dummy AAAA…/BBBB…
+    SPKI pins were removed. The pool gateway default is the real live lec-edge host
+    (`lec-edge.lemonz-chain.workers.dev`, covered by the workers.dev domain-config with
+    system trust only). Pool SPKI pins are provisioned at runtime via signed
+    `/v1/pool/pins` (BOOTSTRAP_SPKI_PINS empty ⇒ fail-closed E-0510 until provisioned).
   * Cloud-LEC One-Tap targets: api.cloudflare.com, api.supabase.com and *.workers.dev —
     system trust only, cleartextTrafficPermitted="false", NO SPKI pins (Cloudflare/Supabase
     rotate short-lived certificates; the defense is scoped tokens + host allowlist +
@@ -17,17 +21,6 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="false">gw1.pool.lemonz.example</domain>
-        <pin-set expiration="2027-12-31">
-            <!-- Bootstrap SPKI SHA-256 pins (base64); rotated via signed /v1/pool/pins. -->
-            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
-            <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
-        </pin-set>
-        <trust-anchors>
-            <certificates src="system" />
-        </trust-anchors>
-    </domain-config>
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="false">api.cloudflare.com</domain>
         <trust-anchors>

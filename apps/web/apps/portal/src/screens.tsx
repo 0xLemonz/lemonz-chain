@@ -32,8 +32,8 @@ import {
 } from './dex';
 import { MinerPanel } from './miner/MinerPanel';
 
-export const WALLET_URL = 'https://wallet.lemonz.example';
-export const EXPLORER_URL = 'https://explorer.lemonz.example';
+export const WALLET_URL = 'https://lemonz-wallet-3kz.pages.dev';
+export const EXPLORER_URL = 'https://lemonz-explorer-6zt.pages.dev';
 
 // ---------------------------------------------------------------------------------------------
 // Hero

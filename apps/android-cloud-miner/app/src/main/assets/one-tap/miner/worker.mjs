@@ -1221,6 +1221,10 @@ async function rankCandidates(cards, pins, minerId, nowSec, opts = {}) {
         rejected.push({ node_id: card.node_id, url: card.url, reason: "pvk_sha256_mismatch" });
         continue;
       }
+      if (pins.pinnedPubkeys && pins.pinnedPubkeys.length > 0 && !pins.pinnedPubkeys.includes(card.node_id.toLowerCase())) {
+        rejected.push({ node_id: card.node_id, url: card.url, reason: "pubkey_not_pinned" });
+        continue;
+      }
       if (card.solo_admission?.enabled !== true) {
         rejected.push({ node_id: card.node_id, url: card.url, reason: "solo_admission_disabled" });
         continue;
@@ -1920,12 +1924,21 @@ function pinsFromEnv(env) {
   if (!isHexOfLength(env.EXPECTED_PVK_SHA256, 32)) {
     throw new MinerError("MISSING_PINS", "EXPECTED_PVK_SHA256 (64-hex) is required");
   }
+  let pinnedPubkeys;
+  if (env.PINNED_PUBKEYS !== void 0 && env.PINNED_PUBKEYS.trim() !== "") {
+    const parts = env.PINNED_PUBKEYS.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
+    if (parts.length === 0 || parts.some((p) => !isHexOfLength(p, 32))) {
+      throw new MinerError("MISSING_PINS", "PINNED_PUBKEYS must be comma-separated 64-hex node ids");
+    }
+    pinnedPubkeys = parts;
+  }
   return {
     genesisHash: genesisHash.toLowerCase(),
     chainId: env.CHAIN_ID ?? "lec-cloud-1",
     ...env.NETWORK_ID !== void 0 ? { networkId: Number(env.NETWORK_ID) } : {},
     pvkSha256: env.EXPECTED_PVK_SHA256.toLowerCase(),
-    circuitVersion: env.CIRCUIT_VERSION ? Number(env.CIRCUIT_VERSION) : 3
+    circuitVersion: env.CIRCUIT_VERSION ? Number(env.CIRCUIT_VERSION) : 3,
+    ...pinnedPubkeys ? { pinnedPubkeys } : {}
   };
 }
 function parsePeersJson(raw) {
@@ -1941,28 +1954,195 @@ function parsePeersJson(raw) {
     return [];
   }
 }
-async function loadPeerCards(env, opts = {}) {
-  const envCards = parsePeersJson(env.PEERS_JSON);
-  if (!opts.refresh || !env.PEERS_REGISTRY_URL) return envCards;
-  const fetchImpl = opts.fetchImpl ?? env.FETCH ?? ((input, init) => fetch(input, init));
+var REGISTRY_REFRESH_INTERVAL_S = 300;
+var REGISTRY_RETRY_BACKOFF_S = 60;
+var REGISTRY_EXPIRY_MARGIN_S = 300;
+var registryState = null;
+function registryKey(env, pins) {
+  return [
+    (env.PEERS_REGISTRY_URL ?? "").trim(),
+    pins.genesisHash.toLowerCase(),
+    pins.chainId,
+    pins.networkId ?? "",
+    pins.pvkSha256.toLowerCase(),
+    (pins.pinnedPubkeys ?? []).join(",")
+  ].join("|");
+}
+function isUsableRegistryCard(raw, pins, nowSec) {
   try {
-    const registryUrl = assertAllowedRegistryUrl(env.PEERS_REGISTRY_URL);
-    const res = await fetchImpl(registryUrl.toString(), {
-      method: "GET",
-      redirect: "error",
-      credentials: "omit",
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+    const card = validatePeerCard(raw, {
+      now: nowSec,
+      genesisHash: pins.genesisHash,
+      chainId: pins.chainId,
+      ...pins.networkId !== void 0 ? { expectedNetworkId: pins.networkId } : {}
     });
-    if (res.status !== 200) return envCards;
-    const text = await readCapped(res, 64 * 1024);
-    const parsed = JSON.parse(text);
-    const cards = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.cards) ? parsed.cards : null;
-    if (cards && cards.length > 0) return cards;
-    return envCards;
+    if (!isHexOfLength(card.pvk_sha256, 32) || card.pvk_sha256.toLowerCase() !== pins.pvkSha256.toLowerCase()) return false;
+    if (card.solo_admission?.enabled !== true) return false;
+    if (pins.pinnedPubkeys && pins.pinnedPubkeys.length > 0 && !pins.pinnedPubkeys.includes(card.node_id.toLowerCase())) {
+      return false;
+    }
+    return true;
   } catch {
+    return false;
+  }
+}
+async function resolvePeerCards(env, opts) {
+  const pins = opts.pins ?? pinsFromEnv(env);
+  const now = opts.nowSec;
+  const envCards = parsePeersJson(env.PEERS_JSON);
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim();
+  if (!urlRaw) {
+    registryState = null;
     return envCards;
   }
+  const key = registryKey(env, pins);
+  if (!registryState || registryState.key !== key) {
+    registryState = {
+      key,
+      cards: [],
+      fetchedAtSec: 0,
+      freshUntilSec: 0,
+      minValidUntilSec: null,
+      lastRefreshAtSec: null,
+      lastAttemptAtSec: null,
+      ok: null,
+      error: null,
+      seenTs: /* @__PURE__ */ new Map(),
+      lastRejectedRollback: 0
+    };
+  }
+  const state = registryState;
+  const usableNow = () => state.cards.filter((c) => isUsableRegistryCard(c, pins, now));
+  const currentUsable = usableNow();
+  const nearExpiry = state.minValidUntilSec !== null && now >= state.minValidUntilSec - REGISTRY_EXPIRY_MARGIN_S;
+  const due = state.lastAttemptAtSec === null || now >= state.freshUntilSec || currentUsable.length === 0 || nearExpiry;
+  if (due) {
+    state.lastAttemptAtSec = now;
+    try {
+      const registryUrl = assertAllowedRegistryUrl(urlRaw);
+      const fetchImpl = opts.fetchImpl ?? env.FETCH ?? ((input, init) => fetch(input, init));
+      const res = await fetchImpl(registryUrl.toString(), {
+        method: "GET",
+        redirect: "error",
+        credentials: "omit",
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      });
+      if (res.status !== 200) throw new Error(`registry HTTP ${res.status}`);
+      const text = await readCapped(res, 64 * 1024);
+      const parsed = JSON.parse(text);
+      const rawCards = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.cards) ? parsed.cards : null;
+      if (!rawCards) throw new Error("registry JSON has no cards array");
+      const accepted = [];
+      let rollbackRejected = 0;
+      for (const raw of rawCards) {
+        if (!isUsableRegistryCard(raw, pins, now)) continue;
+        const meta = raw;
+        const nodeId = meta.node_id.toLowerCase();
+        const prevTs = state.seenTs.get(nodeId);
+        if (prevTs !== void 0 && meta.ts < prevTs) {
+          rollbackRejected += 1;
+          continue;
+        }
+        state.seenTs.set(nodeId, Math.max(prevTs ?? meta.ts, meta.ts));
+        accepted.push(raw);
+      }
+      state.lastRejectedRollback = rollbackRejected;
+      if (accepted.length === 0) {
+        throw new Error(rollbackRejected > 0 ? "registry cards rejected by anti-rollback" : "registry returned no usable cards");
+      }
+      let minVu = null;
+      for (const raw of accepted) {
+        const vu = raw.valid_until;
+        if (typeof vu === "number" && Number.isFinite(vu) && (minVu === null || vu < minVu)) minVu = vu;
+      }
+      state.cards = accepted;
+      state.fetchedAtSec = now;
+      state.freshUntilSec = now + REGISTRY_REFRESH_INTERVAL_S;
+      state.minValidUntilSec = minVu;
+      state.lastRefreshAtSec = now;
+      state.ok = true;
+      state.error = null;
+    } catch (err) {
+      state.ok = false;
+      state.error = err instanceof Error ? err.message : String(err);
+      state.freshUntilSec = now + REGISTRY_RETRY_BACKOFF_S;
+    }
+  }
+  const usable = usableNow();
+  if (usable.length > 0) return usable;
+  return envCards;
+}
+function minerRegistryStatus(env, nowSec, pins) {
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim() ?? "";
+  const configured = urlRaw.length > 0;
+  let urlValid = false;
+  if (configured) {
+    try {
+      assertAllowedRegistryUrl(urlRaw);
+      urlValid = true;
+    } catch {
+      urlValid = false;
+    }
+  }
+  const state = configured && pins && registryState && registryState.key === registryKey(env, pins) ? registryState : null;
+  const usable = state && pins ? state.cards.filter((c) => isUsableRegistryCard(c, pins, nowSec)).length : 0;
+  return {
+    configured,
+    url_valid: urlValid,
+    ok: state ? state.ok : null,
+    last_refresh_at: state ? state.lastRefreshAtSec : null,
+    last_attempt_at: state ? state.lastAttemptAtSec : null,
+    last_error: state ? state.error : null,
+    cached_cards: usable,
+    refresh_due: configured && (!state || usable === 0 || nowSec >= state.freshUntilSec),
+    rollback_rejected: state ? state.lastRejectedRollback : 0
+  };
+}
+function selectCardsForStatus(env, nowSec, pins) {
+  const envCards = parsePeersJson(env.PEERS_JSON);
+  const urlRaw = env.PEERS_REGISTRY_URL?.trim();
+  if (urlRaw && pins && registryState && registryState.key === registryKey(env, pins)) {
+    const usable = registryState.cards.filter((c) => isUsableRegistryCard(c, pins, nowSec));
+    if (usable.length > 0) return { cards: usable, source: "registry" };
+  }
+  if (envCards.length > 0) return { cards: envCards, source: "peers_json" };
+  return { cards: [], source: "none" };
+}
+function inspectPeerCardsHealth(cards, nowSec, pins) {
+  let valid = 0;
+  let expired = 0;
+  let invalid = 0;
+  let nearest = null;
+  let maxVu = null;
+  for (const raw of cards) {
+    const obj = raw !== null && typeof raw === "object" ? raw : null;
+    const vu = obj && typeof obj.valid_until === "number" && Number.isFinite(obj.valid_until) ? obj.valid_until : null;
+    if (obj && vu !== null && vu < nowSec) {
+      expired += 1;
+      continue;
+    }
+    const ok = pins ? isUsableRegistryCard(raw, pins, nowSec) : obj !== null && vu !== null && typeof obj.ts === "number" && obj.ts <= nowSec + PEER_CARD_MAX_FUTURE_SKEW_SECONDS && typeof obj.node_id === "string" && typeof obj.sig === "string";
+    if (!ok) {
+      invalid += 1;
+      continue;
+    }
+    valid += 1;
+    if (vu !== null) {
+      if (nearest === null || vu < nearest) nearest = vu;
+      if (maxVu === null || vu > maxVu) maxVu = vu;
+    }
+  }
+  return {
+    total_cards: cards.length,
+    valid_cards: valid,
+    expired_cards: expired,
+    invalid_cards: invalid,
+    nearest_card_valid_until: nearest,
+    card_valid_until: maxVu,
+    next_expiry_ts: nearest,
+    cards_expired: valid === 0 && expired > 0
+  };
 }
 function ewmaUpdate(prev, sample, alpha = 0.25) {
   if (!Number.isFinite(prev)) return sample;
@@ -2179,7 +2359,11 @@ var MinerDO = class {
     try {
       const seed = parseSeedFromEnv(this.env.MINER_SECRET_SEED);
       const pins = pinsFromEnv(this.env);
-      const cards = await loadPeerCards(this.env, { refresh: false });
+      const cards = await resolvePeerCards(this.env, {
+        nowSec,
+        pins,
+        ...this.env.FETCH ? { fetchImpl: this.env.FETCH } : {}
+      });
       const minerId = this.env.MINER_ID && /^[0-9a-f]{16,32}$/.test(this.env.MINER_ID) ? this.env.MINER_ID : deriveMinerId(seed);
       const health = this.readHealth();
       const res = await runMinerTick({
@@ -2264,6 +2448,7 @@ var MinerDO = class {
 };
 
 // src/miner-entry.ts
+var PAYOUT_PLACEHOLDER_VALUES = /* @__PURE__ */ new Set(["", "cloud-miner"]);
 function minerJson(status, body) {
   return new Response(JSON.stringify(body), {
     status,
@@ -2288,8 +2473,10 @@ function nowMsOf(env) {
 }
 function buildMinerStatus(env) {
   let pins = null;
+  let parsedPins = null;
   try {
     const p = pinsFromEnv(env);
+    parsedPins = p;
     pins = {
       chain_id: p.chainId,
       network_id: p.networkId ?? 1,
@@ -2299,11 +2486,18 @@ function buildMinerStatus(env) {
     };
   } catch {
     pins = null;
+    parsedPins = null;
   }
   const eco = env.ECO === "1";
   const boost = env.ALARM_BOOST === "1" && Boolean(env.MINER_DO);
   const ticksPerDay = boost ? ALARM_BOOST_MAX_PER_DAY : eco ? 720 : 1440;
-  const cards = parsePeersJson(env.PEERS_JSON).length;
+  const nowSec = nowSecOf(env);
+  const peersJsonCards = parsePeersJson(env.PEERS_JSON).length;
+  const registry = minerRegistryStatus(env, nowSec, parsedPins);
+  const active = selectCardsForStatus(env, nowSec, parsedPins);
+  const health = inspectPeerCardsHealth(active.cards, nowSec, parsedPins);
+  const payoutAddress = env.MINER_PAYOUT_ADDRESS ?? "";
+  const payoutPlaceholder = PAYOUT_PLACEHOLDER_VALUES.has(payoutAddress.trim());
   return {
     ok: true,
     role: "cloud-miner",
@@ -2313,8 +2507,30 @@ function buildMinerStatus(env) {
     pins,
     pins_configured: pins !== null,
     seed_configured: Boolean(env.MINER_SECRET_SEED),
-    peers_json_cards: cards,
-    peers_registry_configured: Boolean(env.PEERS_REGISTRY_URL),
+    payout_address_configured: !payoutPlaceholder,
+    payout_is_placeholder: payoutPlaceholder,
+    peers_json_cards: peersJsonCards,
+    peers_registry_configured: registry.configured,
+    registry_url_valid: registry.url_valid,
+    registry_ok: registry.ok,
+    registry_last_refresh_at: registry.last_refresh_at,
+    registry_last_attempt_at: registry.last_attempt_at,
+    registry_last_error: registry.last_error,
+    registry_cached_cards: registry.cached_cards,
+    registry_refresh_due: registry.refresh_due,
+    registry_rollback_rejected: registry.rollback_rejected,
+    card_source: active.source,
+    total_peer_cards: health.total_cards,
+    valid_peer_cards: health.valid_cards,
+    expired_peer_cards: health.expired_cards,
+    invalid_peer_cards: health.invalid_cards,
+    valid_cards: health.valid_cards,
+    expired_cards: health.expired_cards,
+    nearest_card_valid_until: health.nearest_card_valid_until,
+    card_valid_until: health.card_valid_until,
+    next_expiry_ts: health.next_expiry_ts,
+    cards_expired: health.cards_expired,
+    ts: nowSec,
     budget: {
       hashes_per_invocation: HASHES_PER_INVOCATION,
       cpu_guard_ms: CPU_GUARD_MS,
@@ -2333,6 +2549,17 @@ async function handleMinerFetch(request, env) {
     return minerJson(405, { ok: false, error: { lec_code: "E-0404", message: "CORS preflight not supported (same-origin only)" } });
   }
   if (method === "GET" && (url.pathname === "/status" || url.pathname === "/health")) {
+    if (url.searchParams.get("refresh") === "1" && env.PEERS_REGISTRY_URL) {
+      try {
+        const p = pinsFromEnv(env);
+        await resolvePeerCards(env, {
+          nowSec: nowSecOf(env),
+          pins: p,
+          ...env.FETCH ? { fetchImpl: env.FETCH } : {}
+        });
+      } catch {
+      }
+    }
     return minerJson(200, buildMinerStatus(env));
   }
   return minerJson(404, { ok: false, error: { lec_code: "E-0404", message: `unknown route ${method} ${url.pathname}` } });
@@ -2374,10 +2601,9 @@ async function handleMinerScheduled(env) {
   try {
     const seed = parseSeedFromEnv(env.MINER_SECRET_SEED);
     const pins = pinsFromEnv(env);
-    const minute = Math.floor(nowSec / 60);
-    const refresh = Boolean(env.PEERS_REGISTRY_URL) && minute % 5 === 0;
-    const cards = await loadPeerCards(env, {
-      refresh,
+    const cards = await resolvePeerCards(env, {
+      nowSec,
+      pins,
       ...env.FETCH ? { fetchImpl: env.FETCH } : {}
     });
     const minerId = env.MINER_ID && /^[0-9a-f]{16,32}$/.test(env.MINER_ID) ? env.MINER_ID : deriveMinerId(seed);
@@ -2427,6 +2653,7 @@ var miner_entry_default = {
 };
 export {
   MinerDO,
+  PAYOUT_PLACEHOLDER_VALUES,
   buildMinerStatus,
   miner_entry_default as default,
   handleMinerFetch,

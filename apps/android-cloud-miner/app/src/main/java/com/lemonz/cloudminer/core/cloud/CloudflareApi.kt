@@ -506,6 +506,7 @@ class CloudflareApi(
 
         val FORBIDDEN_METADATA_BINDINGS: Set<String> = setOf(
             "NODE_KEY",
+            "NODE_SIGNING_KEY",
             "MINER_SECRET_SEED",
             "SUPABASE_SERVICE_ROLE_KEY",
             "CF_ANALYTICS_TOKEN",

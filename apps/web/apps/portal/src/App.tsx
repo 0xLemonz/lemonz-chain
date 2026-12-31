@@ -54,8 +54,10 @@ import {
 
 const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
-export const PORTAL_WALLET_URL = 'https://wallet.lemonz.example';
-export const PORTAL_EXPLORER_URL = 'https://explorer.lemonz.example';
+const PORTAL_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+// Wave 5 (Agent #662): real deployed Pages origins (dead *.lemonz.example removed).
+export const PORTAL_WALLET_URL = PORTAL_VITE_ENV.VITE_WALLET_URL || 'https://lemonz-wallet-3kz.pages.dev';
+export const PORTAL_EXPLORER_URL = PORTAL_VITE_ENV.VITE_EXPLORER_URL || 'https://lemonz-explorer-6zt.pages.dev';
 
 type PortalRoute = 'home' | 'dex';
 

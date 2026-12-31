@@ -626,14 +626,40 @@ export function GraftingStatus({
   completeSubtrees,
   grafted,
   verified,
+  idle = false,
   lang = 'en',
 }: {
   size: number;
   completeSubtrees: number;
   grafted: number;
   verified: number;
+  /** Wave 5: sync has not started yet ⇒ clean honest idle state (never a 0/0 alarm). */
+  idle?: boolean;
   lang?: Lang;
 }) {
+  if (idle) {
+    return (
+      <div
+        data-testid="grafting-status"
+        data-state="idle"
+        className="rounded-card border border-borderSubtle bg-surface2/60 p-3 text-xs text-fg2"
+      >
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-fg">
+            {lang === 'fa' ? 'پیوند زیردرخت‌ها (VERIFY_EVERY = 16)' : 'Subtree Grafting (VERIFY_EVERY = 16)'}
+          </span>
+          <bdi dir="ltr" className="font-mono tabular-nums text-fg3">
+            {lang === 'fa' ? 'هنوز شروع نشده' : 'idle'}
+          </bdi>
+        </div>
+        <p className="mt-1.5 text-fg3">
+          {lang === 'fa'
+            ? 'هیچ ریشهٔ زیردرختی پیوند نشده — برای شروع «همگام‌سازی» را بزن.'
+            : 'No subtree roots applied yet — press Sync now to start.'}
+        </p>
+      </div>
+    );
+  }
   return (
     <div
       data-testid="grafting-status"

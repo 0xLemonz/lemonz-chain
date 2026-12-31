@@ -258,10 +258,11 @@ const nsc = stripXmlComments(read("app/src/main/res/xml/network_security_config.
 ok(!/src=["']user["']/.test(nsc), "network security config trusts no user CAs");
 ok(!/debug-overrides/.test(nsc), "network security config has no debug overrides");
 ok(nsc.includes('cleartextTrafficPermitted="false"'), "network security config blocks cleartext");
-ok((nsc.match(/<pin digest="SHA-256">/g) || []).length >= 2, "network security config has 2 bootstrap pins");
+ok(!/<pin digest="SHA-256">AAAAAAAA|<pin digest="SHA-256">BBBBBBBB/.test(nsc) && !/lemonz\.example/.test(nsc), "network security config carries no fake gw1.pool.lemonz.example pins (Wave 5)");
 
 const appGradle = read("app/build.gradle.kts");
 const appGradleCode = stripSlashComments(appGradle);
+ok(/POOL_API_DEFAULT_URL",\s*"\\"https:\/\/lec-edge\.lemonz-chain\.workers\.dev\\""/.test(appGradleCode), "pool API default URL is the live lec-edge endpoint");
 ok(/compileSdk\s*=\s*36/.test(appGradleCode), "compileSdk = 36");
 ok(/minSdk\s*=\s*29/.test(appGradleCode), "minSdk = 29");
 ok(/targetSdk\s*=\s*36/.test(appGradleCode), "targetSdk = 36");

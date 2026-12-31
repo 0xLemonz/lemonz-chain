@@ -202,7 +202,7 @@ function main() {
     { type: "plain_text", name: "CHAIN_ID", text: vars.CHAIN_ID },
     { type: "plain_text", name: "NETWORK_ID", text: vars.NETWORK_ID },
     { type: "plain_text", name: "GENESIS_HASH", text: vars.GENESIS_HASH },
-    { type: "plain_text", name: "CHAIN_DO_NAME", text: "lec-cloud-1" },
+    { type: "plain_text", name: "CHAIN_DO_NAME", text: "${CHAIN_DO_NAME}" },
     { type: "plain_text", name: "CIRCUIT_VERSION", text: vars.CIRCUIT_VERSION },
     { type: "plain_text", name: "PQ_CAPABILITY_REQUIRED", text: "1" },
     { type: "plain_text", name: "LEC_STORAGE", text: "${LEC_STORAGE}" },
@@ -248,6 +248,8 @@ function main() {
       "webcrypto_ed25519_spec_verify",
       "webcrypto_modern_algorithms",
       "wasm_source_url_support",
+      "fetch_redirect_error",
+      "global_fetch_strictly_public",
     ],
     node: {
       main_module: "worker.mjs",

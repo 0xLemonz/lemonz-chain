@@ -67,14 +67,17 @@ function pkcs8FromSeed(seed: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Import a 32-byte Ed25519 seed as a WebCrypto private key (sign-only in prod). */
-export async function importSigningKey(seed: Uint8Array | string, extractable = true): Promise<CryptoKey> {
-  const raw = parseSeed(seed);
+function base64ToBytes(s: string): Uint8Array | null {
   try {
-    return await crypto.subtle.importKey('pkcs8', pkcs8FromSeed(raw), { name: 'Ed25519' }, extractable, ['sign']);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new PeerCardSignerError('BAD_SEED', `Ed25519 pkcs8 import failed: ${msg}`);
+    const norm = s.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const b64 = norm + '='.repeat((4 - (norm.length % 4)) % 4);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
   }
 }
 
@@ -86,17 +89,117 @@ function base64UrlDecode(s: string): Uint8Array {
   return out;
 }
 
+/**
+ * Parse a `NODE_SIGNING_KEY` secret into the 32-byte Ed25519 seed used by
+ * `buildSelfCard`/`signPeerCard`. Accepted formats (all fail-closed):
+ *  - 64 hex chars (32-byte raw seed);
+ *  - base64 / base64url of the 32-byte raw seed;
+ *  - base64 / base64url PKCS#8 Ed25519 private key (48 bytes, RFC 8410 prefix);
+ *  - PEM-wrapped PKCS#8 Ed25519 private key;
+ *  - 32-char text (legacy `parseSeed` format).
+ * The secret value is never included in an error message or log line.
+ */
+export function parseNodeSigningKey(raw: string): Uint8Array {
+  if (typeof raw !== 'string') throw new PeerCardSignerError('BAD_SEED', 'NODE_SIGNING_KEY must be a string');
+  const s = raw.trim();
+  if (s.length === 0) throw new PeerCardSignerError('BAD_SEED', 'NODE_SIGNING_KEY is empty');
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return fromHex(s);
+  const pem = /^-----BEGIN PRIVATE KEY-----([\s\S]+)-----END PRIVATE KEY-----$/.exec(s);
+  if (pem) {
+    const der = base64ToBytes(pem[1]!);
+    if (der) return seedFromPkcs8(der);
+    throw new PeerCardSignerError('BAD_SEED', 'NODE_SIGNING_KEY PEM is not valid base64');
+  }
+  const decoded = base64ToBytes(s);
+  if (decoded) {
+    if (decoded.length === ED25519_SEED_BYTES) return decoded;
+    if (decoded.length === PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) return seedFromPkcs8(decoded);
+  }
+  if (s.length === ED25519_SEED_BYTES) return utf8Encode(s);
+  throw new PeerCardSignerError('BAD_SEED', 'NODE_SIGNING_KEY must be 32-byte hex, base64 seed, base64/PEM PKCS#8 Ed25519 key, or 32-char text');
+}
+
+function seedFromPkcs8(der: Uint8Array): Uint8Array {
+  if (der.length !== PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) {
+    throw new PeerCardSignerError('BAD_SEED', `PKCS#8 Ed25519 key must be ${PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES} bytes`);
+  }
+  for (let i = 0; i < PKCS8_ED25519_PREFIX.length; i++) {
+    if (der[i] !== PKCS8_ED25519_PREFIX[i]) {
+      throw new PeerCardSignerError('BAD_SEED', 'PKCS#8 key is not an Ed25519 private key');
+    }
+  }
+  return der.slice(PKCS8_ED25519_PREFIX.length);
+}
+
+/** Import a 32-byte Ed25519 seed as a WebCrypto private key (sign-only in prod). */
+export async function importSigningKey(seed: Uint8Array | string, extractable = true): Promise<CryptoKey> {
+  const raw = parseSeed(seed);
+  try {
+    return await crypto.subtle.importKey('pkcs8', pkcs8FromSeed(raw), { name: 'Ed25519' }, extractable, ['sign']);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PeerCardSignerError('BAD_SEED', `Ed25519 pkcs8 import failed: ${msg}`);
+  }
+}
+
+/**
+ * Bob #659: module-level (NOT `WeakMap(env)`) cache of derived Ed25519 signing
+ * keys, keyed by the SHA-256 fingerprint of the seed (the seed itself is never
+ * stored or logged). workerd hands each invocation a fresh `env` proxy, so a
+ * `Map` keyed on a stable fingerprint is the only cache that survives per isolate.
+ */
+export interface CachedSigningKey {
+  key: CryptoKey;
+  publicKeyHex: string;
+}
+
+const SIGNING_KEY_CACHE_MAX = 8;
+const signingKeyCache = new Map<string, Promise<CachedSigningKey>>();
+
+function seedFingerprint(seed: Uint8Array): string {
+  return toHex(sha256(seed));
+}
+
+/** Resolve + cache the Ed25519 signing key and its public key (hex) for this isolate. */
+export async function getCachedSigningKey(seed: Uint8Array | string): Promise<CachedSigningKey> {
+  const raw = parseSeed(seed);
+  const id = seedFingerprint(raw);
+  let pending = signingKeyCache.get(id);
+  if (!pending) {
+    if (signingKeyCache.size >= SIGNING_KEY_CACHE_MAX) {
+      const oldest = signingKeyCache.keys().next().value;
+      if (oldest !== undefined) signingKeyCache.delete(oldest);
+    }
+    pending = (async () => {
+      const key = await importSigningKey(raw, true);
+      const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string };
+      if (!jwk.x) throw new PeerCardSignerError('SIGN_FAILED', 'Ed25519 private key JWK has no public x member');
+      return { key, publicKeyHex: toHex(base64UrlDecode(jwk.x)) };
+    })();
+    signingKeyCache.set(id, pending);
+    // A failed import must never poison the cache — evict so the next call retries.
+    pending.catch(() => {
+      if (signingKeyCache.get(id) === pending) signingKeyCache.delete(id);
+    });
+  }
+  return pending;
+}
+
+/** Test/isolate helper: drop every cached signing key. */
+export function resetSigningKeyCache(): void {
+  signingKeyCache.clear();
+}
+
 /** Derive the 32-byte Ed25519 public key (hex) from a seed. */
 export async function deriveEd25519PublicKey(seed: Uint8Array | string): Promise<string> {
-  const key = await importSigningKey(seed, true);
-  const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string };
-  if (!jwk.x) throw new PeerCardSignerError('SIGN_FAILED', 'Ed25519 private key JWK has no public x member');
-  return toHex(base64UrlDecode(jwk.x));
+  const cached = await getCachedSigningKey(seed);
+  return cached.publicKeyHex;
 }
 
 /**
  * Sign a PeerCard: `sig = Ed25519(seed, canonicalJson(card without sig))`.
- * Returns a new object carrying the lowercase hex `sig`.
+ * Returns a new object carrying the lowercase hex `sig`. Uses the per-isolate
+ * cached CryptoKey (no per-request pkcs8 import).
  */
 export async function signPeerCard<T extends Record<string, unknown>>(
   card: T,
@@ -104,7 +207,7 @@ export async function signPeerCard<T extends Record<string, unknown>>(
 ): Promise<T & { sig: string }> {
   const { sig: _drop, ...unsigned } = card as Record<string, unknown>;
   void _drop;
-  const key = await importSigningKey(seed, false);
+  const { key } = await getCachedSigningKey(seed);
   try {
     const sigBytes = new Uint8Array(
       await crypto.subtle.sign({ name: 'Ed25519' }, key, peerCardSigningBytes(unsigned)),

@@ -16,12 +16,13 @@ android {
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Control-plane only: zero local PoW, zero analytics/Ad ID.
-        buildConfigField("String", "POOL_API_DEFAULT_URL", "\"https://gw1.pool.lemonz.example\"")
+        // Real live Cloud-LEC edge endpoint (Wave 5, Suçuk #661 — replaces fake gw1.pool.lemonz.example).
+        buildConfigField("String", "POOL_API_DEFAULT_URL", "\"https://lec-edge.lemonz-chain.workers.dev\"")
         // Bootstrap SPKI SHA-256 pins (comma-separated hex) for the first /v1/pool/pins fetch.
         // Provisioned per release; empty ⇒ fail-closed E-0510 until pinning is configured.
         buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"\"")
         // Cloud-LEC Phase 7 One-Tap bundle pins (assets/one-tap/manifest.json).
-        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"b2c0617173b55d9e5698ce959e3b2d298393579e1036eb80eb0ead2979c9d393\"")
+        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"0eba36c45f5d95b15ca97f39bd0b782d549d9cdfc7e85dae5d503ddd9aa684cb\"")
         buildConfigField("String", "ONE_TAP_BUNDLE_VERSION", "\"1.0.0\"")
         // Risk acknowledgement text version; must equal RISK_ACK_VERSION in core.
         buildConfigField("String", "RISK_ACK_VERSION", "\"p7.1\"")

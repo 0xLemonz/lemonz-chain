@@ -386,6 +386,16 @@ class DeployServiceTest {
         assertTrue(minerBody.contains("MinerDO"))
         assertTrue(minerBody.contains("MINER_DO"))
         assertTrue(minerBody.contains("ALARM_BOOST"))
+        // Wave 5: both-deploy miner auto-points at the node's self-signed /v1/peers registry.
+        assertTrue(minerBody.contains("PEERS_REGISTRY_URL"))
+        assertTrue(minerBody.contains("/v1/peers"))
+        // Wave 4/5: fresh DO ledger name lec-cloud-2, not the stale chain id.
+        assertTrue(CloudTestSupport.bodyText(nodeUpload).contains("lec-cloud-2"))
+        // Wave 5: NODE_SIGNING_KEY secret is provisioned alongside NODE_KEY (secret_text only).
+        val nodeSecretsCall = h.callsTo("/secrets-bulk").first { it.url.contains("/lec-node/") }
+        val nodeSecretsBody = CloudTestSupport.bodyText(nodeSecretsCall)
+        assertTrue(nodeSecretsBody.contains("NODE_SIGNING_KEY"))
+        assertTrue(nodeSecretsBody.contains("secret_text"))
         val schedules = h.callsTo("/schedules").filter { it.method == "PUT" }
         assertEquals(2, schedules.size)
         assertTrue(schedules.all { CloudTestSupport.bodyText(it) == "[{\"cron\":\"*/15 * * * *\"}]" })

@@ -1,0 +1,135 @@
+//! wasm-bindgen JS surface (compiled only for `wasm32-unknown-unknown`).
+//!
+//! Every export is a thin wrapper over the native-tested core in the crate root.
+//! Errors become JS `Error` objects whose message is `<code> <KIND>: <detail>`
+//! (e.g. `E-1109 PK_PIN_MISMATCH: …`), so the Worker can split on the first `:` and
+//! surface the stable `lec_code`.
+
+use crate::error::ProverError;
+use wasm_bindgen::prelude::*;
+
+fn to_js(error: ProverError) -> JsError {
+    JsError::new(&error.to_string())
+}
+
+/// `"lec-shielded-prover-wasm/1 (K=2, vk 7fb92c5d…, pk e7107e87…)"`.
+#[wasm_bindgen]
+pub fn prover_version() -> String {
+    crate::pk_store::prover_version()
+}
+
+/// Lowercase hex SHA-256 of arbitrary bytes (utility for pin checks / cache frames).
+#[wasm_bindgen]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    crate::pk_store::sha256_hex(bytes)
+}
+
+/// Compile-time SHA-256 pin of the compressed K = 2 proving key.
+#[wasm_bindgen]
+pub fn pk_sha256_pin() -> String {
+    crate::pk_store::pk_sha256_pin()
+}
+
+/// Compile-time SHA-256 pin of the canonical uncompressed K = 2 proving key.
+#[wasm_bindgen]
+pub fn pk_uncompressed_sha256_pin() -> String {
+    crate::pk_store::pk_uncompressed_sha256_pin()
+}
+
+/// Compile-time SHA-256 pin of the embedded `vk2_shielded.bin`.
+#[wasm_bindgen]
+pub fn vk2_sha256_pin() -> String {
+    crate::pk_store::vk2_sha256_pin()
+}
+
+/// Exact compressed K = 2 proving-key byte length (7,496,816).
+#[wasm_bindgen]
+pub fn pk_compressed_bytes() -> u32 {
+    crate::pk_store::PK2_BYTES as u32
+}
+
+/// Exact uncompressed K = 2 proving-key byte length (14,993,584).
+#[wasm_bindgen]
+pub fn pk_uncompressed_bytes() -> u32 {
+    crate::pk_store::PK2_UNCOMPRESSED_BYTES as u32
+}
+
+/// Hash the embedded `vk2_shielded.bin` and compare with the pinned SHA-256.
+#[wasm_bindgen]
+pub fn verify_vk_pin() -> Result<(), JsError> {
+    crate::pk_store::verify_vk_pin().map_err(to_js)
+}
+
+/// Cold path: pin-check + validated-deserialize the compressed K = 2 proving key,
+/// keep it in Worker RAM, and return the canonical 14,993,584 B uncompressed bytes
+/// for the Cache API.
+#[wasm_bindgen]
+pub fn decompress_and_serialize_pk(compressed_pk: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::pk_store::decompress_and_serialize_pk(compressed_pk).map_err(to_js)
+}
+
+/// Warm path: pin-check the cached uncompressed K = 2 proving key and load it
+/// unchecked (53 ms in wasm) into Worker RAM.
+#[wasm_bindgen]
+pub fn load_pk_uncompressed_unchecked(uncompressed_pk: &[u8]) -> Result<(), JsError> {
+    crate::pk_store::load_pk_uncompressed_unchecked(uncompressed_pk).map_err(to_js)
+}
+
+/// Blueprint §3.4 `prover_init_pk(kind, pk_bytes, compressed)` → JSON
+/// `{"ok":true,"ms":…,"mode":"compressed"|"cache","bytes":…}`.
+#[wasm_bindgen]
+pub fn prover_init_pk(
+    kind: u8,
+    pk_bytes: &[u8],
+    compressed: bool,
+) -> Result<String, JsError> {
+    crate::pk_store::prover_init_pk(kind, pk_bytes, compressed).map_err(to_js)
+}
+
+/// Blueprint §3.4 `prover_pk_uncompressed(kind)` → 14,993,584 B for the Cache API.
+#[wasm_bindgen]
+pub fn prover_pk_uncompressed(kind: u8) -> Result<Vec<u8>, JsError> {
+    crate::pk_store::prover_pk_uncompressed(kind).map_err(to_js)
+}
+
+/// Blueprint §3.4 `prover_drop_pk(kind)`.
+#[wasm_bindgen]
+pub fn prover_drop_pk(kind: u8) {
+    crate::pk_store::prover_drop_pk(kind);
+}
+
+/// Prove a canonical K = 2 `LECW1` witness (2,555 B) → canonical 404-byte `LECS1`
+/// bundle (real CSPRNG Groth16 proof, internally self-verified).
+#[wasm_bindgen]
+pub fn prove_shielded_bundle_lecs1(witness_lecw1: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_shielded_bundle_lecs1(witness_lecw1).map_err(to_js)
+}
+
+/// Blueprint §3.4 alias of [`prove_shielded_bundle_lecs1`].
+#[wasm_bindgen]
+pub fn prove_lecs1(witness: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_shielded_bundle_lecs1(witness).map_err(to_js)
+}
+
+/// Local self-check of a `LECS1` bundle against the embedded pinned `vk2` + policy.
+#[wasm_bindgen]
+pub fn verify_lecs1(bundle: &[u8]) -> bool {
+    crate::lecs1::verify_lecs1(bundle)
+}
+
+/// Blueprint §3.4 key helper → JSON `{"nk":"<hex>","owner_pk":"<hex>"}`.
+#[wasm_bindgen]
+pub fn derive_shielded_keys(seed_hex: &str, account: u32) -> Result<String, JsError> {
+    crate::keys::derive_shielded_keys(seed_hex, account).map_err(to_js)
+}
+
+/// Blueprint §3.4 commitment helper → 32-byte LE `cm` hex.
+#[wasm_bindgen]
+pub fn note_cm(
+    value_lem: u64,
+    owner_pk_hex: &str,
+    rho_hex: &str,
+    rcm_hex: &str,
+) -> Result<String, JsError> {
+    crate::keys::note_cm(value_lem, owner_pk_hex, rho_hex, rcm_hex).map_err(to_js)
+}

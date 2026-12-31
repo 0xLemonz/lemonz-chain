@@ -80,6 +80,44 @@ describe('portal live /v1 proxy — read-only GET allowlist', () => {
     expect(called).toBe(false);
   });
 
+  it('Phase 8B Wave 7C-2: EVERY local error response (400/403/404/405/502) carries x-robots-tag: noindex, nofollow', async () => {
+    const failingFetch = (async () => {
+      throw new Error('network down');
+    }) as typeof fetch;
+    let upstreamCalled = false;
+    const okFetch = (async () => {
+      upstreamCalled = true;
+      return jsonUpstream({ ok: true });
+    }) as typeof fetch;
+    const cases: Array<{ req: Request; status: number; fetch?: typeof fetch }> = [
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/tip`, { method: 'POST' }), status: 405, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/status`, { method: 'DELETE' }), status: 405, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/not-v1`), status: 400, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/tip?viewkey=secret`), status: 400, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/tx/${'aa'.repeat(32)}`), status: 403, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/unknown-route`), status: 404, fetch: okFetch },
+      { req: makeRequest(`${PORTAL_ORIGIN}/v1/tip`), status: 502, fetch: failingFetch },
+    ];
+    for (const c of cases) {
+      const res = await handleProxy(c.req, { fetchImpl: c.fetch });
+      expect(res.status, `${c.req.method} ${c.req.url}`).toBe(c.status);
+      expect(res.headers.get('x-robots-tag'), `${c.status} ${c.req.method} ${c.req.url}`).toBe('noindex, nofollow');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      if (c.status === 405) expect(res.headers.get('allow')).toBe('GET');
+    }
+    expect(upstreamCalled).toBe(false);
+
+    // A proxied 200 without an upstream x-robots-tag still carries the default, and an
+    // unsafe upstream value (`index, follow`) is dropped in favour of the default.
+    const plain = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/tip`), { fetchImpl: okFetch });
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+    const unsafeUpstream = (async () =>
+      jsonUpstream({ ok: true }, 200, { 'x-robots-tag': 'index, follow' })) as typeof fetch;
+    const evil = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/tip`), { fetchImpl: unsafeUpstream });
+    expect(evil.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+  });
+
   it('rejects non-allowlisted routes, traversal, tx lookups and secret query parameter names', async () => {
     let called = false;
     const fetchImpl = (async () => {

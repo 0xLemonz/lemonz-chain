@@ -2371,6 +2371,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lec-shielded-prover-wasm"
+version = "0.1.0"
+dependencies = [
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff",
+ "ark-groth16",
+ "ark-serialize",
+ "ark-std",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf 0.12.4",
+ "js-sys",
+ "lec-groth16-shielded",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "lec-state"
 version = "0.1.0"
 dependencies = [

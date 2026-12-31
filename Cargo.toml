@@ -19,6 +19,7 @@ members = [
     "crates/lec-mobile-ffi",
     "crates/lec-groth16-gate",
     "crates/lec-groth16-shielded",
+    "crates/lec-shielded-prover-wasm",
     "bin/lemonzd",
     "bin/lemonz-miner",
     "bin/lec-indexer",

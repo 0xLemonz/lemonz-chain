@@ -1,0 +1,30 @@
+[package]
+name = "lec-shielded-prover-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Phase 8B Wave 7C-2 — real client-side shielded (BN254 Groth16, K=2) prover compiled to wasm32-unknown-unknown: pinned pk2/vk2 artifacts, 53 ms unchecked uncompressed PK load, canonical LECW1 witness parser, real CSPRNG Groth16 prove, canonical 404-byte LECS1 bundle encoder/self-verifier"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lec-groth16-shielded = { path = "../lec-groth16-shielded" }
+ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5.0", default-features = false }
+ark-ff = { version = "0.5.0", default-features = false }
+ark-groth16 = { version = "0.5.0", default-features = false, features = ["std"] }
+ark-serialize = { version = "0.5.0", default-features = false, features = ["derive", "std"] }
+ark-std = { version = "0.5.0", default-features = false, features = ["std"] }
+rand = { version = "0.8", default-features = false, features = ["std_rng", "std"] }
+getrandom = "0.2.17"
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hkdf = "0.12"
+hex = "0.4"
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.108"
+js-sys = "0.3.85"
+getrandom = { version = "0.2.17", features = ["js"] }

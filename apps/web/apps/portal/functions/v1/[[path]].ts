@@ -30,6 +30,10 @@ export const LIVE_PROXY_HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'cross-origin-resource-policy': 'same-origin',
+  // Phase 8B Wave 7C-2: every response — including local 400/403/404/405/413/415/502
+  // errors — stays out of search indexes. An upstream `x-robots-tag` is only
+  // forwarded when it passes `isSafeUpstreamHeaderValue` (same `noindex, nofollow`).
+  'x-robots-tag': 'noindex, nofollow',
 } as const;
 
 /** Actual streamed byte cap for `POST /v1/block` — mirrors `MAX_BLOCK_BYTES` (lec-edge). */

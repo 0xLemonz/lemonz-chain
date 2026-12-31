@@ -81,8 +81,8 @@ export function PortalAmmSection({
       <div data-testid="portal-amm-public-notice">
         <Banner tone="info">
           {fa
-            ? 'در v1، توکن‌ها و معاملات AMM عمومی/شفاف (`tut…`) هستند، نه Shielded. پورتال هرگز کلید خصوصی یا عبارت بازیابی نمی‌گیرد.'
-            : 'In v1, token & AMM swaps are Public/Transparent (`tut…`), not shielded. The Portal never collects private keys or seed phrases.'}
+            ? 'این بخش AMM شفاف قدیمی روی زنجیرهٔ Shielded-Only بازنشسته شده است. پورتال هرگز کلید خصوصی یا عبارت بازیابی نمی‌گیرد.'
+            : 'This legacy transparent AMM view is retired on the Shielded-Only chain. The Portal never collects private keys or seed phrases.'}
         </Banner>
       </div>
 

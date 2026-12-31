@@ -148,18 +148,15 @@ const shieldedParamsBody: ShieldedParamsResponse = {
 };
 
 function fakeBundle(): Uint8Array {
-  const actions = [
-    { anchor: frToLe32(11n), nf: frToLe32(77n), cmOut: frToLe32(22n), valueBalance: frToLe32(250_000_000n) },
-    { anchor: frToLe32(11n), nf: frToLe32(0n), cmOut: frToLe32(33n), valueBalance: frToLe32(0n) },
-  ];
-  // Σ value_balance must equal fee_lem for parseLecs1Wire's policy mirror; fee 0:
-  // vb0 + vb1 mod q = 0 when vb1 = q - vb0; use equal zero balances to keep it simple.
-  const zeroActions = [
-    { anchor: frToLe32(11n), nf: frToLe32(77n), cmOut: frToLe32(22n), valueBalance: frToLe32(0n) },
-    { anchor: frToLe32(11n), nf: frToLe32(0n), cmOut: frToLe32(33n), valueBalance: frToLe32(0n) },
-  ];
-  void actions;
-  return encodeLecs1Wire({ kind: 2, feeLem: 0n, proof: new Uint8Array(128).fill(0x42), actions: zeroActions });
+  // Phase 14D — a wire-valid 420 B LECS3 (K=2 TRANSFER) bundle: magic LECS3, v1, kind 2, flags 0, trailer 420.
+  const b = new Uint8Array(420);
+  b.set([0x4c, 0x45, 0x43, 0x53, 0x33], 0); // "LECS3"
+  b[5] = 1;
+  b[6] = 2;
+  b[7] = 0;
+  b[416] = 420 & 0xff;
+  b[417] = (420 >> 8) & 0xff;
+  return b;
 }
 
 interface Fixture {
@@ -294,8 +291,8 @@ async function unlockPreSeededVault(c: HTMLElement): Promise<void> {
   await flush(40);
 }
 
-describe('Phase 8B Wave 7C-4 — App: real Send Shielded (LECS1) flow with the dedicated prover worker', () => {
-  it('builds the 2,555 B LECW1 witness, proves in the Web Worker, posts the 404 B LECS1 once, marks source spent and persists the pending change note', async () => {
+describe('Phase 14D — App: real Send Shielded (LECS3 / MASP v3) flow with the dedicated prover worker', () => {
+  it('builds the 2,795 B LECW3 witness, proves lecs3 in the Web Worker, posts the 420 B LECS3 once, marks source spent and persists the pending change note', async () => {
     const fx = await preseedVaultWithConfirmedNote();
     hoisted.loadWasm = async () => realWasm;
     const captured = { submitBodies: [] as Uint8Array[], submitCt: [] as string[] };
@@ -317,24 +314,18 @@ describe('Phase 8B Wave 7C-4 — App: real Send Shielded (LECS1) flow with the d
     const worker = FakeWorker.instances[0]!;
     const req = worker.posted[0]!.msg;
     expect(req.type).toBe('prove');
+    expect(req.circuit).toBe('lecs3');
     const witness = new Uint8Array(req.witness as ArrayBuffer);
-    expect(witness.length).toBe(2555);
-    expect(new TextDecoder().decode(witness.subarray(0, 5))).toBe('LECW1');
+    expect(witness.length).toBe(2795); // LECW3 K=2 TRANSFER
+    expect(new TextDecoder().decode(witness.subarray(0, 5))).toBe('LECW3');
     expect(witness[5]).toBe(1);
-    expect(witness[6]).toBe(2);
-    // action 0 spend: value_in = 10 LEC, value_out = 2.5 LEC; action 1 dummy change: value_out = 7.5 LEC.
-    const dv0 = new DataView(witness.buffer, 17 + 33, 16);
-    expect(dv0.getBigUint64(0, true)).toBe(1_000_000_000n);
-    expect(dv0.getBigUint64(8, true)).toBe(250_000_000n);
-    const a1 = 17 + 1269;
-    expect(witness[a1]).toBe(1);
-    const dv1 = new DataView(witness.buffer, a1 + 33, 16);
-    expect(dv1.getBigUint64(0, true)).toBe(0n);
-    expect(dv1.getBigUint64(8, true)).toBe(750_000_000n);
+    expect(witness[6]).toBe(2); // TRANSFER
+    expect(witness[7]).toBe(0); // flags
+    expect(witness[8]).toBe(0); // pool_out (private TRANSFER)
 
     // The worker reports real stages, then done with a wire-valid 404 B LECS1 bundle.
     const id = req.id as number;
-    worker.emit({ id, type: 'stage', stage: 'downloading_pk', elapsedMs: 50, loaded: 7496816, total: 7496816, source: 'cache' });
+    worker.emit({ id, type: 'stage', stage: 'downloading_pk', elapsedMs: 50, loaded: 8007376, total: 8007376, source: 'cache' });
     await waitFor(() => c.querySelector('[data-testid="shielded-send-progress"]')?.getAttribute('data-stage') === 'downloading_pk');
     expect(c.querySelector('[data-testid="shielded-send-pk-progress"]')?.textContent).toContain('local cache');
     worker.emit({ id, type: 'stage', stage: 'preparing_witness', elapsedMs: 60 });
@@ -346,13 +337,13 @@ describe('Phase 8B Wave 7C-4 — App: real Send Shielded (LECS1) flow with the d
 
     await waitFor(() => c.querySelector('[data-testid="shielded-send-result"]') !== null);
     expect(worker.terminated).toBe(1);
-    // Submitting stage happened (4th stage) and the POST was exactly one 404 B application/lecs1 request.
+    // Submitting stage happened and the POST was exactly one 420 B application/lecs3 request.
     expect(captured.submitBodies).toHaveLength(1);
-    expect(captured.submitCt).toEqual(['application/lecs1']);
-    expect(captured.submitBodies[0]!.length).toBe(404);
-    expect(new TextDecoder().decode(captured.submitBodies[0]!.subarray(0, 5))).toBe('LECS1');
+    expect(captured.submitCt).toEqual(['application/lecs3']);
+    expect(captured.submitBodies[0]!.length).toBe(420);
+    expect(new TextDecoder().decode(captured.submitBodies[0]!.subarray(0, 5))).toBe('LECS3');
     expect(c.querySelector('[data-testid="shielded-send-result"]')?.textContent).toContain('cd'.repeat(32));
-    expect(c.querySelector('[data-testid="shielded-send-result"]')?.textContent).toContain('404 B LECS1');
+    expect(c.querySelector('[data-testid="shielded-send-result"]')?.textContent).toContain('420 B LECS3');
     expect(c.querySelector('[data-testid="shielded-send-recipient-package"]')?.textContent).toContain(RECIPIENT);
     // (The real worker wipes its copy after proving; the main-thread witness is wiped
     // inside proveAndSubmitShielded — covered in wave8b-prover-client.test.ts.)

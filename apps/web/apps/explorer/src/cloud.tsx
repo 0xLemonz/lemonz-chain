@@ -297,42 +297,52 @@ export function NodeStatusCard({
             />
           </div>
 
-          <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="node-public-pool">
+          <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="node-shielded-only">
             <div className="mb-2 flex flex-wrap items-center gap-2">
-              <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
-                Public — not private
+              <span className="rounded-chip border border-success/60 bg-success/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-success">
+                Shielded-Only LEC
               </span>
               <span className="text-[11px] text-fg3">
-                {lang === 'fa' ? 'مقادیر واقعی روی زنجیره برای مسیر LECT1 شفاف' : 'real on-chain sums for the transparent LECT1 path'}
+                {lang === 'fa'
+                  ? 'یک سکهٔ خصوصی LEC — هیچ موجودی یا نشانی شفافی روی زنجیره نیست'
+                  : 'one private LEC coin — no transparent balance or address exists on chain'}
               </span>
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               <StatTile
-                testId="node-public-supply"
-                label="public_utxo_supply_lem"
-                value={
-                  lecFromLem(status?.public_utxo_supply_lem) !== null ? (
-                    <Mono>{lecFromLem(status?.public_utxo_supply_lem)} LEC</Mono>
-                  ) : (
-                    dash
-                  )
-                }
+                testId="node-masp-v3-enabled"
+                label="masp_v3_enabled"
+                value={typeof status?.masp_v3_enabled === 'boolean' ? <Mono>{status.masp_v3_enabled ? 'true' : 'false'}</Mono> : dash}
               />
               <StatTile
-                testId="node-faucet-minted"
-                label="faucet_minted_lem"
-                value={
-                  lecFromLem(status?.faucet_minted_lem) !== null ? (
-                    <Mono>{lecFromLem(status?.faucet_minted_lem)} LEC</Mono>
-                  ) : (
-                    dash
-                  )
-                }
+                testId="node-shielded-only-active"
+                label="shielded_only_active"
+                value={typeof status?.shielded_only_active === 'boolean' ? <Mono>{status.shielded_only_active ? 'active' : 'pre-cutover'}</Mono> : dash}
               />
               <StatTile
-                testId="node-public-tx-count"
-                label="public_tx_count"
-                value={typeof status?.public_tx_count === 'number' ? <Mono>{status.public_tx_count}</Mono> : dash}
+                testId="node-shielded-only-height"
+                label="shielded_only_height"
+                value={typeof status?.shielded_only_height === 'number' ? <Mono>{status.shielded_only_height}</Mono> : dash}
+              />
+              <StatTile
+                testId="node-shielded-pool-supply"
+                label="shielded_pool_supply_lem"
+                value={lecFromLem(status?.shielded_pool_supply_lem) !== null ? <Mono>{lecFromLem(status?.shielded_pool_supply_lem)} LEC</Mono> : dash}
+              />
+              <StatTile
+                testId="node-shielded-leaf-count"
+                label="shielded_leaf_count"
+                value={typeof status?.shielded_leaf_count === 'number' ? <Mono>{status.shielded_leaf_count}</Mono> : dash}
+              />
+              <StatTile
+                testId="node-burned-public-supply"
+                label="burned_public_supply_lem"
+                hint={
+                  lang === 'fa'
+                    ? 'عرضهٔ عمومی سوخته در کات‌اور (تاریخی — هرگز به استخر خصوصی منتقل نشد)'
+                    : 'historical pre-cutover burned supply (never swept into the private pool)'
+                }
+                value={lecFromLem(status?.burned_public_supply_lem) !== null ? <Mono>{lecFromLem(status?.burned_public_supply_lem)} LEC</Mono> : dash}
               />
             </div>
           </div>
@@ -437,8 +447,8 @@ export function ShieldedPanel({
       title={fa ? 'استخر محرمانه BN254 Groth16 (/v1/shielded/status)' : 'Shielded pool — BN254 Groth16 (/v1/shielded/status)'}
       subtitle={
         fa
-          ? 'وضعیت زندهٔ درخت یادداشت BN254 (عمق ۳۲)، نوليفایرها، تراکنش‌ها و بلاک‌های محرمانه LECS1'
-          : 'Live BN254 Poseidon1 note tree (depth 32), nullifiers, shielded txs and LECS1 blocks'
+          ? 'وضعیت زندهٔ درخت یادداشت BN254 (عمق ۳۲)، نوليفایرها، تراکنش‌ها و بلاک‌های محرمانهٔ MASP v3'
+          : 'Live BN254 Poseidon1 note tree (depth 32), nullifiers, MASP v3 shielded txs and LECS3/LECM3 blocks'
       }
       testId="shielded-panel"
       actions={
@@ -458,14 +468,12 @@ export function ShieldedPanel({
             data-testid="shielded-value-model-badge"
             title={
               fa
-                ? 'در v1 هر اکشن یک value_balance عمومی دارد؛ مبلغ انتقال خالص روی زنجیره دیده می‌شود'
-                : 'In v1 every action has a public value_balance; the net transfer amount is visible on-chain'
+                ? 'MASP v3: فرستنده، گیرنده، مبلغ و نوع دارایی در انتقال خصوصی پنهان است'
+                : 'MASP v3: sender, receiver, amount and asset type stay hidden in a private transfer'
             }
-            className="inline-flex items-center rounded-chip border border-warning/50 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning"
+            className="inline-flex items-center rounded-chip border border-success/50 bg-success/10 px-2 py-0.5 text-[10px] font-semibold text-success"
           >
-            {fa
-              ? 'v1 explicit value_balance — مبلغ خالص انتقال در v1 روی زنجیره دیده می‌شود'
-              : 'v1 explicit value_balance — net transfer amount is visible on-chain in v1'}
+            {fa ? 'MASP v3 — مبلغ و نوع دارایی پنهان' : 'MASP v3 — amount & asset hidden'}
           </span>
           <StatusPill tone={status ? 'ok' : statusError ? 'warn' : 'neutral'} dot testId="shielded-status-pill">
             {status ? (fa ? 'زنده' : 'live') : statusError ? (fa ? 'ناموجود' : 'unavailable') : fa ? 'در حال خواندن' : 'loading'}
@@ -573,25 +581,41 @@ export function ShieldedPanel({
             />
             <StatTile
               testId="shielded-total-in"
-              label="total_shielded_in_lem"
+              label="shielded_pool_supply_lem"
               value={totalInLemText !== null ? <Mono>{totalInLemText}</Mono> : <PlainDash />}
             />
             <StatTile
-              testId="shielded-p2s-count"
-              label="public_to_shielded_count"
-              value={typeof status.public_to_shielded_count === 'number' ? <Mono>{status.public_to_shielded_count}</Mono> : <PlainDash />}
-            />
-            <StatTile
-              testId="shielded-pending-shield-count"
-              label="shield_pending_count"
-              value={typeof status.shield_pending_count === 'number' ? <Mono>{status.shield_pending_count}</Mono> : <PlainDash />}
-            />
-            <StatTile
-              testId="shielded-shield-last-height"
-              label="shield_last_height"
+              testId="shielded-masp-v3-enabled"
+              label="masp_v3_enabled"
               value={
-                typeof status.shield_last_height === 'number' ? <Mono>{status.shield_last_height}</Mono> : <PlainDash />
+                typeof status.masp_v3_enabled === 'boolean' ? <Mono>{status.masp_v3_enabled ? 'true' : 'false'}</Mono> : <PlainDash />
               }
+            />
+            <StatTile
+              testId="shielded-only-active"
+              label="shielded_only_active"
+              value={
+                typeof status.shielded_only_active === 'boolean' ? (
+                  <Mono>{status.shielded_only_active ? 'active' : 'pre-cutover'}</Mono>
+                ) : (
+                  <PlainDash />
+                )
+              }
+            />
+            <StatTile
+              testId="shielded-masp-tx-count"
+              label="masp_tx_count"
+              value={typeof status.masp_tx_count === 'number' ? <Mono>{status.masp_tx_count}</Mono> : <PlainDash />}
+            />
+            <StatTile
+              testId="shielded-masp-asset-count"
+              label="masp_asset_count"
+              value={typeof status.masp_asset_count === 'number' ? <Mono>{status.masp_asset_count}</Mono> : <PlainDash />}
+            />
+            <StatTile
+              testId="shielded-burned-public-supply"
+              label="burned_public_supply_lem"
+              value={lecFromLem(status.burned_public_supply_lem) !== null ? <Mono>{lecFromLem(status.burned_public_supply_lem)} LEC</Mono> : <PlainDash />}
             />
           </div>
           <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
@@ -649,8 +673,8 @@ export function ShieldedPanel({
           <Banner tone="info" className="mt-3">
             <span data-testid="shielded-explorer-note">
               {fa
-                ? 'وریفایر واقعی BN254 Groth16 روی زنجیره فعال است (vk2/vk8 پین‌شده، تنظیم تست‌نت تک‌نفره — تشریفات MPC مین‌نت نیست). اثبات‌ها در مرورگر ساخته نمی‌شوند؛ هر LECS1 ارسالی روی لبه با لچ-گروت16-گیت تأیید می‌شود.'
-                : 'The real BN254 Groth16 verifier is live on-chain (pinned vk2/vk8, single-party testnet setup — NOT a mainnet MPC ceremony). Proofs are not generated in this browser; every submitted LECS1 is re-verified at the edge through the Groth16 gate.'}
+                ? 'زنجیرهٔ Shielded-Only است و وریفایر واقعی BN254 Groth16 (MASP v3 با ۳۶٬۸۶۷ محدودیت) روی زنجیره فعال است (vk2_v3/vk_mint_v3 پین‌شده، تنظیم تست‌نت تک‌نفره — تشریفات MPC مین‌نت نیست). اثبات‌ها در مرورگر ساخته نمی‌شوند؛ هر LECS3/LECM3/LECMA1 ارسالی روی لبه با گیت v3 تأیید می‌شود.'
+                : 'This is the Shielded-Only chain with the real BN254 Groth16 verifier (MASP v3, 36,867 constraints) live on-chain (pinned vk2_v3/vk_mint_v3, single-party testnet setup — NOT a mainnet MPC ceremony). Proofs are not generated in this browser; every submitted LECS3/LECM3/LECMA1 is re-verified at the edge through the v3 gate.'}
             </span>
           </Banner>
         </>

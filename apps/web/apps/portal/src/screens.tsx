@@ -54,8 +54,8 @@ export function HeroSection({ lang, onOpenDex }: { lang: Lang; onOpenDex: () => 
       title: lang === 'fa' ? 'محرمانه‌اول (Shielded-first)' : 'Shielded-first',
       body:
         lang === 'fa'
-          ? 'تراکنش‌های zu… با تعهدها و اثبات‌های Orchard + PQ؛ آدرس tu… فقط وقتی خودتان بخواهید شفاف است.'
-          : 'zu… transactions use commitments and Orchard + PQ proofs; a tu… address is transparent only when you choose it.',
+          ? 'یک سکهٔ خصوصی LEC: تراکنش‌های محرمانهٔ MASP v3 (Groth16 روی BN254) با یادداشت‌های cm3 و آدرس‌های zu21… و یک‌بارمصرف zuot1… — هیچ نشانی یا موجودی شفافی وجود ندارد.'
+          : 'One private LEC coin: MASP v3 shielded transactions (BN254 Groth16) with cm3 notes and zu21… / one-time zuot1… addresses — there is no transparent address or balance.',
     },
     {
       icon: 'lock' as const,
@@ -100,8 +100,8 @@ export function HeroSection({ lang, onOpenDex }: { lang: Lang; onOpenDex: () => 
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-fg2 sm:text-base">
             {lang === 'fa'
-              ? 'زنجیرهٔ حریم خصوصیِ خودحاکم: تراکنش‌های محرمانهٔ Orchard + PQ، کارمزد دقیق و کوانتیزه، اجماع PoW با نهایی‌سازی Trailing BFT، والت PWA بدون نگهدارنده و مبدل محرمانه.'
-              : 'A self-sovereign privacy chain: Orchard + PQ shielded transactions, exact quantized fees, PoW with Trailing BFT finality, a non-custodial PWA wallet and a shielded swap.'}
+              ? 'زنجیرهٔ حریم خصوصیِ خودحاکم و Shielded-Only: یک سکهٔ خصوصی LEC و توکن‌های خصوصی MASP v3، اثبات‌های Groth16 روی BN254 (LECW3/LECM3/LECMA1)، اجماع PoW با نهایی‌سازی Trailing BFT و والت PWA بدون نگهدارنده — هیچ موجودی یا نشانی شفافی وجود ندارد.'
+              : 'A self-sovereign Shielded-Only privacy chain: one private LEC coin and private MASP v3 tokens, BN254 Groth16 proofs (LECW3/LECM3/LECMA1), PoW with Trailing BFT finality and a non-custodial PWA wallet — no transparent balance or address exists.'}
           </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <a
@@ -118,7 +118,7 @@ export function HeroSection({ lang, onOpenDex }: { lang: Lang; onOpenDex: () => 
               {lang === 'fa' ? 'اکسپلورر زنجیره' : 'LEC Explorer'}
             </a>
             <Button variant="secondary" onClick={onOpenDex} data-testid="open-dex">
-              {lang === 'fa' ? 'مبدل محرمانه (Shielded Swap)' : 'Shielded Swap (DEX)'}
+              {lang === 'fa' ? 'دارایی‌های خصوصی MASP v3' : 'Private MASP v3 assets'}
             </Button>
           </div>
           <dl className="mt-6 grid grid-cols-2 gap-3 2xl:grid-cols-4">
@@ -428,7 +428,7 @@ export function DexPanel({
   return (
     <div className="space-y-4" data-testid="dex-panel">
       <SectionCard
-        title={lang === 'fa' ? 'مبدل محرمانه — Lemonz Shielded Swap' : 'Lemonz Shielded Swap'}
+        title={lang === 'fa' ? 'دارایی‌های خصوصی — Lemonz MASP v3' : 'Private assets — Lemonz MASP v3'}
         subtitle={
           lang === 'fa'
             ? 'نیت‌های محرمانه در EncryptedMempool · تسویهٔ محرمانهٔ سمت LEC · غیرامانی'

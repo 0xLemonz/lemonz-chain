@@ -168,7 +168,7 @@ export function ValuePoolsCard({
               className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning"
               data-testid="public-onchain-badge"
             >
-              Public — not private
+              Legacy pre-cutover — retired
             </span>
             <span className="text-[11px] text-fg3">
               {lang === 'fa'
@@ -239,6 +239,7 @@ export function BlockFeed({
   tip,
   genesisHash = null,
   nodeStatus = null,
+  shieldedOnlyHeight = 0,
   status,
   errorCode,
   lang = 'en',
@@ -250,6 +251,8 @@ export function BlockFeed({
   genesisHash?: string | null;
   /** Phase 8 Wave 4 (P2): live /v1/status snapshot — validators/quorum come from here, never hardcoded. */
   nodeStatus?: CloudStatusResponse | null;
+  /** Phase 14D — blocks `< shielded_only_height` are calm `Legacy Pre-Cutover Block`s. */
+  shieldedOnlyHeight?: number;
   status: LoadStatus;
   errorCode: string | null;
   lang?: Lang;
@@ -311,6 +314,14 @@ export function BlockFeed({
                     >
                       <bdi dir="ltr">{b.height}</bdi>
                     </button>
+                    {shieldedOnlyHeight > 0 && b.height < shieldedOnlyHeight ? (
+                      <span
+                        data-testid="feed-legacy-chip"
+                        className="ms-1 inline-block rounded-chip border border-borderSubtle bg-surface2 px-1.5 py-0.5 text-[10px] text-fg3"
+                      >
+                        {lang === 'fa' ? 'بلاک تاریخی پیش از کات‌اور' : 'Legacy Pre-Cutover Block'}
+                      </span>
+                    ) : null}
                   </td>
                   <td className="py-2 pe-2">
                     <MonoAddress value={`${b.hash.slice(0, 10)}…${b.hash.slice(-6)}`} />
@@ -830,12 +841,15 @@ export function BlockDetailCard({
   block,
   lang = 'en',
   errorCode,
+  shieldedOnlyHeight = 0,
   onFetchHeader,
 }: {
   height: number;
   block: BlockDetailBlock | null;
   lang?: Lang;
   errorCode: string | null;
+  /** Phase 14D — blocks `< shielded_only_height` are labelled `Legacy Pre-Cutover Block`. */
+  shieldedOnlyHeight?: number;
   onFetchHeader: () => void;
 }) {
   const fa = lang === 'fa';
@@ -843,6 +857,16 @@ export function BlockDetailCard({
   return (
     <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="block-detail">
       <div className="text-sm font-semibold text-fg">{fa ? `بلاک #${height}` : `Block #${height}`}</div>
+      {shieldedOnlyHeight > 0 && height < shieldedOnlyHeight ? (
+        <div
+          data-testid="block-legacy-banner"
+          className="mt-1 inline-block rounded-chip border border-borderSubtle bg-surface2 px-2 py-0.5 text-[10px] text-fg3"
+        >
+          {fa
+            ? `Legacy Pre-Cutover Block — بلاک تاریخی پیش از کات‌اور Shielded-Only (H = ${shieldedOnlyHeight})`
+            : `Legacy Pre-Cutover Block — historical block before the Shielded-Only cutover (H = ${shieldedOnlyHeight})`}
+        </div>
+      ) : null}
       {block ? (
         <div className="mt-2 space-y-1">
           <div>
@@ -883,7 +907,7 @@ export function BlockDetailCard({
                 SHIELD
               </span>
               <span className="text-[11px] text-fg3">
-                {fa ? 'ورودی پابلیک → محرمانه (t→z) در این بلاک: ' : 'Public → Private (t→z) deposits in this block: '}
+                {fa ? 'ورودی تاریخی Shield (t→z) پیش از کات‌اور در این بلاک: ' : 'Legacy pre-cutover Shield (t→z) deposits in this block: '}
                 <bdi dir="ltr" className="font-mono tabular-nums text-fg" data-testid="block-shield-count">
                   {block.shield_tx_count}
                 </bdi>
@@ -907,10 +931,10 @@ export function BlockDetailCard({
                   className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning"
                   data-testid="block-public-badge"
                 >
-                  Public — not private
+                  Legacy pre-cutover — retired
                 </span>
                 <span className="text-[11px] text-fg3">
-                  {fa ? 'تراکنش‌های عمومی LECT1 در این بلاک: ' : 'public LECT1 txs in this block: '}
+                  {fa ? 'تراکنش‌های تاریخی LECT1 پیش از کات‌اور در این بلاک: ' : 'legacy pre-cutover LECT1 txs in this block: '}
                   <bdi dir="ltr" className="font-mono text-fg" data-testid="block-public-tx-count">
                     {publicTxs.length}
                   </bdi>

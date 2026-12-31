@@ -38,8 +38,31 @@ export const LIVE_PROXY_HEADERS = {
 export const ALLOWED_SHIELDED_GET_PATHS: readonly string[] = [
   '/v1/shielded/status',
   '/v1/shielded/params',
+  '/v1/shielded/v3/params',
   '/v1/shielded/leaves',
 ];
+
+/**
+ * Phase 14D — Shielded-Only chain (`410 GONE E-1116 SHIELDED_ONLY_CHAIN`).
+ * Deprecated public read routes are refused honestly in the explorer proxy.
+ */
+export const SHIELDED_ONLY_DEPRECATED_EXACT: readonly string[] = [
+  '/v1/public/account',
+  '/v1/faucet/balance',
+  '/v1/tokens',
+  '/v1/pools',
+  '/v1/pools/quote',
+];
+export const SHIELDED_ONLY_DEPRECATED_PATTERNS: readonly RegExp[] = [
+  /^\/v1\/balances\/[0-9a-f]{40}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}$/,
+  /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
+  /^\/v1\/pools\/[0-9a-f]{64}$/,
+];
+
+export function isShieldedOnlyDeprecatedPath(pathname: string): boolean {
+  return SHIELDED_ONLY_DEPRECATED_EXACT.includes(pathname) || SHIELDED_ONLY_DEPRECATED_PATTERNS.some((re) => re.test(pathname));
+}
 
 /** Bound for `limit` on `GET /v1/shielded/leaves` (mirrors `SHIELDED_LEAVES_MAX_LIMIT`). */
 export const SHIELDED_LEAVES_MAX_LIMIT = 512;
@@ -374,6 +397,14 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
     } else if (url.search !== '') {
       return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
     }
+  }
+  // Phase 14D — Shielded-Only: deprecated public Pool/Turnstile/Tokens/AMM reads ⇒ 410 E-1116.
+  if (isShieldedOnlyDeprecatedPath(url.pathname)) {
+    return jsonError(
+      410,
+      'E-1116',
+      `SHIELDED_ONLY_CHAIN: ${url.pathname} is retired on the Shielded-Only chain — use MASP v3 shielded endpoints only`,
+    );
   }
   if (isTokenPoolGetPath(url.pathname)) {
     const qErr = validateTokenPoolQuery(url);

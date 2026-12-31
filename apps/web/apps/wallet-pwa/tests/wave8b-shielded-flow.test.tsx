@@ -93,10 +93,10 @@ describe('Phase 8B Wave 7C-4 — ShieldedPoolCard: real shielded wallet + Send S
     expect(html).toContain('confirmed · leaf #0');
     expect(html).toContain('pending — waiting for a block');
     expect(html).toContain('Request Shielded 10 LEC (Faucet)');
-    expect(html).toContain('Public Mint → Private Spend (testnet only)');
+    expect(html).toContain('Client-blind mint (LECSM1) — testnet');
     // Both honest badges stay visible.
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
-    expect(html).toContain('v1 explicit value_balance');
+    expect(html).toContain('MASP v3 — amount &amp; asset hidden');
     // Raw drawer still present.
     expect(html).toContain('data-testid="shielded-raw-drawer"');
     // Switch form: valid recipient + amount ≤ spendable → enabled.
@@ -182,7 +182,7 @@ describe('Phase 8B Wave 7C-4 — ShieldedPoolCard: real shielded wallet + Send S
       <ShieldedPoolCard {...baseProps} flow={makeFlow({ sendState: { phase: 'submitting_lecs1', elapsedMs: 20000 }, sendBusy: true })} />,
     );
     expect(submitting).toContain('data-stage="submitting_lecs1"');
-    expect(submitting).toContain('Submitting LECS1 bundle to /v1/submit');
+    expect(submitting).toContain('Submitting bundle to /v1/submit');
   });
 
   it('renders the real done payload (txid, 404 B bundle, change, recipient package JSON) and error/cancelled states', () => {
@@ -194,7 +194,7 @@ describe('Phase 8B Wave 7C-4 — ShieldedPoolCard: real shielded wallet + Send S
             phase: 'done',
             elapsedMs: 23100,
             txid: 'ef'.repeat(32),
-            bundleBytes: 404,
+            bundleBytes: 420,
             changeLem: '750000000',
             recipientPackage: {
               cm_hex: CM_A,
@@ -208,9 +208,9 @@ describe('Phase 8B Wave 7C-4 — ShieldedPoolCard: real shielded wallet + Send S
       />,
     );
     expect(done).toContain('data-testid="shielded-send-result"');
-    expect(done).toContain('LECS1 bundle accepted into the shielded mempool');
+    expect(done).toContain('LECS3 bundle accepted into the shielded mempool');
     expect(done).toContain('ef'.repeat(32));
-    expect(done).toContain('404 B LECS1');
+    expect(done).toContain('420 B LECS3');
     expect(done).toContain('7.5 LEC');
     expect(done).toContain('data-testid="shielded-send-recipient-package"');
     expect(done).toContain('data-testid="shielded-send-recipient-package-json"');
@@ -284,9 +284,9 @@ describe('Phase 8B Wave 7C-4 — ShieldedPoolCard: real shielded wallet + Send S
   it('renders Persian RTL labels for the real flow', () => {
     const html = renderToStaticMarkup(<ShieldedPoolCard {...baseProps} lang="fa" flow={makeFlow()} />);
     expect(html).toContain('کیف پول محرمانه');
-    expect(html).toContain('ارسال محرمانه (LECS1)');
+    expect(html).toContain('ارسال محرمانه (LECS3 / MASP v3)');
     expect(html).toContain('درخواست ۱۰ LEC محرمانه (Faucet)');
-    expect(html).toContain('Public Mint → Private Spend (testnet only)');
+    expect(html).toContain('ضرب کلاینت‌کور (LECSM1) — تست‌نت');
     expect(html).toContain('10 LEC');
   });
 });

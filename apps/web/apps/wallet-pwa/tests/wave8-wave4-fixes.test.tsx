@@ -245,11 +245,11 @@ describe('Phase 8 Wave 4 — P1: WASM-ready guard on onboarding/unlock CTAs', ()
   });
 });
 
-describe('Phase 8 Wave 4 — P2: Live Testnet node card refreshes together with the public account', () => {
-  it('updates Live Testnet node tip/finalized height when the Public LEC Refresh confirms a newer block', async () => {
+describe('Phase 14D — Live Testnet node card refresh (Shielded-Only: no public account polling)', () => {
+  it('updates Live Testnet node tip/finalized height on its own Refresh with exactly one /v1/status call and zero public-account requests', async () => {
     let tip = 10;
     let statusCalls = 0;
-    let accountCalls = 0;
+    let publicCalls = 0;
     const seen: string[] = [];
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -259,16 +259,9 @@ describe('Phase 8 Wave 4 — P2: Live Testnet node card refreshes together with 
         statusCalls += 1;
         return jsonResponse(statusBody(tip));
       }
-      if (url.startsWith('/v1/public/account')) {
-        accountCalls += 1;
-        const m = /address=([^&]+)/.exec(url);
-        const address = m ? decodeURIComponent(m[1]!) : '';
-        return jsonResponse(accountBody(address, tip));
-      }
-      if (url.startsWith('/v1/faucet/balance')) {
-        const m = /address=([^&]+)/.exec(url);
-        const address = m ? decodeURIComponent(m[1]!) : '';
-        return jsonResponse(faucetBalanceBody(address));
+      if (url.startsWith('/v1/public/account') || url.startsWith('/v1/faucet/balance')) {
+        publicCalls += 1;
+        return jsonResponse({ ok: false }, 410);
       }
       return jsonResponse({ ok: true });
     }) as typeof fetch;
@@ -279,41 +272,16 @@ describe('Phase 8 Wave 4 — P2: Live Testnet node card refreshes together with 
     await waitFor(() => (c.querySelector('[data-testid="create-wallet"]') as HTMLButtonElement | null)?.disabled === false);
     click(c.querySelector('[data-testid="create-wallet"]'));
 
-    // Wallet ready → Home tab with Live Testnet node card showing the initial snapshot (height 10).
-    await waitFor(() => c.querySelector('[data-testid="live-node-height"]') !== null);
     await waitFor(() => c.querySelector('[data-testid="live-node-height"]')?.textContent === '10');
-    // Public Ed25519 identity derivation finishes asynchronously → public-refresh becomes enabled.
-    await waitFor(() => {
-      const b = c.querySelector('[data-testid="public-refresh"]') as HTMLButtonElement | null;
-      return b !== null && b.disabled === false;
-    });
-    // Let the initial public-account effect settle before measuring the refresh delta.
     await flush(40);
+    expect(publicCalls).toBe(0);
 
     const statusBefore = statusCalls;
-    const accountBefore = accountCalls;
-    tip = 11; // a new block confirmed on the node
-
-    click(c.querySelector('[data-testid="public-refresh"]'));
-
-    // P2: the node card must now show the new tip 11 without clicking the node card Refresh.
-    await waitFor(() => c.querySelector('[data-testid="live-node-height"]')?.textContent === '11');
-    const liveValues = c.querySelector('[data-testid="live-node-values"]')?.textContent ?? '';
-    expect(liveValues).toContain('11');
-    expect(liveValues).toContain('10'); // finalized height 10
-
-    // Exactly one /v1/status and one /v1/public/account request per refresh — no request storm.
-    expect(statusCalls - statusBefore).toBe(1);
-    expect(accountCalls - accountBefore).toBe(1);
-    await flush(50);
-    expect(statusCalls - statusBefore).toBe(1);
-
-    // The node card Refresh button itself refreshes /v1/status exactly once.
-    tip = 12;
-    const statusBeforeBtn = statusCalls;
+    tip = 11;
     click(c.querySelector('[data-testid="live-node-refresh"]'));
-    await waitFor(() => c.querySelector('[data-testid="live-node-height"]')?.textContent === '12');
-    expect(statusCalls - statusBeforeBtn).toBe(1);
-    expect(seen.some((u) => u.startsWith('/v1/status'))).toBe(true);
+    await waitFor(() => c.querySelector('[data-testid="live-node-height"]')?.textContent === '11');
+    expect(statusCalls - statusBefore).toBe(1);
+    expect(publicCalls).toBe(0);
+    expect(seen.some((u) => u.startsWith('/v1/public/account'))).toBe(false);
   });
 });

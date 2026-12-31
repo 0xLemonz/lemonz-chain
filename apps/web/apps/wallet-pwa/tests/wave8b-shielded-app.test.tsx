@@ -385,7 +385,7 @@ describe('Phase 8B Wave 7C-4 — App: Client-Blind shielded faucet saves the not
 });
 
 describe('Cleanup — Receive & Send tabs lead with the real BN254 / LECT1 flows and collapse legacy Halo2', () => {
-  it('Home keeps the legacy Halo2 sync inspector collapsed, Receive shows owner_pk then tut…, Send shows LECS1 then LECT1 then legacy zu…', async () => {
+  it('Shielded-Only layout: Home has one Private LEC card + collapsed legacy Halo2, Receive leads with zuot1… then owner_pk (zero public card), Send is Shielded (LECS3) only', async () => {
     hoisted.store = new MemoryVaultRecordStore();
     hoisted.loadWasm = async () => realWasm;
     const leaves = { leaves: [], note_root: ROOT_EMPTY, note_tree_size: 0, total: 0 };
@@ -400,45 +400,45 @@ describe('Cleanup — Receive & Send tabs lead with the real BN254 / LECT1 flows
     click(c.querySelector('[data-testid="create-wallet"]'));
     await waitFor(() => c.querySelector('[data-testid="shielded-owner-pk"]') !== null);
 
-    // ---- Home: real tiles on top, legacy Halo2 sync inspector collapsed below Public LEC ----
-    expect(c.querySelector('[data-testid="balance-total"]')).not.toBeNull();
+    // ---- Home: unified Private LEC tiles, zero Public tile/card, legacy Halo2 sync collapsed below ----
     expect(c.querySelector('[data-testid="balance-private"]')).not.toBeNull();
-    expect(c.querySelector('[data-testid="balance-public"]')).not.toBeNull();
     expect(c.querySelector('[data-testid="balance-pending"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-notes"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-legacy"]')).not.toBeNull();
+    expect(c.querySelector('[data-testid="balance-public"]')).toBeNull();
+    expect(c.querySelector('[data-testid="balance-total"]')).toBeNull();
+    expect(c.querySelector('[data-testid="public-lec-card"]')).toBeNull();
+    expect(c.querySelector('[data-testid="masp-assets-card"]')).not.toBeNull();
+    expect(c.textContent ?? '').not.toContain('tut…');
     const legacySync = c.querySelector('[data-testid="legacy-halo2-sync-details"]') as HTMLDetailsElement | null;
     expect(legacySync).not.toBeNull();
     expect(legacySync!.open).toBe(false);
-    const publicCard = c.querySelector('[data-testid="public-lec-card"]')!;
-    expect(publicCard.compareDocumentPosition(legacySync!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const assetsCard = c.querySelector('[data-testid="masp-assets-card"]')!;
+    expect(assetsCard.compareDocumentPosition(legacySync!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // ---- Receive: real Shielded owner_pk first, real Public tut… second, legacy Halo2 drawer last ----
+    // ---- Receive: one-time zuot1… primary, then shielded owner_pk, legacy Halo2 drawer last; no public card ----
     click(navItem(c, 'Receive'));
     await waitFor(() => c.querySelector('[data-testid="receive-shielded-key"]') !== null);
+    expect(c.querySelector('[data-testid="receive-public-card"]')).toBeNull();
+    const rOneTime = c.querySelector('[data-testid="receive-onetime-card"]')!;
     const rShielded = c.querySelector('[data-testid="receive-shielded-card"]')!;
-    const rPublic = c.querySelector('[data-testid="receive-public-card"]')!;
     const rLegacy = c.querySelector('[data-testid="legacy-halo2-receive-details"]') as HTMLDetailsElement;
-    expect(rShielded.compareDocumentPosition(rPublic) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(rPublic.compareDocumentPosition(rLegacy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rOneTime.compareDocumentPosition(rShielded) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rShielded.compareDocumentPosition(rLegacy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(rLegacy.open).toBe(false);
     expect(c.querySelector('[data-testid="receive-shielded-key"]')?.textContent ?? '').toMatch(/^[0-9a-f]{64}$/);
-    expect(c.querySelector('[data-testid="receive-public-address"]')?.textContent ?? '').toMatch(/^tut1/);
+    expect(rOneTime.textContent).toContain('One-Time Address');
     expect(rShielded.textContent).toContain('Copy Shielded Key');
-    expect(rPublic.textContent).toContain('Public — not private');
 
-    // ---- Send: real Shielded LECS1 form first, real Public LECT1 second, legacy Halo2 drawer last ----
+    // ---- Send: Shielded Transfer (LECS3) only — no public send card, no legacy send drawer ----
     click(navItem(c, 'Send'));
     await waitFor(() => c.querySelector('[data-testid="send-tab"]') !== null);
     const sShielded = c.querySelector('[data-testid="shielded-send-section"]')!;
-    const sPublic = c.querySelector('[data-testid="public-send-card"]')!;
-    const sLegacy = c.querySelector('[data-testid="legacy-halo2-send-details"]') as HTMLDetailsElement;
     expect(sShielded).not.toBeNull();
-    expect(sPublic).not.toBeNull();
-    expect(sLegacy).not.toBeNull();
-    expect(sShielded.compareDocumentPosition(sPublic) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(sPublic.compareDocumentPosition(sLegacy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(sLegacy.open).toBe(false);
-    expect(sShielded.textContent).toContain('Send Shielded (LECS1) — BN254 Groth16');
-    expect(sPublic.textContent).toContain('Public — not private');
-    expect(sLegacy.textContent).toContain('Advanced — legacy Halo2 zu… preview');
+    expect(c.querySelector('[data-testid="public-send-card"]')).toBeNull();
+    expect(c.querySelector('[data-testid="legacy-halo2-send-details"]')).toBeNull();
+    expect(sShielded.textContent).toContain('Send Shielded (LECS3 / MASP v3)');
+    expect(sShielded.textContent).toContain('fee 0');
   });
 });
+

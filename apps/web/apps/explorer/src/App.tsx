@@ -261,7 +261,6 @@ export default function App() {
       return;
     }
     const client = new IndexerClient(transport);
-    setPoolsStatus('loading');
     setFeedStatus('loading');
 
     // ---- live indexer: /v1/tip + /v1/compact + genesis --------------------------------
@@ -295,22 +294,6 @@ export default function App() {
       setGenesisHash(null);
       setFeedStatus('error');
       setFeedError(code);
-    }
-
-    // ---- /v1/value-pools ---------------------------------------------------------------
-    try {
-      const vp = await client.valuePools();
-      setPools(vp);
-      setPoolsStatus('ok');
-      setPoolsError(null);
-      const n = (vp as unknown as { snapshot?: { provenance?: string } }).snapshot;
-      setProvenance(n?.provenance?.toLowerCase() === 'state' ? 'state' : 'fetch');
-    } catch (e) {
-      if (isAbortError(e)) return;
-      setPoolsStatus('error');
-      setPoolsError(fetchErrorCode(e, 'E-0404'));
-      setPools(null);
-      setProvenance(null);
     }
 
     // ---- /v1/fee-schedule -------------------------------------------------------------
@@ -575,11 +558,6 @@ export default function App() {
       setPoolsListStatus('error');
     }
   }, [transport, wasmReady]);
-
-  useEffect(() => {
-    if (route.name === 'tokens' && wasmReady) void fetchTokensPools();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route.name, wasmReady, trustState, fetchTokensPools]);
 
   const navItems: UiNavItem[] = EXPLORER_NAV.map((n) => {
     const active = route.name === n.key || (n.key === 'home' && route.name === 'block');
@@ -1037,26 +1015,12 @@ export default function App() {
             lang={lang}
             onRetry={() => void fetchAll()}
           />
-          <TurnstileCard
-            status={shieldedStatus}
-            pools={pools}
-            errorCode={shieldedError ?? poolsError}
-            lang={lang}
-            onRetry={() => void fetchAll()}
-          />
-          <ValuePoolsCard
-            pools={pools}
-            status={poolsStatus}
-            errorCode={poolsError}
-            provenance={provenance}
-            lang={lang}
-            onRetry={() => void fetchAll()}
-          />
           <BlockFeed
             page={page}
             tip={tip}
             genesisHash={genesisHash}
             nodeStatus={nodeStatus}
+            shieldedOnlyHeight={shieldedStatus?.shielded_only_height ?? 0}
             status={feedStatus}
             errorCode={feedError}
             lang={lang}
@@ -1068,6 +1032,7 @@ export default function App() {
               height={route.height}
               block={page?.blocks.find((b) => b.height === route.height) ?? null}
               lang={lang}
+              shieldedOnlyHeight={shieldedStatus?.shielded_only_height ?? 0}
               errorCode={blockDetailError}
               onFetchHeader={() => handleFetchBlockHeader(route.height!)}
             />
@@ -1135,16 +1100,16 @@ export default function App() {
       {route.name === 'dex' ? <ExplorerDexCard lang={lang} portalUrl={PORTAL_URL} /> : null}
 
       {route.name === 'tokens' ? (
-        <TokensPoolsPanel
-          lang={lang}
-          tokens={tokensList}
-          tokensError={tokensError}
-          tokensStatus={tokensStatus}
-          pools={poolsList}
-          poolsError={poolsListError}
-          poolsStatus={poolsListStatus}
-          onRetry={() => void fetchTokensPools()}
-        />
+        <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="explorer-shielded-only-notice">
+          <div className="text-sm font-semibold text-fg">
+            {lang === 'fa' ? 'توکن‌های خصوصی MASP v3' : 'Private MASP v3 tokens'}
+          </div>
+          <p className="mt-2 leading-5 text-fg3">
+            {lang === 'fa'
+              ? 'زنجیره Shielded-Only است: فهرست عمومی توکن‌ها و AMM شفاف حذف شده‌اند. هر توکن خصوصی با کارخانهٔ LECMA1 در کیف‌پول ساخته می‌شود و موجودی‌ها فقط به‌صورت یادداشت‌های محرمانهٔ cm3 در استخر MASP هستند؛ فقط کل عرضه/سقف (turnstile) و رویداد ساخت دارایی عمومی است.'
+              : 'The chain is Shielded-Only: the public token list and transparent AMM are removed. Private tokens are created with the LECMA1 factory in the wallet and balances exist only as private cm3 shielded notes in the MASP pool; only total/max supply (turnstile) and the asset-creation event are public.'}
+          </p>
+        </section>
       ) : null}
 
       {route.name === 'mempool' ? <ExplorerMempoolCard lang={lang} onHome={() => navigate({ name: 'home' })} /> : null}

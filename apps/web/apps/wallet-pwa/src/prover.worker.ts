@@ -29,7 +29,12 @@
 import {
   LECW1_K2_WITNESS_BYTES,
   LECW2_K2_WITNESS_BYTES,
+  LECW3F_K2_WITNESS_BYTES,
+  LECW3_K2_WITNESS_BYTES,
   LECS2_K2_BUNDLE_BYTES,
+  LECM3_BUNDLE_BYTES,
+  LECS3_K2_BUNDLE_BYTES,
+  LEMW3_WITNESS_BYTES,
   PK2_CACHE_NAME,
   PK2_CACHE_URL,
   PK2_COMPRESSED_BYTES,
@@ -42,16 +47,33 @@ import {
   PK2_V2_SHA256_PIN,
   PK2_V2_UNCOMPRESSED_BYTES,
   PK2_V2_UNCOMPRESSED_SHA256_PIN,
+  PK2_V3_CACHE_NAME,
+  PK2_V3_CACHE_URL,
+  PK2_V3_COMPRESSED_BYTES,
+  PK2_V3_SHA256_PIN,
+  PK2_V3_UNCOMPRESSED_BYTES,
+  PK2_V3_UNCOMPRESSED_SHA256_PIN,
+  PK_MINT_V3_CACHE_NAME,
+  PK_MINT_V3_CACHE_URL,
+  PK_MINT_V3_COMPRESSED_BYTES,
+  PK_MINT_V3_SHA256_PIN,
+  PK_MINT_V3_UNCOMPRESSED_BYTES,
+  PK_MINT_V3_UNCOMPRESSED_SHA256_PIN,
   PROVER_PK_URL,
   PROVER_PK_V2_URL,
+  PROVER_PK_V3_URL,
+  PROVER_PK_MINT_V3_URL,
   PROVER_WASM_BIN_URL,
   PROVER_WASM_JS_URL,
   ProverError,
   VK2_SHA256_PIN,
   VK2_V2_SHA256_PIN,
+  VK2_V3_SHA256_PIN,
+  VK_MINT_V3_SHA256_PIN,
   encodePkCacheFrame,
   sha256HexOf,
   verifyPkCacheFrame,
+  type ProverCircuit,
   type ProverEventMsg,
   type ProverRequestMsg,
   type ProverStageMsg,
@@ -60,6 +82,8 @@ import {
 
 const LECW1_MAGIC = 'LECW1';
 const LECW2_MAGIC = 'LECW2';
+const LECW3_MAGIC = 'LECW3';
+const LECW3F_MAGIC = 'LECW3F';
 
 interface WorkerScopeLike {
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -335,6 +359,147 @@ async function ensureProvingKeyV2(mod: ProverWasmModule, emit: EmitStage): Promi
   }
 }
 
+// ───────────────────────────── v3 proving keys (Phase 14D) ─────────────────────────────
+
+interface V3SlotCfg {
+  url: string;
+  cacheName: string;
+  cacheUrl: string;
+  compressedBytes: number;
+  compressedPin: string;
+  uncompressedBytes: number;
+  uncompressedPin: string;
+  vkPin: string;
+  label: string;
+}
+
+const V3_SLOT_CFG: readonly V3SlotCfg[] = [
+  {
+    url: PROVER_PK_V3_URL,
+    cacheName: PK2_V3_CACHE_NAME,
+    cacheUrl: PK2_V3_CACHE_URL,
+    compressedBytes: PK2_V3_COMPRESSED_BYTES,
+    compressedPin: PK2_V3_SHA256_PIN,
+    uncompressedBytes: PK2_V3_UNCOMPRESSED_BYTES,
+    uncompressedPin: PK2_V3_UNCOMPRESSED_SHA256_PIN,
+    vkPin: VK2_V3_SHA256_PIN,
+    label: 'v3 (ShieldedActionCircuitV3)',
+  },
+  {
+    url: PROVER_PK_MINT_V3_URL,
+    cacheName: PK_MINT_V3_CACHE_NAME,
+    cacheUrl: PK_MINT_V3_CACHE_URL,
+    compressedBytes: PK_MINT_V3_COMPRESSED_BYTES,
+    compressedPin: PK_MINT_V3_SHA256_PIN,
+    uncompressedBytes: PK_MINT_V3_UNCOMPRESSED_BYTES,
+    uncompressedPin: PK_MINT_V3_UNCOMPRESSED_SHA256_PIN,
+    vkPin: VK_MINT_V3_SHA256_PIN,
+    label: 'v3 mint (MintNoteCircuit)',
+  },
+];
+
+function v3SlotOf(circuit: ProverCircuit): number | null {
+  if (circuit === 'lecm3') return 1;
+  if (circuit === 'lecs3') return 0;
+  return null;
+}
+
+async function ensureProvingKeyV3(mod: ProverWasmModule, slot: number, emit: EmitStage): Promise<void> {
+  const cfg = V3_SLOT_CFG[slot];
+  if (!cfg) throw new ProverError('E-1113', `unknown v3 proving-key slot ${slot}`);
+  if (typeof mod.prover_init_pk_v3 !== 'function' || typeof mod.prove_lecs3 !== 'function') {
+    throw new ProverError('E-1109', 'PROVER_V3_UNAVAILABLE: this prover wasm has no MASP v3 exports');
+  }
+  // Pin-check the embedded v3 verification keys + compiled compressed-pk pins.
+  if (
+    mod.vk_v3_sha256_pin(slot) !== cfg.vkPin ||
+    mod.pk_v3_sha256_pin(slot) !== cfg.compressedPin ||
+    mod.pk_v3_uncompressed_sha256_pin(slot) !== cfg.uncompressedPin ||
+    mod.pk_v3_compressed_bytes(slot) !== cfg.compressedBytes ||
+    mod.pk_v3_uncompressed_bytes(slot) !== cfg.uncompressedBytes
+  ) {
+    throw new ProverError('E-1109', 'PK_PIN_MISMATCH: wasm v3 pin differs from the wallet constants');
+  }
+  // Warm path: Cache API frame `sha256(uncompressed) || uncompressed`.
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(cfg.cacheName);
+      const hit = await cache.match(cfg.cacheUrl);
+      if (hit) {
+        const frame = new Uint8Array(await hit.arrayBuffer());
+        if (frame.length === 32 + cfg.uncompressedBytes) {
+          let digestHex = '';
+          for (let i = 0; i < 32; i++) digestHex += frame[i]!.toString(16).padStart(2, '0');
+          const payload = frame.slice(32);
+          if (digestHex === cfg.uncompressedPin && (await sha256HexOf(payload)) === cfg.uncompressedPin) {
+            emit('downloading_pk', {
+              source: 'cache',
+              loaded: payload.length,
+              total: payload.length,
+              message: `${cfg.label} proving key loaded from local cache (integrity verified)`,
+            });
+            mod.prover_init_pk_v3(slot, payload, false);
+            return;
+          }
+        }
+        try {
+          await cache.delete(cfg.cacheUrl);
+        } catch {
+          /* best effort */
+        }
+      }
+    } catch {
+      /* Cache API unavailable — fall through to the cold verified fetch */
+    }
+  }
+  const compressed = await fetchCompressedPkWithProgress(cfg.url, cfg.compressedBytes, emit);
+  if (compressed.length !== cfg.compressedBytes) {
+    throw new ProverError('E-1109', `PK_PIN_MISMATCH: compressed ${cfg.label} pk is ${compressed.length} B, expected ${cfg.compressedBytes} B`);
+  }
+  emit('downloading_pk', {
+    source: 'network',
+    loaded: compressed.length,
+    total: cfg.compressedBytes,
+    message: `verifying ${cfg.label} SHA-256 pin`,
+  });
+  const actualPin = await sha256HexOf(compressed);
+  if (actualPin !== cfg.compressedPin) {
+    throw new ProverError(
+      'E-1109',
+      `PK_PIN_MISMATCH: ${cfg.label} pk SHA-256 ${actualPin.slice(0, 16)}… != pinned ${cfg.compressedPin.slice(0, 16)}…`,
+    );
+  }
+  emit('downloading_pk', {
+    source: 'network',
+    loaded: cfg.compressedBytes,
+    total: cfg.compressedBytes,
+    message: `deserializing ${cfg.label} proving key (first run only)`,
+  });
+  // Pin-checked + validated deserialize inside the wasm (slot 0 / slot 1).
+  mod.prover_init_pk_v3(slot, compressed, true);
+  const uncompressed = mod.prover_pk_uncompressed_v3(slot);
+  if (!(uncompressed instanceof Uint8Array) || uncompressed.length !== cfg.uncompressedBytes) {
+    throw new ProverError('E-1109', `PK_DESERIALIZE: unexpected ${cfg.label} uncompressed length ${uncompressed?.length ?? 0}`);
+  }
+  const uncompressedPin = await sha256HexOf(uncompressed);
+  if (uncompressedPin !== cfg.uncompressedPin) {
+    throw new ProverError('E-1109', `PK_PIN_MISMATCH: uncompressed ${cfg.label} pk SHA-256 ${uncompressedPin.slice(0, 16)}… != pinned`);
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(cfg.cacheName);
+      const digest = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) digest[i] = parseInt(uncompressedPin.slice(i * 2, i * 2 + 2), 16);
+      const frame = new Uint8Array(32 + uncompressed.length);
+      frame.set(digest, 0);
+      frame.set(uncompressed, 32);
+      await cache.put(cfg.cacheUrl, new Response(frame as unknown as BodyInit, { headers: { 'content-type': 'application/octet-stream' } }));
+    } catch {
+      /* Cache API quota/unavailable — the warm path is an optimization only */
+    }
+  }
+}
+
 function codeOf(e: unknown): string {
   if (e && typeof e === 'object' && typeof (e as { code?: unknown }).code === 'string') {
     const c = (e as { code: string }).code;
@@ -347,7 +512,7 @@ function codeOf(e: unknown): string {
 
 async function handleProve(msg: ProverRequestMsg): Promise<void> {
   const id = msg.id;
-  const version = msg.version === 2 ? 2 : 1;
+  const circuit: ProverCircuit = msg.circuit ?? (msg.version === 2 ? 'lecs2' : 'lecs1');
   const start = Date.now();
   const emit: EmitStage = (stage, extra) => {
     const ev: ProverStageMsg = { id, type: 'stage', stage, elapsedMs: Date.now() - start, ...(extra ?? {}) };
@@ -356,12 +521,44 @@ async function handleProve(msg: ProverRequestMsg): Promise<void> {
   let witnessView: Uint8Array | null = null;
   try {
     const mod = await loadWasm();
-    if (version === 2) await ensureProvingKeyV2(mod, emit);
+    const v3Slot = v3SlotOf(circuit);
+    if (v3Slot !== null) await ensureProvingKeyV3(mod, v3Slot, emit);
+    else if (circuit === 'lecs2') await ensureProvingKeyV2(mod, emit);
     else await ensureProvingKey(mod, emit);
 
     emit('preparing_witness');
     witnessView = new Uint8Array(msg.witness);
-    if (version === 2) {
+
+    let bundle: Uint8Array;
+    let expectedBundleBytes: number;
+    if (circuit === 'lecs3') {
+      if (witnessView.length !== LECW3_K2_WITNESS_BYTES && witnessView.length !== LECW3F_K2_WITNESS_BYTES) {
+        throw new ProverError(
+          'E-1113',
+          `WITNESS_INVALID: expected ${LECW3_K2_WITNESS_BYTES} B LECW3 or ${LECW3F_K2_WITNESS_BYTES} B LECW3F, got ${witnessView.length} B`,
+        );
+      }
+      const magic = String.fromCharCode(...witnessView.subarray(0, witnessView.length === LECW3F_K2_WITNESS_BYTES ? 6 : 5));
+      if (witnessView.length === LECW3_K2_WITNESS_BYTES && magic !== LECW3_MAGIC) {
+        throw new ProverError('E-1113', 'WITNESS_INVALID: bad LECW3 magic');
+      }
+      if (witnessView.length === LECW3F_K2_WITNESS_BYTES && magic !== LECW3F_MAGIC) {
+        throw new ProverError('E-1113', 'WITNESS_INVALID: bad LECW3F magic');
+      }
+      emit('proving_groth16');
+      bundle = mod.prove_lecs3(witnessView);
+      expectedBundleBytes = LECS3_K2_BUNDLE_BYTES;
+    } else if (circuit === 'lecm3') {
+      if (witnessView.length !== LEMW3_WITNESS_BYTES) {
+        throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LEMW3_WITNESS_BYTES} B LEMW3, got ${witnessView.length} B`);
+      }
+      if (String.fromCharCode(...witnessView.subarray(0, 5)) !== 'LEMW3') {
+        throw new ProverError('E-1113', 'WITNESS_INVALID: bad LEMW3 magic');
+      }
+      emit('proving_groth16');
+      bundle = mod.prove_lecm3(witnessView);
+      expectedBundleBytes = LECM3_BUNDLE_BYTES;
+    } else if (circuit === 'lecs2') {
       if (witnessView.length !== LECW2_K2_WITNESS_BYTES) {
         throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW2_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);
       }
@@ -371,34 +568,26 @@ async function handleProve(msg: ProverRequestMsg): Promise<void> {
         }
       }
       emit('proving_groth16');
-      const bundle = mod.prove_shielded_bundle_lecs2(witnessView);
-      witnessView.fill(0);
-      witnessView = null;
-      if (!(bundle instanceof Uint8Array) || bundle.length !== LECS2_K2_BUNDLE_BYTES) {
-        throw new ProverError('E-1113', `PROOF_INVALID: unexpected LECS2 bundle length ${bundle?.length ?? 0}`);
+      bundle = mod.prove_shielded_bundle_lecs2(witnessView);
+      expectedBundleBytes = LECS2_K2_BUNDLE_BYTES;
+    } else {
+      if (witnessView.length !== LECW1_K2_WITNESS_BYTES) {
+        throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW1_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);
       }
-      const out = new Uint8Array(bundle);
-      const done: ProverEventMsg = { id, type: 'done', bundle: out.buffer, elapsedMs: Date.now() - start };
-      scope.postMessage(done, [out.buffer]);
-      return;
-    }
-
-    if (witnessView.length !== LECW1_K2_WITNESS_BYTES) {
-      throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW1_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);
-    }
-    for (let i = 0; i < LECW1_MAGIC.length; i++) {
-      if (witnessView[i] !== LECW1_MAGIC.charCodeAt(i)) {
-        throw new ProverError('E-1113', 'WITNESS_INVALID: bad LECW1 magic');
+      for (let i = 0; i < LECW1_MAGIC.length; i++) {
+        if (witnessView[i] !== LECW1_MAGIC.charCodeAt(i)) {
+          throw new ProverError('E-1113', 'WITNESS_INVALID: bad LECW1 magic');
+        }
       }
+      emit('proving_groth16');
+      bundle = mod.prove_shielded_bundle_lecs1(witnessView);
+      expectedBundleBytes = 404;
     }
-
-    emit('proving_groth16');
-    const bundle = mod.prove_shielded_bundle_lecs1(witnessView);
     // Wipe the worker copy of the witness immediately after proving.
     witnessView.fill(0);
     witnessView = null;
-    if (!(bundle instanceof Uint8Array) || bundle.length !== 404) {
-      throw new ProverError('E-1113', `PROOF_INVALID: unexpected LECS1 bundle length ${bundle?.length ?? 0}`);
+    if (!(bundle instanceof Uint8Array) || bundle.length !== expectedBundleBytes) {
+      throw new ProverError('E-1113', `PROOF_INVALID: unexpected ${circuit} bundle length ${bundle?.length ?? 0}`);
     }
     const out = new Uint8Array(bundle);
     const done: ProverEventMsg = { id, type: 'done', bundle: out.buffer, elapsedMs: Date.now() - start };

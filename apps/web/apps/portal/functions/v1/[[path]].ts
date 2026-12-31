@@ -73,20 +73,34 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/peers',
   // P0-1: browser WebWorker miner work template (GET, read-only; miner id hex).
   '/v1/work',
-  // Phase 10 Wave 2B — public token / pool reads (live AMM market)
-  '/v1/tokens',
-  '/v1/pools',
-  '/v1/pools/quote',
+  // Phase 14D — Shielded-Only reads (MASP v3).
+  '/v1/shielded/status',
+  '/v1/shielded/params',
+  '/v1/shielded/v3/params',
+  '/v1/shielded/leaves',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
   /^\/v1\/headers\/\d+$/,
   /^\/v1\/bundles\/\d+$/,
+];
+
+/** Phase 14D — deprecated public routes ⇒ `410 GONE E-1116 SHIELDED_ONLY_CHAIN`. */
+export const SHIELDED_ONLY_DEPRECATED_EXACT: readonly string[] = [
+  '/v1/public/account',
+  '/v1/faucet/balance',
+  '/v1/tokens',
+  '/v1/pools',
+  '/v1/pools/quote',
+];
+export const SHIELDED_ONLY_DEPRECATED_PATTERNS: readonly RegExp[] = [
   /^\/v1\/balances\/[0-9a-f]{40}$/,
   /^\/v1\/tokens\/[0-9a-f]{64}$/,
   /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
-  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
   /^\/v1\/pools\/[0-9a-f]{64}$/,
 ];
+export function isShieldedOnlyDeprecatedPath(pathname: string): boolean {
+  return SHIELDED_ONLY_DEPRECATED_EXACT.includes(pathname) || SHIELDED_ONLY_DEPRECATED_PATTERNS.some((re) => re.test(pathname));
+}
 
 export function isIconGetPath(pathname: string): boolean {
   return /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(pathname) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(pathname);
@@ -446,6 +460,13 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
 
   const validated = validatePathAndQuery(url);
   if (validated instanceof Response) return validated;
+  if (isShieldedOnlyDeprecatedPath(url.pathname)) {
+    return jsonError(
+      410,
+      'E-1116',
+      `SHIELDED_ONLY_CHAIN: ${url.pathname} is retired on the Shielded-Only chain — use MASP v3 shielded endpoints only`,
+    );
+  }
   if (!isAllowedGetPath(url.pathname)) {
     return jsonError(404, 'E-0404', `route ${url.pathname} is not proxied`);
   }

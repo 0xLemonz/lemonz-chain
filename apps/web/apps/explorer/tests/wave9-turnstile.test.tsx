@@ -16,6 +16,11 @@ const statusOk: ShieldedStatusResponse = {
   ok: true,
   height: 12,
   shield_tx_count: 1,
+  masp_v3_enabled: true,
+  shielded_only_active: true,
+  masp_tx_count: 2,
+  masp_asset_count: 1,
+  burned_public_supply_lem: '9000000000',
   public_to_shielded_count: 1,
   shield_pending_count: 0,
   shield_last_height: 12,
@@ -171,13 +176,12 @@ describe('Phase 9 Wave 2B — Explorer ShieldedPanel new Shield counters', () =>
       <ShieldedPanel status={statusOk} statusError={null} params={{ ok: true }} paramsError={null} lang="en" onRetry={noop} />,
     );
     const tile = (id: string) => html.split(`data-testid="${id}"`)[1]?.slice(0, 400) ?? '';
-    expect(tile('shielded-total-in')).toContain('total_shielded_in_lem');
+    expect(tile('shielded-total-in')).toContain('shielded_pool_supply_lem');
     expect(tile('shielded-total-in')).toContain('4.2 LEC');
-    expect(tile('shielded-p2s-count')).toContain('public_to_shielded_count');
-    expect(tile('shielded-p2s-count')).toContain('>1<');
-    expect(tile('shielded-pending-shield-count')).toContain('shield_pending_count');
-    expect(tile('shielded-shield-last-height')).toContain('shield_last_height');
-    expect(tile('shielded-shield-last-height')).toContain('>12<');
+    expect(tile('shielded-masp-v3-enabled')).toContain('masp_v3_enabled');
+    expect(tile('shielded-masp-v3-enabled')).toContain('true');
+    expect(tile('shielded-only-active')).toContain('shielded_only_active');
+    expect(tile('shielded-masp-tx-count')).toContain('masp_tx_count');
   });
 });
 
@@ -271,7 +275,7 @@ describe('Phase 9 Wave 2B — Explorer /block/:height SHIELD badge (no private t
     const html = renderToStaticMarkup(<BlockDetailCard height={12} block={block} lang="fa" errorCode={null} onFetchHeader={noop} />);
     expect(html).toContain('data-testid="block-shield-badge"');
     expect(html).toContain('SHIELD');
-    expect(html).toContain('ورودی پابلیک → محرمانه (t→z) در این بلاک');
+    expect(html).toContain('ورودی تاریخی Shield (t→z) پیش از کات‌اور در این بلاک');
   });
 });
 

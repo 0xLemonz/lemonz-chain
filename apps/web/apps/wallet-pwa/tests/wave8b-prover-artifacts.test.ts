@@ -36,9 +36,9 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     const wasmSize = statSync(wasmPath).size;
     const pkSize = statSync(pkPath).size;
     expect(wasmSize).toBe(PROVER_WASM_BYTES);
-    expect(wasmSize).toBe(1_193_319);
+    expect(wasmSize).toBe(1_424_691);
     expect(sha256File(wasmPath)).toBe(PROVER_WASM_SHA256_PIN);
-    expect(PROVER_WASM_SHA256_PIN).toBe('fff6ab5eaa300d125dee46b30672bfadec993394e83e4d3ee12b9aac4a8ebe58');
+    expect(PROVER_WASM_SHA256_PIN).toBe('a95c6c48a519d25cee8b6c29ee43f0d4a32783dabd45fe7d2fb9f4efc569f04f');
     expect(wasmSize).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
     expect(pkSize).toBe(PK2_COMPRESSED_BYTES);
     expect(pkSize).toBe(7_496_816);
@@ -71,8 +71,36 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
       'pk_uncompressed_bytes_v2',
       'derive_diversified_pk',
       'prover_version_v2',
+      'prove_lecs3',
+      'prove_lecm3',
+      'verify_lecs3',
+      'verify_lecm3',
+      'prover_init_pk_v3',
+      'prover_pk_uncompressed_v3',
+      'pk_v3_sha256_pin',
+      'vk_v3_sha256_pin',
     ]) {
       expect(js).toContain(`export function ${fn}`);
+    }
+  });
+
+  it('Phase 14D — ships the v3 proving keys (pk2_v3 8,007,376 B + pk_mint_v3 368,880 B, SHA-256 pinned) with clean single headers', () => {
+    const pkV3 = resolve(PROVER_DIR, 'pk2_v3_compressed.bin');
+    const pkMint = resolve(PROVER_DIR, 'pk_mint_v3_compressed.bin');
+    expect(existsSync(pkV3)).toBe(true);
+    expect(existsSync(pkMint)).toBe(true);
+    expect(statSync(pkV3).size).toBe(8_007_376);
+    expect(statSync(pkMint).size).toBe(368_880);
+    expect(statSync(pkV3).size).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
+    expect(sha256File(pkV3)).toBe('0f0d17c9f92c8c999256a055fb9e088881d9c922075a53f5dede9b026c37146d');
+    expect(sha256File(pkMint)).toBe('c154469935e0cfce7897d0984e894c16cfae8bf1d4ed75cb60f4be3e31834b18');
+    const headers = readFileSync(resolve(APP_DIR, 'public/_headers'), 'utf8');
+    expect(headers).toContain('/prover/pk2_v3_compressed.bin');
+    expect(headers).toContain('/prover/pk_mint_v3_compressed.bin');
+    for (const name of ['/prover/pk2_v3_compressed.bin', '/prover/pk_mint_v3_compressed.bin']) {
+      const block = headers.slice(headers.indexOf(name)).split('\n\n')[0]!.split('\n');
+      expect(block.filter((l) => l.trim().startsWith('Content-Type:')).length).toBe(1);
+      expect(block.filter((l) => l.trim().startsWith('Cache-Control:')).length).toBe(1);
     }
   });
 

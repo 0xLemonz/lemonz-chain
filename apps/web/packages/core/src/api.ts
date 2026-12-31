@@ -383,6 +383,16 @@ export interface CloudStatusResponse {
   shielded_note_root?: string;
   shielded_nullifier_count?: number;
   shielded_valid_anchor_count?: number;
+  /** Phase 14C — MASP v3 / Shielded-Only cutover view mirrored on `/v1/status`. */
+  masp_v3_enabled?: boolean;
+  shielded_only_active?: boolean;
+  shielded_only_height?: number;
+  shielded_pool_supply_lem?: string;
+  shielded_leaf_count?: number;
+  burned_public_supply_lem?: string;
+  active_public_supply_lem?: string;
+  masp_lec_pool_lem?: string;
+  masp_asset_count?: number;
   ts?: number;
 }
 
@@ -439,7 +449,64 @@ export interface ShieldedStatusResponse {
   unshield_pending_count?: number;
   unshield_fees_burned_lem?: string;
   total_burned_lem?: string;
+  /** Phase 14C — MASP v3 / Shielded-Only cutover (honest accounting). */
+  masp_v3_enabled?: boolean;
+  vk2_v3_sha256?: string;
+  vk_mint_v3_sha256?: string;
+  shielded_only_height?: number;
+  shielded_only_active?: boolean;
+  /** Pre-cutover public supply permanently burned at `H` (historical, never swept). */
+  burned_public_supply_lem?: string;
+  /** Always `"0"` once the Shielded-Only cutover is active. */
+  active_public_supply_lem?: string;
+  masp_lec_pool_lem?: string;
+  masp_asset_count?: number;
+  masp_pending_count?: number;
+  masp_tx_count?: number;
+  masp_leaf_count?: number;
   ts?: number;
+}
+
+/** `GET /v1/shielded/v3/params` — Phase 14C pinned MASP v3 params + cutover view. */
+export interface ShieldedV3ParamsResponse {
+  ok: boolean;
+  vk2_v3_sha256?: string;
+  vk_mint_v3_sha256?: string;
+  shielded_v3_domain_id?: number;
+  shielded_v3_mint_domain_id?: number;
+  shielded_v3_setup_label?: string;
+  v3_caps?: Record<string, number | string | boolean | null>;
+  shielded_only_height?: number;
+  masp_v3_active?: boolean;
+  masp_asset_count?: number;
+  lecma1_mint_bundle_verifier?: boolean;
+  ext_data_hash_transfer_null?: string;
+  [k: string]: unknown;
+}
+
+/**
+ * Phase 14C — every `nct_leaves.source` value the Shielded-Only chain can emit.
+ * The wallet accepts ALL of them during leaf sync (no `E-0403`, no source filter).
+ */
+export const SHIELDED_LEAF_SOURCES_V3 = [
+  'mint',
+  'shield',
+  'shielded_tx',
+  'masp_tx',
+  'mint_v3',
+  'swap_lp',
+  'coinbase_shielded',
+  'masp_mint',
+  'swap',
+  'lp',
+] as const;
+
+export type ShieldedLeafSourceV3 = (typeof SHIELDED_LEAF_SOURCES_V3)[number];
+
+/** True for every known chain leaf source (unknown future sources still sync — this is informational). */
+export function isKnownShieldedLeafSource(source: string | null | undefined): boolean {
+  if (!source) return false;
+  return (SHIELDED_LEAF_SOURCES_V3 as readonly string[]).includes(source);
 }
 
 /** One canonical BN254 NCT leaf from `GET /v1/shielded/leaves`. */
@@ -462,6 +529,18 @@ export interface ShieldedLeavesResponse {
   note_root: string;
   empty_roots_bn254?: string[];
   leaves: ShieldedLeafRow[];
+}
+
+/** `POST /v1/faucet/voucher` — Phase 14C bearer faucet voucher (MASP v3, 10 LEC). */
+export interface FaucetVoucherResponse {
+  ok: boolean;
+  nonce: string;
+  value_lem: string;
+  expiry_height: string;
+  faucet_pk: string;
+  voucher_sig: string;
+  voucher_digest: string;
+  voucher_sign_message: string;
 }
 
 /** `POST /v1/faucet/shielded` — Client-Blind Mint accepted (202; only `cm_hex` crossed the wire). */
@@ -1327,7 +1406,7 @@ export class IndexerClient {
   }
 
   /**
-   * `POST /v1/faucet/shielded` — Client-Blind Mint: only the locally computed note
+   * `POST /v1/faucet/voucher` — Client-Blind Mint: only the locally computed note
    * commitment `cm_hex` crosses the wire; `rho`/`rcm`/`nk` stay on the device.
    */
   shieldedFaucetMint(cmHex: string, opts: IndexerRequestOptions = {}): Promise<ShieldedFaucetMintResponse> {
@@ -1336,6 +1415,65 @@ export class IndexerClient {
       throw new IndexerError('E-0106', 'cm_hex must be 64 lowercase hex chars (32-byte LE BN254 Fr)', 0);
     }
     return this.postJson<ShieldedFaucetMintResponse>('/v1/faucet/shielded', { cm_hex: v }, opts);
+  }
+
+  // ---- Phase 14D — MASP v3 (Shielded-Only) endpoints ----------------------------------
+
+  /** `GET /v1/shielded/v3/params` — pinned MASP v3 hashes, domains, caps and cutover view. */
+  shieldedV3Params(opts: IndexerRequestOptions = {}): Promise<ShieldedV3ParamsResponse> {
+    return this.getJson<ShieldedV3ParamsResponse>('/v1/shielded/v3/params', opts);
+  }
+
+  /**
+   * `POST /v1/faucet/voucher` — Phase 14C voucher faucet (D-12). Returns a bearer
+   * Ed25519-signed voucher `{nonce, value_lem, expiry_height, faucet_pk, voucher_sig,
+   * voucher_digest, voucher_sign_message}` that the wallet proves locally into a
+   * 388 B `LECM3` bundle (the recipient owner key never leaves the device).
+   */
+  faucetVoucher(opts: IndexerRequestOptions = {}): Promise<FaucetVoucherResponse> {
+    return this.postJson<FaucetVoucherResponse>('/v1/faucet/voucher', {}, opts);
+  }
+
+  /**
+   * `POST /v1/submit` with `Content-Type: application/lecs3` — a 420 B MASP v3
+   * `LECS3` bundle (private transfer / burn / fee-burn shape). Single attempt.
+   */
+  submitLecs3(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<ShieldedSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 420) {
+      throw new IndexerError('E-0106', 'LECS3 bundle must be exactly 420 B', 0);
+    }
+    for (let i = 0; i < 5; i++) {
+      if (bytes[i] !== 'LECS3'.charCodeAt(i)) throw new IndexerError('E-0106', 'LECS3 magic mismatch', 0);
+    }
+    return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, 'application/lecs3', opts);
+  }
+
+  /**
+   * `POST /v1/submit` with `Content-Type: application/lecm3` — a 388 B MASP v3
+   * `LECM3` faucet-voucher mint bundle. Single attempt.
+   */
+  submitLecm3(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<ShieldedSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 388) {
+      throw new IndexerError('E-0106', 'LECM3 bundle must be exactly 388 B', 0);
+    }
+    for (let i = 0; i < 5; i++) {
+      if (bytes[i] !== 'LECM3'.charCodeAt(i)) throw new IndexerError('E-0106', 'LECM3 magic mismatch', 0);
+    }
+    return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, 'application/lecm3', opts);
+  }
+
+  /**
+   * `POST /v1/submit` with `Content-Type: application/lecma1` — a `LECMA1` private
+   * token-factory envelope (CREATE_ASSET / RENOUNCE_MINT / TRANSFER_OWNER). Single attempt.
+   */
+  submitLecma1(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<ShieldedSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 126 || bytes.length > 4096) {
+      throw new IndexerError('E-0106', 'LECMA1 envelope must be 126..4096 B', 0);
+    }
+    for (let i = 0; i < 6; i++) {
+      if (bytes[i] !== 'LECMA1'.charCodeAt(i)) throw new IndexerError('E-0106', 'LECMA1 magic mismatch', 0);
+    }
+    return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, 'application/lecma1', opts);
   }
 
   /**

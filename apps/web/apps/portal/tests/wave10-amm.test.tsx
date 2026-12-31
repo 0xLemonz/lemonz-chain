@@ -79,8 +79,8 @@ describe('Wave 10 — Portal live AMM section', () => {
   it('shows the Public/Transparent v1 notice and deep-link to Wallet (never collects keys)', () => {
     const html = renderToStaticMarkup(<PortalAmmSection {...baseProps} />);
     expect(html).toContain('data-testid="portal-amm-public-notice"');
-    expect(html).toContain('Public/Transparent');
-    expect(html).toContain('not shielded');
+    expect(html).toContain('legacy transparent AMM view is retired on the Shielded-Only chain');
+    expect(html).not.toContain('Public/Transparent');
     expect(html).toContain('Portal never collects private keys');
     expect(html).toContain('href="https://lemonz-wallet-3kz.pages.dev/#swap"');
     expect(html).toContain('Open in Wallet to sign &amp; swap');
@@ -123,7 +123,7 @@ describe('Wave 10 — Portal live AMM section', () => {
     const html = renderToStaticMarkup(<PortalAmmSection {...baseProps} lang="fa" />);
     expect(html).toContain('بازار زندهٔ AMM');
     expect(html).toContain('باز کردن در کیف‌پول');
-    expect(html).toContain('عمومی/شفاف');
+    expect(html).toContain('این بخش AMM شفاف قدیمی روی زنجیرهٔ Shielded-Only بازنشسته شده است');
     expect(html).toContain('TESTNET LIQUIDITY');
   });
 

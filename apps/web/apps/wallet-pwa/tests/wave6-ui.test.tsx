@@ -13,7 +13,7 @@ import {
   HomeScreen,
   LegacyHalo2SyncDetails,
   OnboardingScreen,
-  SendScreen,
+  ShieldedSendCard,
   UnlockWalletScreen,
   VaultScreen,
 } from '../src/screens';
@@ -62,19 +62,21 @@ function setTextareaValue(el: HTMLTextAreaElement, value: string): void {
 
 const emptyGrafting = { size: 0, completeSubtrees: 0, grafted: 0, verified: 0 };
 const unSyncedShielded = { synced: false, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 };
-const unLoadedPublic = { loaded: false, confirmedLem: null, pendingInLem: null, error: null };
 
-describe('Wave 6 — Home shows neutral idle shielded/public tiles before the first sync', () => {
+describe('Wave 6 — Home shows neutral idle Shielded-Only tiles before the first sync', () => {
   it('shows a neutral idle state (— Not synced yet) instead of red E-0404 before any network error', () => {
-    const html = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={unSyncedShielded} publicBalance={unLoadedPublic} />,
-    );
+    const html = renderToStaticMarkup(<HomeScreen lang="en" shielded={unSyncedShielded} />);
     expect(html).toContain('data-testid="home-screen"');
     expect(html).toContain('Not synced yet');
-    expect(html).toContain('data-testid="balance-total" data-known="false"');
     expect(html).toContain('data-testid="balance-private" data-known="false"');
-    expect(html).toContain('data-testid="balance-public" data-known="false"');
     expect(html).toContain('data-testid="balance-pending" data-known="false"');
+    expect(html).toContain('data-testid="balance-notes" data-known="false"');
+    expect(html).toContain('data-testid="balance-legacy" data-known="false"');
+    expect(html).not.toContain('data-testid="balance-public"');
+    expect(html).not.toContain('data-testid="balance-total"');
+    expect(html).not.toContain('tut…');
+    expect(html).toContain('data-testid="masp-assets-card"');
+    expect(html).toContain('No private tokens yet');
     expect(html).not.toContain('E-0404');
     expect(html).not.toContain('E-0403');
     expect(html).not.toContain('Private sync');
@@ -191,42 +193,28 @@ describe('Wave 6 — Unlock wallet screen after reload (encrypted IndexedDB vaul
 });
 
 describe('Wave 6 — P2 send with zero notes + persisted vault note + locked nav', () => {
-  it('Send with zero spendable notes shows a clear friendly message', () => {
-    const evaluation: SendEvaluation = {
-      destination: { ok: false, message: 'Destination address is required.' } as unknown as SendEvaluation['destination'],
-      amountLem: null,
-      amountError: false,
-      memoAllowed: false,
-      poisoning: null,
-      implications: [],
-      canReview: false,
-    };
+  it('Shielded send with zero confirmed notes shows a clear friendly message', () => {
     const html = renderToStaticMarkup(
-      <SendScreen
+      <ShieldedSendCard
         lang="en"
-        address=""
-        onAddress={noop}
-        amountText=""
-        onAmountText={noop}
-        memoText=""
-        onMemoText={noop}
-        evaluation={evaluation}
-        history={[]}
-        onReview={noop}
-        privacyOpen={false}
-        accepted={[]}
-        onToggleConsent={noop}
-        onClosePrivacy={noop}
-        onProceed={noop}
-        sendErrorCode={null}
-        sendResult={null}
-        transportState="live"
-        onClearResult={noop}
-        noSpendableNotes
+        blocked={false}
+        flow={{
+          ownerPkHex: null,
+          notes: [],
+          spendableLem: 0n,
+          faucetState: { phase: 'idle' },
+          recipient: '',
+          onRecipient: noop,
+          amountText: '',
+          onAmountText: noop,
+          sendState: { phase: 'idle' },
+          onSend: noop,
+        }}
       />,
     );
-    expect(html).toContain('data-testid="send-no-notes"');
-    expect(html).toContain('No spendable shielded notes yet — sync or get testnet LEC first.');
+    expect(html).toContain('data-testid="shielded-send-no-notes"');
+    expect(html).toContain('No confirmed shielded note yet');
+    expect(html).toContain('voucher faucet');
   });
 
   it('Vault shows the encrypted-persistence confirmation only when persisted', () => {

@@ -13,6 +13,10 @@ export const PROVER_WASM_BIN_URL = '/prover/lec_shielded_prover_wasm_bg.wasm';
 export const PROVER_PK_URL = '/prover/pk2_shielded_compressed.bin';
 /** Phase 9B — Circuit v2 compressed K=2 proving key (7,688,976 B, SHA-256 pinned). */
 export const PROVER_PK_V2_URL = '/prover/pk2_v2_shielded_compressed.bin';
+/** Phase 14D — MASP v3 compressed K=2 proving key (8,007,376 B, slot 0: LECW3/LECW3F). */
+export const PROVER_PK_V3_URL = '/prover/pk2_v3_compressed.bin';
+/** Phase 14D — MintNoteCircuit compressed proving key (368,880 B, slot 1: LEMW3). */
+export const PROVER_PK_MINT_V3_URL = '/prover/pk_mint_v3_compressed.bin';
 
 /** Compile-time pins from `crates/lec-shielded-prover-wasm` (README / pk_store.rs). */
 export const PK2_SHA256_PIN = 'e7107e874cc0e02bfab63bc7450a7fb7e704290343dc6951d7358e31e94cf877';
@@ -41,19 +45,45 @@ export const PK2_V2_UNCOMPRESSED_BYTES = 15_377_904;
 export const LECW2_K2_WITNESS_BYTES = 2667;
 /** Exact canonical K=2 `LECS2` v2 bundle size (228 + 2 × 128). */
 export const LECS2_K2_BUNDLE_BYTES = 484;
-/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 exports). */
-export const PROVER_WASM_SHA256_PIN = 'fff6ab5eaa300d125dee46b30672bfadec993394e83e4d3ee12b9aac4a8ebe58';
-export const PROVER_WASM_BYTES = 1_193_319;
+/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 + Phase 14B v3 exports). */
+export const PROVER_WASM_SHA256_PIN = 'a95c6c48a519d25cee8b6c29ee43f0d4a32783dabd45fe7d2fb9f4efc569f04f';
+export const PROVER_WASM_BYTES = 1_424_691;
 /** Cache API slot for the v2 uncompressed pk frame (separate namespace from v1). */
 export const PK2_V2_CACHE_NAME = 'lec-shielded-prover-v2';
 export const PK2_V2_CACHE_URL = '/__lec-prover-cache/pk2-v2-shielded-uncompressed';
 /** Maximum admissible v2 bundle bytes accepted on the wire (K=8 cap mirrors the proxy). */
 export const LECS2_MAX_BUNDLE_BYTES = 1252;
 
-/** The 4 real stages of a browser shielded send (plus done/error on the UI). */
+// ── Phase 14D — MASP v3 prover pins (pk2_v3 slot 0, pk_mint_v3 slot 1, vk2_v3, vk_mint_v3) ──
+/** Compressed K=2 v3 proving key (8,007,376 B, `pk2_v3_compressed.bin`). */
+export const PK2_V3_SHA256_PIN = '0f0d17c9f92c8c999256a055fb9e088881d9c922075a53f5dede9b026c37146d';
+export const PK2_V3_COMPRESSED_BYTES = 8_007_376;
+export const PK2_V3_UNCOMPRESSED_SHA256_PIN = '6ca1403065d3cd2fa6bdad115d3eb2934ffe3142061a12938c19c48fb6dc2852';
+export const PK2_V3_UNCOMPRESSED_BYTES = 16_014_704;
+export const VK2_V3_SHA256_PIN = '03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315';
+/** Compressed MintNoteCircuit proving key (368,880 B, `pk_mint_v3_compressed.bin`). */
+export const PK_MINT_V3_SHA256_PIN = 'c154469935e0cfce7897d0984e894c16cfae8bf1d4ed75cb60f4be3e31834b18';
+export const PK_MINT_V3_COMPRESSED_BYTES = 368_880;
+export const PK_MINT_V3_UNCOMPRESSED_SHA256_PIN = '8ba0ef2071bd048485eb9e1ee25f7b1da0838b9ab3a5b8c3fbc6d3e7b03e0b4f';
+export const PK_MINT_V3_UNCOMPRESSED_BYTES = 737_712;
+export const VK_MINT_V3_SHA256_PIN = '66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f';
+export const PK2_V3_CACHE_NAME = 'lec-shielded-prover-v3';
+export const PK2_V3_CACHE_URL = '/__lec-prover-cache/pk2-v3-shielded-uncompressed';
+export const PK_MINT_V3_CACHE_NAME = 'lec-shielded-prover-v3-mint';
+export const PK_MINT_V3_CACHE_URL = '/__lec-prover-cache/pk-mint-v3-uncompressed';
+/** Exact canonical K=2 v3 witness sizes: `LECW3` 2,795 B, `LECW3F` 2,859 B, `LEMW3` 368 B. */
+export const LECW3_K2_WITNESS_BYTES = 2795;
+export const LECW3F_K2_WITNESS_BYTES = 2859;
+export const LEMW3_WITNESS_BYTES = 368;
+/** Exact canonical v3 bundle sizes: 420 B `LECS3`, 388 B `LECM3`. */
+export const LECS3_K2_BUNDLE_BYTES = 420;
+export const LECM3_BUNDLE_BYTES = 388;
+export type ProverCircuit = 'lecs1' | 'lecs2' | 'lecs3' | 'lecm3';
+
+/** The real stages of a browser shielded flow (plus done/error on the UI). */
 export type ProverStage = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs1';
-/** v2 (LECS2) adds its own submit stage label. */
-export type ProverStageV2 = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2';
+/** v2 / v3 (LECS2 / LECS3 / LECM3) add their own submit stage labels. */
+export type ProverStageV2 = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2' | 'submitting_lecs3' | 'submitting_lecm3';
 
 export interface ProverProgress {
   stage: ProverStage | ProverStageV2;
@@ -141,9 +171,11 @@ export async function verifyPkCacheFrame(frame: Uint8Array): Promise<Uint8Array 
 export interface ProverRequestMsg {
   id: number;
   type: 'prove';
-  /** Circuit version: 1 (`LECW1` → `LECS1`, default) or 2 (`LECW2` → `LECS2`). */
-  version?: 1 | 2;
-  /** 2,555 B `LECW1` (v1) or 2,667 B `LECW2` (v2) witness transferred from the main thread. */
+  /** Legacy circuit selector: 1 (`LECW1` → `LECS1`, default) or 2 (`LECW2` → `LECS2`). */
+  version?: 1 | 2 | 3;
+  /** Phase 14D — explicit circuit selector (`lecs3` = LECW3/LECW3F → LECS3, `lecm3` = LEMW3 → LECM3). */
+  circuit?: ProverCircuit;
+  /** 2,555 B `LECW1`, 2,667 B `LECW2`, 2,795/2,859 B `LECW3`/`LECW3F` or 368 B `LEMW3` witness. */
   witness: ArrayBuffer;
 }
 
@@ -205,4 +237,18 @@ export interface ProverWasmModule {
   prove_shielded_bundle_lecs2(witness_lecw2: Uint8Array): Uint8Array;
   verify_lecs2(bundle: Uint8Array): boolean;
   derive_diversified_pk(nk_hex: string, d_hex: string): string;
+  // ---- Phase 14B MASP v3 exports (same wasm binary) ----
+  prover_version_v3(): string;
+  pk_v3_sha256_pin(slot: number): string;
+  pk_v3_uncompressed_sha256_pin(slot: number): string;
+  vk_v3_sha256_pin(slot: number): string;
+  pk_v3_compressed_bytes(slot: number): number;
+  pk_v3_uncompressed_bytes(slot: number): number;
+  prover_init_pk_v3(slot: number, pk_bytes: Uint8Array, compressed: boolean): string;
+  prover_pk_uncompressed_v3(slot: number): Uint8Array;
+  prover_drop_pk_v3(slot: number): void;
+  prove_lecs3(witness: Uint8Array): Uint8Array;
+  prove_lecm3(witness: Uint8Array): Uint8Array;
+  verify_lecs3(bundle: Uint8Array): boolean;
+  verify_lecm3(bundle: Uint8Array, genesis_hash_hex: string): boolean;
 }

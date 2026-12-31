@@ -12,6 +12,7 @@
  */
 import {
   ProverError,
+  type ProverCircuit,
   type ProverEventMsg,
   type ProverProgress,
   type ProverRequestMsg,
@@ -86,7 +87,7 @@ export class ShieldedProverClient {
    * witness buffer is copied and the copy is transferred to the worker (no
    * structured-clone duplicate).
    */
-  prove(witness: Uint8Array, onProgress: ProveProgressHandler, version: 1 | 2 = 1): Promise<Uint8Array> {
+  prove(witness: Uint8Array, onProgress: ProveProgressHandler, version: 1 | 2 | ProverCircuit = 1): Promise<Uint8Array> {
     if (this.pending) {
       return Promise.reject(new ProverError('E-0501', 'a shielded proof is already running'));
     }
@@ -142,7 +143,10 @@ export class ShieldedProverClient {
       };
 
       const copy = new Uint8Array(witness);
-      const req: ProverRequestMsg = { id, type: 'prove', version, witness: copy.buffer };
+      const req: ProverRequestMsg =
+        version === 'lecs3' || version === 'lecm3' || version === 'lecs2' || version === 'lecs1'
+          ? { id, type: 'prove', version: version === 'lecs2' ? 2 : version === 'lecs1' ? 1 : 3, circuit: version, witness: copy.buffer }
+          : { id, type: 'prove', version, witness: copy.buffer };
       try {
         worker.postMessage(req, [copy.buffer]);
       } catch (e) {
@@ -173,8 +177,8 @@ export class ShieldedProverClient {
 export interface ProveAndSubmitArgs {
   client: ShieldedProverClient;
   witness: Uint8Array;
-  /** Circuit version of the witness (`1` LECW1→LECS1, `2` LECW2→LECS2). */
-  version?: 1 | 2;
+  /** Circuit of the witness (`1` LECW1→LECS1, `2` LECW2→LECS2, `'lecs3'` LECW3/LECW3F→LECS3, `'lecm3'` LEMW3→LECM3). */
+  version?: 1 | 2 | ProverCircuit;
   /** POST the bundle to `/v1/submit` (application/lecs1 | lecs2 | lecunshield2, NO retry). */
   submit: (bundle: Uint8Array) => Promise<unknown>;
   onProgress: (p: ProverProgress) => void;
@@ -190,6 +194,9 @@ export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promi
   const now = args.now ?? (() => Date.now());
   const start = now();
   const version = args.version ?? 1;
+  const isV2 = version === 2 || version === 'lecs2';
+  const isV3 = version === 'lecs3';
+  const isMint = version === 'lecm3';
   const progress = (p: ProverProgress): void => {
     args.onProgress({ ...p, elapsedMs: now() - start });
   };
@@ -204,7 +211,13 @@ export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promi
       /* detached */
     }
   }
-  const submitting: ProverStage | ProverStageV2 = version === 2 ? 'submitting_lecs2' : 'submitting_lecs1';
+  const submitting: ProverStage | ProverStageV2 = isMint
+    ? 'submitting_lecm3'
+    : isV3
+      ? 'submitting_lecs3'
+      : isV2
+        ? 'submitting_lecs2'
+        : 'submitting_lecs1';
   progress({ stage: submitting, elapsedMs: now() - start });
   const response = (await args.submit(bundle)) as T;
   return { bundle, response };

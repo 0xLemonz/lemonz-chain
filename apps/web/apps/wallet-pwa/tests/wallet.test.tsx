@@ -19,9 +19,11 @@ import {
   LegacyHalo2SyncDetails,
   OnboardingScreen,
   ReceiveScreen,
-  SendScreen,
+  ShieldedSendCard,
   VaultScreen,
   buildHomeBalanceTiles,
+  type ShieldedFlowProps,
+  type ShieldedNoteView,
 } from '../src/screens';
 import { initialOnboarding, onboardingReducer } from '@lec/core';
 
@@ -91,19 +93,19 @@ describe('wallet onboarding (1-tap + deferred backup)', () => {
   });
 });
 
-type HomeShielded = { synced: boolean; confirmedLem: bigint; pendingLem: bigint; confirmedCount: number; pendingCount: number };
-type HomePublic = { loaded: boolean; confirmedLem: bigint | null; pendingInLem: bigint | null; error: string | null };
+type HomeShielded = {
+  synced: boolean;
+  confirmedLem: bigint;
+  pendingLem: bigint;
+  confirmedCount: number;
+  pendingCount: number;
+  legacyConfirmedCount?: number;
+  legacyConfirmedLem?: bigint;
+};
 
 const LEC = 100_000_000n;
 const syncedTen: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 0n, confirmedCount: 1, pendingCount: 0 };
 const notSynced: HomeShielded = { synced: false, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 };
-const publicWith = (confirmedLem: bigint | null, pendingInLem: bigint | null = 0n, loaded = true): HomePublic => ({
-  loaded,
-  confirmedLem,
-  pendingInLem,
-  error: null,
-});
-const publicMissing: HomePublic = { loaded: false, confirmedLem: null, pendingInLem: null, error: null };
 const emptyGrafting = { size: 0, completeSubtrees: 0, grafted: 0, verified: 0 };
 
 function tileValue(html: string, id: string): string {
@@ -119,116 +121,104 @@ function tileSubtitle(html: string, id: string): string {
   return m ? (m[1] ?? '') : '';
 }
 
-describe('wallet home — real Total / Private (Shielded BN254) / Public (tut…) / Pending tiles', () => {
-  it('renders real live numbers with BigInt sums: 10 LEC private + 2.5 LEC public = 12.5 LEC total', () => {
-    const shielded: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 0n, confirmedCount: 1, pendingCount: 0 };
-    const html = renderToStaticMarkup(
-      <HomeScreen
-        lang="en"
-        shielded={shielded}
-        publicBalance={publicWith(25n * LEC / 10n, 0n)}
-      />,
-    );
+describe('wallet home — Shielded-Only unified Private LEC / Pending / Notes / Legacy v1 tiles (zero Public)', () => {
+  it('renders the single Private LEC balance with spendable / pending / notes breakdown and no Public tile', () => {
+    const html = renderToStaticMarkup(<HomeScreen lang="en" shielded={syncedTen} />);
     expect(html).toContain('data-testid="home-screen"');
-    expect(tileValue(html, 'balance-total')).toBe('12.5');
     expect(tileValue(html, 'balance-private')).toBe('10');
-    expect(tileValue(html, 'balance-public')).toBe('2.5');
     expect(tileValue(html, 'balance-pending')).toBe('0');
-    expect(tileSubtitle(html, 'balance-total')).toBe('Private 10 · Public 2.5');
-    expect(tileSubtitle(html, 'balance-private')).toBe('1 confirmed note');
-    expect(tileSubtitle(html, 'balance-public')).toBe('confirmed · transparent (not private)');
-    expect(tileSubtitle(html, 'balance-pending')).toBe('no pending txs');
-    // Real shielded state never shows legacy Halo2 error codes on the Home tiles.
+    expect(tileValue(html, 'balance-notes')).toBe('1');
+    expect(tileValue(html, 'balance-legacy')).toBe('0');
+    expect(tileSubtitle(html, 'balance-private')).toBe('Spendable 10 · Pending 0 · 1 note');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('no pending notes');
+    expect(tileSubtitle(html, 'balance-notes')).toBe('1 confirmed · 0 pending');
+    expect(tileSubtitle(html, 'balance-legacy')).toBe('No legacy notes left');
+    expect(html).not.toContain('data-testid="balance-total"');
+    expect(html).not.toContain('data-testid="balance-public"');
+    expect(html).not.toContain('tut…');
+    expect(html).toContain('One private LEC coin');
+    expect(html).toContain('data-testid="masp-assets-card"');
+    expect(html).toContain('No private tokens yet');
     expect(html).not.toContain('E-0404');
     expect(html).not.toContain('E-0403');
     expect(html).not.toContain('Scan not complete yet');
   });
 
-  it('adds pending (private + public incoming) in BigInt with an exact breakdown subtitle', () => {
-    const shielded: HomeShielded = { synced: true, confirmedLem: 10n * LEC, pendingLem: 10n * LEC, confirmedCount: 1, pendingCount: 1 };
-    const html = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={shielded} publicBalance={publicWith(2n * LEC + 5n, 1n * LEC + 3n)} />,
-    );
-    // Total = 10 + 2.00000005 = 12.00000005 (no float drift); pending = 10 + 1.00000003 = 11.00000003
-    expect(tileValue(html, 'balance-total')).toBe('12.00000005');
-    expect(tileChip(html, 'balance-total')).toBe('');
-    expect(tileSubtitle(html, 'balance-total')).toBe('+ 11.00000003 LEC pending');
-    expect(tileValue(html, 'balance-private')).toBe('10');
+  it('shows pending notes and legacy v1 notes exactly (BigInt, no float drift)', () => {
+    const shielded: HomeShielded = {
+      synced: true,
+      confirmedLem: 10n * LEC + 5n,
+      pendingLem: 10n * LEC + 3n,
+      confirmedCount: 2,
+      pendingCount: 1,
+      legacyConfirmedCount: 1,
+      legacyConfirmedLem: 2n * LEC,
+    };
+    const html = renderToStaticMarkup(<HomeScreen lang="en" shielded={shielded} />);
+    expect(tileValue(html, 'balance-private')).toBe('10.00000005');
+    expect(tileValue(html, 'balance-pending')).toBe('10.00000003');
     expect(tileChip(html, 'balance-private')).toBe('waiting for block');
-    expect(tileSubtitle(html, 'balance-private')).toBe('10 LEC pending · 1 note');
-    expect(tileValue(html, 'balance-public')).toBe('2.00000005');
-    expect(tileChip(html, 'balance-public')).toBe('pending in');
-    expect(tileSubtitle(html, 'balance-public')).toBe('+ 1.00000003 LEC pending incoming');
-    expect(tileValue(html, 'balance-pending')).toBe('11.00000003');
-    expect(tileSubtitle(html, 'balance-pending')).toBe('Private 10 · Public 1.00000003');
+    expect(tileChip(html, 'balance-pending')).toBe('waiting for block');
+    expect(tileSubtitle(html, 'balance-private')).toBe('Spendable 10.00000005 · Pending 10.00000003 · 2 notes');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('1 note waiting for a block');
+    expect(tileValue(html, 'balance-legacy')).toBe('2');
+    expect(tileChip(html, 'balance-legacy')).toBe('spendable');
+    expect(tileSubtitle(html, 'balance-legacy')).toBe('1 legacy note — auto-upgraded to v3 on your next send');
   });
 
-  it('shows “—” for genuinely unknown sides — never an invented zero, never E-0404', () => {
-    const html = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicMissing} />,
-    );
-    for (const id of ['balance-total', 'balance-private', 'balance-public', 'balance-pending']) {
+  it('shows “—” when not synced yet — never an invented zero, never E-0404', () => {
+    const html = renderToStaticMarkup(<HomeScreen lang="en" shielded={notSynced} />);
+    for (const id of ['balance-private', 'balance-pending', 'balance-notes', 'balance-legacy']) {
       expect(tileValue(html, id)).toBe('—');
       expect(html).toContain(`data-testid="${id}" data-known="false"`);
     }
-    expect(tileChip(html, 'balance-total')).toBe('Not synced yet');
     expect(tileChip(html, 'balance-private')).toBe('Not synced yet');
-    expect(tileChip(html, 'balance-public')).toBe('Not loaded');
-    expect(tileChip(html, 'balance-pending')).toBe('Not synced yet');
+    expect(tileChip(html, 'balance-pending')).toBe('');
     expect(html).not.toContain('E-0404');
     expect(html).not.toContain('0 LEC');
-    expect(tileSubtitle(html, 'balance-total')).toBe('Waiting for both balances to load');
+    expect(html).toContain('data-testid="masp-assets-card"');
   });
 
-  it('shows a real 0 LEC when synced and empty, and partial when only one side is loaded', () => {
-    const zero = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicWith(0n, 0n)} />,
-    );
-    expect(tileValue(zero, 'balance-private')).toBe('—');
-    expect(tileValue(zero, 'balance-public')).toBe('0');
-    expect(tileValue(zero, 'balance-total')).toBe('—');
-    expect(tileChip(zero, 'balance-total')).toBe('Partial');
-    expect(tileSubtitle(zero, 'balance-total')).toBe('Public 0 LEC · Private not synced yet');
-
-    const emptySynced = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={notSynced} publicBalance={publicMissing} />,
-    );
-    expect(tileValue(emptySynced, 'balance-private')).toBe('—');
-
-    const allZero = renderToStaticMarkup(
-      <HomeScreen lang="en" shielded={{ synced: true, confirmedLem: 0n, pendingLem: 0n, confirmedCount: 0, pendingCount: 0 }} publicBalance={publicWith(0n, 0n)} />,
-    );
-    expect(tileValue(allZero, 'balance-total')).toBe('0');
-    expect(tileValue(allZero, 'balance-private')).toBe('0');
-    expect(tileValue(allZero, 'balance-public')).toBe('0');
-    expect(tileValue(allZero, 'balance-pending')).toBe('0');
-    expect(tileSubtitle(allZero, 'balance-private')).toBe('No confirmed shielded notes');
-    expect(tileSubtitle(allZero, 'balance-pending')).toBe('no pending txs');
-  });
-
-  it('renders crisp Persian RTL labels for the four tiles', () => {
+  it('lists private MASP v3 assets aggregated from shielded token notes (LEC excluded)', () => {
+    const assetId = 'cd'.repeat(32);
     const html = renderToStaticMarkup(
-      <HomeScreen lang="fa" shielded={syncedTen} publicBalance={publicWith(25n * LEC / 10n, 0n)} />,
+      <HomeScreen
+        lang="en"
+        shielded={syncedTen}
+        assets={[{ assetIdHex: assetId, symbol: 'TOK', decimals: 8, spendable: 1_500_000_000n, pending: 0n, noteCount: 3 }]}
+      />,
     );
-    expect(html).toContain('جمع کل');
-    expect(html).toContain('پرایوت — Shielded');
-    expect(html).toContain('پابلیک — tut…');
-    expect(html).toContain('در انتظار');
-    expect(tileValue(html, 'balance-total')).toBe('12.5');
-    expect(tileSubtitle(html, 'balance-total')).toBe('پرایوت 10 · پابلیک 2.5');
-    expect(tileSubtitle(html, 'balance-pending')).toBe('تراکنش در انتظاری نیست');
+    expect(html).toContain('data-testid="masp-assets-list"');
+    expect(html).toContain('data-testid="masp-asset-row"');
+    expect(html).toContain('TOK');
+    expect(html).toContain('15');
+    expect(html).toContain('3 private notes');
+    expect(html).not.toContain('masp-assets-empty');
   });
 
-  it('buildHomeBalanceTiles stays pure and honest when only shielded is synced', () => {
-    const tiles = buildHomeBalanceTiles('en', { synced: true, confirmedLem: 10n * LEC, pendingLem: 10n * LEC, confirmedCount: 1, pendingCount: 1 }, publicMissing);
-    expect(tiles.map((t) => t.testId)).toEqual(['balance-total', 'balance-private', 'balance-public', 'balance-pending']);
-    expect(tiles[0]!.value).toBe('—');
-    expect(tiles[0]!.chip).toBe('Partial');
-    expect(tiles[0]!.subtitle).toBe('Private 10 LEC · Public not loaded yet');
+  it('renders crisp Persian RTL labels for the four Shielded-Only tiles', () => {
+    const html = renderToStaticMarkup(<HomeScreen lang="fa" shielded={syncedTen} />);
+    expect(html).toContain('LEC خصوصی');
+    expect(html).toContain('در انتظار');
+    expect(html).toContain('یادداشت‌ها');
+    expect(html).toContain('میراث v1');
+    expect(html).not.toContain('پابلیک');
+    expect(html).not.toContain('tut…');
+    expect(tileValue(html, 'balance-private')).toBe('10');
+    expect(tileSubtitle(html, 'balance-pending')).toBe('یادداشت در انتظاری نیست');
+    expect(tileSubtitle(html, 'balance-private')).toBe('قابل‌خرج 10 · در انتظار 0 · 1 یادداشت');
+  });
+
+  it('buildHomeBalanceTiles stays pure and honest when not synced yet', () => {
+    const tiles = buildHomeBalanceTiles('en', { synced: true, confirmedLem: 10n * LEC, pendingLem: 10n * LEC, confirmedCount: 1, pendingCount: 1 });
+    expect(tiles.map((t) => t.testId)).toEqual(['balance-private', 'balance-pending', 'balance-notes', 'balance-legacy']);
+    expect(tiles[0]!.value).toBe('10');
     expect(tiles[1]!.value).toBe('10');
-    expect(tiles[2]!.value).toBe('—');
-    expect(tiles[3]!.value).toBe('—');
-    expect(tiles[3]!.subtitle).toBe('Private 10 LEC · Public not loaded yet');
+    const un = buildHomeBalanceTiles('en', notSynced);
+    for (const t of un) {
+      expect(t.value).toBe('—');
+      expect(t.known).toBe(false);
+    }
   });
 });
 
@@ -303,14 +293,13 @@ describe('wallet home — collapsed legacy Halo2 sync inspector at the bottom', 
   });
 });
 
-describe('wallet receive — real Shielded key first, real Public address second, legacy Halo2 collapsed', () => {
+describe('wallet receive — one-time zuot1… address primary, SHIELDED owner_pk second, legacy Halo2 collapsed (zero public)', () => {
   const OWNER_PK = 'ab'.repeat(32);
   const renderReceive = (overrides: Partial<Parameters<typeof ReceiveScreen>[0]> = {}) =>
     renderToStaticMarkup(
       <ReceiveScreen
         lang="en"
         shieldedOwnerPkHex={OWNER_PK}
-        publicAddress={tu}
         addresses={[zu]}
         activeIndex={0}
         onActiveIndex={noop}
@@ -324,48 +313,46 @@ describe('wallet receive — real Shielded key first, real Public address second
         builtUri={`lemonz:${zu}?amount=1.25`}
         onBuildUri={noop}
         uriError={null}
+        oneTimeAddresses={[]}
+        onNewOneTimeAddress={noop}
+        oneTimeBusy={false}
+        oneTimeMessage={null}
+        networkId={0x4c}
         {...overrides}
       />,
     );
 
-  it('puts the real Shielded BN254 owner_pk (Copy Shielded Key) FIRST and the real Public tut… address SECOND', () => {
+  it('shows the one-time Made zuot1… card BEFORE the shielded owner_pk card, and NO public tut… card at all', () => {
     const html = renderReceive();
     expect(html).toContain('data-testid="receive-screen"');
-    // 1) Real shielded receiving key (owner_pk, 64 hex) + visible Copy Shielded Key button.
+    expect(html).toContain('data-testid="receive-onetime-card"');
+    expect(html).toContain('data-testid="receive-static-address-block"');
     expect(html).toContain('data-testid="receive-shielded-card"');
     expect(html).toContain('data-testid="receive-shielded-key"');
     expect(html).toContain(OWNER_PK);
-    expect(html).toContain('data-testid="receive-shielded-key-copy"');
-    expect(html).toContain('data-testid="receive-shielded-copy-button"');
     expect(html).toContain('Copy Shielded Key');
     expect(html).toContain('Private — shielded');
-    expect(html).toContain(
-      'Share this 64-hex key with anyone sending you a private LECS1 payment on testnet — never share your seed phrase or nk.',
-    );
-    // 2) Real public LEC receiving address (tut…) + Public — not private badge.
-    expect(html).toContain('data-testid="receive-public-card"');
-    expect(html).toContain('data-testid="receive-public-address"');
-    expect(html).toContain(tu);
-    expect(html).toContain('data-testid="receive-public-copy-button"');
-    expect(html).toContain('Copy Public Address');
-    expect(html).toContain('Public — not private');
-    expect(html).toContain('public-badge');
-    // Ordering: shielded key → public address → collapsed legacy Halo2 drawer.
+    expect(html).toContain('Shielded receiving key — MASP v3 (LEC)');
+    // Zero public card / address anywhere.
+    expect(html).not.toContain('data-testid="receive-public-card"');
+    expect(html).not.toContain('data-testid="receive-public-address"');
+    expect(html).not.toContain('Copy Public Address');
+    expect(html).not.toContain('Public — not private');
+    expect(html).not.toContain('tut1');
+    const iOneTime = html.indexOf('data-testid="receive-onetime-card"');
     const iShielded = html.indexOf('data-testid="receive-shielded-card"');
-    const iPublic = html.indexOf('data-testid="receive-public-card"');
     const iLegacy = html.indexOf('data-testid="legacy-halo2-receive-details"');
-    expect(iShielded).toBeGreaterThan(-1);
-    expect(iPublic).toBeGreaterThan(iShielded);
-    expect(iLegacy).toBeGreaterThan(iPublic);
+    expect(iOneTime).toBeGreaterThan(-1);
+    expect(iShielded).toBeGreaterThan(iOneTime);
+    expect(iLegacy).toBeGreaterThan(iShielded);
   });
 
-  it('collapses the legacy 2,711-char Halo2 zut… address + ZIP-321 builder into a closed <details> drawer', () => {
+  it('collapses the legacy Halo2 zut… address + ZIP-321 builder into a closed <details> drawer', () => {
     const html = renderReceive();
     const legacyStart = html.indexOf('data-testid="legacy-halo2-receive-details"');
     const detailsTag = html.slice(html.lastIndexOf('<details', legacyStart), legacyStart + 1);
     expect(detailsTag).not.toMatch(/\bopen\b/);
     expect(html).toContain('Advanced — legacy Halo2 zut… address');
-    // Legacy content stays reachable inside the drawer (so nobody hits it by accident).
     const legacyHtml = html.slice(legacyStart);
     expect(legacyHtml).toContain('data-testid="receive-address"');
     expect(legacyHtml).toContain(zu);
@@ -375,109 +362,159 @@ describe('wallet receive — real Shielded key first, real Public address second
     expect(legacyHtml).toContain('viewing key sees all of these addresses');
   });
 
-  it('shows honest “deriving…” placeholders while the keys are not derived yet', () => {
-    const html = renderReceive({ shieldedOwnerPkHex: null, publicAddress: '' });
+  it('shows honest “deriving…” placeholders while the key / one-time address are not ready yet', () => {
+    const html = renderReceive({ shieldedOwnerPkHex: null });
     expect(html).toContain('data-testid="receive-shielded-key-missing"');
-    expect(html).toContain('data-testid="receive-public-address-missing"');
+    expect(html).toContain('data-testid="receive-onetime-empty"');
     expect(html).not.toContain('data-testid="receive-shielded-key"');
-    expect(html).not.toContain('data-testid="receive-public-address"');
+    expect(html).toContain('No one-time address yet — press “New one-time address”.');
   });
 
   it('renders Persian RTL labels and keeps the legacy URI error code inside the drawer', () => {
     const html = renderReceive({ lang: 'fa', uriError: 'E-0106', builtUri: null });
-    expect(html).toContain('دریافت محرمانه — Shielded BN254 (LECS1)');
-    expect(html).toContain('دریافت عمومی — LEC پابلیک (tut…)');
+    expect(html).toContain('آدرس یک‌بارمصرف — Stealth (zuot1…)');
+    expect(html).toContain('کلید دریافتی محرمانه — MASP v3 (LEC)');
     expect(html).toContain('پیشرفته — آدرس قدیمی Halo2 (zut…)');
     expect(html).toContain('data-code="E-0106"');
     expect(html).toContain('محرمانه — پرایوت');
     expect(html).toContain('کپی کلید محرمانه');
+    expect(html).not.toContain('دریافت عمومی');
   });
 });
 
-describe('wallet send (validation, poisoning red diff, privacy sheet)', () => {
-  function makeEval(address: string, amount: string, history: string[], transport: 'ohttp' | 'blocked' = 'ohttp'): SendEvaluation {
-    return evaluateSend({
-      input: { address, amountText: amount, memoText: '', addressReused: false },
-      networkId: 0x4c,
-      history,
-      transport,
-    });
-  }
-  function renderSend(ev: SendEvaluation, overrides: Partial<Parameters<typeof SendScreen>[0]> = {}) {
-    return renderToStaticMarkup(
-      <SendScreen
+describe('wallet send — Shielded Transfer (LECS3 / MASP v3): validation, asset selector, legacy notes, progress & result', () => {
+  const RECIPIENT = '9f5a2ec273f0132a4c09cc3db17b644da0dc639140459d912347c061eb120c07';
+  const mkFlow = (over: Partial<ShieldedFlowProps> = {}): ShieldedFlowProps => ({
+    ownerPkHex: 'ab'.repeat(32),
+    notes: [],
+    spendableLem: 10n * LEC,
+    faucetState: { phase: 'idle' },
+    recipient: RECIPIENT,
+    onRecipient: noop,
+    amountText: '2.5',
+    onAmountText: noop,
+    sendState: { phase: 'idle' },
+    onSend: noop,
+    onCancelSend: noop,
+    onDismissSend: noop,
+    ...over,
+  });
+  const note = (over: Partial<ShieldedNoteView> = {}): ShieldedNoteView => ({
+    cm_hex: '11'.repeat(32),
+    value_lem: '1000000000',
+    leaf_index: 0,
+    height: 5,
+    status: 'confirmed',
+    ...over,
+  });
+
+  it('renders the Shielded-Only LECS3 card: recipient error, amount error, and disables send', () => {
+    const bad = renderToStaticMarkup(<ShieldedSendCard lang="en" blocked={false} flow={mkFlow({ recipient: 'tut1qxyz', amountText: 'abc' })} />);
+    expect(bad).toContain('data-testid="shielded-send-section"');
+    expect(bad).toContain('Send Shielded (LECS3 / MASP v3)');
+    expect(bad).toContain('Sender, receiver, amount &amp; asset type stay hidden');
+    expect(bad).toContain('data-testid="shielded-send-recipient-error"');
+    expect(bad).toContain('Recipient must be a zuot1…/zu2… address or a canonical owner_pk (64 hex chars).');
+    expect(bad).toContain('data-testid="shielded-send-amount-error"');
+    expect(bad).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-send-button"/);
+    const ok = renderToStaticMarkup(<ShieldedSendCard lang="en" blocked={false} flow={mkFlow({ notes: [note()] })} />);
+    expect(ok).not.toContain('data-testid="shielded-send-recipient-error"');
+    expect(ok).not.toContain('data-testid="shielded-send-amount-error"');
+    expect(ok).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-send-button"/);
+    expect(ok).toContain('Send Shielded (LECS3)');
+    expect(ok).toContain('Fee 0');
+  });
+
+  it('flags an insufficient balance and the zero-notes state honestly', () => {
+    const over = renderToStaticMarkup(<ShieldedSendCard lang="en" blocked={false} flow={mkFlow({ notes: [note()], amountText: '25' })} />);
+    expect(over).toContain('data-testid="shielded-send-insufficient"');
+    expect(over).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-send-button"/);
+    const none = renderToStaticMarkup(<ShieldedSendCard lang="en" blocked={false} flow={mkFlow({ notes: [], spendableLem: 0n })} />);
+    expect(none).toContain('data-testid="shielded-send-no-notes"');
+    expect(none).toContain('No confirmed shielded note yet — claim the voucher faucet (10 LEC), then Sync shielded leaves after a block.');
+  });
+
+  it('offers the asset selector with private MASP v3 token assets (LEC + token)', () => {
+    const assetId = 'cd'.repeat(32);
+    const html = renderToStaticMarkup(
+      <ShieldedSendCard
         lang="en"
-        address={ev.destination.ok ? ev.destination.canonical : 'bad-address'}
-        onAddress={noop}
-        amountText="1.25"
-        onAmountText={noop}
-        memoText=""
-        onMemoText={noop}
-        evaluation={ev}
-        history={[zu]}
-        onReview={noop}
-        privacyOpen={false}
-        accepted={[]}
-        onToggleConsent={noop}
-        onClosePrivacy={noop}
-        onProceed={noop}
-        sendErrorCode={null}
-        sendResult={null}
-        transportState="ohttp"
-        onClearResult={noop}
-        {...overrides}
+        blocked={false}
+        flow={mkFlow({
+          notes: [note()],
+          assets: [
+            { assetIdHex: '0'.repeat(64), symbol: 'LEC', decimals: 8, spendable: 10n * LEC, noteCount: 1 },
+            { assetIdHex: assetId, symbol: 'TOK', decimals: 8, spendable: 5n * LEC, noteCount: 1 },
+          ],
+        })}
       />,
     );
-  }
-  it('shows actionable address error and disables review', () => {
-    const ev = makeEval('bad-address', '1', [zu]);
-    const html = renderSend(ev);
-    expect(html).toContain('role="alert"');
-    expect(html).toContain('Not a Lemonz address');
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="review-send"/);
+    expect(html).toContain('data-testid="shielded-send-asset"');
+    expect(html).toContain('LEC');
+    expect(html).toContain('TOK');
+    expect(html).toContain('Amount (LEC)');
   });
-  it('labels transparent tu… recipient as public and disables memo', () => {
-    const ev = makeEval(tu, '1.25', [zu]);
-    const html = renderSend(ev);
-    expect(html).toContain('data-testid="dest-kind"');
-    expect(html).toContain('Transparent (tu…) — public');
-    expect(html).toContain('Memo is not allowed on a transparent');
-    expect(html).toMatch(/<input[^>]*disabled=""[^>]*data-testid="send-memo"/);
-    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="review-send"/);
+
+  it('renders busy stages (download bytes / prove / submit LECS3) with Cancel', () => {
+    const proving = renderToStaticMarkup(
+      <ShieldedSendCard
+        lang="en"
+        blocked={false}
+        flow={mkFlow({ notes: [note()], sendState: { phase: 'proving_groth16', elapsedMs: 4200 }, sendBusy: true })}
+      />,
+    );
+    expect(proving).toContain('data-testid="shielded-send-progress"');
+    expect(proving).toContain('data-stage="proving_groth16"');
+    expect(proving).toContain('data-testid="shielded-send-cancel"');
+    const submitting = renderToStaticMarkup(
+      <ShieldedSendCard lang="en" blocked={false} flow={mkFlow({ notes: [note()], sendState: { phase: 'submitting_lecs3', elapsedMs: 5000 }, sendBusy: true })} />,
+    );
+    expect(submitting).toContain('data-stage="submitting_lecs3"');
+    expect(submitting).toContain('Submitting LECS3 bundle to /v1/submit');
   });
-  it('renders Address Poisoning side-by-side red diff for a valid lookalike', () => {
-    const ev = makeEval(lookalike, '1.25', [zu]);
-    expect(ev.poisoning).not.toBeNull();
-    const html = renderSend(ev);
-    expect(html).toContain('data-testid="address-diff"');
-    expect(html).toContain('Address Poisoning');
-    expect(html).toContain('data-testid="diff-candidate"');
-    expect(html).toContain('data-testid="diff-previous"');
-    expect(html).toContain('bg-danger/25');
+
+  it('renders the done result (txid, 420 B LECS3, change, recipient package) and error states', () => {
+    const done = renderToStaticMarkup(
+      <ShieldedSendCard
+        lang="en"
+        blocked={false}
+        flow={mkFlow({
+          notes: [note()],
+          sendState: {
+            phase: 'done',
+            elapsedMs: 21000,
+            txid: 'ef'.repeat(32),
+            bundleBytes: 420,
+            changeLem: '750000000',
+            recipientPackage: { cm_hex: '44'.repeat(32), value_lem: '250000000', rho_hex: '55'.repeat(32), rcm_hex: '66'.repeat(32), owner_pk_hex: RECIPIENT },
+          },
+        })}
+      />,
+    );
+    expect(done).toContain('data-testid="shielded-send-result"');
+    expect(done).toContain('LECS3 bundle accepted into the shielded mempool');
+    expect(done).toContain('ef'.repeat(32));
+    expect(done).toContain('420 B LECS3');
+    expect(done).toContain('7.5 LEC');
+    expect(done).toContain('data-testid="shielded-send-recipient-package"');
+    const err = renderToStaticMarkup(
+      <ShieldedSendCard
+        lang="en"
+        blocked={false}
+        flow={mkFlow({ notes: [note()], sendState: { phase: 'error', elapsedMs: 10, errorCode: 'E-1103', errorMessage: 'bad witness' } })}
+      />,
+    );
+    expect(err).toContain('data-testid="shielded-send-error"');
+    expect(err).toContain('E-1103');
   });
-  it('opens the two-column Privacy Implications Sheet with consent gating', () => {
-    const ev = makeEval(tu, '1.25', [zu]);
-    const html = renderSend(ev, { privacyOpen: true, accepted: [] });
-    expect(html).toContain('data-testid="privacy-sheet"');
-    expect(html).toContain('PI-UNSHIELDED');
-    expect(html).toContain('PI-POOL-CROSS');
-    expect(html).toContain('Becomes public');
-    expect(html).toContain('Stays private');
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="privacy-proceed"/);
-    const accepted = renderSend(ev, { privacyOpen: true, accepted: ['PI-UNSHIELDED', 'PI-POOL-CROSS'] });
-    expect(accepted).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="privacy-proceed"/);
-  });
-  it('shows fail-closed error when sending with no protected route, and success summary', () => {
-    const ev = makeEval(zu, '1.25', [zu]);
-    const blockedHtml = renderSend(ev, { sendErrorCode: 'E-0501', transportState: 'blocked' });
-    expect(blockedHtml).toContain('data-code="E-0501"');
-    expect(blockedHtml).toContain('Fail-Closed');
-    const okHtml = renderSend(ev, {
-      sendResult: { txid: 'ab'.repeat(32), feeLem: '160000', changeLem: '125000000', proofBytes: 44_000 },
-    });
-    expect(okHtml).toContain('data-testid="send-result"');
-    expect(okHtml).toContain('k = 13');
-    expect(okHtml).toContain('160000');
+
+  it('renders Persian RTL labels for the Shielded send card', () => {
+    const html = renderToStaticMarkup(<ShieldedSendCard lang="fa" blocked={false} flow={mkFlow({ notes: [note()] })} />);
+    expect(html).toContain('ارسال محرمانه (LECS3 / MASP v3)');
+    expect(html).toContain('فرستنده، گیرنده، مبلغ و نوع دارایی پنهان است');
+    expect(html).toContain('ارسال محرمانه (LECS3)');
+    expect(html).toContain('دارایی');
+    expect(html).toContain('گیرنده — آدرس zuot1…/zu2… یا کلید owner_pk');
   });
 });
 

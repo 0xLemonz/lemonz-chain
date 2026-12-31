@@ -229,10 +229,11 @@ describe('Phase 8B Wave 5 — ShieldedPoolCard (live status, honest explanation,
     expect(html).toContain('data-testid="shielded-setup-badge"');
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
     expect(html).toContain('data-testid="shielded-value-model-badge"');
-    expect(html).toContain('v1 explicit value_balance');
-    expect(html).toContain('net transfer amount is visible on-chain in v1');
+    expect(html).toContain('MASP v3 — amount &amp; asset hidden');
     expect(html).toContain('data-testid="shielded-public-vs-shielded"');
-    expect(html).toContain('Public LEC (tut…, LECT1 signed with Ed25519) is live and spendable now');
+    expect(html).toContain('This is the Shielded-Only chain');
+    expect(html).not.toContain('tut…');
+    expect(html).not.toContain('Public LEC');
     expect(html).toContain('ark-groth16 prover WASM');
 
     const val = (id: string) => html.split(`data-testid="${id}"`)[1]?.slice(0, 400) ?? '';
@@ -258,11 +259,11 @@ describe('Phase 8B Wave 5 — ShieldedPoolCard (live status, honest explanation,
     // Real Send Shielded (LECS1) form is present but disabled without identity / confirmed notes.
     expect(html).toContain('data-testid="shielded-send-button"');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-send-button"/);
-    expect(html).toContain('Send Shielded (LECS1)');
+    expect(html).toContain('Send Shielded (LECS3)');
     expect(html).toContain('data-testid="shielded-faucet-button"');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="shielded-faucet-button"/);
     expect(html).toContain('Request Shielded 10 LEC (Faucet)');
-    expect(html).toContain('Public Mint → Private Spend (testnet only)');
+    expect(html).toContain('Client-blind mint (LECSM1) — testnet');
     expect(html).toContain('data-testid="shielded-spendable-balance"');
     expect(html).toContain('0 LEC');
     expect(html).toContain('data-testid="shielded-raw-drawer"');
@@ -275,13 +276,12 @@ describe('Phase 8B Wave 5 — ShieldedPoolCard (live status, honest explanation,
 
   it('renders in Persian RTL while keeping the pinned setup label and fixed LECS1 terms', () => {
     const html = renderToStaticMarkup(<ShieldedPoolCard {...baseProps} lang="fa" />);
-    expect(html).toContain('استخر محرمانه');
-    expect(html).toContain('BN254 Groth16 (LECS1)');
+    expect(html).toContain('استخر Shielded-Only');
+    expect(html).toContain('MASP v3');
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
-    expect(html).toContain('v1 explicit value_balance');
-    expect(html).toContain('مبلغ خالص انتقال در v1 روی زنجیره دیده می‌شود');
-    expect(html).toContain('LECS1');
-    expect(html).toContain('ارسال LECS1 به /v1/submit');
+    expect(html).toContain('MASP v3 — مبلغ و نوع دارایی پنهان');
+    expect(html).toContain('LECS3');
+    expect(html).toContain('LECS3 به /v1/submit');
     expect(html).toContain('data-testid="shielded-tree-size"');
   });
 

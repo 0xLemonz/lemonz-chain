@@ -1,330 +1,120 @@
 /**
- * Phase 10 Wave 2B — wallet token surfaces:
- *   Token Gallery · Create Token · My Tokens owner dashboard · AMM Swap · Add/Remove Liquidity.
+ * Phase 14D — **Private MASP v3 Token Factory** (`LECMA1`).
  *
- * Everything here is PUBLIC/TRANSPARENT (`tut…`) in v1 — never presented as shielded.
- * Signing happens locally with the wallet's unlocked Ed25519 key (WebCrypto); no
- * secret ever leaves the device. Logos come only from the same-origin
- * `/v1/tokens/:asset_id/icon` route, with a deterministic local identicon fallback
- * (zero external URLs).
+ * Replaces the old public `LECTK1`/`LECAMM1` screens entirely: there are no `tut…`
+ * accounts, no transparent balances and no public AMM forms on the Shielded-Only chain.
+ *
+ *  - **Assets**: private tokens held as MASP v3 `cm3` shielded notes (grouped locally).
+ *  - **Create**: `LECMA1 CREATE_ASSET` (has_mint = 0) with an atomic **5 LEC** fee-burn
+ *    (`LECW3F` → `prove_lecs3`) inside the same envelope; one-time creator Ed25519 key
+ *    generated locally (seed stored ONLY inside the encrypted vault body); optional
+ *    PNG/WebP icon (≤ 32 KiB) uploaded to the same-origin `/v1/tokens/icon` ONLY after
+ *    an explicit privacy warning — by default a purely local Identicon is shown.
+ *  - **Manage**: `LECMA1 RENOUNCE_MINT` / `TRANSFER_OWNER` signed by the one-time
+ *    creator authority key.
+ *
+ * Honest limit (Phase 14C): `LECMA1 CREATE_ASSET` with `has_mint = 1` (initial supply)
+ * and `LECMA1 MINT` need the generic `MintNoteCircuit` bundle verifier, which is not
+ * deployed yet (`501 E-1114 MINT_BUNDLE_VERIFIER_UNAVAILABLE`); `has_mint = 0` create
+ * works end-to-end.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ASSET_CREATION_FEE_LEM,
-  ASSET_MAX_SUPPLY_BASE,
   Banner,
   Button,
-  ErrorCard,
   Field,
-  IndexerClient,
-  LECT1_MAX_VALUE_LEM,
-  LECT1_NETWORK_ID,
-  LECAMM1_OP_ADD_LIQUIDITY,
-  LECAMM1_OP_REMOVE_LIQUIDITY,
-  LECAMM1_OP_SWAP,
-  LECTK1_FLAG_FREEZABLE,
-  LECTK1_FLAG_METADATA_MUTABLE,
-  LECTK1_OP_BURN,
-  LECTK1_OP_CREATE,
-  LECTK1_OP_FREEZE,
-  LECTK1_OP_LOCK_METADATA,
-  LECTK1_OP_MINT,
-  LECTK1_OP_RENOUNCE_AUTHORITY,
-  LECTK1_OP_TRANSFER_OWNERSHIP,
-  LECTK1_OP_UNFREEZE,
-  LECTK1_OP_UPDATE_METADATA,
-  MAX_ASSET_OP_INPUTS,
-  MAX_ASSET_OP_OUTPUTS,
-  MAX_ICON_BYTES,
-  RESERVED_SYMBOLS,
   SectionCard,
   TransportController,
-  addLiquidityFirst,
-  addLiquidityNext,
-  assetIdHexToBytes,
-  chainIdHashOf,
   cx,
   formatLem,
-  formatTokenAmount,
-  getAmountOut,
   hexToBytesStrict,
-  iconMimeToCode,
   inputClass,
-  lemViewToBigInt,
-  parseTokenAmount,
-  priceImpactBps,
-  removeLiquidityCalc,
-  shortAssetId,
-  signLectK1Tx,
-  signLecAmm1Tx,
   toHexLower,
-  utf8Encode,
-  validateAssetDescriptionBytes,
-  validateAssetNameBytes,
   validateIconBytes,
   type CloudStatusResponse,
+  type CreatorKeyRecord,
   type Lang,
-  type LectK1TxData,
-  type LecAmm1TxData,
-  type PoolQuoteResponse,
-  type PoolView,
-  type PublicAccountResponse,
-  type PublicEd25519Keypair,
-  type TokenBalancesResponse,
-  type TokenView,
-  type UtxoInput,
-  type UtxoOutput,
+  type OneTimeAddressRecord,
+  type ShieldedLeafRow,
+  type ShieldedNoteRecord,
 } from '@lec/core';
+import {
+  FEE_BURN_LEM,
+  LECMA1_OP_RENOUNCE_MINT,
+  LECMA1_OP_TRANSFER_OWNER,
+  ShieldedV3Error,
+  assetIdFromTag,
+  chainIdHashOfV3,
+  computeAssetMetadataHashV3,
+  deriveAssetTagV3,
+  encodeLecma1CreateBody,
+} from '@lec/core';
+import {
+  ShieldedV3WitnessError,
+  assetTagOfNote,
+  buildLecma1CreateFeeWitness,
+  encodeSignedLecma1Create,
+  encodeSignedLecma1OwnerOp,
+} from './shielded-v3-witness';
+import { ShieldedProverClient } from './prover-client';
+import { ProverError, sha256HexOf, type ProverProgress } from './prover-protocol';
+import { formatUnitsPlain, parseAssetUnits } from './screens';
 
-// ───────────────────────────── shared helpers ─────────────────────────────
+export type TokenSubTab = 'assets' | 'create' | 'manage';
 
-export type TokenSubTab = 'gallery' | 'create' | 'owner' | 'swap';
+const LEC_ASSET_ID_HEX = '0'.repeat(64);
 
-interface SpendableUtxo {
-  txid: string;
-  vout: number;
-  valueLem: bigint;
-}
-
-function spendableFromAccount(account: PublicAccountResponse | null): SpendableUtxo[] {
-  if (!account) return [];
-  const out: SpendableUtxo[] = [];
-  for (const u of account.utxos) {
-    if (!u.spendable) continue;
-    const v = lemViewToBigInt(u.value_lem);
-    if (v === null || v <= 0n) continue;
-    out.push({ txid: u.txid, vout: u.vout, valueLem: v });
-  }
+function randomBytes(n: number): Uint8Array {
+  const c = (globalThis as unknown as { crypto?: Crypto }).crypto;
+  if (!c?.getRandomValues) throw new Error('crypto.getRandomValues is unavailable');
+  const out = new Uint8Array(n);
+  c.getRandomValues(out);
   return out;
 }
 
-function randomNonce(): bigint {
-  const c = (globalThis as unknown as { crypto?: Crypto }).crypto;
-  if (c?.getRandomValues) {
-    const arr = new Uint32Array(2);
-    c.getRandomValues(arr);
-    return (BigInt(arr[0] ?? 0) << 31n) + BigInt((arr[1] ?? 0) & 0x7fffffff) + 1n;
-  }
-  return BigInt(Date.now()) + 1n;
+function randomFrHexLocal(): string {
+  const b = randomBytes(32);
+  b[31] = b[31]! & 0x1f; // keep < 2^253 < q
+  return toHexLower(b);
 }
 
-function changeOutputs(totalLem: bigint, accountId: Uint8Array): UtxoOutput[] {
-  const outs: UtxoOutput[] = [];
-  let rest = totalLem;
-  while (rest > 0n) {
-    const v = rest > LECT1_MAX_VALUE_LEM ? LECT1_MAX_VALUE_LEM : rest;
-    outs.push({ valueLem: v, accountId: new Uint8Array(accountId) });
-    rest -= v;
-    if (outs.length > MAX_ASSET_OP_OUTPUTS) return [];
-  }
-  return outs;
-}
-
-export type UtxoSelection = { ok: true; inputs: UtxoInput[]; inSum: bigint; change: bigint } | { ok: false; reason: 'insufficient' | 'too_many_inputs' };
-
-/** Largest-first coin selection for an exact net LEC amount (fee/inputs left to caller). */
-export function selectUtxosForNet(utxos: readonly SpendableUtxo[], netLem: bigint, maxInputs = MAX_ASSET_OP_INPUTS): UtxoSelection {
-  if (netLem <= 0n) return { ok: false, reason: 'insufficient' };
-  const usable = utxos
-    .filter((u) => u.valueLem > 0n && /^[0-9a-fA-F]{64}$/.test(u.txid))
-    .slice()
-    .sort((a, b) => (a.valueLem !== b.valueLem ? (a.valueLem > b.valueLem ? -1 : 1) : a.txid < b.txid ? -1 : 1));
-  const selected: SpendableUtxo[] = [];
-  let inSum = 0n;
-  for (const u of usable) {
-    if (selected.length >= maxInputs) break;
-    selected.push(u);
-    inSum += u.valueLem;
-    if (inSum >= netLem) break;
-  }
-  if (inSum < netLem) {
-    return { ok: false, reason: selected.length >= maxInputs && usable.length > selected.length ? 'too_many_inputs' : 'insufficient' };
-  }
-  const inputs = selected.map((u) => ({ prevTxid: hexToBytesStrict(u.txid, 32), prevVout: u.vout }));
-  return { ok: true, inputs, inSum, change: inSum - netLem };
-}
-
-// ───────────────────────────── identicon / logo ─────────────────────────────
-
-/** Deterministic local identicon derived from `asset_id` — zero network, zero external URL. */
+/** Deterministic local Identicon (zero network calls, zero external URLs). */
 export function TokenIdenticon({ assetId, size = 40, label }: { assetId: string; size?: number; label?: string }) {
   const cells = useMemo(() => {
-    const clean = (assetId || '').toLowerCase().replace(/[^0-9a-f]/g, '').padEnd(32, '0');
-    const grid: boolean[] = [];
-    const color = `#${clean.slice(0, 6) || '888888'}`;
-    for (let row = 0; row < 5; row++) {
-      for (let col = 0; col < 3; col++) {
-        const idx = (row * 3 + col) % clean.length;
-        const bit = parseInt(clean[idx] ?? '0', 16);
-        grid.push((bit >> (col % 4)) % 2 === 1);
-      }
+    const h = assetId.replace(/[^0-9a-f]/gi, '').toLowerCase();
+    const out: boolean[] = [];
+    for (let i = 0; i < 25; i++) {
+      const ch = h.charCodeAt((i * 7) % Math.max(1, h.length)) || 0;
+      out.push(((ch + i * 13) % 5) < 2);
     }
-    return { grid, color };
+    return out;
   }, [assetId]);
-  const rects: ReactElement[] = [];
-  for (let row = 0; row < 5; row++) {
-    for (let col = 0; col < 3; col++) {
-      if (!cells.grid[row * 3 + col]) continue;
-      rects.push(<rect key={`l-${row}-${col}`} x={col} y={row} width={1} height={1} fill={cells.color} />);
-      if (col < 2) rects.push(<rect key={`r-${row}-${col}`} x={4 - col} y={row} width={1} height={1} fill={cells.color} />);
-    }
-  }
+  const hue = parseInt(assetId.slice(0, 2), 16) || 200;
   return (
     <svg
-      data-testid={label ?? 'token-identicon'}
-      data-asset-id={assetId}
       width={size}
       height={size}
       viewBox="0 0 5 5"
       role="img"
-      aria-label="identicon"
-      className="shrink-0 rounded-md border border-borderSubtle bg-canvas"
+      aria-label={label ?? 'identicon'}
+      data-testid="token-identicon"
+      className="shrink-0 rounded-field border border-borderSubtle"
+      style={{ background: `hsl(${hue} 45% 12%)` }}
     >
-      <rect x={0} y={0} width={5} height={5} fill="#0b0d10" />
-      {rects}
+      {cells.map((on, i) =>
+        on ? (
+          <rect
+            key={i}
+            x={i % 5}
+            y={Math.floor(i / 5)}
+            width={1}
+            height={1}
+            fill={`hsl(${(hue + 40) % 360} 70% 60%)`}
+          />
+        ) : null,
+      )}
     </svg>
   );
-}
-
-/** Real logo from same-origin `/v1/tokens/:id/icon`, falling back to the local identicon on error. */
-export function TokenLogo({
-  assetId,
-  iconUrl,
-  size = 40,
-}: {
-  assetId: string;
-  iconUrl?: string | null;
-  size?: number;
-}) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [iconUrl]);
-  if (iconUrl && !failed) {
-    return (
-      <img
-        data-testid="token-logo"
-        src={iconUrl}
-        alt=""
-        width={size}
-        height={size}
-        loading="lazy"
-        className="shrink-0 rounded-md border border-borderSubtle bg-canvas object-cover"
-        onError={() => setFailed(true)}
-      />
-    );
-  }
-  return <TokenIdenticon assetId={assetId} size={size} />;
-}
-
-/** Anti-spoof badge — identity is the asset_id, never symbol alone. */
-export function TokenTrustBadge({ officialTestnet, lang }: { officialTestnet: boolean; lang: Lang }) {
-  return officialTestnet ? (
-    <span
-      data-testid="token-badge-testnet"
-      className="rounded-chip border border-warning/50 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning"
-    >
-      {lang === 'fa' ? 'TESTNET DEMO' : 'TESTNET DEMO'}
-    </span>
-  ) : (
-    <span
-      data-testid="token-badge-unverified"
-      className="rounded-chip border border-danger/50 bg-danger/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-danger"
-    >
-      UNVERIFIED
-    </span>
-  );
-}
-
-// ───────────────────────────── Create Token validation ─────────────────────────────
-
-export interface CreateTokenFormState {
-  name: string;
-  symbol: string;
-  decimals: string;
-  initialSupply: string;
-  maxSupply: string;
-  description: string;
-  metadataMutable: boolean;
-  freezable: boolean;
-  mintable: boolean;
-}
-
-export const EMPTY_CREATE_TOKEN_FORM: CreateTokenFormState = {
-  name: '',
-  symbol: '',
-  decimals: '0',
-  initialSupply: '',
-  maxSupply: '',
-  description: '',
-  metadataMutable: true,
-  freezable: false,
-  mintable: true,
-};
-
-export interface ValidatedCreateToken {
-  name: string;
-  symbol: string;
-  decimals: number;
-  initialSupply: bigint;
-  maxSupply: bigint;
-  description: string;
-  flags: number;
-  creationFeeLem: bigint;
-}
-
-export type CreateTokenValidation =
-  | { ok: true; value: ValidatedCreateToken }
-  | { ok: false; field: keyof CreateTokenFormState | 'form'; message: string };
-
-/** Pure validation for the Create Token form (mirrors cloud rules before anything is signed). */
-export function validateCreateTokenForm(f: CreateTokenFormState): CreateTokenValidation {
-  let name: string;
-  try {
-    name = validateAssetNameBytes(utf8Encode(f.name.trim()));
-  } catch (e) {
-    return { ok: false, field: 'name', message: e instanceof Error ? e.message : 'name invalid' };
-  }
-  const symbol = f.symbol.trim();
-  if (!/^[A-Z0-9]{2,10}$/.test(symbol)) {
-    return { ok: false, field: 'symbol', message: 'SYMBOL_INVALID: symbol must match ^[A-Z0-9]{2,10}$' };
-  }
-  if (RESERVED_SYMBOLS.has(symbol)) {
-    return { ok: false, field: 'symbol', message: `SYMBOL_RESERVED: ${symbol} is reserved for the pinned testnet issuer` };
-  }
-  if (!/^\d$/.test(f.decimals.trim()) || Number(f.decimals) < 0 || Number(f.decimals) > 9) {
-    return { ok: false, field: 'decimals', message: 'DECIMALS_RANGE: decimals must be an integer 0..9' };
-  }
-  const decimals = Number(f.decimals);
-  const initialStr = f.initialSupply.trim();
-  const maxStr = f.maxSupply.trim();
-  if (!/^\d{1,17}$/.test(initialStr)) {
-    return { ok: false, field: 'initialSupply', message: 'SUPPLY_INVALID: initial supply must be a decimal integer (base units)' };
-  }
-  if (!/^\d{1,17}$/.test(maxStr)) {
-    return { ok: false, field: 'maxSupply', message: 'SUPPLY_INVALID: max supply must be a decimal integer (base units)' };
-  }
-  const initialSupply = BigInt(initialStr);
-  const maxSupply = BigInt(maxStr);
-  if (initialSupply <= 0n || initialSupply > ASSET_MAX_SUPPLY_BASE) {
-    return { ok: false, field: 'initialSupply', message: `SUPPLY_INVALID: initial supply must be 1..${ASSET_MAX_SUPPLY_BASE.toString()}` };
-  }
-  if (maxSupply <= 0n || maxSupply > ASSET_MAX_SUPPLY_BASE) {
-    return { ok: false, field: 'maxSupply', message: `SUPPLY_INVALID: max supply must be 1..${ASSET_MAX_SUPPLY_BASE.toString()}` };
-  }
-  if (initialSupply > maxSupply) {
-    return { ok: false, field: 'initialSupply', message: 'SUPPLY_INVALID: initial supply cannot exceed max supply' };
-  }
-  let description: string;
-  try {
-    description = validateAssetDescriptionBytes(utf8Encode(f.description));
-  } catch (e) {
-    return { ok: false, field: 'description', message: e instanceof Error ? e.message : 'description invalid' };
-  }
-  const flags =
-    (f.metadataMutable ? LECTK1_FLAG_METADATA_MUTABLE : 0) | (f.freezable ? LECTK1_FLAG_FREEZABLE : 0);
-  return {
-    ok: true,
-    value: { name, symbol, decimals, initialSupply, maxSupply, description, flags, creationFeeLem: ASSET_CREATION_FEE_LEM },
-  };
 }
 
 export interface ProcessedIcon {
@@ -332,13 +122,12 @@ export interface ProcessedIcon {
   mime: 'image/png' | 'image/webp';
   width: number;
   height: number;
-  reencoded: boolean;
+  sha256Hex: string;
 }
 
 /**
- * Validate a user-chosen icon file: PNG/WebP binary ONLY (SVG/JPEG/HTML rejected at
- * the magic byte), then re-encode through `<canvas>` to ≤128×128 PNG to strip EXIF
- * metadata. Falls back to the validated original when canvas is unavailable.
+ * Validate a user-chosen icon file: PNG/WebP binary ONLY (magic byte), ≤ 32 KiB,
+ * then re-encode through `<canvas>` to ≤128×128 PNG to strip EXIF metadata.
  */
 export async function processIconFile(file: File): Promise<ProcessedIcon> {
   const declared = (file.type || '').toLowerCase();
@@ -347,1456 +136,809 @@ export async function processIconFile(file: File): Promise<ProcessedIcon> {
   }
   const raw = new Uint8Array(await file.arrayBuffer());
   const validated = validateIconBytes(raw, declared || undefined);
-  if (validated.byte_len > MAX_ICON_BYTES) throw new Error('PAYLOAD_TOO_LARGE: icon exceeds 32 KiB');
-  // Try the canvas re-encode (strips EXIF, caps at 128x128). Unavailable in jsdom → keep raw.
+  if (validated.byte_len > 32768) throw new Error('PAYLOAD_TOO_LARGE: icon exceeds 32 KiB');
+  let out: Uint8Array = raw;
+  let mime: 'image/png' | 'image/webp' = validated.mime;
   try {
-    if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') {
-      return { bytes: raw, mime: validated.mime, width: validated.width, height: validated.height, reencoded: false };
-    }
-    const bmp = await createImageBitmap(new Blob([raw as unknown as BlobPart], { type: validated.mime }));
-    const scale = Math.min(1, 128 / Math.max(bmp.width, bmp.height));
-    const w = Math.max(1, Math.round(bmp.width * scale));
-    const h = Math.max(1, Math.round(bmp.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('no canvas 2d context');
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(bmp, 0, 0, w, h);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
-    if (!blob) throw new Error('canvas.toBlob returned null');
-    const out = new Uint8Array(await blob.arrayBuffer());
-    const v2 = validateIconBytes(out, 'image/png');
-    if (v2.byte_len <= MAX_ICON_BYTES) {
-      return { bytes: out, mime: 'image/png', width: v2.width, height: v2.height, reencoded: true };
+    if (typeof document !== 'undefined' && typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(new Blob([raw as unknown as BlobPart], { type: validated.mime }));
+      const scale = Math.min(1, 128 / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(bmp, 0, 0, w, h);
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
+        if (blob) {
+          const re = new Uint8Array(await blob.arrayBuffer());
+          const v2 = validateIconBytes(re, 'image/png');
+          if (v2.byte_len <= 32768) {
+            out = re;
+            mime = 'image/png';
+          }
+        }
+      }
     }
   } catch {
-    /* fall through to the validated original */
+    /* keep the validated original */
   }
-  return { bytes: raw, mime: validated.mime, width: validated.width, height: validated.height, reencoded: false };
+  return {
+    bytes: out,
+    mime,
+    width: validated.width,
+    height: validated.height,
+    sha256Hex: await sha256HexOf(out),
+  };
 }
-
-// ───────────────────────────── Token Gallery ─────────────────────────────
-
-export function TokenGalleryCard({
-  lang,
-  balances,
-  loading,
-  error,
-  onRefresh,
-}: {
-  lang: Lang;
-  balances: TokenBalancesResponse | null;
-  loading: boolean;
-  error: string | null;
-  onRefresh: () => void;
-}) {
-  const list = balances?.balances ?? [];
-  return (
-    <SectionCard
-      title={lang === 'fa' ? 'گالری توکن‌ها' : 'Token Gallery'}
-      subtitle={lang === 'fa' ? 'دارایی‌های عمومی و شفاف — هرگز خصوصی نیستند' : 'Public/transparent assets — never shielded'}
-      testId="token-gallery"
-    >
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Button variant="secondary" onClick={onRefresh} disabled={loading} data-testid="tokens-refresh">
-          {lang === 'fa' ? 'به‌روزرسانی' : 'Refresh'}
-        </Button>
-        {loading ? <span className="text-xs text-fg3">{lang === 'fa' ? 'در حال بارگذاری…' : 'Loading…'}</span> : null}
-      </div>
-      {error ? <ErrorCard code={error} lang={lang} /> : null}
-      {!error && list.length === 0 && !loading ? (
-        <div className="rounded-card border border-borderSubtle bg-canvas p-4 text-sm text-fg2" data-testid="token-gallery-empty">
-          {lang === 'fa'
-            ? 'هنوز هیچ توکنی در این حساب نیست. از تب «ساخت توکن» اولین توکن را بساز یا از استخرها بخر.'
-            : 'No tokens held by this account yet. Create the first one in “Create Token” or swap from a pool.'}
-        </div>
-      ) : null}
-      <ul className="space-y-2">
-        {list.map((b) => (
-          <li
-            key={b.asset_id}
-            data-testid={`token-row-${b.asset_id}`}
-            className="flex items-center gap-3 rounded-card border border-borderSubtle bg-canvas p-3"
-          >
-            <TokenLogo assetId={b.asset_id} iconUrl={b.icon?.url ?? null} size={40} />
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-sm font-bold text-fg">{b.symbol}</span>
-                <TokenTrustBadge officialTestnet={b.official_testnet} lang={lang} />
-                {b.frozen ? (
-                  <span className="rounded-chip border border-danger/50 bg-danger/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-danger">
-                    FROZEN
-                  </span>
-                ) : null}
-              </div>
-              <div className="truncate text-xs text-fg3">{b.name}</div>
-              <bdi dir="ltr" className="font-mono text-[11px] text-fg3" data-testid="token-asset-id-short">
-                {shortAssetId(b.asset_id)}
-              </bdi>
-            </div>
-            <div className="text-end" dir="ltr">
-              <div className="font-mono text-sm font-semibold tabular-nums text-fg" data-testid="token-balance-exact">
-                {formatTokenAmount(b.balance, b.decimals)}
-              </div>
-              <div className="font-mono text-[10px] text-fg3">{b.balance} base</div>
-            </div>
-          </li>
-        ))}
-      </ul>
-    </SectionCard>
-  );
-}
-
-// ───────────────────────────── TokensScreen (all four subtabs) ─────────────────────────────
 
 export interface TokensScreenProps {
   lang: Lang;
   transport: TransportController;
-  publicKeypair: PublicEd25519Keypair | null;
-  publicAccount: PublicAccountResponse | null;
   liveNode: CloudStatusResponse | null;
+  notes: ShieldedNoteRecord[];
+  shieldedIdentity: { nkHex: string; ownerPkHex: string } | null;
+  otAddresses: OneTimeAddressRecord[];
+  creatorKeys: CreatorKeyRecord[];
+  onApplyNotes: (notes: ShieldedNoteRecord[]) => Promise<boolean>;
+  onSaveCreatorKey: (key: CreatorKeyRecord) => Promise<boolean>;
+  onFetchLeaves: () => Promise<{ leaves: ShieldedLeafRow[]; noteRoot: string | null }>;
+  onStatusRefresh?: () => void;
+  blocked: boolean;
   initialSubTab?: TokenSubTab;
-  onRefreshPublic?: () => void | Promise<void>;
 }
 
-type ActionState = { phase: 'idle' } | { phase: 'busy' } | { phase: 'ok'; txid: string; message: string } | { phase: 'error'; code: string; message: string };
-
-function errCode(e: unknown, fallback = 'E-1103'): string {
-  const c = (e as { code?: unknown })?.code;
-  if (typeof c === 'string' && /^E-\d{4}$/.test(c)) return c;
-  const msg = e instanceof Error ? e.message : '';
-  const m = /^E-\d{4}/.exec(msg);
-  return m ? m[0] : fallback;
-}
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+interface AssetRow {
+  assetIdHex: string;
+  symbol: string;
+  decimals: number;
+  spendable: bigint;
+  pending: bigint;
+  noteCount: number;
 }
 
-export function TokensScreen({
-  lang,
-  transport,
-  publicKeypair,
-  publicAccount,
-  liveNode,
-  initialSubTab = 'gallery',
-  onRefreshPublic,
-}: TokensScreenProps) {
+export function TokensScreen(props: TokensScreenProps) {
+  const { lang, initialSubTab } = props;
   const fa = lang === 'fa';
-  const [sub, setSub] = useState<TokenSubTab>(initialSubTab);
+  const [subTab, setSubTab] = useState<TokenSubTab>(initialSubTab ?? 'assets');
   useEffect(() => {
-    setSub(initialSubTab);
+    if (initialSubTab) setSubTab(initialSubTab);
   }, [initialSubTab]);
 
-  const [balances, setBalances] = useState<TokenBalancesResponse | null>(null);
-  const [allTokens, setAllTokens] = useState<TokenView[]>([]);
-  const [pools, setPools] = useState<PoolView[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [galleryError, setGalleryError] = useState<string | null>(null);
-  const [poolsError, setPoolsError] = useState<string | null>(null);
-  const [ownerTokens, setOwnerTokens] = useState<TokenView[]>([]);
-  const [ownerError, setOwnerError] = useState<string | null>(null);
-
-  const accountHex = publicKeypair?.accountIdHex ?? '';
-  const utxos = useMemo(() => spendableFromAccount(publicAccount), [publicAccount]);
-  const genesisHash = liveNode?.genesis_hash ?? null;
-  const chainId = liveNode?.chain_id ?? null;
-  const tipHeight = liveNode?.height ?? null;
-  OWNER_CONTEXT.genesisHash = genesisHash;
-  OWNER_CONTEXT.chainId = chainId;
-  OWNER_CONTEXT.tipHeight = tipHeight;
-
-  const refreshTokens = useCallback(async () => {
-    setLoading(true);
-    setGalleryError(null);
-    setPoolsError(null);
-    setOwnerError(null);
-    const client = new IndexerClient(transport);
-    if (accountHex) {
-      try {
-        const bal = await client.getAccountTokenBalances(accountHex);
-        setBalances(bal);
-      } catch (e) {
-        setBalances(null);
-        setGalleryError(errCode(e, 'E-0404'));
-      }
-    }
-    try {
-      const res = await client.listTokens({ limit: 100 });
-      setAllTokens(res.tokens);
-      const mine = res.tokens.filter((t) => t.mint_authority_pkh === accountHex || t.creator_pkh === accountHex);
-      setOwnerTokens(mine);
-    } catch (e) {
-      setAllTokens([]);
-      setOwnerTokens([]);
-      setOwnerError(errCode(e, 'E-0404'));
-    }
-    try {
-      const p = await client.listPools({ limit: 100 });
-      setPools(p.pools);
-    } catch (e) {
-      setPools([]);
-      setPoolsError(errCode(e, 'E-0404'));
-    }
-    setLoading(false);
-  }, [transport, accountHex]);
-
-  useEffect(() => {
-    void refreshTokens();
-  }, [refreshTokens]);
-
-  useEffect(() => {
-    if (sub === 'gallery') void refreshTokens();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sub]);
-
   const tabs: Array<{ key: TokenSubTab; label: string }> = [
-    { key: 'gallery', label: fa ? 'گالری' : 'Gallery' },
-    { key: 'create', label: fa ? 'ساخت توکن' : 'Create Token' },
-    { key: 'owner', label: fa ? 'توکن‌های من' : 'My Tokens' },
-    { key: 'swap', label: fa ? 'مبادله (AMM)' : 'Swap (AMM)' },
+    { key: 'assets', label: fa ? 'دارایی‌های خصوصی' : 'Private assets' },
+    { key: 'create', label: fa ? 'ساخت توکن خصوصی' : 'Create private token' },
+    { key: 'manage', label: fa ? 'مدیریت مالکیت' : 'Owner controls' },
   ];
 
   return (
     <div className="space-y-4" data-testid="tokens-screen">
-      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label={fa ? 'بخش‌های توکن' : 'Token sections'}>
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label={fa ? 'بخش‌های توکن' : 'Token sections'}>
         {tabs.map((t) => (
           <button
             key={t.key}
             type="button"
             role="tab"
-            aria-selected={sub === t.key}
-            data-testid={`tokens-tab-${t.key}`}
-            onClick={() => setSub(t.key)}
+            aria-selected={subTab === t.key}
+            data-testid={`token-tab-${t.key}`}
+            onClick={() => setSubTab(t.key)}
             className={cx(
-              'rounded-field border px-3 py-1.5 text-xs font-semibold transition',
-              sub === t.key
-                ? 'border-accent/60 bg-accent/15 text-accent'
-                : 'border-borderSubtle bg-surface1 text-fg2 hover:text-fg',
+              'min-h-[40px] rounded-field border px-3 text-xs font-semibold transition-colors',
+              subTab === t.key
+                ? 'border-accent bg-accent/10 text-accent'
+                : 'border-borderSubtle text-fg3 hover:text-fg',
             )}
           >
             {t.label}
           </button>
         ))}
       </div>
-
-      <Banner tone="info" data-testid="tokens-public-notice">
-        {fa
-          ? 'در v1 همهٔ توکن‌ها و معاملات AMM عمومی و شفاف (`tut…`) هستند — نه خصوصی و نه Shielded. کارمزد ساخت توکن ۵ LEC است که می‌سوزد.'
-          : 'In v1, all tokens and AMM trades are Public/Transparent (`tut…`) — not shielded. Creating a token burns a 5 LEC fee.'}
-      </Banner>
-
-      {sub === 'gallery' ? (
-        <TokenGalleryCard
-          lang={lang}
-          balances={balances}
-          loading={loading}
-          error={galleryError}
-          onRefresh={() => void refreshTokens()}
-        />
-      ) : null}
-
-      {sub === 'create' ? (
-        <CreateTokenCard
-          lang={lang}
-          transport={transport}
-          publicKeypair={publicKeypair}
-          utxos={utxos}
-          genesisHash={genesisHash}
-          chainId={chainId}
-          onDone={() => {
-            void refreshTokens();
-            void onRefreshPublic?.();
-          }}
-        />
-      ) : null}
-
-      {sub === 'owner' ? (
-        <OwnerDashboardCard
-          lang={lang}
-          transport={transport}
-          publicKeypair={publicKeypair}
-          tokens={ownerTokens}
-          allTokens={allTokens}
-          loading={loading}
-          error={ownerError}
-          onRefresh={() => void refreshTokens()}
-        />
-      ) : null}
-
-      {sub === 'swap' ? (
-        <>
-          <SwapCard
-            lang={lang}
-            transport={transport}
-            publicKeypair={publicKeypair}
-            utxos={utxos}
-            pools={pools}
-            poolsError={poolsError}
-            tipHeight={tipHeight}
-            genesisHash={genesisHash}
-            chainId={chainId}
-            loading={loading}
-            onRefresh={() => void refreshTokens()}
-            onDone={() => {
-              void refreshTokens();
-              void onRefreshPublic?.();
-            }}
-          />
-          <LiquidityCard
-            lang={lang}
-            transport={transport}
-            publicKeypair={publicKeypair}
-            utxos={utxos}
-            pools={pools}
-            allTokens={allTokens}
-            tipHeight={tipHeight}
-            genesisHash={genesisHash}
-            chainId={chainId}
-            onDone={() => {
-              void refreshTokens();
-              void onRefreshPublic?.();
-            }}
-          />
-        </>
-      ) : null}
+      {subTab === 'assets' ? <PrivateAssetsCard {...props} /> : null}
+      {subTab === 'create' ? <CreatePrivateTokenCard {...props} /> : null}
+      {subTab === 'manage' ? <ManageTokensCard {...props} /> : null}
     </div>
   );
 }
 
-// ───────────────────────────── Create Token card ─────────────────────────────
-
-export function CreateTokenCard({
-  lang,
-  transport,
-  publicKeypair,
-  utxos,
-  genesisHash,
-  chainId,
-  onDone,
-}: {
-  lang: Lang;
-  transport: TransportController;
-  publicKeypair: PublicEd25519Keypair | null;
-  utxos: readonly SpendableUtxo[];
-  genesisHash: string | null;
-  chainId: string | null;
-  onDone: () => void;
-}) {
-  const fa = lang === 'fa';
-  const [form, setForm] = useState<CreateTokenFormState>(EMPTY_CREATE_TOKEN_FORM);
-  const [icon, setIcon] = useState<ProcessedIcon | null>(null);
-  const [iconError, setIconError] = useState<string | null>(null);
-  const [state, setState] = useState<ActionState>({ phase: 'idle' });
-  const [touched, setTouched] = useState(false);
-
-  const validation = useMemo(() => validateCreateTokenForm(form), [form]);
-  const spendableLem = utxos.reduce((s, u) => s + u.valueLem, 0n);
-  const feeOk = spendableLem >= ASSET_CREATION_FEE_LEM;
-
-  const onPickIcon = async (file: File | null) => {
-    setIconError(null);
-    setIcon(null);
-    if (!file) return;
-    try {
-      const processed = await processIconFile(file);
-      setIcon(processed);
-    } catch (e) {
-      setIconError(errMsg(e));
+function aggregateAssets(notes: readonly ShieldedNoteRecord[]): AssetRow[] {
+  const map = new Map<string, AssetRow>();
+  for (const n of notes) {
+    if (n.status === 'spent') continue;
+    if (!n.asset_id_hex || n.asset_id_hex === LEC_ASSET_ID_HEX) continue;
+    const cur = map.get(n.asset_id_hex) ?? {
+      assetIdHex: n.asset_id_hex,
+      symbol: n.asset_symbol ?? 'TOKEN',
+      decimals: n.asset_decimals ?? 0,
+      spendable: 0n,
+      pending: 0n,
+      noteCount: 0,
+    };
+    const v = BigInt(n.value_lem);
+    if (n.status === 'confirmed') {
+      cur.spendable += v;
+      cur.noteCount += 1;
+    } else {
+      cur.pending += v;
     }
-  };
-
-  const handleCreate = async () => {
-    setTouched(true);
-    if (!publicKeypair) {
-      setState({ phase: 'error', code: 'E-0702', message: 'wallet key not unlocked' });
-      return;
-    }
-    if (!genesisHash || !chainId) {
-      setState({ phase: 'error', code: 'E-0404', message: 'node genesis/chain_id not loaded yet — refresh node status first' });
-      return;
-    }
-    const v = validateCreateTokenForm(form);
-    if (!v.ok) {
-      setState({ phase: 'error', code: 'E-1103', message: v.message });
-      return;
-    }
-    if (!feeOk) {
-      setState({ phase: 'error', code: 'E-0102', message: 'insufficient public LEC for the 5 LEC creation fee' });
-      return;
-    }
-    setState({ phase: 'busy' });
-    try {
-      let iconShaHex: string | null = null;
-      let iconMimeCode = 0;
-      if (icon) {
-        const client = new IndexerClient(transport);
-        const up = await client.uploadTokenIcon(icon.bytes, icon.mime);
-        const sha = up.icon?.sha256 ?? up.sha256;
-        if (!sha || !/^[0-9a-f]{64}$/.test(sha)) throw new Error('icon upload returned no sha256');
-        iconShaHex = sha;
-        iconMimeCode = iconMimeToCode(up.icon?.mime ?? icon.mime);
-      }
-      const sel = selectUtxosForNet(utxos, ASSET_CREATION_FEE_LEM);
-      if (!sel.ok) throw new Error(`insufficient public LEC (${sel.reason})`);
-      const outputs: UtxoOutput[] = sel.change > 0n ? changeOutputs(sel.change, publicKeypair.accountId) : [];
-      if (outputs.length > MAX_ASSET_OP_OUTPUTS) throw new Error('change requires too many outputs');
-      const tx: LectK1TxData = {
-        op: LECTK1_OP_CREATE,
-        chainIdHash: chainIdHashOf(chainId),
-        genesisHash: hexToBytesStrict(genesisHash, 32),
-        networkId: LECT1_NETWORK_ID,
-        expiryHeight: 0n,
-        signerPk: publicKeypair.publicKey,
-        nonce: randomNonce(),
-        signature: new Uint8Array(64),
-        name: v.value.name,
-        symbol: v.value.symbol,
-        decimals: v.value.decimals,
-        initialSupply: v.value.initialSupply,
-        maxSupply: v.value.maxSupply,
-        flags: v.value.flags,
-        iconMimeCode,
-        iconSha256: iconShaHex ? hexToBytesStrict(iconShaHex, 32) : null,
-        description: v.value.description,
-        creationFeeLem: ASSET_CREATION_FEE_LEM,
-        inputs: sel.inputs,
-        outputs,
-      };
-      const signed = await signLectK1Tx(tx, publicKeypair);
-      const client = new IndexerClient(transport);
-      const res = await client.submitLectK1(signed.bytes);
-      setState({
-        phase: 'ok',
-        txid: res.txid ?? signed.txidHex,
-        message: `created ${v.value.symbol} · asset_id ${signed.assetId ?? ''}`,
-      });
-      setForm(EMPTY_CREATE_TOKEN_FORM);
-      setIcon(null);
-      setTouched(false);
-      onDone();
-    } catch (e) {
-      setState({ phase: 'error', code: errCode(e), message: errMsg(e) });
-    }
-  };
-
-  return (
-    <SectionCard
-      title={fa ? 'ساخت توکن جدید (LECTK1)' : 'Create Token (LECTK1)'}
-      subtitle={fa ? 'کارمزد ۵ LEC — سوخته می‌شود؛ شبکهٔ کارمزد صفر' : '5 LEC creation fee — burned (network fee 0)'}
-      testId="create-token-card"
-    >
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field label={fa ? 'نام (۱ تا ۳۲ بایت)' : 'Name (1–32 bytes)'} error={touched && !validation.ok && validation.field === 'name' ? validation.message : undefined}>
-          <input
-            className={inputClass}
-            value={form.name}
-            onChange={(e) => setForm({ ...form, name: e.target.value })}
-            data-testid="create-token-name"
-            placeholder="Lemonz Demo"
-          />
-        </Field>
-        <Field label={fa ? 'نماد [A-Z0-9]{2,10}' : 'Symbol [A-Z0-9]{2,10}'} error={touched && !validation.ok && validation.field === 'symbol' ? validation.message : undefined}>
-          <input
-            className={inputClass}
-            dir="ltr"
-            value={form.symbol}
-            onChange={(e) => setForm({ ...form, symbol: e.target.value.toUpperCase() })}
-            data-testid="create-token-symbol"
-            placeholder="LEMD"
-          />
-        </Field>
-        <Field
-          label={fa ? 'اعشار (۰..۹ — پس از ساخت تغییرناپذیر)' : 'Decimals (0..9 — immutable after create)'}
-          error={touched && !validation.ok && validation.field === 'decimals' ? validation.message : undefined}
-        >
-          <input
-            className={inputClass}
-            dir="ltr"
-            inputMode="numeric"
-            value={form.decimals}
-            onChange={(e) => setForm({ ...form, decimals: e.target.value.replace(/[^0-9]/g, '').slice(0, 1) })}
-            data-testid="create-token-decimals"
-          />
-        </Field>
-        <Field
-          label={fa ? 'عرضهٔ اولیه (واحد پایه)' : 'Initial supply (base units)'}
-          error={touched && !validation.ok && validation.field === 'initialSupply' ? validation.message : undefined}
-        >
-          <input
-            className={inputClass}
-            dir="ltr"
-            inputMode="numeric"
-            value={form.initialSupply}
-            onChange={(e) => setForm({ ...form, initialSupply: e.target.value.replace(/[^0-9]/g, '') })}
-            data-testid="create-token-initial"
-            placeholder="1000000000000000000"
-          />
-        </Field>
-        <Field
-          label={fa ? 'حداکثر عرضه (واحد پایه)' : 'Max supply (base units)'}
-          error={touched && !validation.ok && validation.field === 'maxSupply' ? validation.message : undefined}
-        >
-          <input
-            className={inputClass}
-            dir="ltr"
-            inputMode="numeric"
-            value={form.maxSupply}
-            onChange={(e) => setForm({ ...form, maxSupply: e.target.value.replace(/[^0-9]/g, '') })}
-            data-testid="create-token-max"
-            placeholder="1000000000000000000"
-          />
-        </Field>
-        <Field
-          label={fa ? 'توضیحات (≤ ۲۵۶ بایت)' : 'Description (≤ 256 bytes)'}
-          error={touched && !validation.ok && validation.field === 'description' ? validation.message : undefined}
-        >
-          <input
-            className={inputClass}
-            value={form.description}
-            onChange={(e) => setForm({ ...form, description: e.target.value })}
-            data-testid="create-token-description"
-            placeholder={fa ? 'توکن آزمایشی — نه دارایی واقعی' : 'Test token — not a real asset'}
-          />
-        </Field>
-      </div>
-
-      <div className="mt-3 flex flex-wrap gap-4">
-        <label className="flex items-center gap-2 text-xs text-fg2">
-          <input
-            type="checkbox"
-            checked={form.mintable}
-            onChange={(e) => setForm({ ...form, mintable: e.target.checked })}
-            data-testid="create-token-mintable"
-          />
-          {fa ? 'قابل ضرب (Mintable)' : 'Mintable'}
-        </label>
-        <label className="flex items-center gap-2 text-xs text-fg2">
-          <input
-            type="checkbox"
-            checked={form.freezable}
-            onChange={(e) => setForm({ ...form, freezable: e.target.checked })}
-            data-testid="create-token-freezable"
-          />
-          {fa ? 'قابل انسداد (Freezable)' : 'Freezable'}
-        </label>
-        <label className="flex items-center gap-2 text-xs text-fg2">
-          <input
-            type="checkbox"
-            checked={!form.metadataMutable}
-            onChange={(e) => setForm({ ...form, metadataMutable: !e.target.checked })}
-            data-testid="create-token-metadata-immutable"
-          />
-          {fa ? 'متادیتای تغییرناپذیر (Immutable metadata)' : 'Immutable metadata'}
-        </label>
-      </div>
-      {!form.mintable ? (
-        <p className="mt-2 text-xs text-warning" data-testid="create-token-mintable-note">
-          {fa
-            ? 'اختیار ضرب هنگام ساخت همیشه به کلید شما داده می‌شود؛ برای عرضهٔ ثابت، بلافاصله پس از ساخت در «توکن‌های من» → Renounce mint authority را امضا کنید.'
-            : 'Mint authority is always assigned to your key at creation; to make supply fixed, submit Renounce mint authority in “My Tokens” right after creating.'}
-        </p>
-      ) : null}
-
-      <div className="mt-3">
-        <Field label={fa ? 'آیکون (PNG/WebP — حداکثر ۳۲KB، ≤۲۵۶×۲۵۶)' : 'Icon (PNG/WebP — ≤32 KiB, ≤256×256)'}>
-          <input
-            type="file"
-            accept="image/png,image/webp"
-            className="text-xs text-fg2"
-            onChange={(e) => void onPickIcon(e.target.files?.[0] ?? null)}
-            data-testid="create-token-icon-input"
-          />
-        </Field>
-        {iconError ? <p className="mt-1 text-xs text-danger" data-testid="create-token-icon-error">{iconError}</p> : null}
-        {icon ? (
-          <p className="mt-1 text-xs text-success" data-testid="create-token-icon-ok">
-            {icon.mime} · {icon.width}×{icon.height} · {icon.bytes.length} B{icon.reencoded ? ' · re-encoded (EXIF stripped)' : ''}
-          </p>
-        ) : null}
-      </div>
-
-      <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs text-fg2" data-testid="create-token-fee-preview">
-        <div className="flex flex-wrap justify-between gap-2">
-          <span>{fa ? 'کارمزد ساخت (سوخته می‌شود)' : 'Creation fee (burned)'}</span>
-          <bdi dir="ltr" className="font-mono font-semibold text-fg">{formatLem(ASSET_CREATION_FEE_LEM)} LEC</bdi>
-        </div>
-        <p className="mt-1 text-fg3">
-          {fa
-            ? 'عمومی — نه خصوصی: نام، نماد و موجودی‌ها روی زنجیرهٔ عمومی دیده می‌شوند.'
-            : 'Public — not private: name, symbol and balances are visible on the public ledger.'}
-        </p>
-      </div>
-
-      {state.phase === 'error' ? <ErrorCard code={state.code} lang={lang} className="mt-3" /> : null}
-      {state.phase === 'error' && state.message ? (
-        <p className="mt-1 break-all text-xs text-fg3" data-testid="create-token-error-message">{state.message}</p>
-      ) : null}
-      {state.phase === 'ok' ? (
-        <Banner tone="success" className="mt-3">
-          <span data-testid="create-token-success">{state.message}</span>
-        </Banner>
-      ) : null}
-
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button onClick={() => void handleCreate()} disabled={state.phase === 'busy'} data-testid="create-token-submit">
-          {state.phase === 'busy' ? (fa ? 'در حال امضا و ارسال…' : 'Signing & submitting…') : fa ? 'ساخت توکن (۵ LEC)' : 'Create Token (5 LEC)'}
-        </Button>
-        {!feeOk ? (
-          <span className="text-xs text-warning" data-testid="create-token-fee-short">
-            {fa ? 'موجودی عمومی LEC کافی نیست (۵ LEC لازم است)' : 'Not enough public LEC (5 LEC required)'}
-          </span>
-        ) : null}
-      </div>
-    </SectionCard>
-  );
+    map.set(n.asset_id_hex, cur);
+  }
+  return [...map.values()];
 }
 
-// ───────────────────────────── Owner Dashboard ─────────────────────────────
-
-export function OwnerDashboardCard({
-  lang,
-  transport,
-  publicKeypair,
-  tokens,
-  allTokens,
-  loading,
-  error,
-  onRefresh,
-}: {
-  lang: Lang;
-  transport: TransportController;
-  publicKeypair: PublicEd25519Keypair | null;
-  tokens: TokenView[];
-  allTokens: TokenView[];
-  loading: boolean;
-  error: string | null;
-  onRefresh: () => void;
-}) {
+function PrivateAssetsCard({ lang, notes, creatorKeys }: TokensScreenProps) {
   const fa = lang === 'fa';
-  const [selectedId, setSelectedId] = useState<string>('');
-  useEffect(() => {
-    if (tokens.length > 0 && !tokens.some((t) => t.asset_id === selectedId)) {
-      setSelectedId(tokens[0]?.asset_id ?? '');
-    }
-  }, [tokens, selectedId]);
-  const selected = tokens.find((t) => t.asset_id === selectedId) ?? null;
-  const [action, setAction] = useState<'mint' | 'burn' | 'freeze' | 'unfreeze' | 'metadata' | 'lock' | 'ownership' | 'renounce'>('mint');
-  const [amount, setAmount] = useState('');
-  const [target, setTarget] = useState('');
-  const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newOwnerPk, setNewOwnerPk] = useState('');
-  const [state, setState] = useState<ActionState>({ phase: 'idle' });
-  void allTokens; void transport;
-
-  useEffect(() => {
-    if (selected) {
-      setNewName(selected.name);
-      setNewDesc(selected.description ?? '');
-    }
-    setState({ phase: 'idle' });
-  }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-
+  const rows = useMemo(() => aggregateAssets(notes), [notes]);
   return (
     <SectionCard
-      title={fa ? 'داشبورد مالک — توکن‌های من' : 'My Tokens — Owner Dashboard'}
-      subtitle={fa ? 'امضا با کلید Ed25519 ولت بازشده — بدون رمز یا حساب مرکزی' : 'Signed with your unlocked Vault Ed25519 key — no passwords or accounts'}
-      testId="owner-dashboard"
+      title={fa ? 'دارایی‌های خصوصی MASP v3' : 'Private MASP v3 assets'}
+      subtitle={
+        fa
+          ? 'توکن‌ها فقط به‌صورت یادداشت‌های محرمانهٔ cm3 در Vault رمزگذاری‌شدهٔ تو هستند — هیچ موجودی شفاف یا آدرسی روی زنجیره نیست.'
+          : 'Tokens live only as private cm3 shielded notes inside your encrypted vault — no transparent balance or address exists on chain.'
+      }
+      testId="token-assets-card"
     >
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Button variant="secondary" onClick={onRefresh} disabled={loading} data-testid="owner-refresh">
-          {fa ? 'به‌روزرسانی' : 'Refresh'}
-        </Button>
-      </div>
-      {error ? <ErrorCard code={error} lang={lang} /> : null}
-      {!error && tokens.length === 0 && !loading ? (
-        <div className="rounded-card border border-borderSubtle bg-canvas p-4 text-sm text-fg2" data-testid="owner-empty">
-          {fa ? 'هنوز مالک هیچ توکنی نیستید.' : 'You do not own any token yet.'}
-        </div>
-      ) : null}
-      {tokens.length > 0 ? (
-        <>
-          <Field label={fa ? 'توکن' : 'Token'}>
-            <select
-              className={inputClass}
-              value={selectedId}
-              onChange={(e) => setSelectedId(e.target.value)}
-              data-testid="owner-token-select"
+      {rows.length === 0 ? (
+        <p className="text-[11px] leading-5 text-fg3" data-testid="token-assets-empty">
+          {fa
+            ? 'هنوز توکن خصوصی نداری. در بخش «ساخت توکن خصوصی» با کارخانهٔ LECMA1 یکی بساز (کارمزد ۵ LEC به‌صورت سوزاندن اتمی از یادداشت محرمانه).'
+            : 'No private token yet. Create one in “Create private token” with the LECMA1 factory (atomic 5 LEC fee burn from a shielded note).'}
+        </p>
+      ) : (
+        <ul className="space-y-1.5" data-testid="token-assets-list">
+          {rows.map((r) => (
+            <li
+              key={r.assetIdHex}
+              data-testid="token-asset-row"
+              data-asset-id={r.assetIdHex}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-field border border-borderSubtle bg-canvas px-2.5 py-2"
             >
-              {tokens.map((t) => (
-                <option key={t.asset_id} value={t.asset_id}>
-                  {t.symbol} · {shortAssetId(t.asset_id)}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {selected ? (
-            <div className="mt-2 flex items-center gap-3 rounded-card border border-borderSubtle bg-canvas p-2 text-xs">
-              <TokenLogo assetId={selected.asset_id} iconUrl={selected.icon?.url ?? null} size={32} />
-              <div>
-                <div className="font-semibold text-fg">{selected.name} ({selected.symbol})</div>
-                <bdi dir="ltr" className="font-mono text-[11px] text-fg3">{selected.asset_id}</bdi>
-                <div className="text-fg3">
-                  supply {formatTokenAmount(selected.total_supply, selected.decimals)} / max {formatTokenAmount(selected.max_supply, selected.decimals)}
-                  {selected.mint_authority_pkh === null ? ' · mint renounced' : ''}
+              <div className="flex min-w-0 items-center gap-2">
+                <TokenIdenticon assetId={r.assetIdHex} size={34} label={r.symbol} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-fg">{r.symbol}</div>
+                  <div className="break-all font-mono text-[10px] text-fg3" dir="ltr">
+                    {r.assetIdHex}
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : null}
-          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label={fa ? 'عملیات' : 'Action'}>
-              <select
-                className={inputClass}
-                value={action}
-                onChange={(e) => setAction(e.target.value as typeof action)}
-                data-testid="owner-action-select"
-              >
-                <option value="mint">Mint</option>
-                <option value="burn">Burn</option>
-                <option value="freeze">Freeze</option>
-                <option value="unfreeze">Unfreeze</option>
-                <option value="metadata">Update metadata</option>
-                <option value="lock">Lock metadata</option>
-                <option value="ownership">Transfer ownership</option>
-                <option value="renounce">Renounce mint authority</option>
-              </select>
-            </Field>
-            {action === 'mint' || action === 'burn' ? (
-              <Field label={fa ? 'مقدار (واحد پایه)' : 'Amount (base units)'}>
-                <input className={inputClass} dir="ltr" inputMode="numeric" value={amount}
-                  onChange={(e) => setAmount(e.target.value.replace(/[^0-9]/g, ''))} data-testid="owner-amount" />
-              </Field>
-            ) : null}
-            {action === 'mint' || action === 'freeze' || action === 'unfreeze' ? (
-              <Field label={action === 'mint' ? (fa ? 'حساب گیرنده (۴۰hex)' : 'To account (40 hex)') : fa ? 'حساب هدف (۴۰hex)' : 'Target account (40 hex)'}>
-                <input className={inputClass} dir="ltr" value={target}
-                  onChange={(e) => setTarget(e.target.value.trim().toLowerCase())} data-testid="owner-target"
-                  placeholder={publicKeypair?.accountIdHex ?? ''} />
-              </Field>
-            ) : null}
-            {action === 'metadata' ? (
-              <>
-                <Field label={fa ? 'نام جدید' : 'New name'}>
-                  <input className={inputClass} value={newName} onChange={(e) => setNewName(e.target.value)} data-testid="owner-new-name" />
-                </Field>
-                <Field label={fa ? 'توضیحات جدید' : 'New description'}>
-                  <input className={inputClass} value={newDesc} onChange={(e) => setNewDesc(e.target.value)} data-testid="owner-new-desc" />
-                </Field>
-              </>
-            ) : null}
-            {action === 'ownership' ? (
-              <Field label={fa ? 'کلید عمومی مالک جدید (۶۴hex)' : 'New owner public key (64 hex)'}>
-                <input className={inputClass} dir="ltr" value={newOwnerPk}
-                  onChange={(e) => setNewOwnerPk(e.target.value.trim().toLowerCase())} data-testid="owner-new-pk" />
-              </Field>
-            ) : null}
-          </div>
-
-          <p className="mt-1 text-[11px] text-fg3">
-            {fa
-              ? 'توجه: «Lock metadata» و «Renounce mint authority» برگشت‌ناپذیرند.'
-              : 'Note: “Lock metadata” and “Renounce mint authority” are irreversible.'}
-          </p>
-          {action === 'lock' || action === 'renounce' ? (
-            <Banner tone="warn" className="mt-3" data-testid="owner-irreversible-warning">
-              {action === 'lock'
-                ? fa
-                  ? '⚠️ برگشت‌ناپذیر: قفل‌کردن متادیتا برای همیشه نام/توضیحات/آیکون را ثابت می‌کند.'
-                  : '⚠️ Irreversible: locking metadata freezes name/description/icon forever.'
-                : fa
-                  ? '⚠️ برگشت‌ناپذیر: لغو اختیار ضرب برای همیشه supply را ثابت می‌کند؛ دیگر هرگز نمی‌توانید توکن ضرب کنید.'
-                  : '⚠️ Irreversible: renouncing mint authority fixes the supply forever; you can never mint again.'}
-            </Banner>
-          ) : null}
-
-          {state.phase === 'error' ? <ErrorCard code={state.code} lang={lang} className="mt-3" /> : null}
-          {state.phase === 'error' ? <p className="mt-1 break-all text-xs text-fg3">{state.message}</p> : null}
-          {state.phase === 'ok' ? (
-            <Banner tone="success" className="mt-3">
-              <span data-testid="owner-action-success">{state.message} · txid {state.txid}</span>
-            </Banner>
-          ) : null}
-
-          <div className="mt-3">
-            <OwnerActionButton
-              lang={lang}
-              action={action}
-              selected={selected as TokenView}
-              publicKeypair={publicKeypair}
-              amount={amount}
-              target={target || publicKeypair?.accountIdHex || ''}
-              newName={newName}
-              newDesc={newDesc}
-              newOwnerPk={newOwnerPk}
-              transport={transport}
-              onState={setState}
-              onDone={onRefresh}
-            />
-          </div>
-        </>
-      ) : null}
-    </SectionCard>
-  );
-}
-
-/** Build the exact signed payload for any owner-dashboard action (pure, testable). */
-export function buildOwnerActionTx(args: {
-  action: 'mint' | 'burn' | 'freeze' | 'unfreeze' | 'metadata' | 'lock' | 'ownership' | 'renounce';
-  selected: TokenView;
-  publicKeypair: PublicEd25519Keypair;
-  amount: bigint;
-  target: string;
-  newName: string;
-  newDesc: string;
-  newOwnerPk: string;
-  chainId: string;
-  genesisHash: string;
-  nonce: bigint;
-}): LectK1TxData {
-  const assetId = assetIdHexToBytes(args.selected.asset_id);
-  const base: LectK1TxData = {
-    op: LECTK1_OP_MINT,
-    chainIdHash: chainIdHashOf(args.chainId),
-    genesisHash: hexToBytesStrict(args.genesisHash, 32),
-    networkId: LECT1_NETWORK_ID,
-    expiryHeight: 0n,
-    signerPk: args.publicKeypair.publicKey,
-    nonce: args.nonce,
-    signature: new Uint8Array(64),
-    assetId,
-  };
-  switch (args.action) {
-    case 'mint':
-      return { ...base, op: LECTK1_OP_MINT, toAccount: hexToBytesStrict(args.target, 20), amount: args.amount };
-    case 'burn':
-      return { ...base, op: LECTK1_OP_BURN, amount: args.amount };
-    case 'freeze':
-      return { ...base, op: LECTK1_OP_FREEZE, targetAccount: hexToBytesStrict(args.target, 20) };
-    case 'unfreeze':
-      return { ...base, op: LECTK1_OP_UNFREEZE, targetAccount: hexToBytesStrict(args.target, 20) };
-    case 'metadata':
-      return {
-        ...base,
-        op: LECTK1_OP_UPDATE_METADATA,
-        name: args.newName.trim(),
-        description: args.newDesc,
-        iconMimeCode: iconMimeToCode(args.selected.icon_mime),
-        iconSha256: args.selected.icon_sha256 ? hexToBytesStrict(args.selected.icon_sha256, 32) : null,
-      };
-    case 'lock':
-      return { ...base, op: LECTK1_OP_LOCK_METADATA };
-    case 'ownership':
-      return { ...base, op: LECTK1_OP_TRANSFER_OWNERSHIP, newOwnerPk: hexToBytesStrict(args.newOwnerPk, 32) };
-    case 'renounce':
-    default:
-      return { ...base, op: LECTK1_OP_RENOUNCE_AUTHORITY, scope: 1 };
-  }
-}
-
-/**
- * Single entry button for owner actions. Kept as a small component so the actual
- * signing/submission logic is isolated and easy to test.
- */
-export function OwnerActionButton({
-  lang,
-  action,
-  selected,
-  publicKeypair,
-  amount,
-  target,
-  newName,
-  newDesc,
-  newOwnerPk,
-  transport,
-  onState,
-  onDone,
-}: {
-  lang: Lang;
-  action: 'mint' | 'burn' | 'freeze' | 'unfreeze' | 'metadata' | 'lock' | 'ownership' | 'renounce';
-  selected: TokenView;
-  publicKeypair: PublicEd25519Keypair | null;
-  amount: string;
-  target: string;
-  newName: string;
-  newDesc: string;
-  newOwnerPk: string;
-  transport: TransportController;
-  onState: (s: ActionState) => void;
-  onDone: () => void;
-}) {
-  const fa = lang === 'fa';
-  const [busy, setBusy] = useState(false);
-  void transport;
-  const run = async () => {
-    if (!publicKeypair) {
-      onState({ phase: 'error', code: 'E-0702', message: 'wallet key not locked/unavailable' });
-      return;
-    }
-    setBusy(true);
-    onState({ phase: 'busy' });
-    try {
-      const amt = /^\d{1,17}$/.test(amount.trim()) ? BigInt(amount.trim()) : 0n;
-      if ((action === 'mint' || action === 'burn') && (amt <= 0n || amt > ASSET_MAX_SUPPLY_BASE)) {
-        throw new Error('AMOUNT_INVALID: amount must be a positive base-unit integer');
-      }
-      if ((action === 'mint' || action === 'freeze' || action === 'unfreeze') && !/^[0-9a-f]{40}$/.test(target)) {
-        throw new Error('ACCOUNT_INVALID: account must be 40 hex chars');
-      }
-      if (action === 'metadata') {
-        validateAssetNameBytes(utf8Encode(newName.trim()));
-        validateAssetDescriptionBytes(utf8Encode(newDesc));
-      }
-      if (action === 'ownership' && !/^[0-9a-f]{64}$/.test(newOwnerPk)) {
-        throw new Error('PUBKEY_INVALID: new owner public key must be 64 hex chars');
-      }
-      // NOTE: owner actions need the node's genesis + chain_id; they are filled by the caller's liveNode
-      // through the token context snapshot below.
-      const ctx = OWNER_CONTEXT;
-      if (!ctx.genesisHash || !ctx.chainId) throw new Error('E-0404: node genesis/chain_id not loaded yet');
-      const tx = buildOwnerActionTx({
-        action,
-        selected,
-        publicKeypair,
-        amount: amt,
-        target,
-        newName,
-        newDesc,
-        newOwnerPk,
-        chainId: ctx.chainId,
-        genesisHash: ctx.genesisHash,
-        nonce: randomNonce(),
-      });
-      const signed = await signLectK1Tx(tx, publicKeypair);
-      const res = await new IndexerClient(transport).submitLectK1(signed.bytes);
-      onState({ phase: 'ok', txid: res.txid ?? signed.txidHex, message: `${action} submitted for ${selected.symbol}` });
-      onDone();
-    } catch (e) {
-      onState({ phase: 'error', code: errCode(e), message: errMsg(e) });
-    }
-    setBusy(false);
-  };
-  return (
-    <Button onClick={() => void run()} disabled={busy} data-testid="owner-action-submit">
-      {busy ? (fa ? 'در حال امضا…' : 'Signing…') : fa ? 'امضا و ارسال' : 'Sign & submit'}
-    </Button>
-  );
-}
-
-/** Live node context used by owner actions (set once by TokensScreen via a tiny module store). */
-export const OWNER_CONTEXT: { genesisHash: string | null; chainId: string | null; tipHeight: number | null } = {
-  genesisHash: null,
-  chainId: null,
-  tipHeight: null,
-};
-
-// ───────────────────────────── Swap (AMM) card ─────────────────────────────
-
-/** Pure reserve-based swap preview (exact BigInt, mirrors the on-chain math). */
-export function computeSwapPreview(
-  pool: PoolView,
-  direction: 0 | 1,
-  amountIn: bigint,
-  slippageBps: number,
-): { out: bigint; impactBps: number; minReceived: bigint } | null {
-  if (amountIn <= 0n) return null;
-  const reserveIn = BigInt(direction === 0 ? pool.reserve_a : pool.reserve_b);
-  const reserveOut = BigInt(direction === 0 ? pool.reserve_b : pool.reserve_a);
-  try {
-    const out = getAmountOut(amountIn, reserveIn, reserveOut);
-    if (out <= 0n) return null;
-    const impactBps = priceImpactBps(amountIn, reserveIn, reserveOut, out);
-    const minReceived = (out * BigInt(10000 - slippageBps)) / 10000n;
-    return { out, impactBps, minReceived };
-  } catch {
-    return null;
-  }
-}
-
-export function SwapCard({
-  lang,
-  transport,
-  publicKeypair,
-  utxos,
-  pools,
-  poolsError,
-  tipHeight,
-  genesisHash,
-  chainId,
-  loading,
-  onRefresh,
-  onDone,
-}: {
-  lang: Lang;
-  transport: TransportController;
-  publicKeypair: PublicEd25519Keypair | null;
-  utxos: readonly SpendableUtxo[];
-  pools: PoolView[];
-  poolsError: string | null;
-  tipHeight: number | null;
-  genesisHash: string | null;
-  chainId: string | null;
-  loading: boolean;
-  onRefresh: () => void;
-  onDone: () => void;
-}) {
-  const fa = lang === 'fa';
-  OWNER_CONTEXT.genesisHash = genesisHash;
-  OWNER_CONTEXT.chainId = chainId;
-  OWNER_CONTEXT.tipHeight = tipHeight;
-  const [pairId, setPairId] = useState(() => pools[0]?.pair_id ?? '');
-  useEffect(() => {
-    if (pools.length > 0 && !pools.some((p) => p.pair_id === pairId)) setPairId(pools[0]?.pair_id ?? '');
-  }, [pools, pairId]);
-  const pool = pools.find((p) => p.pair_id === pairId) ?? null;
-  const [direction, setDirection] = useState<0 | 1>(0);
-  const [amountIn, setAmountIn] = useState('');
-  const [slippageBps, setSlippageBps] = useState<50 | 100 | 300>(50);
-  const [deadlineBlocks, setDeadlineBlocks] = useState('40');
-  const [quote, setQuote] = useState<PoolQuoteResponse | null>(null);
-  const [quoteState, setQuoteState] = useState<'idle' | 'loading' | 'error'>('idle');
-  const [state, setState] = useState<ActionState>({ phase: 'idle' });
-  const [busy, setBusy] = useState(false);
-
-  const inAsset = pool ? (direction === 0 ? pool.asset_a : pool.asset_b) : null;
-  const outAsset = pool ? (direction === 0 ? pool.asset_b : pool.asset_a) : null;
-  const reserveIn = pool ? BigInt(direction === 0 ? pool.reserve_a : pool.reserve_b) : 0n;
-  const reserveOut = pool ? BigInt(direction === 0 ? pool.reserve_b : pool.reserve_a) : 0n;
-  const amountBig = /^\d{1,17}$/.test(amountIn.trim()) ? BigInt(amountIn.trim()) : null;
-  const liveQuote = useMemo(() => {
-    if (!pool || reserveIn <= 0n || reserveOut <= 0n || amountBig === null || amountBig <= 0n) return null;
-    const p = computeSwapPreview(pool, direction, amountBig, slippageBps);
-    return p ? { out: p.out, impact: p.impactBps, minOut: p.minReceived } : null;
-  }, [pool, direction, reserveIn, reserveOut, amountBig, slippageBps]);
-
-  const fillQuote = async () => {
-    if (!pool || amountBig === null || amountBig <= 0n) return;
-    setQuoteState('loading');
-    try {
-      const q = await new IndexerClient(transport).quoteSwap(pool.pair_id, direction, amountBig);
-      setQuote(q);
-      setQuoteState('idle');
-    } catch {
-      setQuote(null);
-      setQuoteState('error');
-    }
-  };
-
-  // Use server quote when it matches the current direction/amount, otherwise the local BigInt quote.
-  const shownOut = quote && quote.direction === direction && quote.amount_in === amountIn.trim() ? { out: BigInt(quote.amount_out), impact: quote.price_impact_bps } : liveQuote ? { out: liveQuote.out, impact: liveQuote.impact } : null;
-  const minReceived = shownOut ? (shownOut.out * BigInt(10000 - slippageBps)) / 10000n : 0n;
-  const impactColor = !shownOut ? '' : shownOut.impact >= 1000 ? 'text-danger' : shownOut.impact >= 300 ? 'text-warning' : 'text-success';
-
-  const spendableLem = utxos.reduce((s, u) => s + u.valueLem, 0n);
-  const inIsLec = inAsset?.native === true;
-  const outIsLec = outAsset?.native === true;
-
-  const handleSwap = async () => {
-    if (!pool || !publicKeypair || !shownOut || amountBig === null || amountBig <= 0n) return;
-    if (!genesisHash || !chainId || tipHeight === null) {
-      setState({ phase: 'error', code: 'E-0404', message: 'node genesis/height not loaded yet' });
-      return;
-    }
-    if (minReceived <= 0n) {
-      setState({ phase: 'error', code: 'E-1103', message: 'Min Received is 0 — increase amount or slippage' });
-      return;
-    }
-    if (inIsLec && spendableLem < amountBig) {
-      setState({ phase: 'error', code: 'E-0102', message: 'insufficient public LEC balance' });
-      return;
-    }
-    const deadline = Math.min(720, Math.max(1, Number(deadlineBlocks) || 40));
-    setBusy(true);
-    setState({ phase: 'busy' });
-    try {
-      let inputs: UtxoInput[] = [];
-      let outputs: UtxoOutput[] = [];
-      if (inIsLec) {
-        const sel = selectUtxosForNet(utxos, amountBig);
-        if (!sel.ok) throw new Error(`insufficient LEC (${sel.reason})`);
-        inputs = sel.inputs;
-        outputs = sel.change > 0n ? changeOutputs(sel.change, publicKeypair.accountId) : [];
-      } else if (outIsLec) {
-        outputs = [{ valueLem: shownOut.out, accountId: new Uint8Array(publicKeypair.accountId) }];
-      }
-      const tx: LecAmm1TxData = {
-        op: LECAMM1_OP_SWAP,
-        chainIdHash: chainIdHashOf(chainId),
-        genesisHash: hexToBytesStrict(genesisHash, 32),
-        networkId: LECT1_NETWORK_ID,
-        expiryHeight: BigInt(tipHeight + deadline),
-        signerPk: publicKeypair.publicKey,
-        nonce: randomNonce(),
-        signature: new Uint8Array(64),
-        assetA: assetIdHexToBytes(pool.asset_a.asset_id),
-        assetB: assetIdHexToBytes(pool.asset_b.asset_id),
-        direction,
-        amountIn: amountBig,
-        minAmountOut: minReceived,
-        inputs,
-        outputs,
-      };
-      const signed = await signLecAmm1Tx(tx, publicKeypair);
-      const res = await new IndexerClient(transport).submitLecAmm1(signed.bytes);
-      setState({ phase: 'ok', txid: res.txid ?? signed.txidHex, message: `swap submitted on ${pairId.slice(0, 8)}…` });
-      setAmountIn('');
-      setQuote(null);
-      onDone();
-    } catch (e) {
-      setState({ phase: 'error', code: errCode(e), message: errMsg(e) });
-    }
-    setBusy(false);
-  };
-
-  return (
-    <SectionCard
-      title={fa ? 'مبادلهٔ AMM (x·y=k)' : 'Swap (AMM x·y=k)'}
-      subtitle={fa ? 'قیمت فقط نسبت زندهٔ ذخایر استخر است — هیچ اوراکل دلاری وجود ندارد' : 'Price is the live pool reserve ratio only — no USD oracle'}
-      testId="swap-card"
-    >
-      <Banner tone="info" className="mb-3" data-testid="swap-honest-notice">
-        {fa
-          ? 'در v1، توکن‌ها و معاملات AMM عمومی/شفاف (`tut…`) هستند، نه Shielded.'
-          : 'In v1, token & AMM swaps are Public/Transparent (`tut…`), not shielded.'}
-      </Banner>
-      {poolsError ? <ErrorCard code={poolsError} lang={lang} /> : null}
-      {!poolsError && pools.length === 0 && !loading ? (
-        <div className="rounded-card border border-borderSubtle bg-canvas p-4 text-sm text-fg2" data-testid="swap-empty">
-          {fa ? 'هنوز استخری وجود ندارد. از پنل «افزودن نقدینگی» اولین استخر را بسازید.' : 'No AMM pools exist yet. Create the first pool in “Add Liquidity” below.'}
-        </div>
-      ) : null}
-      {pools.length > 0 ? (
-        <>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <Field label={fa ? 'استخر' : 'Pool'}>
-              <select className={inputClass} value={pairId} onChange={(e) => setPairId(e.target.value)} data-testid="swap-pool">
-                {pools.map((p) => (
-                  <option key={p.pair_id} value={p.pair_id}>
-                    {p.asset_a.symbol} / {p.asset_b.symbol} {p.seed === 'official_testnet' ? '· TESTNET' : ''}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label={fa ? 'جهت' : 'Direction'}>
-              <select className={inputClass} value={direction} onChange={(e) => setDirection(Number(e.target.value) === 1 ? 1 : 0)} data-testid="swap-direction">
-                <option value={0}>{pool ? `${pool.asset_a.symbol} → ${pool.asset_b.symbol}` : 'A → B'}</option>
-                <option value={1}>{pool ? `${pool.asset_b.symbol} → ${pool.asset_a.symbol}` : 'B → A'}</option>
-              </select>
-            </Field>
-            <Field label={inAsset ? (fa ? `مقدار ${inAsset.symbol} (واحد پایه)` : `Amount ${inAsset.symbol} (base units)`) : 'Amount'}>
-              <input className={inputClass} dir="ltr" inputMode="numeric" value={amountIn}
-                onChange={(e) => setAmountIn(e.target.value.replace(/[^0-9]/g, ''))} data-testid="swap-amount" />
-            </Field>
-            <Field label={fa ? 'تلورانس لغزش' : 'Slippage tolerance'}>
-              <div className="flex gap-1.5" data-testid="swap-slippage">
-                {([50, 100, 300] as const).map((bps) => (
-                  <button
-                    key={bps}
-                    type="button"
-                    onClick={() => setSlippageBps(bps)}
-                    data-testid={`swap-slippage-${bps}`}
-                    aria-pressed={slippageBps === bps}
-                    className={cx(
-                      'rounded-field border px-2.5 py-1 font-mono text-xs',
-                      slippageBps === bps ? 'border-accent/60 bg-accent/15 text-accent' : 'border-borderSubtle bg-surface1 text-fg2',
-                    )}
-                  >
-                    {bps / 100}%
-                  </button>
-                ))}
+              <div className="text-right">
+                <div className="font-mono text-xs tabular-nums text-fg" dir="ltr" data-testid="token-asset-spendable">
+                  {formatUnitsPlain(r.spendable, r.decimals)}
+                </div>
+                <div className="text-[10px] text-fg3">
+                  {fa ? `${r.noteCount} یادداشت خصوصی` : `${r.noteCount} private note${r.noteCount === 1 ? '' : 's'}`}
+                  {r.pending > 0n ? (fa ? ' · در انتظار' : ' · pending') : ''}
+                </div>
               </div>
-            </Field>
-            <Field label={fa ? 'مهلت (بلاک، ≤ ۷۲۰)' : 'Deadline (blocks, ≤ 720)'}>
-              <input className={inputClass} dir="ltr" inputMode="numeric" value={deadlineBlocks}
-                onChange={(e) => setDeadlineBlocks(e.target.value.replace(/[^0-9]/g, '').slice(0, 3))} data-testid="swap-deadline" />
-            </Field>
-            <div className="flex items-end pb-2">
-              <Button variant="secondary" onClick={() => void fillQuote()} disabled={!liveQuote} data-testid="swap-get-quote">
-                {fa ? 'گرفتن قیمت زنده' : 'Live quote'}
-              </Button>
-            </div>
-          </div>
-
-          {pool ? (
-            <div className="mt-2 text-[11px] text-fg3" data-testid="swap-reserves">
-              reserves: <bdi dir="ltr" className="font-mono">{formatTokenAmount(pool.reserve_a, pool.asset_a.decimals)} {pool.asset_a.symbol}</bdi> ·{' '}
-              <bdi dir="ltr" className="font-mono">{formatTokenAmount(pool.reserve_b, pool.asset_b.decimals)} {pool.asset_b.symbol}</bdi> · LP supply <bdi dir="ltr" className="font-mono">{pool.lp_supply}</bdi> · fee {pool.fee_bps} bps
-            </div>
-          ) : null}
-
-          {shownOut ? (
-            <div className="mt-3 grid grid-cols-2 gap-2 rounded-card border border-borderSubtle bg-canvas p-3 text-xs sm:grid-cols-3" data-testid="swap-quote-panel">
-              <div>
-                <div className="text-[10px] uppercase text-fg3">{fa ? 'دریافت تخمینی' : 'Estimated Out'}</div>
-                <bdi dir="ltr" className="font-mono font-semibold tabular-nums text-fg" data-testid="swap-estimated-out">
-                  {formatTokenAmount(shownOut.out, outAsset?.decimals ?? 0)}
-                </bdi>
-                <div className="text-[10px] text-fg3">{outAsset?.symbol}</div>
-              </div>
-              <div>
-                <div className="text-[10px] uppercase text-fg3">{fa ? 'اثر قیمت' : 'Price Impact'}</div>
-                <bdi dir="ltr" className={cx('font-mono font-semibold tabular-nums', impactColor)} data-testid="swap-price-impact" data-impact-bps={shownOut.impact}>
-                  {(shownOut.impact / 100).toFixed(2)}%
-                </bdi>
-              </div>
-              <div>
-                <div className="text-[10px] uppercase text-fg3">{fa ? 'حداقل دریافت' : 'Min Received'}</div>
-                <bdi dir="ltr" className="font-mono font-semibold tabular-nums text-fg" data-testid="swap-min-received">
-                  {formatTokenAmount(minReceived, outAsset?.decimals ?? 0)}
-                </bdi>
-              </div>
-            </div>
-          ) : null}
-          {quoteState === 'error' ? <p className="mt-1 text-xs text-warning">{fa ? 'قیمت سرور در دسترس نیست — محاسبهٔ محلی BigInt استفاده شد.' : 'Server quote unavailable — local BigInt math used.'}</p> : null}
-
-          {state.phase === 'error' ? <ErrorCard code={state.code} lang={lang} className="mt-3" /> : null}
-          {state.phase === 'error' ? <p className="mt-1 break-all text-xs text-fg3">{state.message}</p> : null}
-          {state.phase === 'ok' ? (
-            <Banner tone="success" className="mt-3">
-              <span data-testid="swap-success">{state.message} · txid {state.txid}</span>
-            </Banner>
-          ) : null}
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <Button onClick={() => void handleSwap()} disabled={busy || !shownOut || minReceived <= 0n} data-testid="swap-submit">
-              {busy ? (fa ? 'در حال امضا…' : 'Signing…') : fa ? 'امضا و مبادله' : 'Sign & Swap'}
-            </Button>
-            <Button variant="secondary" onClick={onRefresh} disabled={loading} data-testid="swap-refresh">
-              {fa ? 'به‌روزرسانی استخرها' : 'Refresh pools'}
-            </Button>
-            <span className="text-[11px] text-fg3">deadline_height = {tipHeight !== null ? tipHeight + Math.min(720, Math.max(1, Number(deadlineBlocks) || 40)) : '—'}</span>
-          </div>
-        </>
-      ) : null}
-    </SectionCard>
-  );
-}
-
-// ───────────────────────────── Add / Remove Liquidity ─────────────────────────────
-
-export function LiquidityCard({
-  lang,
-  transport,
-  publicKeypair,
-  utxos,
-  pools,
-  allTokens,
-  tipHeight,
-  genesisHash,
-  chainId,
-  onDone,
-}: {
-  lang: Lang;
-  transport: TransportController;
-  publicKeypair: PublicEd25519Keypair | null;
-  utxos: readonly SpendableUtxo[];
-  pools: PoolView[];
-  allTokens: TokenView[];
-  tipHeight: number | null;
-  genesisHash: string | null;
-  chainId: string | null;
-  onDone: () => void;
-}) {
-  const fa = lang === 'fa';
-  const [mode, setMode] = useState<'add' | 'remove'>('add');
-  const [tokenId, setTokenId] = useState('');
-  useEffect(() => {
-    if (allTokens.length > 0 && !allTokens.some((t) => t.asset_id === tokenId)) setTokenId(allTokens[0]?.asset_id ?? '');
-  }, [allTokens, tokenId]);
-  const [poolId, setPoolId] = useState('');
-  useEffect(() => {
-    if (pools.length > 0 && !pools.some((p) => p.pair_id === poolId)) setPoolId(pools[0]?.pair_id ?? '');
-  }, [pools, poolId]);
-  const [lecAmount, setLecAmount] = useState('');
-  const [tokAmount, setTokAmount] = useState('');
-  const [lpBurn, setLpBurn] = useState('');
-  const [slippageBps, setSlippageBps] = useState(50);
-  const [state, setState] = useState<ActionState>({ phase: 'idle' });
-  const [busy, setBusy] = useState(false);
-  void transport;
-
-  const selectedPool = pools.find((p) => p.pair_id === poolId) ?? null;
-  const token = allTokens.find((t) => t.asset_id === tokenId) ?? null;
-  const addPair = useMemo(() => {
-    if (!token) return null;
-    // LEC native (0x00…00) is always asset A for LEC/token pairs.
-    return { assetAHex: '00'.repeat(32), assetBHex: token.asset_id };
-  }, [token]);
-
-  const submit = async () => {
-    if (!publicKeypair) return;
-    if (!genesisHash || !chainId || tipHeight === null) {
-      setState({ phase: 'error', code: 'E-0404', message: 'node genesis/height not loaded yet' });
-      return;
-    }
-    setBusy(true);
-    setState({ phase: 'busy' });
-    try {
-      const deadline = BigInt(tipHeight + 40);
-      let tx: LecAmm1TxData;
-      if (mode === 'add') {
-        if (!addPair || !token) throw new Error('AMOUNT_INVALID: choose a token first');
-        const maxA = /^\d{1,17}$/.test(lecAmount.trim()) ? BigInt(lecAmount.trim()) : 0n;
-        const maxB = /^\d{1,17}$/.test(tokAmount.trim()) ? BigInt(tokAmount.trim()) : 0n;
-        if (maxA <= 0n || maxB <= 0n) throw new Error('AMOUNT_INVALID: LEC and token amounts must be > 0');
-        const existing = pools.find(
-          (p) => p.asset_a.asset_id === addPair.assetAHex && p.asset_b.asset_id === addPair.assetBHex,
-        );
-        let minLp: bigint;
-        if (existing) {
-          const calc = addLiquidityNext(maxA, maxB, BigInt(existing.reserve_a), BigInt(existing.reserve_b), BigInt(existing.lp_supply));
-          minLp = (calc.lpUser * BigInt(10000 - slippageBps)) / 10000n;
-          if (minLp <= 0n) minLp = 1n;
-        } else {
-          const first = addLiquidityFirst(maxA, maxB);
-          minLp = (first.lpUser * BigInt(10000 - slippageBps)) / 10000n;
-          if (minLp <= 0n) minLp = 1n;
-        }
-        const sel = selectUtxosForNet(utxos, maxA);
-        if (!sel.ok) throw new Error(`insufficient LEC (${sel.reason})`);
-        const outputs = sel.change > 0n ? changeOutputs(sel.change, publicKeypair.accountId) : [];
-        tx = {
-          op: LECAMM1_OP_ADD_LIQUIDITY,
-          chainIdHash: chainIdHashOf(chainId),
-          genesisHash: hexToBytesStrict(genesisHash, 32),
-          networkId: LECT1_NETWORK_ID,
-          expiryHeight: deadline,
-          signerPk: publicKeypair.publicKey,
-          nonce: randomNonce(),
-          signature: new Uint8Array(64),
-          assetA: assetIdHexToBytes(addPair.assetAHex),
-          assetB: assetIdHexToBytes(addPair.assetBHex),
-          maxA,
-          maxB,
-          minLp,
-          inputs: sel.inputs,
-          outputs,
-        };
-      } else {
-        if (!selectedPool) throw new Error('POOL_NOT_FOUND: choose a pool first');
-        const lp = /^\d{1,17}$/.test(lpBurn.trim()) ? BigInt(lpBurn.trim()) : 0n;
-        if (lp <= 0n) throw new Error('AMOUNT_INVALID: lp_to_burn must be > 0');
-        const rA = BigInt(selectedPool.reserve_a);
-        const rB = BigInt(selectedPool.reserve_b);
-        const S = BigInt(selectedPool.lp_supply);
-        const calc = removeLiquidityCalc(lp, rA, rB, S);
-        const minAOut = (calc.outA * BigInt(10000 - slippageBps)) / 10000n || 1n;
-        const minBOut = (calc.outB * BigInt(10000 - slippageBps)) / 10000n || 1n;
-        const aIsLec = selectedPool.asset_a.native === true;
-        const outputs = aIsLec ? [{ valueLem: calc.outA, accountId: new Uint8Array(publicKeypair.accountId) }] : [];
-        tx = {
-          op: LECAMM1_OP_REMOVE_LIQUIDITY,
-          chainIdHash: chainIdHashOf(chainId),
-          genesisHash: hexToBytesStrict(genesisHash, 32),
-          networkId: LECT1_NETWORK_ID,
-          expiryHeight: deadline,
-          signerPk: publicKeypair.publicKey,
-          nonce: randomNonce(),
-          signature: new Uint8Array(64),
-          assetA: assetIdHexToBytes(selectedPool.asset_a.asset_id),
-          assetB: assetIdHexToBytes(selectedPool.asset_b.asset_id),
-          lpToBurn: lp,
-          minAOut,
-          minBOut,
-          inputs: [],
-          outputs,
-        };
-      }
-      const signed = await signLecAmm1Tx(tx, publicKeypair);
-      const res = await new IndexerClient(transport).submitLecAmm1(signed.bytes);
-      setState({ phase: 'ok', txid: res.txid ?? signed.txidHex, message: mode === 'add' ? 'add_liquidity submitted' : 'remove_liquidity submitted' });
-      onDone();
-    } catch (e) {
-      setState({ phase: 'error', code: errCode(e), message: errMsg(e) });
-    }
-    setBusy(false);
-  };
-
-  return (
-    <SectionCard
-      title={fa ? 'افزودن / برداشت نقدینگی (LP)' : 'Add / Remove Liquidity (LP)'}
-      subtitle={fa ? 'سهم‌های LP در v1 قابل انتقال نیستند · حداقل ۱۰۰۰ LP برای همیشه قفل می‌شود' : 'LP shares are non-transferable in v1 · first 1,000 LP locked forever'}
-      testId="liquidity-card"
-    >
-      <div className="mb-3 flex gap-2">
-        <button type="button" onClick={() => setMode('add')} data-testid="liquidity-mode-add"
-          className={cx('rounded-field border px-3 py-1 text-xs font-semibold', mode === 'add' ? 'border-accent/60 bg-accent/15 text-accent' : 'border-borderSubtle bg-surface1 text-fg2')}>
-          {fa ? 'افزودن' : 'Add'}
-        </button>
-        <button type="button" onClick={() => setMode('remove')} data-testid="liquidity-mode-remove"
-          className={cx('rounded-field border px-3 py-1 text-xs font-semibold', mode === 'remove' ? 'border-accent/60 bg-accent/15 text-accent' : 'border-borderSubtle bg-surface1 text-fg2')}>
-          {fa ? 'برداشت' : 'Remove'}
-        </button>
-      </div>
-
-      {mode === 'add' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label={fa ? 'توکن (جفت با LEC)' : 'Token (paired with LEC)'}>
-            <select className={inputClass} value={tokenId} onChange={(e) => setTokenId(e.target.value)} data-testid="liquidity-token">
-              {allTokens.length === 0 ? <option value="">—</option> : null}
-              {allTokens.map((t) => (
-                <option key={t.asset_id} value={t.asset_id}>{t.symbol} · {shortAssetId(t.asset_id)}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label={fa ? 'مقدار LEC (lem)' : 'LEC amount (lem)'}>
-            <input className={inputClass} dir="ltr" inputMode="numeric" value={lecAmount}
-              onChange={(e) => setLecAmount(e.target.value.replace(/[^0-9]/g, ''))} data-testid="liquidity-lec-amount" />
-          </Field>
-          <Field label={token ? `${token.symbol} (base units)` : 'Token amount (base units)'}>
-            <input className={inputClass} dir="ltr" inputMode="numeric" value={tokAmount}
-              onChange={(e) => setTokAmount(e.target.value.replace(/[^0-9]/g, ''))} data-testid="liquidity-token-amount" />
-          </Field>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label={fa ? 'استخر' : 'Pool'}>
-            <select className={inputClass} value={poolId} onChange={(e) => setPoolId(e.target.value)} data-testid="liquidity-pool">
-              {pools.length === 0 ? <option value="">—</option> : null}
-              {pools.map((p) => (
-                <option key={p.pair_id} value={p.pair_id}>{p.asset_a.symbol} / {p.asset_b.symbol}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label={fa ? 'مقدار LP برای سوزاندن' : 'LP amount to burn'}>
-            <input className={inputClass} dir="ltr" inputMode="numeric" value={lpBurn}
-              onChange={(e) => setLpBurn(e.target.value.replace(/[^0-9]/g, ''))} data-testid="liquidity-lp-burn" />
-          </Field>
-          {selectedPool ? (
-            <div className="text-xs text-fg3 sm:col-span-2" data-testid="liquidity-remove-preview">
-              LP supply {selectedPool.lp_supply} · reserves {selectedPool.reserve_a} / {selectedPool.reserve_b}
-            </div>
-          ) : null}
-        </div>
+            </li>
+          ))}
+        </ul>
       )}
+      {creatorKeys.length > 0 ? (
+        <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]" data-testid="token-creator-keys-summary">
+          <div className="font-semibold text-fg">
+            {fa ? `کلیدهای سازندهٔ تو (${creatorKeys.length})` : `Your creator keys (${creatorKeys.length})`}
+          </div>
+          <p className="mt-0.5 text-[10px] leading-4 text-fg3">
+            {fa
+              ? 'کلید یک‌بارمصرف Ed25519 هر توکن فقط رمزگذاری‌شده در Vault نگه داشته می‌شود؛ در بخش «مدیریت مالکیت» می‌توانی حق ضرب را لغو یا مالکیت را منتقل کنی.'
+              : 'Each token’s one-time Ed25519 authority key lives only inside the encrypted vault; use “Owner controls” to renounce mint or transfer ownership.'}
+          </p>
+        </div>
+      ) : null}
+      <Banner tone="info" className="mt-3">
+        <span data-testid="token-privacy-note">
+          {fa
+            ? 'حریم خصوصی: مقدار و مالک یادداشت‌های تو پنهان است، ولی کل عرضه و سقف هر توکن (turnstile) و رویداد ساخت دارایی روی زنجیره عمومی است — این محدودیت عمدی ضد تورم است.'
+            : 'Privacy boundary: your note amounts and owners stay hidden, but each token’s total/max supply (turnstile) and the asset-creation event are public on chain — an intentional anti-inflation invariant.'}
+        </span>
+      </Banner>
+    </SectionCard>
+  );
+}
 
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Field label={fa ? 'لغزش (bps)' : 'Slippage (bps)'}>
-          <select className={inputClass} value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value))} data-testid="liquidity-slippage">
-            <option value={50}>0.5% (50 bps)</option>
-            <option value={100}>1% (100 bps)</option>
-            <option value={300}>3% (300 bps)</option>
-          </select>
+type CreatePhase = 'idle' | 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs3' | 'submitting_lecm3' | 'done' | 'error';
+
+function CreatePrivateTokenCard({
+  lang,
+  transport,
+  liveNode,
+  notes,
+  shieldedIdentity,
+  otAddresses,
+  onApplyNotes,
+  onSaveCreatorKey,
+  onFetchLeaves,
+  onStatusRefresh,
+  blocked,
+}: TokensScreenProps) {
+  const fa = lang === 'fa';
+  const [name, setName] = useState('');
+  const [symbol, setSymbol] = useState('');
+  const [description, setDescription] = useState('');
+  const [decimals, setDecimals] = useState('0');
+  const [maxSupplyText, setMaxSupplyText] = useState('1000000');
+  const [icon, setIcon] = useState<ProcessedIcon | null>(null);
+  const [iconWarningAck, setIconWarningAck] = useState(false);
+  const [iconBusy, setIconBusy] = useState(false);
+  const [iconMessage, setIconMessage] = useState<string | null>(null);
+  const [phase, setPhase] = useState<CreatePhase>('idle');
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [message, setMessage] = useState<string | null>(null);
+  const [result, setResult] = useState<{ assetIdHex: string; txid: string | null; symbol: string } | null>(null);
+  const proverRef = useRef<ShieldedProverClient | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const startRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+      proverRef.current?.dispose();
+    },
+    [],
+  );
+
+  const decimalsNum = /^[0-9]$/.test(decimals.trim()) ? Number(decimals.trim()) : NaN;
+  const maxSupplyUnits = Number.isInteger(decimalsNum) ? parseAssetUnits(maxSupplyText, decimalsNum) : null;
+  const feeNotes = useMemo(
+    () =>
+      notes
+        .filter((n) => n.status === 'confirmed' && assetTagOfNote(n) === 0n && BigInt(n.value_lem) >= FEE_BURN_LEM)
+        .sort((a, b) => (BigInt(b.value_lem) > BigInt(a.value_lem) ? 1 : -1)),
+    [notes],
+  );
+  const feeNote = feeNotes[0] ?? null;
+
+  const nameOk = name.trim().length >= 1 && name.trim().length <= 32;
+  const symbolOk = /^[A-Z0-9]{2,10}$/.test(symbol.trim());
+  const descOk = description.length <= 160;
+  const supplyOk = maxSupplyUnits !== null && maxSupplyUnits > 0n && maxSupplyUnits <= 9_000_000_000_000_000n;
+  const formOk =
+    !blocked &&
+    !!shieldedIdentity &&
+    !!feeNote &&
+    nameOk &&
+    symbolOk &&
+    descOk &&
+    supplyOk &&
+    Number.isInteger(decimalsNum);
+  const busy = phase !== 'idle' && phase !== 'done' && phase !== 'error';
+
+  const beginTimer = () => {
+    startRef.current = Date.now();
+    setElapsedMs(0);
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => setElapsedMs(Date.now() - startRef.current), 100);
+  };
+  const endTimer = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const onPickIcon = async (file: File | null) => {
+    setIconMessage(null);
+    if (!file) {
+      setIcon(null);
+      return;
+    }
+    try {
+      setIconBusy(true);
+      const processed = await processIconFile(file);
+      setIcon(processed);
+      setIconMessage(
+        fa
+          ? `آیکون محلی آماده شد (${processed.width}×${processed.height}، ${processed.mime}). فقط با تأیید هشدار زیر به /v1/tokens/icon فرستاده می‌شود.`
+          : `Local icon ready (${processed.width}×${processed.height}, ${processed.mime}). It is only sent to /v1/tokens/icon after you accept the warning below.`,
+      );
+    } catch (e) {
+      setIcon(null);
+      setIconMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIconBusy(false);
+    }
+  };
+
+  const onCreate = async () => {
+    if (!formOk || !shieldedIdentity || !feeNote || maxSupplyUnits === null) return;
+    if (busy) return;
+    let witness: Uint8Array | null = null;
+    setMessage(null);
+    setResult(null);
+    setPhase('preparing_witness');
+    beginTimer();
+    try {
+      // Resolve chain context (chain_id + genesis_hash) — required for the LECMA1 envelope.
+      const client = new IndexerClientLite(transport);
+      const status = liveNode && liveNode.genesis_hash && liveNode.chain_id ? liveNode : await client.status();
+      const genesisHashHex = (status.genesis_hash ?? '').toLowerCase();
+      const chainId = status.chain_id ?? '';
+      if (!/^[0-9a-f]{64}$/.test(genesisHashHex) || chainId.length === 0) {
+        throw new ShieldedV3WitnessError('E-1102', 'chain genesis_hash / chain_id unavailable from /v1/status');
+      }
+
+      // 1) One-time creator Ed25519 authority key + creation salt (CSPRNG, local only).
+      const seed = randomBytes(32);
+      const seedHex = toHexLower(seed);
+      const { derivePublicEd25519KeypairFromSeed } = await import('@lec/core');
+      const kp = await derivePublicEd25519KeypairFromSeed(seed);
+      const creatorOtPkHex = toHexLower(kp.publicKey);
+      const creationSaltHex = randomFrHexLocal();
+      const nonceBuf = randomBytes(8);
+      let nonce = 0n;
+      for (let i = 7; i >= 0; i--) nonce = (nonce << 8n) | BigInt(nonceBuf[i]!);
+      nonce &= (1n << 62n) - 1n;
+      if (nonce === 0n) nonce = 1n;
+
+      // 2) Optional icon upload — ONLY after the explicit privacy warning is accepted.
+      let iconMime = 0;
+      let iconSha256Hex: string | null = null;
+      if (icon) {
+        if (!iconWarningAck) {
+          throw new ShieldedV3WitnessError(
+            'E-1103',
+            'accept the icon-upload privacy warning first, or remove the icon to use the local Identicon only',
+          );
+        }
+        setIconBusy(true);
+        try {
+          const res = await transport.fetch('/v1/tokens/icon', {
+            method: 'POST',
+            headers: { Accept: 'application/json', 'Content-Type': icon.mime },
+            body: icon.bytes as unknown as BodyInit,
+          });
+          if (!res.ok) throw new ShieldedV3WitnessError('E-0404', `icon upload failed (HTTP ${res.status})`);
+        } finally {
+          setIconBusy(false);
+        }
+        iconMime = icon.mime === 'image/png' ? 1 : 2;
+        iconSha256Hex = icon.sha256Hex;
+      }
+
+      // 3) Leaves + LECW3F fee-burn witness (atomic 5 LEC).
+      setPhase('preparing_witness');
+      const { leaves, noteRoot } = await onFetchLeaves();
+      if (!noteRoot) throw new ShieldedV3WitnessError('E-1109', 'server did not return note_root');
+      const built = buildLecma1CreateFeeWitness({
+        chainId,
+        genesisHashHex,
+        creatorSeedHex: seedHex,
+        creatorOtPkHex,
+        creationSaltHex,
+        nonce: nonce.toString(),
+        name: name.trim(),
+        symbol: symbol.trim(),
+        description,
+        decimals: decimalsNum,
+        maxSupply: maxSupplyUnits,
+        iconMime,
+        iconSha256Hex,
+        feeNote,
+        nkHex: shieldedIdentity.nkHex,
+        staticOwnerPkHex: shieldedIdentity.ownerPkHex,
+        otAddresses,
+        leavesHex: leaves.map((l) => l.cm_hex.toLowerCase()),
+        expectedRootHex: noteRoot,
+      });
+      witness = built.feeWitness;
+
+      // 4) Pre-save the change note (encrypted) BEFORE proving.
+      const prevNotes = notes;
+      const extra = built.feeChangeNote ? [built.feeChangeNote] : [];
+      const persisted = await onApplyNotes([...prevNotes, ...extra]);
+      if (!persisted) {
+        throw new ShieldedV3WitnessError('E-0702', 'set a vault password first so the change note is saved encrypted before proving');
+      }
+
+      // 5) Prove the 5 LEC FEE_BURN (LECW3F → 420 B LECS3) inside the browser worker.
+      if (!proverRef.current) proverRef.current = new ShieldedProverClient();
+      let bundle: Uint8Array;
+      try {
+        bundle = await proverRef.current.prove(witness, (p: ProverProgress) => {
+          if (p.stage === 'downloading_pk' || p.stage === 'preparing_witness' || p.stage === 'proving_groth16') setPhase(p.stage);
+          setElapsedMs(p.elapsedMs);
+        }, 'lecs3');
+      } finally {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+        witness = null;
+      }
+
+      // 6) Sign + submit the LECMA1 CREATE_ASSET envelope (contains the fee bundle).
+      setPhase('submitting_lecs3');
+      const tx = await encodeSignedLecma1Create({
+        chainId,
+        genesisHashHex,
+        creatorSeedHex: seedHex,
+        creatorOtPkHex,
+        creationSaltHex,
+        nonce: nonce.toString(),
+        name: name.trim(),
+        symbol: symbol.trim(),
+        description,
+        decimals: decimalsNum,
+        maxSupply: maxSupplyUnits,
+        iconMime,
+        iconSha256Hex,
+        feeBundle: bundle,
+        sign: async (digest) => {
+          const sig = await crypto.subtle.sign({ name: 'Ed25519' }, kp.privateKey, digest as unknown as BufferSource);
+          return new Uint8Array(sig);
+        },
+      });
+      const response = await client.submitLecma1(tx);
+      // 7) Mark the fee note spent + keep the one-time creator key in the encrypted vault.
+      const spent = notes.map((n) => (n.cm_hex === feeNote.cm_hex ? { ...n, status: 'spent' as const } : n));
+      await onApplyNotes(spent);
+      await onSaveCreatorKey({
+        asset_id_hex: built.assetIdHex,
+        seed_hex: seedHex,
+        creator_ot_pk_hex: creatorOtPkHex,
+        symbol: symbol.trim(),
+        decimals: decimalsNum,
+        max_supply: maxSupplyUnits.toString(),
+        created_at: Math.floor(Date.now() / 1000),
+      });
+      setPhase('done');
+      setResult({ assetIdHex: built.assetIdHex, txid: response.txid ?? null, symbol: symbol.trim() });
+      seed.fill(0);
+      onStatusRefresh?.();
+    } catch (e) {
+      if (witness) {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+      }
+      setPhase('error');
+      const code = e instanceof ProverError ? e.code : e instanceof ShieldedV3WitnessError ? e.code : 'E-1103';
+      setMessage(`${code} — ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      endTimer();
+    }
+  };
+
+  return (
+    <SectionCard
+      title={fa ? 'ساخت توکن خصوصی — کارخانهٔ MASP v3 (LECMA1)' : 'Create private token — MASP v3 factory (LECMA1)'}
+      subtitle={
+        fa
+          ? 'ساخت اتمی دارایی: کارمزد ۵ LEC به‌صورت FEE_BURN از یک یادداشت محرمانه سوزانده می‌شود؛ کلید سازندهٔ یک‌بارمصرف Ed25519 محلی ساخته و فقط رمزگذاری‌شده در Vault نگه داشته می‌شود.'
+          : 'Atomic asset creation: a 5 LEC FEE_BURN is proved from one shielded note; a one-time Ed25519 creator key is generated locally and kept only inside the encrypted vault.'
+      }
+      testId="token-create-card"
+    >
+      <Banner tone="warn">
+        <span data-testid="token-create-honesty">
+          {fa
+            ? 'صادقانه: CREATE_ASSET با has_mint=0 (عرضهٔ اولیه صفر) کامل پشتیبانی می‌شود. ساخت با عرضهٔ اولیه یا MINT نیازمند وریفایر عمومی MintNoteCircuit است که هنوز روی لبه مستقر نیست (501 E-1114) — پس فعلاً توکن بدون عرضهٔ اولیه ساخته می‌شود و کارمزد ۵ LEC سوزانده می‌شود.'
+            : 'Honest limit: CREATE_ASSET with has_mint=0 (zero initial supply) is fully supported. Initial supply / MINT needs the generic MintNoteCircuit bundle verifier, which is not deployed yet (501 E-1114) — so tokens are created with zero initial supply and the 5 LEC fee is burned.'}
+        </span>
+      </Banner>
+
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <Field label={fa ? 'نام توکن' : 'Token name'} hint={fa ? '۱ تا ۳۲ کاراکتر' : '1–32 chars'}>
+          <input
+            className={inputClass}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            data-testid="token-create-name"
+            placeholder={fa ? 'مثلاً Lemon Private' : 'e.g. Lemon Private'}
+          />
+        </Field>
+        <Field label={fa ? 'نماد' : 'Symbol'} hint={fa ? '۲ تا ۱۰ حرف بزرگ/رقم' : '2–10 uppercase letters/digits'}>
+          <input
+            className={cx(inputClass, 'font-mono')}
+            dir="ltr"
+            value={symbol}
+            onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+            data-testid="token-create-symbol"
+            placeholder="LEMON"
+          />
+        </Field>
+        <Field label={fa ? 'اعشار' : 'Decimals'} hint="0–9">
+          <input
+            className={cx(inputClass, 'font-mono')}
+            dir="ltr"
+            inputMode="numeric"
+            value={decimals}
+            onChange={(e) => setDecimals(e.target.value.replace(/[^0-9]/g, '').slice(0, 1))}
+            data-testid="token-create-decimals"
+          />
+        </Field>
+        <Field label={fa ? 'سقف عرضه (واحد کامل توکن)' : 'Max supply (whole tokens)'} hint={fa ? 'حداکثر ۹٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰' : 'up to 9,000,000,000,000,000'}>
+          <input
+            className={cx(inputClass, 'font-mono')}
+            dir="ltr"
+            inputMode="numeric"
+            value={maxSupplyText}
+            onChange={(e) => setMaxSupplyText(e.target.value)}
+            data-testid="token-create-max-supply"
+          />
+        </Field>
+      </div>
+      <div className="mt-2">
+        <Field label={fa ? 'توضیحات (اختیاری)' : 'Description (optional)'} hint={fa ? 'حداکثر ۱۶۰ کاراکتر' : 'max 160 chars'}>
+          <input
+            className={inputClass}
+            value={description}
+            onChange={(e) => setDescription(e.target.value.slice(0, 160))}
+            data-testid="token-create-description"
+          />
         </Field>
       </div>
 
-      {state.phase === 'error' ? <ErrorCard code={state.code} lang={lang} className="mt-3" /> : null}
-      {state.phase === 'error' ? <p className="mt-1 break-all text-xs text-fg3">{state.message}</p> : null}
-      {state.phase === 'ok' ? (
-        <Banner tone="success" className="mt-3">
-          <span data-testid="liquidity-success">{state.message} · txid {state.txid}</span>
-        </Banner>
-      ) : null}
-
-      <div className="mt-3">
-        <Button onClick={() => void submit()} disabled={busy} data-testid="liquidity-submit">
-          {busy ? (fa ? 'در حال امضا…' : 'Signing…') : mode === 'add' ? (fa ? 'افزودن نقدینگی' : 'Add Liquidity') : fa ? 'برداشت نقدینگی' : 'Remove Liquidity'}
-        </Button>
+      <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="token-icon-section">
+        <div className="flex items-center gap-2">
+          <TokenIdenticon assetId={symbol || '00'} size={36} label={fa ? 'آیکون محلی' : 'local identicon'} />
+          <div className="text-[11px] leading-4 text-fg3">
+            {fa
+              ? 'به‌صورت پیش‌فرض فقط همین Identicon محلی استفاده می‌شود — هیچ چیزی آپلود نمی‌شود.'
+              : 'By default only this local Identicon is used — nothing is uploaded.'}
+          </div>
+        </div>
+        <div className="mt-2">
+          <Field label={fa ? 'آیکون PNG/WebP (اختیاری، ≤ ۳۲ KiB)' : 'Optional PNG/WebP icon (≤ 32 KiB)'} hint=".png / .webp">
+            <input
+              type="file"
+              accept="image/png,image/webp"
+              className="block w-full text-[11px] text-fg2 file:me-2 file:rounded-field file:border file:border-borderSubtle file:bg-surface2 file:px-2 file:py-1 file:text-[11px] file:text-fg"
+              onChange={(e) => void onPickIcon(e.target.files?.[0] ?? null)}
+              data-testid="token-icon-input"
+            />
+          </Field>
+        </div>
+        {icon ? (
+          <div className="mt-2 space-y-1.5 rounded-field border border-warning/40 bg-warning/5 p-2 text-[11px]" data-testid="token-icon-warning">
+            <p className="leading-5 text-fg2">
+              {fa
+                ? 'هشدار حریم: آپلود آیکون به /v1/tokens/icon یعنی لبه زمان آپلود و بایت‌های تصویر را می‌بیند و می‌تواند آن را با تراکنش ساخت دارایی هم‌زمان کند. تصویر فقط content-addressed ذخیره می‌شود (بدون لاگ IP/UA)، ولی اگر حریم کامل می‌خواهی آیکون را حذف کن و Identicon محلی را نگه دار.'
+                : 'Privacy warning: uploading the icon to /v1/tokens/icon lets the edge see the upload time and image bytes and correlate it with your asset-creation tx. The icon is stored content-addressed only (no IP/UA logs), but for maximum privacy remove the icon and keep the local Identicon.'}
+            </p>
+            <label className="flex items-start gap-2 text-[11px] text-fg2">
+              <input
+                type="checkbox"
+                checked={iconWarningAck}
+                onChange={(e) => setIconWarningAck(e.target.checked)}
+                data-testid="token-icon-ack"
+              />
+              <span>
+                {fa
+                  ? 'می‌دانم و می‌خواهم آیکون را در زمان ساخت به /v1/tokens/icon آپلود کنم.'
+                  : 'I understand and want the icon uploaded to /v1/tokens/icon when creating.'}
+              </span>
+            </label>
+          </div>
+        ) : null}
+        {iconMessage ? (
+          <p className="mt-1 break-words text-[10px] leading-4 text-fg3" data-testid="token-icon-message">
+            {iconMessage}
+          </p>
+        ) : null}
+        {iconBusy ? <p className="mt-1 text-[10px] text-fg3">{fa ? 'در حال آماده‌سازی آیکون…' : 'Preparing icon…'}</p> : null}
       </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg3" data-testid="token-create-fee-line">
+        <span>
+          {fa ? 'کارمزد ساخت (سوزاندن اتمی):' : 'Atomic create fee burn:'}{' '}
+          <bdi dir="ltr" className="font-mono font-semibold text-fg">
+            {formatLem(FEE_BURN_LEM)} LEC
+          </bdi>
+        </span>
+        <span data-testid="token-create-fee-notes">
+          {feeNote
+            ? fa
+              ? `از یادداشت ${formatLem(BigInt(feeNote.value_lem))} LEC`
+              : `from a ${formatLem(BigInt(feeNote.value_lem))} LEC note`
+            : fa
+              ? 'یادداشت تأییدشدهٔ ≥ ۵ LEC نداری'
+              : 'no confirmed note ≥ 5 LEC'}
+        </span>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={() => void onCreate()} disabled={!formOk || busy || iconBusy} data-testid="token-create-button">
+          {busy
+            ? fa
+              ? 'در حال ساخت توکن خصوصی…'
+              : 'Creating private token…'
+            : fa
+              ? 'ساخت توکن خصوصی (LECMA1)'
+              : 'Create private token (LECMA1)'}
+        </Button>
+        {busy ? (
+          <span className="text-[11px] text-fg3" data-testid="token-create-progress">
+            {phase} · <bdi dir="ltr" className="font-mono">{(elapsedMs / 1000).toFixed(1)}s</bdi>
+          </span>
+        ) : null}
+        {blocked ? (
+          <span className="text-[11px] text-warning">{fa ? 'مسیر فعلی مسدود است' : 'Current route is blocked'}</span>
+        ) : null}
+      </div>
+
+      {phase === 'done' && result ? (
+        <div className="mt-2 rounded-field border border-success/40 bg-success/5 p-2.5 text-[11px]" data-testid="token-create-result">
+          <div className="font-semibold text-success">
+            {fa ? `توکن خصوصی ${result.symbol} ساخته شد` : `Private token ${result.symbol} created`}
+          </div>
+          <div className="mt-1 break-all font-mono text-[10px]" data-testid="token-create-asset-id">
+            asset_id <bdi dir="ltr">{result.assetIdHex}</bdi>
+          </div>
+          {result.txid ? (
+            <div className="mt-1 break-all font-mono text-[10px]" data-testid="token-create-txid">
+              txid <bdi dir="ltr">{result.txid}</bdi>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {phase === 'error' && message ? (
+        <div role="alert" className="mt-2 break-words rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger" data-testid="token-create-error">
+          {message}
+        </div>
+      ) : null}
     </SectionCard>
   );
 }
 
-void parseTokenAmount;
+function ManageTokensCard({ lang, transport, liveNode, creatorKeys, onStatusRefresh, blocked }: TokensScreenProps) {
+  const fa = lang === 'fa';
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [transferTo, setTransferTo] = useState<Record<string, string>>({});
+
+  const runOp = async (key: CreatorKeyRecord, op: typeof LECMA1_OP_RENOUNCE_MINT | typeof LECMA1_OP_TRANSFER_OWNER) => {
+    if (busyId) return;
+    setMessage(null);
+    setBusyId(key.asset_id_hex);
+    try {
+      const { derivePublicEd25519KeypairFromSeed } = await import('@lec/core');
+      const seed = hexToBytesStrict(key.seed_hex, 32);
+      const kp = await derivePublicEd25519KeypairFromSeed(seed);
+      const client = new IndexerClientLite(transport);
+      const status = liveNode && liveNode.genesis_hash && liveNode.chain_id ? liveNode : await client.status();
+      const genesisHashHex = (status.genesis_hash ?? '').toLowerCase();
+      const chainId = status.chain_id ?? '';
+      if (!/^[0-9a-f]{64}$/.test(genesisHashHex) || !chainId) throw new Error('chain genesis_hash / chain_id unavailable');
+      let newOwnerPkHex: string | undefined;
+      if (op === LECMA1_OP_TRANSFER_OWNER) {
+        newOwnerPkHex = (transferTo[key.asset_id_hex] ?? '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(newOwnerPkHex)) throw new Error('new owner pk must be 64-hex (32 bytes)');
+      }
+      const tx = await encodeSignedLecma1OwnerOp({
+        op,
+        assetIdHex: key.asset_id_hex,
+        newOwnerPkHex,
+        chainId,
+        genesisHashHex,
+        sign: async (digest) => new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, kp.privateKey, digest as unknown as BufferSource)),
+      });
+      const res = await client.submitLecma1(tx);
+      setMessage(`${op === LECMA1_OP_RENOUNCE_MINT ? 'RENOUNCE_MINT' : 'TRANSFER_OWNER'} ok${res.txid ? ` · txid ${res.txid}` : ''}`);
+      seed.fill(0);
+      onStatusRefresh?.();
+    } catch (e) {
+      setMessage(`${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <SectionCard
+      title={fa ? 'مدیریت مالکیت توکن‌های خصوصی (LECMA1)' : 'Private token ownership (LECMA1)'}
+      subtitle={
+        fa
+          ? 'حق ضرب (RENOUNCE_MINT) را برای همیشه لغو کن یا مالکیت را به کلید یک‌بارمصرف تازه (TRANSFER_OWNER) منتقل کن — امضا با کلید یک‌بارمصرف Ed25519 که فقط در Vault رمزگذاری‌شده است.'
+          : 'Permanently renounce mint (RENOUNCE_MINT) or transfer ownership to a fresh one-time key (TRANSFER_OWNER) — signed with the one-time Ed25519 key kept only in the encrypted vault.'
+      }
+      testId="token-manage-card"
+    >
+      {creatorKeys.length === 0 ? (
+        <p className="text-[11px] leading-5 text-fg3" data-testid="token-manage-empty">
+          {fa
+            ? 'هنوز کلید سازنده‌ای نداری — توکن‌هایی که خودت با کارخانهٔ LECMA1 بسازی اینجا ظاهر می‌شوند.'
+            : 'No creator key yet — tokens you create with the LECMA1 factory appear here.'}
+        </p>
+      ) : (
+        <ul className="space-y-2" data-testid="token-manage-list">
+          {creatorKeys.map((key) => (
+            <li key={key.asset_id_hex} className="rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]" data-testid="token-manage-row">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-fg">{key.symbol ?? 'TOKEN'}</div>
+                  <div className="break-all font-mono text-[10px] text-fg3" dir="ltr">
+                    {key.asset_id_hex}
+                  </div>
+                </div>
+                <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">
+                  ot_pk {key.creator_ot_pk_hex.slice(0, 10)}…
+                </span>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button
+                  variant="secondary"
+                  onClick={() => void runOp(key, LECMA1_OP_RENOUNCE_MINT)}
+                  disabled={blocked || busyId !== null}
+                  data-testid="token-manage-renounce"
+                >
+                  {fa ? 'لغو دائمی حق ضرب' : 'Renounce mint'}
+                </Button>
+              </div>
+              <div className="mt-2 flex flex-wrap items-end gap-2">
+                <Field label={fa ? 'کلید مالک جدید (۶۴ hex)' : 'New owner pk (64 hex)'}>
+                  <input
+                    className={cx(inputClass, 'font-mono text-[11px]')}
+                    dir="ltr"
+                    placeholder={fa ? 'owner_pk یک‌بارمصرف تازه' : 'fresh one-time owner_pk'}
+                    value={transferTo[key.asset_id_hex] ?? ''}
+                    onChange={(e) => setTransferTo((prev) => ({ ...prev, [key.asset_id_hex]: e.target.value }))}
+                    data-testid="token-manage-transfer-to"
+                  />
+                </Field>
+                <Button
+                  variant="secondary"
+                  onClick={() => void runOp(key, LECMA1_OP_TRANSFER_OWNER)}
+                  disabled={blocked || busyId !== null}
+                  data-testid="token-manage-transfer"
+                >
+                  {fa ? 'انتقال مالکیت' : 'Transfer owner'}
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {message ? (
+        <p className="mt-2 break-words text-[11px] text-fg2" data-testid="token-manage-message">
+          {message}
+        </p>
+      ) : null}
+      <p className="mt-3 text-[10px] leading-4 text-fg3">
+        {fa
+          ? 'MINT (op 2) فعلاً روی لبه 501 E-1114 برمی‌گرداند چون وریفایر عمومی MintNoteCircuit هنوز مستقر نیست.'
+          : 'MINT (op 2) currently answers 501 E-1114 on the edge because the generic MintNoteCircuit verifier is not deployed yet.'}
+      </p>
+    </SectionCard>
+  );
+}
+
+/** Minimal wrapper so this module only needs `transport.status()` + submit calls. */
+class IndexerClientLite {
+  constructor(private readonly transport: TransportController) {}
+  async status(): Promise<CloudStatusResponse> {
+    const res = await this.transport.fetch('/v1/status', { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error(`/v1/status HTTP ${res.status}`);
+    return (await res.json()) as CloudStatusResponse;
+  }
+  async submitLecma1(bytes: Uint8Array): Promise<{ ok: boolean; txid?: string; duplicate?: boolean }> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 126 || bytes.length > 4096) {
+      throw new Error('LECMA1 envelope must be 126..4096 B');
+    }
+    for (let i = 0; i < 6; i++) {
+      if (bytes[i] !== 'LECMA1'.charCodeAt(i)) throw new Error('LECMA1 magic mismatch');
+    }
+    const res = await this.transport.fetch('/v1/submit', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/lecma1' },
+      body: bytes as unknown as BodyInit,
+    });
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; txid?: string; duplicate?: boolean; error?: { lec_code?: string; message?: string } } | null;
+    if (!res.ok || !body?.ok) {
+      const code = body?.error?.lec_code ?? 'E-0404';
+      throw new Error(`${code} — ${body?.error?.message ?? `HTTP ${res.status}`}`);
+    }
+    return { ok: body.ok, ...(body.txid ? { txid: body.txid } : {}), ...(body.duplicate ? { duplicate: body.duplicate } : {}) };
+  }
+}
+
+// Re-exported helpers used by the Create card (kept here to avoid circular imports in tests).
+export { computeAssetMetadataHashV3, deriveAssetTagV3, assetIdFromTag, chainIdHashOfV3, encodeLecma1CreateBody, ShieldedV3Error };

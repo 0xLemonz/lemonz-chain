@@ -19,9 +19,12 @@ const status: CloudStatusResponse = {
   finality_quorum: '5/7',
   validator_count: 7,
   validators: Array.from({ length: 7 }, (_, i) => ({ index: i, pubkey: (i + 1).toString(16).padStart(2, '0').repeat(32) })),
-  public_utxo_supply_lem: '2500000000',
-  faucet_minted_lem: '1000000000',
-  public_tx_count: 3,
+  masp_v3_enabled: true,
+  shielded_only_active: true,
+  shielded_only_height: 27,
+  shielded_pool_supply_lem: '2500000000',
+  shielded_leaf_count: 5,
+  burned_public_supply_lem: '9000000000',
   load: 'ok',
   storage_backend: 'do',
   circuit_version: 3,
@@ -38,15 +41,21 @@ describe('Wave 2B — Explorer NodeStatusCard: honest finality_model + real publ
     expect(html).toContain('validators');
     expect(html).toContain('data-testid="node-finalized"');
     expect(html).toContain('>40<');
-    // public LEC pool block (Public — not private)
-    expect(html).toContain('data-testid="node-public-pool"');
-    expect(html).toContain('Public — not private');
-    expect(html).toContain('data-testid="node-public-supply"');
+    // Shielded-Only LEC block (zero public balance anywhere)
+    expect(html).toContain('data-testid="node-shielded-only"');
+    expect(html).toContain('Shielded-Only LEC');
+    expect(html).not.toContain('tut…');
+    expect(html).toContain('data-testid="node-masp-v3-enabled"');
+    expect(html).toContain('data-testid="node-shielded-only-active"');
+    expect(html).toContain('data-testid="node-shielded-only-height"');
+    expect(html).toContain('>27<');
+    expect(html).toContain('data-testid="node-shielded-pool-supply"');
     expect(html).toContain('25 LEC'); // 2,500,000,000 lem
-    expect(html).toContain('data-testid="node-faucet-minted"');
-    expect(html).toContain('10 LEC'); // 1,000,000,000 lem
-    expect(html).toContain('data-testid="node-public-tx-count"');
-    expect(html).toContain('>3<');
+    expect(html).toContain('data-testid="node-shielded-leaf-count"');
+    expect(html).toContain('>5<');
+    expect(html).toContain('data-testid="node-burned-public-supply"');
+    expect(html).toContain('burned_public_supply_lem');
+    expect(html).toContain('90 LEC'); // historical pre-cutover burned supply
     expect(html).not.toContain('/v1/tx/');
   });
 
@@ -56,10 +65,10 @@ describe('Wave 2B — Explorer NodeStatusCard: honest finality_model + real publ
       <NodeStatusCard status={legacy} health={null} errorCode={null} load={null} lang="en" />,
     );
     expect(html).not.toContain('data-testid="node-finality-model"');
-    const pool = html.split('data-testid="node-public-supply"')[1] ?? '';
+    const pool = html.split('data-testid="node-shielded-pool-supply"')[1] ?? '';
     expect(pool).toContain('—');
     expect(pool).not.toContain('0 LEC');
-    expect(html).toContain('Public — not private');
+    expect(html).toContain('Shielded-Only LEC');
   });
 
   it('renders the honest finality label in Persian RTL too (model text stays verbatim)', () => {
@@ -68,7 +77,7 @@ describe('Wave 2B — Explorer NodeStatusCard: honest finality_model + real publ
     );
     expect(html).toContain('data-testid="node-finality-model"');
     expect(html).toContain('single-operator testnet bootstrap set (7 keys, 5/7)');
-    expect(html).toContain('Public — not private');
+    expect(html).toContain('Shielded-Only LEC');
   });
 });
 
@@ -98,7 +107,7 @@ describe('Wave 2B — Explorer ValuePoolsCard: real on-chain public LEC sums', (
     );
     expect(html).toContain('data-testid="public-onchain-pools"');
     expect(html).toContain('data-testid="public-onchain-badge"');
-    expect(html).toContain('Public — not private');
+    expect(html).toContain('Legacy pre-cutover — retired');
     expect(html).toContain('data-testid="vp-public-supply"');
     expect(html).toContain('25 LEC');
     expect(html).toContain('data-testid="vp-faucet-minted"');
@@ -172,7 +181,7 @@ describe('Wave 2B — Explorer BlockDetailCard: public_txs rendering (count, kin
     );
     expect(html).toContain('data-testid="block-public-txs"');
     expect(html).toContain('data-testid="block-public-badge"');
-    expect(html).toContain('Public — not private');
+    expect(html).toContain('Legacy pre-cutover — retired');
     expect(html).toContain('data-testid="block-public-tx-count"');
     expect(html).toContain('>2<');
     expect((html.match(/data-testid="block-public-tx-row"/g) ?? []).length).toBe(2);
@@ -224,8 +233,8 @@ describe('Wave 2B — Explorer BlockDetailCard: public_txs rendering (count, kin
         }}
       />,
     );
-    expect(fa).toContain('Public — not private');
-    expect(fa).toContain('تراکنش‌های عمومی LECT1');
+    expect(fa).toContain('Legacy pre-cutover — retired');
+    expect(fa).toContain('تراکنش‌های تاریخی LECT1');
     expect(fa).toContain('10 LEC');
   });
 });

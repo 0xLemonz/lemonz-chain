@@ -58,8 +58,7 @@ describe('Phase 8B Wave 5 — Explorer ShieldedPanel (live BN254 Groth16 shielde
     expect(html).toContain('data-testid="shielded-setup-badge"');
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
     expect(html).toContain('data-testid="shielded-value-model-badge"');
-    expect(html).toContain('v1 explicit value_balance');
-    expect(html).toContain('net transfer amount is visible on-chain in v1');
+    expect(html).toContain('MASP v3 — amount &amp; asset hidden');
     expect(html).toContain('data-testid="shielded-status-pill"');
 
     const after = (id: string) => html.split(`data-testid="${id}"`)[1]?.slice(0, 500) ?? '';
@@ -80,7 +79,7 @@ describe('Phase 8B Wave 5 — Explorer ShieldedPanel (live BN254 Groth16 shielde
     expect(html).toContain('data-testid="shielded-vk2"');
     expect(html).toContain('data-testid="shielded-vk8"');
     expect(html).toContain('data-testid="shielded-empty-root"');
-    expect(html).toContain('LECS1');
+    expect(html).toContain('MASP v3');
     expect(html).toContain('data-testid="shielded-explorer-note"');
     expect(html).toContain('single-party testnet setup — NOT a mainnet MPC ceremony');
     expect(html).not.toContain('/v1/tx/');
@@ -88,10 +87,9 @@ describe('Phase 8B Wave 5 — Explorer ShieldedPanel (live BN254 Groth16 shielde
 
   it('renders in Persian RTL with the pinned setup label verbatim', () => {
     const html = renderToStaticMarkup(<ShieldedPanel {...base} lang="fa" />);
-    expect(html).toContain('استخر محرمانه');
+    expect(html).toContain('استخر');
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
-    expect(html).toContain('v1 explicit value_balance');
-    expect(html).toContain('مبلغ خالص انتقال در v1 روی زنجیره دیده می‌شود');
+    expect(html).toContain('MASP v3 — مبلغ و نوع دارایی پنهان');
     expect(html).toContain('data-testid="shielded-tree-size"');
     expect(html).toContain('data-testid="shielded-note-root"');
   });

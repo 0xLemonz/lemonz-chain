@@ -34,5 +34,13 @@
   Content-Type: application/octet-stream
   Cache-Control: public, max-age=31536000, immutable
 
+/prover/pk2_v3_compressed.bin
+  Content-Type: application/octet-stream
+  Cache-Control: public, max-age=31536000, immutable
+
+/prover/pk_mint_v3_compressed.bin
+  Content-Type: application/octet-stream
+  Cache-Control: public, max-age=31536000, immutable
+
 /sw.js
   Cache-Control: no-cache

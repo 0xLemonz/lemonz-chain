@@ -357,7 +357,24 @@ export function recoveryWordCount(raw: string): number {
 export type ShieldedNoteStatus = 'pending' | 'pending_shield' | 'confirmed' | 'spent';
 
 /** Where a shielded note came from: Client-Blind faucet mint or the Shield (t→z) bridge. */
-export type ShieldedNoteSource = 'mint' | 'shield';
+export type ShieldedNoteSource =
+  | 'mint'
+  | 'shield'
+  | 'mint_v3'
+  | 'masp_tx'
+  | 'coinbase_shielded'
+  | 'swap_lp'
+  | 'legacy_v1';
+
+const SHIELDED_NOTE_SOURCES: readonly string[] = [
+  'mint',
+  'shield',
+  'mint_v3',
+  'masp_tx',
+  'coinbase_shielded',
+  'swap_lp',
+  'legacy_v1',
+];
 
 /**
  * One BN254 shielded note (`LECS1`). Lives ONLY inside the encrypted vault body —
@@ -390,7 +407,15 @@ export interface ShieldedNoteRecord {
    * output / change / Upgrade), absent or `1` for pre-v2 notes → rendered calmly
    * as **`v1 Legacy`** (Agent `#757`, D-24).
    */
-  note_version?: 1 | 2;
+  note_version?: 1 | 2 | 3;
+  /**
+   * Phase 14D — MASP v3 asset tag (32-byte LE Fr hex). Absent (or all-zero) = native
+   * LEC (`asset_tag = 0`). Set on v3 notes (mint_v3 / masp_tx change & outputs).
+   */
+  asset_id_hex?: string;
+  /** Local-only display hints for a private token note (never trusted for balance math). */
+  asset_symbol?: string;
+  asset_decimals?: number;
   /** Which wallet key owns the note: static `owner_pk` or a one-time `pk_d`. */
   address_kind?: 'static' | 'one_time';
   /** `diversifier_index` of the one-time address owning the note (local only). */
@@ -441,15 +466,61 @@ export function sanitizeShieldedNoteRecord(raw: unknown): ShieldedNoteRecord | n
   if (typeof r.nonce === 'string' && SHIELDED_DEC_U64.test(r.nonce)) out.nonce = r.nonce;
   if (typeof r.mint_id === 'number' && Number.isSafeInteger(r.mint_id)) out.mint_id = r.mint_id;
   if (typeof r.created_at === 'number' && Number.isFinite(r.created_at)) out.created_at = r.created_at;
-  if (r.source === 'mint' || r.source === 'shield') out.source = r.source;
+  if (typeof r.source === 'string' && SHIELDED_NOTE_SOURCES.includes(r.source)) {
+    out.source = r.source as ShieldedNoteSource;
+  }
+  if (typeof r.asset_id_hex === 'string' && SHIELDED_HEX64.test(r.asset_id_hex)) {
+    out.asset_id_hex = r.asset_id_hex;
+  }
+  if (typeof r.asset_symbol === 'string' && r.asset_symbol.length > 0 && r.asset_symbol.length <= 16) {
+    out.asset_symbol = r.asset_symbol;
+  }
+  if (typeof r.asset_decimals === 'number' && Number.isInteger(r.asset_decimals) && r.asset_decimals >= 0 && r.asset_decimals <= 9) {
+    out.asset_decimals = r.asset_decimals;
+  }
   if (typeof r.shield_txid === 'string' && /^[0-9a-f]{64}$/.test(r.shield_txid)) out.shield_txid = r.shield_txid;
-  if (r.note_version === 1 || r.note_version === 2) out.note_version = r.note_version;
+  if (r.note_version === 1 || r.note_version === 2 || r.note_version === 3) out.note_version = r.note_version;
   if (r.address_kind === 'static' || r.address_kind === 'one_time') out.address_kind = r.address_kind;
   if (typeof r.address_index === 'number' && Number.isSafeInteger(r.address_index) && r.address_index >= 0) {
     out.address_index = Math.floor(r.address_index);
   }
   if (typeof r.spend_pending === 'string' && /^[0-9a-f]{64}$/.test(r.spend_pending)) out.spend_pending = r.spend_pending;
   if (r.ot_reconciled === true) out.ot_reconciled = true;
+  return out;
+}
+
+/**
+ * Phase 14D — MASP v3 one-time token-creator authority key. `seed_hex` is the 32-byte
+ * seed material of the one-time Ed25519 key (`creator_ot_pk`); it lives ONLY inside the
+ * encrypted vault body and signs `LECMA1 RENOUNCE_MINT` / `TRANSFER_OWNER`.
+ */
+export interface CreatorKeyRecord {
+  asset_id_hex: string;
+  seed_hex: string;
+  creator_ot_pk_hex: string;
+  symbol?: string;
+  decimals?: number;
+  max_supply?: string;
+  created_at?: number;
+}
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
+export function sanitizeCreatorKeyRecord(raw: unknown): CreatorKeyRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.asset_id_hex !== 'string' || !HEX64_RE.test(r.asset_id_hex)) return null;
+  if (typeof r.seed_hex !== 'string' || !HEX64_RE.test(r.seed_hex)) return null;
+  if (typeof r.creator_ot_pk_hex !== 'string' || !HEX64_RE.test(r.creator_ot_pk_hex)) return null;
+  const out: CreatorKeyRecord = {
+    asset_id_hex: r.asset_id_hex,
+    seed_hex: r.seed_hex,
+    creator_ot_pk_hex: r.creator_ot_pk_hex,
+  };
+  if (typeof r.symbol === 'string' && r.symbol.length <= 16) out.symbol = r.symbol;
+  if (typeof r.decimals === 'number' && Number.isInteger(r.decimals) && r.decimals >= 0 && r.decimals <= 9) out.decimals = r.decimals;
+  if (typeof r.max_supply === 'string' && /^\d{1,20}$/.test(r.max_supply)) out.max_supply = r.max_supply;
+  if (typeof r.created_at === 'number' && Number.isFinite(r.created_at)) out.created_at = r.created_at;
   return out;
 }
 
@@ -461,6 +532,8 @@ export interface WalletVaultBody {
   addressCount: number;
   /** Phase 8B Wave 7C-4 — shielded notes (encrypted at rest with the rest of the body). */
   shieldedNotes?: ShieldedNoteRecord[];
+  /** Phase 14D — one-time private token creator keys (encrypted at rest). */
+  creatorKeys?: CreatorKeyRecord[];
   /**
    * Phase 9B — local one-time/stealth address book (`diversifier_index`, `d_hex`,
    * `pk_d`, `fresh|used|retired`). Lives ONLY inside this AES-GCM-sealed vault body
@@ -490,6 +563,9 @@ export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
     ? body.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
     : [];
   const { otAddresses, otNextIndex } = sanitizeOneTimeAddressBook(body.otAddresses);
+  const creatorKeys = Array.isArray(body.creatorKeys)
+    ? body.creatorKeys.map(sanitizeCreatorKeyRecord).filter((k): k is CreatorKeyRecord => k !== null)
+    : [];
   const nextIndex =
     typeof body.otNextIndex === 'number' && Number.isSafeInteger(body.otNextIndex) && body.otNextIndex >= otNextIndex
       ? Math.floor(body.otNextIndex)
@@ -505,6 +581,7 @@ export function encodeWalletVaultBodyHex(body: WalletVaultBody): string {
         shieldedNotes,
         otAddresses,
         otNextIndex: nextIndex,
+        ...(creatorKeys.length > 0 ? { creatorKeys } : {}),
       }),
     ),
   );
@@ -523,6 +600,9 @@ export function parseWalletVaultBodyHex(hex: string): WalletVaultBody | null {
       ? j.shieldedNotes.map(sanitizeShieldedNoteRecord).filter((n): n is ShieldedNoteRecord => n !== null)
       : [];
     const { otAddresses, otNextIndex } = sanitizeOneTimeAddressBook(j.otAddresses);
+    const creatorKeys = Array.isArray(j.creatorKeys)
+      ? j.creatorKeys.map(sanitizeCreatorKeyRecord).filter((k): k is CreatorKeyRecord => k !== null)
+      : [];
     const nextIndex =
       typeof j.otNextIndex === 'number' && Number.isSafeInteger(j.otNextIndex) && j.otNextIndex >= otNextIndex
         ? Math.floor(j.otNextIndex)
@@ -536,6 +616,7 @@ export function parseWalletVaultBodyHex(hex: string): WalletVaultBody | null {
       shieldedNotes,
       otAddresses,
       otNextIndex: nextIndex,
+      ...(creatorKeys.length > 0 ? { creatorKeys } : {}),
     };
   } catch {
     return null;

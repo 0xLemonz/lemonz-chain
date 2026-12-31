@@ -253,7 +253,7 @@ describe('Phase 8B Wave 5 — wallet proxy: POST /v1/submit with application/lec
       { fetchImpl },
     );
     expect(jsonAsLecs1.status).toBe(400);
-    // LECS1 bytes claiming application/lect1 fail the LECT1 gate with 400.
+    // Phase 14D — LECS1 bytes claiming application/lect1 are retired: 410 E-1116 SHIELDED_ONLY_CHAIN.
     const shieldedAsLect1 = await handleProxy(
       makeRequest(`${WALLET_ORIGIN}/v1/submit`, {
         method: 'POST',
@@ -262,7 +262,8 @@ describe('Phase 8B Wave 5 — wallet proxy: POST /v1/submit with application/lec
       }),
       { fetchImpl },
     );
-    expect(shieldedAsLect1.status).toBe(400);
+    expect(shieldedAsLect1.status).toBe(410);
+    expect(((await shieldedAsLect1.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1116');
     expect(called).toBe(false);
   });
 

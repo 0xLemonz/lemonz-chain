@@ -95,7 +95,7 @@ describe('Phase 8B Wave 7C-4 — Explorer ShieldedPanel: live supply (LEC) + min
     expect(after('shielded-leaf-count')).toContain('>5<');
     // Still honest: badges remain, no /v1/tx/.
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
-    expect(html).toContain('v1 explicit value_balance');
+    expect(html).toContain('MASP v3 — amount &amp; asset hidden');
     expect(html).not.toContain('/v1/tx/');
   });
 

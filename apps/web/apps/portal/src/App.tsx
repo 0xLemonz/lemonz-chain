@@ -292,13 +292,13 @@ export default function App() {
     setAmmPoolsLoading(false);
   }, [transport]);
 
-  useEffect(() => {
-    if (wasmReady && route === 'dex') void refreshAmmPools();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, wasmReady, trustState, refreshAmmPools]);
+  // Phase 14D — Shielded-Only: no public pool list (/v1/pools is 410 E-1116).
 
   const handleAmmQuote = async () => {
-    setAmmQuoteError(null);
+    setAmmQuoteError('E-1116');
+    setAmmQuote(null);
+    return;
+    // eslint-disable-next-line no-unreachable
     setAmmQuote(null);
     const poolId = ammPairId || ammPools[0]?.pair_id || '';
     const amt = ammAmount.trim();
@@ -683,8 +683,8 @@ export default function App() {
               </li>
               <li>
                 {lang === 'fa'
-                  ? 'پرداخت‌های محرمانه به آدرس zu… می‌روند؛ آدرس شفاف tu… مبلغ را عمومی می‌کند.'
-                  : 'Shielded payments go to zu… addresses; a transparent tu… address makes the amount public.'}
+                  ? 'پرداخت‌های محرمانه فقط به آدرس zu21… یا آدرس یک‌بارمصرف zuot1… می‌روند — روی زنجیرهٔ Shielded-Only هیچ آدرس یا مبلغ شفافی وجود ندارد.'
+                  : 'Shielded payments only go to zu21… or one-time zuot1… addresses — on the Shielded-Only chain there is no transparent address or amount at all.'}
               </li>
               <li>
                 {lang === 'fa'
@@ -737,31 +737,19 @@ export default function App() {
               </Field>
             </div>
           </section>
-          <PortalAmmSection
-            lang={lang}
-            pools={ammPools}
-            loading={ammPoolsLoading}
-            errorCode={ammPoolsError}
-            walletUrl={PORTAL_WALLET_URL}
-            selectedPairId={ammPairId}
-            onSelectPair={(id) => {
-              setAmmPairId(id);
-              setAmmQuote(null);
-            }}
-            direction={ammDirection}
-            onDirection={(d) => {
-              setAmmDirection(d);
-              setAmmQuote(null);
-            }}
-            amount={ammAmount}
-            onAmount={setAmmAmount}
-            slippageBps={ammSlippageBps}
-            onSlippageBps={setAmmSlippageBps}
-            onQuote={() => void handleAmmQuote()}
-            quote={ammQuote}
-            quoteLoading={ammQuoteLoading}
-            quoteError={ammQuoteError}
-          />
+          <section
+            className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2 shadow-e2"
+            data-testid="portal-shielded-only-amm-notice"
+          >
+            <div className="text-sm font-semibold text-fg">
+              {lang === 'fa' ? 'زنجیرهٔ Shielded-Only — مبدل شفاف عمومی حذف شد' : 'Shielded-Only chain — the transparent public AMM is removed'}
+            </div>
+            <p className="mt-2 leading-5 text-fg3">
+              {lang === 'fa'
+                ? 'یک سکهٔ خصوصی LEC و توکن‌های خصوصی MASP v3 — هیچ موجودی، نشانی شفاف یا استخر شفافی روی زنجیره نیست. ساخت توکن خصوصی و انتقال‌های محرمانه در کیف‌پول (MASP v3) انجام می‌شود؛ جفت‌های AMM شفاف قدیمی دیگر نیستند.'
+                : 'One private LEC coin and private MASP v3 tokens — no transparent balance, address or pool exists on chain. Creating private tokens and shielded transfers happen in the wallet (MASP v3); the old transparent AMM pairs are gone.'}
+            </p>
+          </section>
           <DexPanel
             lang={lang}
             form={form}

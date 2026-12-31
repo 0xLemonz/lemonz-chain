@@ -19,6 +19,8 @@ import {
   anchorStatusNote,
   cx,
   decodePublicAddress,
+  decodeShieldedAddress,
+  hashCm3,
   derivePublicEd25519KeypairFromSeed,
   detectPrfSupport,
   detectWasmCapabilities,
@@ -57,6 +59,8 @@ import {
   type PublicAddressCheck,
   type PublicEd25519Keypair,
   type ShieldedParamsResponse,
+  type ShieldedV3ParamsResponse,
+  type CreatorKeyRecord,
   type ShieldedStatusResponse,
   type ShieldedSubmitResponse,
   type ShieldedNoteRecord,
@@ -94,38 +98,38 @@ import {
   type NavItem as UiNavItem,
 } from '@lec/ui';
 import {
-  BridgeCard,
   ByocNodeSwitcher,
-  FaucetCard,
   HomeScreen,
-  LegacyHalo2SendDetails,
   LegacyHalo2SyncDetails,
   LiveNodeCard,
   OnboardingScreen,
-  PublicLecCard,
-  PublicSendCard,
   ReceiveScreen,
   ShieldedPoolCard,
   ShieldedSendCard,
+  ShieldedVoucherFaucetCard,
   UnlockWalletScreen,
   VaultScreen,
   isShieldedSendBusyPhase,
   bn254ScanStateLabel,
   scanStateLabel,
+  parseAssetUnits,
+  LEC_ASSET_ID_HEX,
   type BalanceView,
   type BridgeShieldUiState,
   type BridgeTab,
   type BridgeUnshieldUiState,
   type BridgeUpgradeUiState,
   type FaucetUiState,
-  type GraftingInfo,
-  type HomePublicSummary,
-  type HomeShieldedSummary,
   type PublicSendStatus,
+  type GraftingInfo,
+  type HomeAssetSummary,
+  type HomeShieldedSummary,
+  type ShieldedAssetOption,
   type ShieldedFaucetUiState,
   type ShieldedFlowProps,
   type ShieldedSendUiState,
   type ShieldedSubmitUiState,
+  type VoucherFaucetUiState,
 } from './screens';
 import { DEFAULT_WALLET_NETWORK_ID } from './network';
 import {
@@ -136,7 +140,7 @@ import {
   parseShieldedAmountLem,
   type ShieldedIdentity,
 } from './shielded-keys';
-import { leHexToFrCanonical } from './shielded-poseidon';
+import { frToLeHex, leHexToFrCanonical } from './shielded-poseidon';
 import {
   ShieldedWitnessError,
   buildSelfTransferWitnessV2,
@@ -159,6 +163,12 @@ import {
   verifyOneTimeRecordDerivation,
 } from './shielded-address';
 import { ShieldedProverClient, proveAndSubmitShielded } from './prover-client';
+import {
+  ShieldedV3WitnessError,
+  assetTagOfNote,
+  buildLecs3TransferWitness,
+  buildLecm3FaucetWitness,
+} from './shielded-v3-witness';
 import { ProverError, type ProverProgress } from './prover-protocol';
 import { TokensScreen, type TokenSubTab } from './tokens-screens';
 
@@ -185,6 +195,56 @@ const EMPTY_GRAFTING: GraftingInfo = { size: 0, completeSubtrees: 0, grafted: 0,
 
 const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
+interface SendAssetRow {
+  assetIdHex: string;
+  symbol: string;
+  decimals: number;
+  spendable: bigint;
+  pending: bigint;
+  noteCount: number;
+}
+
+/** Aggregate private MASP v3 token notes (non-LEC assets) for Home / Send. */
+function aggregateAssetsFromNotes(notes: readonly ShieldedNoteRecord[]): SendAssetRow[] {
+  const map = new Map<string, SendAssetRow>();
+  for (const n of notes) {
+    if (n.status === 'spent') continue;
+    let tag = 0n;
+    try {
+      tag = assetTagOfNote(n);
+    } catch {
+      continue;
+    }
+    if (tag === 0n) continue;
+    const key = (n.asset_id_hex ?? '').toLowerCase();
+    const cur = map.get(key) ?? {
+      assetIdHex: key,
+      symbol: n.asset_symbol ?? 'TOKEN',
+      decimals: n.asset_decimals ?? 0,
+      spendable: 0n,
+      pending: 0n,
+      noteCount: 0,
+    };
+    const v = BigInt(n.value_lem);
+    if (n.status === 'confirmed') {
+      cur.spendable += v;
+      cur.noteCount += 1;
+    } else {
+      cur.pending += v;
+    }
+    map.set(key, cur);
+  }
+  return [...map.values()];
+}
+
+function isLecNote(n: ShieldedNoteRecord): boolean {
+  try {
+    return assetTagOfNote(n) === 0n;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
   const [tab, setTab] = useState<Tab>(() => {
@@ -199,11 +259,11 @@ export default function App() {
   const [tokenSubTab, setTokenSubTab] = useState<TokenSubTab>(() => {
     try {
       const h = typeof window !== 'undefined' ? window.location.hash : '';
-      if (h === '#swap') return 'swap';
+      if (h === '#create-token') return 'create';
     } catch {
       /* ignore */
     }
-    return 'gallery';
+    return 'assets';
   });
   const [networkId, setNetworkId] = useState<NetworkId>(DEFAULT_WALLET_NETWORK_ID);
   const [wasm, setWasm] = useState<LecWasm | null>(null);
@@ -307,6 +367,7 @@ export default function App() {
     shieldedNotes: [] as ShieldedNoteRecord[],
     otAddresses: [] as OneTimeAddressRecord[],
     otNextIndex: 0,
+    creatorKeys: [] as CreatorKeyRecord[],
   });
 
   // Phase 8B Wave 7C-4 — real shielded identity, encrypted notes, faucet mint + Send Shielded (LECS1).
@@ -342,6 +403,15 @@ export default function App() {
   const [otNextIndex, setOtNextIndex] = useState(0);
   const otNextIndexRef = useRef(0);
   otNextIndexRef.current = otNextIndex;
+  // Phase 14D — one-time private-token creator authority keys (encrypted vault only).
+  const [creatorKeys, setCreatorKeys] = useState<CreatorKeyRecord[]>([]);
+  const creatorKeysRef = useRef<CreatorKeyRecord[]>([]);
+  creatorKeysRef.current = creatorKeys;
+  // Phase 14D — MASP v3 params, selected send asset, voucher faucet state.
+  const [v3Params, setV3Params] = useState<ShieldedV3ParamsResponse | null>(null);
+  const [sendAssetIdHex, setSendAssetIdHex] = useState<string>(LEC_ASSET_ID_HEX);
+  const [voucherFaucetState, setVoucherFaucetState] = useState<VoucherFaucetUiState>({ phase: 'idle' });
+  const [voucherFaucetBusy, setVoucherFaucetBusy] = useState(false);
   const [oneTimeBusy, setOneTimeBusy] = useState(false);
   const [oneTimeMessage, setOneTimeMessage] = useState<{ ok: boolean; code?: string | null; message?: string | null } | null>(null);
   const otAutoKeyRef = useRef<string | null>(null);
@@ -363,6 +433,7 @@ export default function App() {
     shieldedNotes,
     otAddresses,
     otNextIndex,
+    creatorKeys,
   };
 
   // The wallet's public (`tut…`) LEC address is derived from its deterministic
@@ -483,67 +554,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, trustTick]);
 
-  useEffect(() => {
-    if (!publicAddress) {
-      setFaucetBalance(null);
-      setFaucetBalanceError(null);
-      return;
-    }
-    if (transport.trustState === 'blocked') {
-      setFaucetBalance(null);
-      setFaucetBalanceError('E-0501');
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const bal = await new IndexerClient(transport).faucetBalance(publicAddress);
-        if (cancelled) return;
-        setFaucetBalance(bal);
-        setFaucetBalanceError(null);
-      } catch (e) {
-        if (cancelled || isAbortError(e)) return;
-        setFaucetBalance(null);
-        setFaucetBalanceError(fetchErrorCode(e, 'E-0404'));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [transport, trustTick, publicAddress]);
-
-  // Phase 8 Wave 2B — live public LEC account view (`GET /v1/public/account`).
-  useEffect(() => {
-    if (!publicAddress) {
-      setPublicAccount(null);
-      setPublicAccountError(null);
-      return;
-    }
-    if (transport.trustState === 'blocked') {
-      setPublicAccount(null);
-      setPublicAccountError('E-0501');
-      return;
-    }
-    let cancelled = false;
-    setPublicLoading(true);
-    (async () => {
-      try {
-        const acc = await new IndexerClient(transport).publicAccount(publicAddress);
-        if (cancelled) return;
-        setPublicAccount(acc);
-        setPublicAccountError(null);
-      } catch (e) {
-        if (cancelled || isAbortError(e)) return;
-        setPublicAccount(null);
-        setPublicAccountError(fetchErrorCode(e, 'E-0404'));
-      } finally {
-        if (!cancelled) setPublicLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [transport, trustTick, publicAddress]);
+  // Phase 14D — no public account / public faucet polling: the chain is Shielded-Only.
 
   // Phase 8B Wave 5 — live Shielded pool status (`/v1/shielded/status`) + pinned params (`/v1/shielded/params`).
   const refreshShielded = async (): Promise<void> => {
@@ -574,6 +585,12 @@ export default function App() {
         setShieldedParams(null);
         setShieldedParamsError(fetchErrorCode(e, 'E-0404'));
       }
+    }
+    try {
+      const p3 = await new IndexerClient(transport).shieldedV3Params();
+      setV3Params(p3);
+    } catch {
+      setV3Params(null);
     }
     setShieldedLoading(false);
   };
@@ -796,7 +813,7 @@ export default function App() {
               ...x,
               address_kind: 'one_time' as const,
               address_index: rec.index,
-              note_version: 2 as const,
+              note_version: (x.note_version === 3 ? 3 : 2) as 2 | 3,
               ot_reconciled: true,
             }
           : x,
@@ -934,27 +951,70 @@ export default function App() {
     proverClientRef.current?.cancel();
   };
 
-  /** Real `Send Shielded (LECS1)`: rebuild NCT path locally → prove in worker → POST 404 B. */
+  /**
+   * Phase 14D — Real `Send Shielded (LECS3 / MASP v3)`: rebuild the NCT path locally →
+   * prove `LECW3` in the dedicated worker → POST the 420-byte `LECS3` bundle to
+   * `/v1/submit` (application/lecs3, single attempt). Hides sender, receiver, amount
+   * AND asset type. Legacy v1/v2 LEC notes spend through the `is_legacy` branch.
+   */
   const handleSendShielded = async () => {
     if (shieldedSendBusy || !shieldedIdentity) return;
     if (transport.trustState === 'blocked') {
       setShieldedSendState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
       return;
     }
-    const amountLem = parseShieldedAmountLem(shieldedSendAmount);
-    const recipientHex = shieldedSendRecipient.trim().toLowerCase();
+    const assetHex = (sendAssetIdHex || LEC_ASSET_ID_HEX).toLowerCase();
+    const isLecAsset = assetHex === LEC_ASSET_ID_HEX;
+    const assetRows = aggregateAssetsFromNotes(shieldedNotesRef.current);
+    const selected = isLecAsset ? null : assetRows.find((a) => a.assetIdHex === assetHex) ?? null;
+    const decimals = isLecAsset ? 8 : selected?.decimals ?? 0;
+    const amount = isLecAsset ? parseShieldedAmountLem(shieldedSendAmount) : parseAssetUnits(shieldedSendAmount, decimals);
+    if (amount === null || amount <= 0n) {
+      setShieldedSendState({ phase: 'error', errorCode: 'E-1103', errorMessage: 'invalid amount' });
+      return;
+    }
+    // Recipient: zuot1…/zu2… address → owner_pk, or a 64-hex canonical owner_pk.
+    const rawRecipient = shieldedSendRecipient.trim();
+    let recipientHex = rawRecipient.toLowerCase();
+    if (/^zu(ot)?1/i.test(rawRecipient)) {
+      const lower = rawRecipient.toLowerCase();
+      let dec = decodeShieldedAddress(lower, networkId);
+      if (!dec.ok && dec.reason === 'wrong-network') dec = decodeShieldedAddress(lower, 0x54);
+      if (!dec.ok && dec.reason === 'wrong-network') dec = decodeShieldedAddress(lower, 0x4c);
+      if (!dec.ok) {
+        setShieldedSendState({ phase: 'error', errorCode: dec.code, errorMessage: dec.message });
+        return;
+      }
+      recipientHex = dec.ownerPkHex.toLowerCase();
+    }
     const recipientFr = leHexToFrCanonical(recipientHex);
-    if (amountLem === null || recipientFr === null || recipientFr === 0n) return;
+    if (recipientFr === null || recipientFr === 0n) {
+      setShieldedSendState({ phase: 'error', errorCode: 'E-1103', errorMessage: 'recipient must be a zuot1…/zu2… address or a canonical owner_pk' });
+      return;
+    }
+    const assetTag = isLecAsset ? 0n : assetTagOfNote({ asset_id_hex: assetHex });
     const candidates = shieldedNotesRef.current
-      .filter((n) => n.status === 'confirmed' && typeof n.leaf_index === 'number')
+      .filter(
+        (n) =>
+          n.status === 'confirmed' &&
+          typeof n.leaf_index === 'number' &&
+          assetTagOfNote(n) === assetTag &&
+          BigInt(n.value_lem) >= amount,
+      )
       .slice()
-      .sort((a, b) => (BigInt(b.value_lem) > BigInt(a.value_lem) ? 1 : BigInt(b.value_lem) < BigInt(a.value_lem) ? -1 : 0));
-    const note = candidates.find((n) => BigInt(n.value_lem) >= amountLem);
+      .sort((a, b) => {
+        // Prefer v3 cm3 notes; fall back to legacy v1/v2 LEC notes via is_legacy.
+        const av = a.note_version === 3 ? 0 : 1;
+        const bv = b.note_version === 3 ? 0 : 1;
+        if (av !== bv) return av - bv;
+        return BigInt(b.value_lem) > BigInt(a.value_lem) ? 1 : BigInt(b.value_lem) < BigInt(a.value_lem) ? -1 : 0;
+      });
+    const note = candidates[0];
     if (!note) {
       setShieldedSendState({
         phase: 'error',
         errorCode: 'E-1103',
-        errorMessage: 'no single confirmed shielded note covers this amount — sync shielded leaves first',
+        errorMessage: 'no single confirmed shielded note of this asset covers the amount — sync shielded leaves first',
       });
       return;
     }
@@ -969,10 +1029,8 @@ export default function App() {
       );
     }, 100);
     const onProgress = (p: ProverProgress) => {
-      // LECW1 (v1) send flow only — map a hypothetical v2 submit label back to lecs1.
-      const stage = p.stage === 'submitting_lecs2' ? 'submitting_lecs1' : p.stage;
       setShieldedSendState({
-        phase: stage,
+        phase: p.stage,
         elapsedMs: p.elapsedMs,
         progress: {
           ...(p.loaded !== undefined ? { loaded: p.loaded } : {}),
@@ -986,20 +1044,21 @@ export default function App() {
     try {
       // 1) Fetch the canonical leaf list and rebuild the exact depth-32 Merkle path.
       const { leaves, noteRoot } = await fetchAllShieldedLeaves();
-      if (!noteRoot) throw new ShieldedWitnessError('E-1109', 'server did not return note_root');
+      if (!noteRoot) throw new ShieldedV3WitnessError('E-1109', 'server did not return note_root');
       for (let i = 0; i < leaves.length; i++) {
         if (leaves[i]!.leaf_index !== i) {
-          throw new ShieldedWitnessError('E-1109', `leaf list is not contiguous from 0 (gap at ${i})`);
+          throw new ShieldedV3WitnessError('E-1109', `leaf list is not contiguous from 0 (gap at ${i})`);
         }
       }
-      const built = buildShieldedSpendWitness({
+      const built = buildLecs3TransferWitness({
         note,
         nkHex: shieldedIdentity.nkHex,
-        ownerPkHex: shieldedIdentity.ownerPkHex,
+        staticOwnerPkHex: shieldedIdentity.ownerPkHex,
+        otAddresses: otAddressesRef.current,
         leavesHex: leaves.map((l) => l.cm_hex.toLowerCase()),
         expectedRootHex: noteRoot,
         recipientOwnerPkHex: recipientHex,
-        amountLem,
+        amountLem: amount,
       });
       witness = built.witness;
       if (shieldedSendAbortedRef.current) {
@@ -1008,23 +1067,28 @@ export default function App() {
       // 2) Persist the pending change note (+ recipient note when sending to self) BEFORE proving.
       const prevNotes = shieldedNotesRef.current;
       const extra: ShieldedNoteRecord[] = [built.changeNote];
-      if (built.recipientNote.owner_pk_hex === shieldedIdentity.ownerPkHex) extra.push(built.recipientNote);
+      const myOwnerKeys = new Set<string>([
+        shieldedIdentity.ownerPkHex.toLowerCase(),
+        ...otAddressesRef.current.map((r) => r.owner_pk_hex.toLowerCase()),
+      ]);
+      if (myOwnerKeys.has(recipientHex)) extra.push(built.recipientNote);
       const persisted = await applyShieldedNotes([...prevNotes, ...extra]);
       if (!persisted) {
         setShieldedNotes(prevNotes);
         shieldedNotesRef.current = prevNotes;
         vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: prevNotes };
-        throw new ShieldedWitnessError('E-0702', 'set a vault password first so the output notes are saved encrypted before proving');
+        throw new ShieldedV3WitnessError('E-0702', 'set a vault password first so the output notes are saved encrypted before proving');
       }
       if (shieldedSendAbortedRef.current) {
         throw new ProverError('E-0501', 'shielded proving cancelled');
       }
-      // 3) Prove in the dedicated Web Worker + submit the 404 B LECS1 (NO retry).
+      // 3) Prove in the dedicated Web Worker + submit the 420 B LECS3 (NO retry).
       if (!proverClientRef.current) proverClientRef.current = new ShieldedProverClient();
       const { response, bundle } = await proveAndSubmitShielded<ShieldedSubmitResponse>({
         client: proverClientRef.current,
         witness,
-        submit: (bytes) => new IndexerClient(transport).submitShieldedBundle(bytes),
+        version: 'lecs3',
+        submit: (bytes) => new IndexerClient(transport).submitLecs3(bytes),
         onProgress,
       });
       witness = null; // zeroed inside proveAndSubmitShielded
@@ -1045,6 +1109,10 @@ export default function App() {
           rho_hex: built.recipientNote.rho_hex,
           rcm_hex: built.recipientNote.rcm_hex,
           owner_pk_hex: built.recipientNote.owner_pk_hex,
+          ...(built.recipientNote.asset_id_hex ? { asset_id_hex: built.recipientNote.asset_id_hex } : {}),
+          ...(built.recipientNote.asset_symbol ? { asset_symbol: built.recipientNote.asset_symbol } : {}),
+          ...(built.recipientNote.asset_decimals !== undefined ? { asset_decimals: built.recipientNote.asset_decimals } : {}),
+          note_version: 3,
         },
       });
       setShieldedSendRecipient('');
@@ -1076,6 +1144,96 @@ export default function App() {
       }
       setShieldedSendBusy(false);
     }
+  };
+
+  /**
+   * Phase 14D — **Faucet (Shielded Testnet) voucher**: `POST /v1/faucet/voucher`
+   * (bearer LECM3 voucher, 10 LEC) → local `LEMW3` witness → `prove_lecm3` in the
+   * worker → 388 B `LECM3` bundle → `POST /v1/submit` (`application/lecm3`, no retry).
+   * The minted note is pre-saved ENCRYPTED before the proof is submitted.
+   */
+  const handleRequestVoucherFaucet = async () => {
+    if (voucherFaucetBusy) return;
+    if (transport.trustState === 'blocked') {
+      setVoucherFaucetState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const id = shieldedIdentity;
+    if (!id?.ownerPkHex) {
+      setVoucherFaucetState({ phase: 'error', errorCode: 'E-0611', errorMessage: 'shielded identity not derived yet' });
+      return;
+    }
+    setVoucherFaucetBusy(true);
+    setVoucherFaucetState({ phase: 'requesting' });
+    let witness: Uint8Array | null = null;
+    try {
+      const client = new IndexerClient(transport);
+      let st = liveNode;
+      if (!st?.genesis_hash || !st?.chain_id) st = await client.status();
+      const genesisHashHex = (st?.genesis_hash ?? '').toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(genesisHashHex)) {
+        throw new ShieldedV3WitnessError('E-1102', 'chain genesis_hash unavailable from /v1/status');
+      }
+      const voucher = await client.faucetVoucher();
+      const built = buildLecm3FaucetWitness({ voucher, genesisHashHex, ownerPkHex: id.ownerPkHex });
+      witness = built.witness;
+      // Persist the pending minted note ENCRYPTED before proving/submitting.
+      const prevNotes = shieldedNotesRef.current;
+      const persisted = await applyShieldedNotes([...prevNotes, built.note]);
+      if (!persisted) {
+        setShieldedNotes(prevNotes);
+        shieldedNotesRef.current = prevNotes;
+        vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: prevNotes };
+        throw new ShieldedV3WitnessError('E-0702', 'set a vault password first so the minted note is saved encrypted before proving');
+      }
+      if (!proverClientRef.current) proverClientRef.current = new ShieldedProverClient();
+      const { response } = await proveAndSubmitShielded<ShieldedSubmitResponse>({
+        client: proverClientRef.current,
+        witness,
+        version: 'lecm3',
+        submit: (bytes) => client.submitLecm3(bytes),
+        onProgress: (p) => {
+          setVoucherFaucetState((prev) => {
+            if (prev.phase === 'error' || prev.phase === 'ok') return prev;
+            return { phase: p.stage as 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecm3' };
+          });
+        },
+      });
+      witness = null;
+      setVoucherFaucetState({
+        phase: 'ok',
+        cm_hex: built.note.cm_hex,
+        value_lem: built.note.value_lem,
+        nonce: built.nonce,
+      });
+      void response;
+      await refreshShielded();
+    } catch (e) {
+      if (witness) {
+        try {
+          witness.fill(0);
+        } catch {
+          /* detached */
+        }
+      }
+      const err = e as { message?: string };
+      setVoucherFaucetState({
+        phase: 'error',
+        errorCode: fetchErrorCode(e, 'E-0404'),
+        errorMessage: err?.message ?? String(e),
+      });
+    } finally {
+      setVoucherFaucetBusy(false);
+    }
+  };
+
+  /** Persist a MASP v3 token creator authority key inside the encrypted vault body. */
+  const handleSaveCreatorKey = async (key: CreatorKeyRecord): Promise<boolean> => {
+    const next = [...creatorKeysRef.current.filter((k) => k.asset_id_hex !== key.asset_id_hex), key];
+    setCreatorKeys(next);
+    creatorKeysRef.current = next;
+    vaultStateRef.current = { ...vaultStateRef.current, creatorKeys: next };
+    return persistEncryptedVault();
   };
 
   /** Import a recipient note package (JSON shared out-of-band by a sender). */
@@ -1113,9 +1271,20 @@ export default function App() {
       if (!isCanonicalFrHex(rho_hex) || !isCanonicalFrHex(rcm_hex) || !isCanonicalFrHex(cm_hex)) {
         throw new Error('rho/rcm/cm must be canonical 32-byte LE BN254 Fr hex');
       }
-      const recomputed = noteCommitmentHex(value, owner_pk_hex, rho_hex, rcm_hex);
-      if (recomputed !== cm_hex) {
-        throw new Error('cm does not match Poseidon1(Cm,[value,owner_pk,rho,rcm])');
+      const isV3Pkg = raw.note_version === 3 || typeof raw.asset_id_hex === 'string';
+      const pkgAssetHex = typeof raw.asset_id_hex === 'string' ? raw.asset_id_hex.toLowerCase() : '';
+      if (isV3Pkg) {
+        const assetFr = pkgAssetHex ? leHexToFrCanonical(pkgAssetHex) : 0n;
+        if (assetFr === null) throw new Error('asset_id_hex must be a canonical 64-hex LE Fr');
+        const recomputed3 = frToLeHex(hashCm3(assetFr, value, leHexToFrCanonical(owner_pk_hex)!, leHexToFrCanonical(rho_hex)!, leHexToFrCanonical(rcm_hex)!));
+        if (recomputed3 !== cm_hex) {
+          throw new Error('cm does not match Poseidon1(Cm3=0x11,[asset,value,owner_pk,rho,rcm])');
+        }
+      } else {
+        const recomputed = noteCommitmentHex(value, owner_pk_hex, rho_hex, rcm_hex);
+        if (recomputed !== cm_hex) {
+          throw new Error('cm does not match Poseidon1(Cm,[value,owner_pk,rho,rcm])');
+        }
       }
       if (shieldedNotesRef.current.some((n) => n.cm_hex === cm_hex)) {
         setShieldedImportMessage({ ok: true, message: 'note already imported' });
@@ -1131,8 +1300,12 @@ export default function App() {
         height: null,
         status: 'pending',
         created_at: Math.floor(Date.now() / 1000),
-        note_version: isStaticOwner ? 1 : 2,
+        note_version: isV3Pkg ? 3 : isStaticOwner ? 1 : 2,
         address_kind: isStaticOwner ? 'static' : 'one_time',
+        ...(isV3Pkg ? { source: 'masp_tx' as const } : {}),
+        ...(isV3Pkg && pkgAssetHex && pkgAssetHex !== LEC_ASSET_ID_HEX ? { asset_id_hex: pkgAssetHex } : {}),
+        ...(isV3Pkg && typeof raw.asset_symbol === 'string' && raw.asset_symbol.length <= 16 ? { asset_symbol: raw.asset_symbol } : {}),
+        ...(isV3Pkg && typeof raw.asset_decimals === 'number' && Number.isInteger(raw.asset_decimals) ? { asset_decimals: raw.asset_decimals } : {}),
         ...(otRec ? { address_index: otRec.index, ot_reconciled: true } : {}),
       };
       const nextNotes = [...shieldedNotesRef.current, imported];
@@ -2232,6 +2405,7 @@ export default function App() {
               shieldedNotes: notesOverride ?? snap.shieldedNotes,
               otAddresses: snap.otAddresses,
               otNextIndex: snap.otNextIndex,
+              creatorKeys: snap.creatorKeys,
             }),
           );
         }
@@ -2306,6 +2480,9 @@ export default function App() {
       const loadedOtNext = typeof body.otNextIndex === 'number' ? body.otNextIndex : 0;
       setOtNextIndex(loadedOtNext);
       otNextIndexRef.current = loadedOtNext;
+      const loadedCreatorKeys = body.creatorKeys ?? [];
+      setCreatorKeys(loadedCreatorKeys);
+      creatorKeysRef.current = loadedCreatorKeys;
       setShieldedNotesSynced(false);
       const addrs: string[] = [];
       for (let i = 0; i < count; i++) {
@@ -2382,6 +2559,9 @@ export default function App() {
     otAddressesRef.current = [];
     setOtNextIndex(0);
     otNextIndexRef.current = 0;
+    setCreatorKeys([]);
+    creatorKeysRef.current = [];
+    setVoucherFaucetState({ phase: 'idle' });
     otAutoKeyRef.current = null;
     setOneTimeMessage(null);
     setUnshieldNoteCm(null);
@@ -2600,7 +2780,7 @@ export default function App() {
     { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '#home', active: ready ? tab === 'home' : true, icon: 'home', onSelect: () => setTab('home') },
     { key: 'receive', label: lang === 'fa' ? 'دریافت' : 'Receive', href: '#receive', active: ready && tab === 'receive', icon: 'receive', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('receive') },
     { key: 'send', label: lang === 'fa' ? 'ارسال' : 'Send', href: '#send', active: ready && tab === 'send', icon: 'send', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('send') },
-    { key: 'tokens', label: lang === 'fa' ? 'توکن‌ها' : 'Tokens', href: '#tokens', active: ready && tab === 'tokens', icon: 'layers', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => { setTokenSubTab('gallery'); setTab('tokens'); } },
+    { key: 'tokens', label: lang === 'fa' ? 'توکن‌ها' : 'Tokens', href: '#tokens', active: ready && tab === 'tokens', icon: 'layers', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => { setTokenSubTab('assets'); setTab('tokens'); } },
     { key: 'vault', label: lang === 'fa' ? 'قفل و پشتیبان' : 'Vault', href: '#vault', active: ready && tab === 'vault', icon: 'vault', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('vault') },
     { key: 'settings', label: lang === 'fa' ? 'شبکه و مسیر' : 'Network', href: '#settings', active: ready && tab === 'settings', icon: 'network', disabled: !ready, title: ready ? undefined : lockedHint, onSelect: () => setTab('settings') },
   ];
@@ -2617,7 +2797,49 @@ export default function App() {
   // Before the first sync ever runs there is no scan error to report — neutral idle state.
   const notSyncedYet = progress === null && lastHeight === null && syncErrorCode === null;
 
-  // Phase 8B — one real shielded flow shared by Home's shielded wallet card and the Send tab.
+  // Phase 14D — Shielded-Only Home summary: ONE private LEC coin (+ MASP v3 token notes).
+  // LEC sums only count LEC notes (asset tag 0); token notes are grouped separately.
+  const lecNotes = shieldedNotes.filter(isLecNote);
+  const tokenNotes = shieldedNotes.filter((n) => !isLecNote(n));
+  const lecCounts = shieldedNoteCounts(lecNotes);
+  const legacyConfirmed = lecNotes.filter((n) => n.status === 'confirmed' && n.note_version !== 3);
+  const homeShielded: HomeShieldedSummary = {
+    synced: shieldedNotesSynced,
+    confirmedLem: shieldedSpendableLem(lecNotes),
+    pendingLem: shieldedPendingLem(lecNotes),
+    confirmedCount: lecCounts.confirmed,
+    pendingCount: lecCounts.pending,
+    legacyConfirmedCount: legacyConfirmed.length,
+    legacyConfirmedLem: legacyConfirmed.reduce((sum, n) => sum + BigInt(n.value_lem), 0n),
+  };
+  const assetRows = aggregateAssetsFromNotes(shieldedNotes);
+  const homeAssets: HomeAssetSummary[] = assetRows.map((a) => ({
+    assetIdHex: a.assetIdHex,
+    symbol: a.symbol,
+    decimals: a.decimals,
+    spendable: a.spendable,
+    pending: a.pending,
+    noteCount: a.noteCount,
+  }));
+  const sendAssets: ShieldedAssetOption[] = [
+    {
+      assetIdHex: LEC_ASSET_ID_HEX,
+      symbol: 'LEC',
+      decimals: 8,
+      spendable: homeShielded.confirmedLem,
+      noteCount: lecCounts.confirmed,
+    },
+    ...assetRows.map((a) => ({
+      assetIdHex: a.assetIdHex,
+      symbol: a.symbol,
+      decimals: a.decimals,
+      spendable: a.spendable,
+      noteCount: a.noteCount,
+    })),
+  ];
+  void tokenNotes;
+
+  // Phase 8B → 14D — one real shielded flow shared by Home's shielded wallet card and the Send tab.
   const shieldedFlow: ShieldedFlowProps = {
     ownerPkHex: shieldedIdentity?.ownerPkHex ?? null,
     notes: shieldedNotes,
@@ -2650,90 +2872,16 @@ export default function App() {
     onImportText: setShieldedImportText,
     onImportNote: handleImportShieldedNote,
     importMessage: shieldedImportMessage,
+    assets: sendAssets,
+    assetIdHex: sendAssetIdHex,
+    onAssetIdHex: (v) => {
+      setSendAssetIdHex(v);
+      if (shieldedSendState.phase === 'error' || shieldedSendState.phase === 'cancelled') {
+        setShieldedSendState({ phase: 'idle' });
+      }
+    },
   };
 
-  // Real Home summary — Shielded BN254 notes (confirmed / pending) + Public LEC (tut…).
-  // All sums are BigInt lemoni; an un-synced side stays null and renders as "—", never 0.
-  const shieldedCounts = shieldedNoteCounts(shieldedNotes);
-  const homeShielded: HomeShieldedSummary = {
-    synced: shieldedNotesSynced,
-    confirmedLem: shieldedSpendableLem(shieldedNotes),
-    pendingLem: shieldedPendingLem(shieldedNotes),
-    confirmedCount: shieldedCounts.confirmed,
-    pendingCount: shieldedCounts.pending,
-  };
-  const homePublic: HomePublicSummary = {
-    loaded: publicAccount !== null,
-    confirmedLem: publicAccount ? lemViewToBigInt(publicAccount.confirmed_lem) : null,
-    pendingInLem: publicAccount ? lemViewToBigInt(publicAccount.pending_in_lem) : null,
-    error: publicAccountError,
-  };
-
-  // Phase 9 Wave 2B — Bridge card (two directional tabs: Shield active, Unshield locked).
-  const bridgeCard = (
-    <BridgeCard
-      lang={lang}
-      tab={bridgeTab}
-      onTab={(t) => {
-        setBridgeTab(t);
-        if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
-      }}
-      amountText={bridgeAmount}
-      onAmountText={(v) => {
-        setBridgeAmount(v);
-        if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
-      }}
-      onMax={() => {
-        if (spendableLem > 0n) {
-          setBridgeAmount(formatLem(spendableLem));
-          if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
-        }
-      }}
-      amountCheck={bridgeAmountCheck}
-      plan={bridgePlan}
-      spendableCount={spendableUtxos.length}
-      spendableLem={spendableLem}
-      publicConfirmedLem={publicAccount ? lemViewToBigInt(publicAccount.confirmed_lem) : null}
-      shieldedConfirmedLem={shieldedSpendableLem(shieldedNotes)}
-      shieldedSynced={shieldedNotesSynced}
-      publicAddress={publicAddress}
-      ownerPkHex={shieldedIdentity?.ownerPkHex ?? null}
-      busy={bridgeBusy}
-      status={bridgeStatusView}
-      blocked={trustState === 'blocked'}
-      networkId={networkId}
-      explorerBase={WALLET_EXPLORER_URL}
-      onConfirm={() => void handleShieldBridge()}
-      onSyncLeaves={() => void syncShieldedLeaves()}
-      onRebroadcast={() => void handleRebroadcastShield()}
-      onClearStatus={() => setBridgeStatus({ phase: 'idle' })}
-      noteConfirmed={bridgeNoteConfirmed}
-      notes={shieldedNotes}
-      unshieldNoteCm={unshieldNoteCm}
-      onUnshieldNote={(cm) => {
-        setUnshieldNoteCm(cm);
-        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
-        if (upgradeStatus && (upgradeStatus.phase === 'error' || upgradeStatus.phase === 'reconcile')) setUpgradeStatus(null);
-      }}
-      unshieldRecipient={unshieldRecipient}
-      onUnshieldRecipient={(v) => {
-        setUnshieldRecipient(v);
-        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
-      }}
-      unshieldAmount={unshieldAmount}
-      onUnshieldAmount={(v) => {
-        setUnshieldAmount(v);
-        if (unshieldStatus.phase === 'error' || unshieldStatus.phase === 'reconcile') setUnshieldStatus({ phase: 'idle' });
-      }}
-      unshieldPreview={unshieldPreview}
-      unshieldStatus={unshieldStatusView}
-      unshieldBusy={unshieldBusy}
-      onUnshield={() => void handleUnshieldV2()}
-      onUpgradeLegacy={(cm) => void handleUpgradeLegacyV2(cm)}
-      upgradeBusy={upgradeBusy}
-      upgradeStatus={upgradeStatus}
-    />
-  );
 
   const sidebar = (
     <div className="flex h-full flex-col">
@@ -2829,9 +2977,8 @@ export default function App() {
       <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
         <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'چه چیزی از دستگاه خارج می‌شود؟' : 'What leaves this device?'}</div>
         <ul className="list-disc space-y-1 ps-4">
-          <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status؛ فاست فقط آدرس عمومی دریافت را می‌فرستد — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status; the faucet sends only your public receiving address — never /v1/tx/{txid}.'}</li>
-          <li>{lang === 'fa' ? 'LEC عمومی (tut…): خواندن /v1/public/account و ارسال /v1/submit با تراکنش امضاشدهٔ LECT1 — شفاف، نه محرمانه؛ هرگز /v1/tx/{txid}.' : 'Public LEC (tut…): reads /v1/public/account and submits the signed LECT1 tx to /v1/submit — transparent, not private; still never /v1/tx/{txid}.'}</li>
-          <li>{lang === 'fa' ? 'استخر محرمانه: خواندن /v1/shielded/status، /v1/shielded/params و /v1/shielded/leaves؛ فاوست محرمانه فقط cm_hex را به /v1/faucet/shielded می‌فرستد؛ اثبات Groth16 در Web Worker هم‌مبدأ با پروور WASM اجرا می‌شود و باندل ۴۰۴ بایتی LECS1 به /v1/submit می‌رود — rho/rcm/nk هرگز از دستگاه خارج نمی‌شوند.' : 'Shielded pool: reads /v1/shielded/status, /v1/shielded/params and /v1/shielded/leaves; the shielded faucet sends only cm_hex to /v1/faucet/shielded; Groth16 proving runs in a same-origin Web Worker running the prover WASM and posts the 404-byte LECS1 bundle to /v1/submit — rho/rcm/nk never leave this device.'}</li>
+          <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status — never /v1/tx/{txid}.'}</li>
+          <li>{lang === 'fa' ? 'زنجیرهٔ Shielded-Only: خواندن /v1/shielded/status، /v1/shielded/params، /v1/shielded/v3/params و /v1/shielded/leaves؛ فاوست ووچر فقط درخواست ووچر به /v1/faucet/voucher می‌زند و باندل ۳۸۸ بایتی LECM3 (فقط cm3 خروجی) به /v1/submit می‌رود؛ اثبات Groth16 (LECW3/LECM3) در Web Worker هم‌مبدأ با پروور WASM اجرا می‌شود و باندل ۴۲۰ بایتی LECS3 به /v1/submit می‌رود — rho/rcm/nk هرگز از دستگاه خارج نمی‌شوند.' : 'Shielded-Only chain: reads /v1/shielded/status, /v1/shielded/params, /v1/shielded/v3/params and /v1/shielded/leaves; the voucher faucet only requests a voucher from /v1/faucet/voucher and posts the 388-byte LECM3 bundle (only output cm3s) to /v1/submit; Groth16 proving (LECW3/LECM3) runs in a same-origin Web Worker running the prover WASM and posts the 420-byte LECS3 bundle to /v1/submit — rho/rcm/nk never leave this device.'}</li>
           <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
           <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
         </ul>
@@ -2905,7 +3052,7 @@ export default function App() {
 
       {walletReady(onboarding) && tab === 'home' ? (
         <div className="space-y-4">
-          <HomeScreen lang={lang} shielded={homeShielded} publicBalance={homePublic} />
+          <HomeScreen lang={lang} shielded={homeShielded} assets={homeAssets} />
           <LiveNodeCard
             lang={lang}
             trustState={trustState}
@@ -2914,6 +3061,14 @@ export default function App() {
             onRefresh={() => {
               void refreshNodeStatus();
             }}
+          />
+          <ShieldedVoucherFaucetCard
+            lang={lang}
+            state={voucherFaucetState}
+            busy={voucherFaucetBusy}
+            blocked={trustState === 'blocked'}
+            onRequest={() => void handleRequestVoucherFaucet()}
+            onDismiss={() => setVoucherFaucetState({ phase: 'idle' })}
           />
           <ShieldedPoolCard
             lang={lang}
@@ -2929,18 +3084,6 @@ export default function App() {
             submitState={shieldedSubmitState}
             onClearSubmitState={() => setShieldedSubmitState({ phase: 'idle' })}
             flow={shieldedFlow}
-          />
-          {bridgeCard}
-          <PublicLecCard
-            lang={lang}
-            address={publicAddress}
-            accountIdHex={publicKeypair?.accountIdHex}
-            account={publicAccount}
-            accountError={publicAccountError}
-            loading={publicLoading}
-            blocked={trustState === 'blocked'}
-            networkId={networkId}
-            onRefresh={() => void refreshPublicAccount()}
           />
           <LegacyHalo2SyncDetails
             lang={lang}
@@ -2959,43 +3102,6 @@ export default function App() {
               setTrustTick((t) => t + 1);
             }}
           />
-          <FaucetCard
-            lang={lang}
-            address={publicAddress}
-            balance={faucetBalance}
-            balanceError={faucetBalanceError}
-            state={faucetState}
-            blocked={trustState === 'blocked'}
-            onRequest={() => void handleRequestFaucet()}
-            onRefresh={() => void refreshFaucetBalance()}
-            publicAccount={publicAccount}
-            explorerBase={WALLET_EXPLORER_URL}
-          />
-          <PublicSendCard
-            lang={lang}
-            recipient={pubRecipient}
-            onRecipient={(v) => {
-              setPubRecipient(v);
-              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
-            }}
-            amountText={pubAmount}
-            onAmountText={(v) => {
-              setPubAmount(v);
-              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
-            }}
-            recipientCheck={pubRecipientCheck}
-            amountCheck={pubAmountCheck}
-            plan={pubPlan}
-            spendableCount={spendableUtxos.length}
-            spendableLem={spendableLem}
-            onSend={() => void handlePublicSend()}
-            busy={pubSendBusy}
-            status={pubSendStatusView}
-            blocked={trustState === 'blocked'}
-            explorerBase={WALLET_EXPLORER_URL}
-            networkId={networkId}
-            onClearStatus={() => setPubSendStatus({ phase: 'idle' })}
-          />
         </div>
       ) : null}
 
@@ -3003,7 +3109,6 @@ export default function App() {
         <ReceiveScreen
           lang={lang}
           shieldedOwnerPkHex={shieldedIdentity?.ownerPkHex ?? null}
-          publicAddress={publicAddress}
           addresses={addresses}
           activeIndex={activeIndex}
           onActiveIndex={setActiveIndex}
@@ -3028,56 +3133,6 @@ export default function App() {
       {walletReady(onboarding) && tab === 'send' ? (
         <div className="space-y-4" data-testid="send-tab">
           <ShieldedSendCard lang={lang} flow={shieldedFlow} blocked={trustState === 'blocked'} />
-          {bridgeCard}
-          <PublicSendCard
-            lang={lang}
-            recipient={pubRecipient}
-            onRecipient={(v) => {
-              setPubRecipient(v);
-              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
-            }}
-            amountText={pubAmount}
-            onAmountText={(v) => {
-              setPubAmount(v);
-              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
-            }}
-            recipientCheck={pubRecipientCheck}
-            amountCheck={pubAmountCheck}
-            plan={pubPlan}
-            spendableCount={spendableUtxos.length}
-            spendableLem={spendableLem}
-            onSend={() => void handlePublicSend()}
-            busy={pubSendBusy}
-            status={pubSendStatusView}
-            blocked={trustState === 'blocked'}
-            explorerBase={WALLET_EXPLORER_URL}
-            networkId={networkId}
-            onClearStatus={() => setPubSendStatus({ phase: 'idle' })}
-          />
-          <LegacyHalo2SendDetails
-            lang={lang}
-            address={sendAddress}
-            onAddress={setSendAddress}
-            amountText={sendAmount}
-            onAmountText={setSendAmount}
-            memoText={sendMemo}
-            onMemoText={(v) => setSendMemo(sanitizeMemoText(v))}
-            evaluation={evaluation}
-            history={history}
-            onReview={handleReview}
-            privacyOpen={privacyOpen}
-            accepted={accepted}
-            onToggleConsent={(id, checked) =>
-              setAccepted((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
-            }
-            onClosePrivacy={() => setPrivacyOpen(false)}
-            onProceed={handleProceed}
-            sendErrorCode={sendErrorCode}
-            sendResult={sendResult}
-            transportState={trustState}
-            onClearResult={() => setSendResult(null)}
-            noSpendableNotes={balance.scanComplete && balance.noteCount === 0}
-          />
         </div>
       ) : null}
 
@@ -3085,11 +3140,17 @@ export default function App() {
         <TokensScreen
           lang={lang}
           transport={transport}
-          publicKeypair={publicKeypair}
-          publicAccount={publicAccount}
           liveNode={liveNode}
+          notes={shieldedNotes}
+          shieldedIdentity={shieldedIdentity ? { nkHex: shieldedIdentity.nkHex, ownerPkHex: shieldedIdentity.ownerPkHex } : null}
+          otAddresses={otAddresses}
+          creatorKeys={creatorKeys}
+          onApplyNotes={applyShieldedNotes}
+          onSaveCreatorKey={handleSaveCreatorKey}
+          onFetchLeaves={fetchAllShieldedLeaves}
+          onStatusRefresh={() => void refreshShielded()}
+          blocked={trustState === 'blocked'}
           initialSubTab={tokenSubTab}
-          onRefreshPublic={() => void refreshPublicAccount()}
         />
       ) : null}
 
@@ -3143,10 +3204,10 @@ export default function App() {
                 onChange={(e) => setNetworkId(Number(e.target.value) as NetworkId)}
                 data-testid="network-select"
               >
-                <option value={0x4c}>mainnet (zu / tu)</option>
-                <option value={0x54}>testnet (zut / tut)</option>
-                <option value={0x44}>devnet (zud / tud)</option>
-                <option value={0x52}>regtest (zur / tur)</option>
+                <option value={0x4c}>mainnet (zu)</option>
+                <option value={0x54}>testnet (zut)</option>
+                <option value={0x44}>devnet (zud)</option>
+                <option value={0x52}>regtest (zur)</option>
               </select>
             </Field>
           </section>

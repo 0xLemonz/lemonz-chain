@@ -157,24 +157,68 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/compact',
   '/v1/peers',
   '/v1/subtrees',
-  '/v1/faucet/balance',
-  '/v1/public/account',
   '/v1/shielded/status',
   '/v1/shielded/params',
+  '/v1/shielded/v3/params',
   '/v1/shielded/leaves',
-  // Phase 10 Wave 2B — public token / pool reads
-  '/v1/tokens',
-  '/v1/pools',
-  '/v1/pools/quote',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
   /^\/v1\/headers\/\d+$/,
   /^\/v1\/bundles\/\d+$/,
+  // Content-addressed private-token icons (LECMA1 asset icons) only.
+  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
+];
+
+/**
+ * Phase 14D — Shielded-Only chain (`SHIELDED_ONLY_CHAIN`).
+ * Deprecated public/legacy read routes answer honestly `410 GONE E-1116` in the proxy
+ * itself (never forwarded upstream).
+ */
+export const DEPRECATED_GET_PATHS: readonly string[] = [
+  '/v1/public/account',
+  '/v1/faucet/balance',
+  '/v1/tokens',
+  '/v1/pools',
+  '/v1/pools/quote',
+];
+export const DEPRECATED_GET_PATTERNS: readonly RegExp[] = [
   /^\/v1\/balances\/[0-9a-f]{40}$/,
   /^\/v1\/tokens\/[0-9a-f]{64}$/,
   /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/,
-  /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/,
   /^\/v1\/pools\/[0-9a-f]{64}$/,
+];
+
+/** `410 GONE E-1116 SHIELDED_ONLY_CHAIN` — honest Shielded-Only refusal. */
+export function shieldedOnlyGone(what: string): Response {
+  return jsonError(
+    410,
+    'E-1116',
+    `SHIELDED_ONLY_CHAIN: ${what} is retired on the Shielded-Only chain — use the MASP v3 shielded endpoints only`,
+  );
+}
+
+// ── Phase 14D — MASP v3 media types / caps (mirror apps/cloud 14C) ──────────────
+export const LECS3_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecs3';
+export const LECM3_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecm3';
+export const LECM3_ALIAS_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecmint3';
+export const LECMA1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecma1';
+export const MAX_LECS3_SUBMIT_PROXY_BODY_BYTES = 512;
+export const MAX_LECM3_SUBMIT_PROXY_BODY_BYTES = 512;
+export const MAX_LECMA1_SUBMIT_PROXY_BODY_BYTES = 4096;
+export const LECS3_K2_BYTES = 420;
+export const LECM3_BYTES = 388;
+export const LECMA1_MIN_BYTES = 58 + 64 + 4; // header + signature + total_len
+/** `POST /v1/faucet/voucher` body cap (the client sends `{}`). */
+export const MAX_FAUCET_VOUCHER_PROXY_BODY_BYTES = 256;
+
+/** Deprecated legacy media on `POST /v1/submit` ⇒ `410 E-1116`. */
+export const DEPRECATED_SUBMIT_MEDIA: readonly string[] = [
+  'application/lect1',
+  'application/lecshield1',
+  'application/lecunshield1',
+  'application/lecunshield2',
+  'application/lectk1',
+  'application/lecamm1',
 ];
 
 // ── Phase 10 Wave 2B — token / AMM proxy constants ──────────────────────────
@@ -633,6 +677,128 @@ function bytesToHexLower(bytes: Uint8Array): string {
   return out;
 }
 
+/**
+ * `POST /v1/faucet/voucher` — Phase 14C bearer faucet voucher (MASP v3, 10 LEC).
+ * Strict same-origin CSRF → JSON → declared + ACTUAL streamed byte cap 256 B →
+ * body must be empty or `{}` → SINGLE upstream POST (no retry). Zero logging.
+ */
+async function handleFaucetVoucherPost(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  if (url.search !== '') return jsonError(400, 'E-0903', 'query string is not allowed on /v1/faucet/voucher');
+  if (!hasSameOriginProof(request, url)) {
+    return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
+  }
+  const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (ct !== 'application/json') {
+    return jsonError(415, 'E-0903', 'content-type must be application/json');
+  }
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_FAUCET_VOUCHER_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `voucher body exceeds ${MAX_FAUCET_VOUCHER_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_FAUCET_VOUCHER_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `voucher body exceeds ${MAX_FAUCET_VOUCHER_PROXY_BODY_BYTES} B`);
+  }
+  if (bytes.length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return jsonError(400, 'E-1103', 'voucher body must be valid JSON ({} or empty)');
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed as Record<string, unknown>).length !== 0) {
+      return jsonError(400, 'E-1103', 'voucher body must be {} (the voucher is client-blind; no keys/addresses are accepted)');
+    }
+  }
+  return fetchUpstream(
+    `${upstreamBase}/v1/faucet/voucher`,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: '{}',
+    },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+type SubmitV3Kind = 'lecs3' | 'lecm3' | 'lecma1';
+
+async function handleShieldedV3Submit(request: Request, url: URL, upstreamBase: string, fetchImpl: typeof fetch, timeoutMs: number, kind: SubmitV3Kind): Promise<Response> {
+  const cap =
+    kind === 'lecma1' ? MAX_LECMA1_SUBMIT_PROXY_BODY_BYTES : kind === 'lecs3' ? MAX_LECS3_SUBMIT_PROXY_BODY_BYTES : MAX_LECM3_SUBMIT_PROXY_BODY_BYTES;
+  const contentType =
+    kind === 'lecma1' ? LECMA1_SUBMIT_PROXY_CONTENT_TYPE : kind === 'lecs3' ? LECS3_SUBMIT_PROXY_CONTENT_TYPE : LECM3_SUBMIT_PROXY_CONTENT_TYPE;
+  // 413 gate BEFORE any body read / magic inspection (declared + ACTUAL streamed cap).
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > cap) {
+      return jsonError(413, 'E-1106', `${kind} body exceeds ${cap} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, cap);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `${kind} body exceeds ${cap} B`);
+  }
+  const magic = kind === 'lecs3' ? 'LECS3' : kind === 'lecm3' ? 'LECM3' : 'LECMA1';
+  if (bytes.length < magic.length) {
+    return jsonError(400, 'E-1103', `MEDIA_MAGIC_MISMATCH: ${kind} body truncated (${bytes.length} B)`);
+  }
+  for (let i = 0; i < magic.length; i++) {
+    if (bytes[i] !== magic.charCodeAt(i)) {
+      return jsonError(400, 'E-1103', `MEDIA_MAGIC_MISMATCH: expected ${magic} magic for Content-Type ${contentType}`);
+    }
+  }
+  if (kind === 'lecs3' || kind === 'lecm3') {
+    const exact = kind === 'lecs3' ? LECS3_K2_BYTES : LECM3_BYTES;
+    if (bytes.length !== exact) {
+      return jsonError(400, 'E-1103', `MEDIA_MAGIC_MISMATCH: ${magic} bundle length ${bytes.length} B != ${exact} B`);
+    }
+    if (bytes[5] !== 1 || bytes[6] !== 2 || bytes[7] !== 0) {
+      return jsonError(400, 'E-1103', `${magic} wire must be version 1, kind 2, flags 0`);
+    }
+    if (readU32LE(bytes, exact - 4) !== exact) {
+      return jsonError(400, 'E-1103', `${magic} total_len trailer does not match byte length`);
+    }
+  } else {
+    if (bytes.length < LECMA1_MIN_BYTES) {
+      return jsonError(400, 'E-1103', `LECMA1 truncated (${bytes.length} B < ${LECMA1_MIN_BYTES} B)`);
+    }
+    if (bytes[6] !== 1 || bytes[7]! < 1 || bytes[7]! > 4 || bytes[8] !== 0) {
+      return jsonError(400, 'E-1103', 'LECMA1 wire must be version 1, op 1..4, reserved 0');
+    }
+    if (readU32LE(bytes, bytes.length - 4) !== bytes.length) {
+      return jsonError(400, 'E-1103', 'LECMA1 total_len trailer does not match byte length');
+    }
+  }
+  return fetchUpstream(
+    `${upstreamBase}${url.pathname}`,
+    { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': contentType }, body: bytes as unknown as BodyInit },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
 async function handleFaucetPost(
   request: Request,
   url: URL,
@@ -789,81 +955,35 @@ async function handleSubmitPost(
     return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
   }
   const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  // Phase 14D — Shielded-Only: deprecated public/legacy media answer 410 E-1116.
+  if (DEPRECATED_SUBMIT_MEDIA.includes(ct)) {
+    return shieldedOnlyGone(`POST /v1/submit Content-Type ${ct}`);
+  }
+  // Phase 14D — MASP v3 media (strict Content-Type ↔ magic match, 413 before body).
+  if (ct === LECS3_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedV3Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'lecs3');
+  }
+  if (ct === LECM3_SUBMIT_PROXY_CONTENT_TYPE || ct === LECM3_ALIAS_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedV3Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'lecm3');
+  }
+  if (ct === LECMA1_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedV3Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'lecma1');
+  }
   if (ct === SHIELDED_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleShieldedSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
   }
-  // Phase 9 Wave 2B — Unshield (`z→t`) is fail-closed (501) until `ShieldedActionCircuit v2`
-  // (recipient binding in the proof) ships. Never a fake path, never forwarded upstream.
-  if (ct === LECUNSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
-    return jsonError(
-      501,
-      'E-1103',
-      'UNSHIELD_DISABLED: Unshield (z→t) requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in Stage 1',
-    );
-  }
-  if (ct === LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
-    return handleShieldSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
-  }
-  // Phase 9B Wave 2C — Circuit v2 LECS2 media (strict media ↔ exit/z→z match).
-  if (ct === LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE) {
-    return handleShieldedV2Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'unshield');
-  }
+  // Phase 9B Wave 2C — Circuit v2 LECS2 z→z transfer stays allowed during transition.
   if (ct === LECS2_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleShieldedV2Submit(request, url, upstreamBase, fetchImpl, timeoutMs, 'transfer');
   }
-  // Phase 10 Wave 2B — token factory / AMM wires (strict media ↔ magic match).
-  if (ct === LECTK1_SUBMIT_PROXY_CONTENT_TYPE) {
-    return handleLectK1Submit(request, url, upstreamBase, fetchImpl, timeoutMs);
-  }
-  if (ct === LECAMM1_SUBMIT_PROXY_CONTENT_TYPE) {
-    return handleLecAmm1Submit(request, url, upstreamBase, fetchImpl, timeoutMs);
-  }
-  if (ct !== SUBMIT_PROXY_CONTENT_TYPE) {
+  if (ct !== 'application/lecs1') {
     return jsonError(
       415,
       'E-0903',
-      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}, ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}, ${LECUNSHIELD2_SUBMIT_PROXY_CONTENT_TYPE}, ${LECS2_SUBMIT_PROXY_CONTENT_TYPE}, ${LECTK1_SUBMIT_PROXY_CONTENT_TYPE} or ${LECAMM1_SUBMIT_PROXY_CONTENT_TYPE}`,
+      `content-type must be ${LECS3_SUBMIT_PROXY_CONTENT_TYPE}, ${LECM3_SUBMIT_PROXY_CONTENT_TYPE}, ${LECMA1_SUBMIT_PROXY_CONTENT_TYPE}, ${LECS2_SUBMIT_PROXY_CONTENT_TYPE} or application/lecs1`,
     );
   }
-  const declared = request.headers.get('content-length');
-  if (declared !== null) {
-    const n = Number(declared);
-    if (!Number.isFinite(n) || n < 0 || n > MAX_SUBMIT_PROXY_BODY_BYTES) {
-      return jsonError(413, 'E-1106', `submit body exceeds ${MAX_SUBMIT_PROXY_BODY_BYTES} B`);
-    }
-  }
-  let bytes: Uint8Array | null;
-  try {
-    bytes = await readBodyCapped(request, MAX_SUBMIT_PROXY_BODY_BYTES);
-  } catch {
-    return jsonError(400, 'E-0903', 'unreadable request body');
-  }
-  if (bytes === null) {
-    return jsonError(413, 'E-1106', `submit body exceeds ${MAX_SUBMIT_PROXY_BODY_BYTES} B`);
-  }
-  // Cheap shape gate only — the edge re-parses + verifies the Ed25519 signature.
-  if (bytes.length < MIN_LECT1_TRANSFER_BYTES) {
-    return jsonError(400, 'E-1103', `LECT1 tx truncated (${bytes.length} B < ${MIN_LECT1_TRANSFER_BYTES} B)`);
-  }
-  for (let i = 0; i < LECT1_MAGIC.length; i++) {
-    if (bytes[i] !== LECT1_MAGIC.charCodeAt(i)) {
-      return jsonError(400, 'E-1103', 'tx magic invalid, expected LECT1');
-    }
-  }
-  if (bytes[5] !== 1 || bytes[6] !== 1 || bytes[7] !== 0) {
-    return jsonError(400, 'E-1103', 'only LECT1 v1 transfer txs (kind=1) are accepted with application/lect1; Shield (kind=3) requires application/lecshield1');
-  }
-  const target = `${upstreamBase}${url.pathname}`;
-  return fetchUpstream(
-    target,
-    {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': SUBMIT_PROXY_CONTENT_TYPE },
-      body: bytes as unknown as BodyInit,
-    },
-    fetchImpl,
-    timeoutMs,
-  );
+  return handleShieldedSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
 }
 
 function readU32LE(bytes: Uint8Array, off: number): number {
@@ -1139,7 +1259,10 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
 
   if (method === 'POST') {
     if (url.pathname === '/v1/faucet') {
-      return handleFaucetPost(request, url, upstreamBase, fetchImpl, timeoutMs);
+      return shieldedOnlyGone('POST /v1/faucet (public faucet)');
+    }
+    if (url.pathname === '/v1/faucet/voucher') {
+      return handleFaucetVoucherPost(request, url, upstreamBase, fetchImpl, timeoutMs);
     }
     if (url.pathname === '/v1/faucet/shielded') {
       return handleShieldedFaucetPost(request, url, upstreamBase, fetchImpl, timeoutMs);
@@ -1150,39 +1273,34 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     if (url.pathname === '/v1/tokens/icon') {
       return handleTokenIconPost(request, url, upstreamBase, fetchImpl, timeoutMs);
     }
-    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet, /v1/faucet/shielded, /v1/submit and /v1/tokens/icon', { allow: 'GET' });
+    return jsonError(405, 'E-0903', 'POST is only allowed on /v1/faucet/voucher, /v1/faucet/shielded, /v1/submit and /v1/tokens/icon', { allow: 'GET' });
   }
   if (method !== 'GET') {
-    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/faucet, /v1/faucet/shielded and /v1/submit)', {
-      allow: url.pathname === '/v1/faucet' || url.pathname === '/v1/faucet/shielded' || url.pathname === '/v1/submit' ? 'POST' : 'GET',
+    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/faucet/voucher, /v1/faucet/shielded, /v1/submit and /v1/tokens/icon)', {
+      allow: url.pathname === '/v1/faucet/voucher' || url.pathname === '/v1/faucet/shielded' || url.pathname === '/v1/submit' || url.pathname === '/v1/tokens/icon' ? 'POST' : 'GET',
     });
+  }
+  // Phase 14D — deprecated public routes answer 410 E-1116 (honest Shielded-Only refusal).
+  if (DEPRECATED_GET_PATHS.includes(url.pathname) || DEPRECATED_GET_PATTERNS.some((re) => re.test(url.pathname))) {
+    return shieldedOnlyGone(`GET ${url.pathname}`);
   }
   if (!isAllowedGetPath(url.pathname)) {
     return jsonError(404, 'E-0404', `route ${url.pathname} is not proxied`);
-  }
-  if (url.pathname === '/v1/public/account') {
-    const qErr = validatePublicAccountQuery(url);
-    if (qErr) return qErr;
   }
   if (url.pathname === '/v1/shielded/leaves') {
     const qErr = validateShieldedLeavesQuery(url);
     if (qErr) return qErr;
   }
-  if ((url.pathname === '/v1/shielded/status' || url.pathname === '/v1/shielded/params') && url.search !== '') {
+  if (
+    (url.pathname === '/v1/shielded/status' ||
+      url.pathname === '/v1/shielded/params' ||
+      url.pathname === '/v1/shielded/v3/params') &&
+    url.search !== ''
+  ) {
     return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
   }
-  if (
-    url.pathname === '/v1/tokens' ||
-    url.pathname === '/v1/pools' ||
-    url.pathname === '/v1/pools/quote' ||
-    /^\/v1\/tokens\/[0-9a-f]{64}$/.test(url.pathname) ||
-    /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(url.pathname) ||
-    /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(url.pathname) ||
-    /^\/v1\/pools\/[0-9a-f]{64}$/.test(url.pathname) ||
-    /^\/v1\/balances\/[0-9a-f]{40}$/.test(url.pathname)
-  ) {
-    const qErr = validateTokenPoolQuery(url);
-    if (qErr) return qErr;
+  if (/^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(url.pathname) && url.search !== '') {
+    return jsonError(400, 'E-0903', 'query string is not allowed on /v1/tokens/icon/*');
   }
 
   const target = `${upstreamBase}${validated.path}${validated.search}`;

@@ -21,6 +21,10 @@ export const LIVE_PROXY_HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'cross-origin-resource-policy': 'same-origin',
+  // Phase 8B Wave 7C-1 (Suçuk #718 P1): every response — including local
+  // 400/403/404/405/502 errors — stays out of search indexes. An upstream
+  // `x-robots-tag` is only forwarded when it passes `isSafeUpstreamHeaderValue`.
+  'x-robots-tag': 'noindex, nofollow',
 } as const;
 
 /**
@@ -117,13 +121,119 @@ function jsonError(status: number, code: string, message: string, extra?: Record
   });
 }
 
-/** Resolve an optional HTTPS upstream override; the live testnet is always the default. */
+/** Expand an IPv6 literal (already URL-canonicalized, e.g. `::ffff:7f00:1`) to 8 groups. */
+function expandIPv6(hostIn: string): number[] | null {
+  let host = hostIn;
+  const zone = host.indexOf('%');
+  if (zone >= 0) host = host.slice(0, zone);
+  if (host === '::') return [0, 0, 0, 0, 0, 0, 0, 0];
+  const parts = host.split('::');
+  if (parts.length > 2) return null;
+  const parseGroups = (s: string): number[] | null => {
+    if (s === '') return [];
+    const out: number[] = [];
+    for (const seg of s.split(':')) {
+      if (seg.includes('.')) {
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(seg);
+        if (!m) return null;
+        const oct = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+        if (oct.some((n) => n > 255)) return null;
+        out.push(((oct[0]! << 8) | oct[1]!) & 0xffff, ((oct[2]! << 8) | oct[3]!) & 0xffff);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return null;
+      out.push(parseInt(seg, 16));
+    }
+    return out;
+  };
+  if (parts.length === 1) {
+    const g = parseGroups(parts[0]!);
+    return g && g.length === 8 ? g : null;
+  }
+  const head = parseGroups(parts[0]!);
+  const tail = parseGroups(parts[1]!);
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4IsPrivate(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10/8, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
+  if (a === 192 && b === 168) return true; // 192.168/16
+  return false;
+}
+
+/**
+ * True when `hostname` is a loopback / private / link-local literal (SSRF guard).
+ * Fail-closed on malformed literals. Handles WHATWG-URL-normalized forms such as
+ * `127.0.0.1` (from `0x7f000001` / `2130706433`), `[::1]` and `[::ffff:7f00:1]`.
+ */
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (!host.startsWith('[') || !host.endsWith(']')) return true;
+    host = host.slice(1, -1);
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  const m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m4) {
+    const oct = [Number(m4[1]), Number(m4[2]), Number(m4[3]), Number(m4[4])];
+    if (oct.some((n) => n > 255)) return true;
+    return ipv4IsPrivate(oct[0]!, oct[1]!);
+  }
+  if (host.includes(':')) {
+    const g = expandIPv6(host);
+    if (!g) return true;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0) {
+      // ::, ::1 and deprecated IPv4-compatible ::a.b.c.d
+      if (g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+      return ipv4IsPrivate(g[6]! >> 8, g[6]! & 0xff);
+    }
+    if (allZeroPrefix && g[5] === 0xffff) {
+      // IPv4-mapped ::ffff:a.b.c.d
+      return ipv4IsPrivate(g[6]! >> 8, g[6]! & 0xff);
+    }
+    if ((g[0]! & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
+    if ((g[0]! & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((g[0]! & 0xffc0) === 0xfec0) return true; // site-local fec0::/10
+    return false;
+  }
+  // Bare numeric / hex-encoded hostnames are rejected fail-closed.
+  if (/^[0-9]+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Resolve an optional HTTPS upstream override; the pinned live testnet edge is the
+ * default. Phase 8B Wave 7C-1 (Suçuk #718 P1): the override must be a bare https
+ * origin — no credentials, path, query or fragment, and never a loopback/private
+ * IP literal — otherwise it is ignored (fail closed to `LIVE_INDEXER_BASE`).
+ */
 export function resolveUpstreamBase(env?: Record<string, unknown>): string {
   const raw = typeof env?.LEC_LIVE_INDEXER_BASE === 'string' ? env.LEC_LIVE_INDEXER_BASE.trim() : '';
-  if (raw) {
+  if (raw && !/[?#]/.test(raw)) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'https:') return raw.replace(/\/+$/, '');
+      if (
+        u.protocol === 'https:' &&
+        !u.username &&
+        !u.password &&
+        u.pathname === '/' &&
+        u.search === '' &&
+        u.hash === '' &&
+        !isPrivateOrLoopbackHost(u.hostname)
+      ) {
+        return u.origin;
+      }
     } catch {
       /* fall back to the pinned live base */
     }

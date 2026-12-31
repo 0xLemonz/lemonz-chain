@@ -1932,6 +1932,12 @@ function deriveValidatorSeeds(env) {
   const master = env.BOOTSTRAP_VALIDATOR_MASTER_SEED?.trim();
   if (master) {
     const masterBytes = /^[0-9a-fA-F]{64}$/.test(master) ? fromHex(master) : utf8Encode(master);
+    if (masterBytes.length < 32) {
+      throw new LecError(
+        "E-1103",
+        `QC_INVALID: BOOTSTRAP_VALIDATOR_MASTER_SEED must provide at least 32 bytes of entropy (got ${masterBytes.length} B; use 64 hex chars or >= 32 UTF-8 bytes)`
+      );
+    }
     const seeds = [];
     for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
       seeds.push(sha256(concatBytes3([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
@@ -1984,22 +1990,28 @@ async function tryResolveValidatorPubkeys(env) {
     return null;
   }
 }
+var QC_ROOTS_SIGNING_DOMAIN = "LEC_QC_V2\0";
 function qcMessageDigest(p) {
   if (!Number.isSafeInteger(p.epoch) || p.epoch < 0) throw new LecError("E-1103", "QC_INVALID: bad epoch");
   if (!Number.isSafeInteger(p.height) || p.height < 0) throw new LecError("E-1103", "QC_INVALID: bad height");
   if (!isHexOfLength(p.genesisHash, 32) || !isHexOfLength(p.checkpointHash, 32) || !isHexOfLength(p.validatorSetRoot, 32)) {
     throw new LecError("E-1103", "QC_INVALID: 32-byte hex field expected");
   }
+  const roots = p.roots === void 0 || p.roots === null ? null : p.roots;
+  if (roots !== null && !isHexOfLength(roots, 32)) {
+    throw new LecError("E-1103", "QC_INVALID: qc.roots must be 32-byte hex");
+  }
   return sha256(
     concatBytes3([
-      utf8Encode(QC_SIGNING_DOMAIN),
+      utf8Encode(roots === null ? QC_SIGNING_DOMAIN : QC_ROOTS_SIGNING_DOMAIN),
       utf8Encode(p.chainId),
       Uint8Array.from([p.networkId & 255]),
       fromHex(p.genesisHash),
       u64le(BigInt(p.epoch)),
       u64le(BigInt(p.height)),
       fromHex(p.checkpointHash),
-      fromHex(p.validatorSetRoot)
+      fromHex(p.validatorSetRoot),
+      ...roots === null ? [] : [fromHex(roots)]
     ])
   );
 }
@@ -2033,6 +2045,10 @@ async function verifyFinalityQc(qc, ctx) {
   if (qc.epoch !== Math.floor(qc.height / EPOCH_BLOCKS)) {
     return fail(`QC_EPOCH_MISMATCH: epoch ${qc.epoch} != floor(${qc.height}/${EPOCH_BLOCKS})`);
   }
+  const rootsPresent = qc.roots !== void 0 && qc.roots !== null;
+  if (rootsPresent && (typeof qc.roots !== "string" || !isHexOfLength(qc.roots, 32))) {
+    return fail("QC_BAD_ROOTS: qc.roots must be 32-byte hex when present");
+  }
   const pubkeys = ctx.validatorPubkeys;
   if (!pubkeys || pubkeys.length !== BOOTSTRAP_VALIDATORS) {
     return fail("QC_VALIDATORS_UNCONFIGURED: BOOTSTRAP_VALIDATORS / validator seed secret is not configured");
@@ -2058,7 +2074,8 @@ async function verifyFinalityQc(qc, ctx) {
     epoch: qc.epoch,
     height: qc.height,
     checkpointHash: qc.checkpoint_hash.toLowerCase(),
-    validatorSetRoot: qc.validator_set_root.toLowerCase()
+    validatorSetRoot: qc.validator_set_root.toLowerCase(),
+    ...rootsPresent ? { roots: qc.roots.toLowerCase() } : {}
   });
   const bitmapBytes = fromHex(qc.signer_bitmap);
   const seenSig = /* @__PURE__ */ new Set();
@@ -2087,6 +2104,7 @@ async function buildFinalityQc(p) {
   if (p.seeds.length !== BOOTSTRAP_VALIDATORS) {
     throw new LecError("E-1103", `QC_INVALID: ${BOOTSTRAP_VALIDATORS} validator seeds required to build a QC`);
   }
+  const roots = p.roots === void 0 || p.roots === null ? void 0 : p.roots.toLowerCase();
   const digest = qcMessageDigest({
     chainId: p.chainId,
     networkId: p.networkId,
@@ -2094,7 +2112,8 @@ async function buildFinalityQc(p) {
     epoch,
     height: p.height,
     checkpointHash: p.hash.toLowerCase(),
-    validatorSetRoot: p.validatorSetRoot.toLowerCase()
+    validatorSetRoot: p.validatorSetRoot.toLowerCase(),
+    ...roots !== void 0 ? { roots } : {}
   });
   const slots = [];
   const bitmap = new Uint8Array(Math.ceil(BOOTSTRAP_VALIDATORS / 8));
@@ -2116,6 +2135,7 @@ async function buildFinalityQc(p) {
     signer_bitmap: toHex(bitmap),
     total_validators: BOOTSTRAP_VALIDATORS,
     aggregate_sig: toHex(agg),
+    ...roots !== void 0 ? { roots } : {},
     round: 0
   };
 }
@@ -9839,7 +9859,8 @@ var ChainDO = class {
    *  - per-height `finality_checkpoints` row is inserted and `epoch_finality` is upserted
    *    to the highest checkpoint in that epoch, so finality advances inside an epoch;
    *  - `roots` are computed from `stateAt(checkpoint.height)`, never the current meta,
-   *    and a supplied `qc.roots` must match them exactly.
+   *    and a supplied `qc.roots` must match them exactly (it is signed inside the
+   *    QC digest under `LEC_QC_V2` when present — `verifyFinalityQc`).
    */
   finalizeEpoch(epoch, qc, checkpoint, nowSec) {
     const now = nowSec ?? this.nowSec();
@@ -12332,6 +12353,7 @@ async function handleRequest(request, env, ctx = {}) {
       }
       const parsedShieldedAll = [];
       const sanitizedBranch = [];
+      let totalShieldedWeight = 0;
       for (let bi = 0; bi < branchIn.length; bi++) {
         const item = branchIn[bi];
         if (item === null || typeof item !== "object" || Array.isArray(item)) {
@@ -12349,6 +12371,7 @@ async function handleRequest(request, env, ctx = {}) {
           );
         }
         const sanitizedShielded = [];
+        let blockShieldedWeight = 0;
         for (let si = 0; si < rawShielded.length; si++) {
           const s = rawShielded[si];
           if (!s || typeof s.bytes_hex !== "string") {
@@ -12361,6 +12384,20 @@ async function handleRequest(request, env, ctx = {}) {
             throw new LecError("E-1103", `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} bytes_hex is not valid hex`);
           }
           const parsed = parseShieldedBundle(bundleBytes);
+          blockShieldedWeight += parsed.actionWeight;
+          if (blockShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+            throw new LecError(
+              "E-1112",
+              `SYNC_BRANCH: branch block ${bi + 1} shielded action weight ${blockShieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`
+            );
+          }
+          totalShieldedWeight += parsed.actionWeight;
+          if (totalShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+            throw new LecError(
+              "E-1112",
+              `SYNC_BRANCH: total shielded action weight ${totalShieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT} per /v1/sync call`
+            );
+          }
           parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
           sanitizedShielded.push({ bytes_hex: toHex(bundleBytes), proof_verified: true });
         }

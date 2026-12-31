@@ -1,12 +1,28 @@
 /**
  * Testnet-only LEC faucet — honest, bounded, opt-in.
  *
- * This is NOT a shielded (Groth16) mint and it does NOT touch the consensus value
- * pools: `deriveValuePools()` stays a pure function of the committed tip height, so
- * `cumulative_issuance = transparent_supply + shielded_pool_supply + lockbox_supply`
- * is never broken. A faucet drip is recorded only in the separate `faucet_claims`
- * SQLite ledger and surfaced to the wallet as **Testnet Faucet balance** — never as
- * spendable shielded notes.
+ * Two coupled layers (Phase 8 Wave 2A and later):
+ *
+ * 1. **Claim ledger (`faucet_claims` SQLite, `claimFaucet()`)** — every drip is
+ *    recorded here (per-address hash, balance, cooldown/daily caps, row cap). It
+ *    stores only `SHA-256(canonical address)` and is surfaced to the wallet as
+ *    **Testnet Faucet balance**.
+ * 2. **Real on-chain `LECT1` mint** — for a transparent testnet `tut…` address, when
+ *    the faucet operator key secret is configured (`FAUCET_SIGNING_KEY`, else a
+ *    domain key of `NODE_SIGNING_KEY`), `POST /v1/faucet` ALSO signs a real `LECT1`
+ *    `mint` tx (10 LEC) and enqueues it into the DO mempool (`pending_public_txs`).
+ *    Once a miner packs it into a `LECBLK2` block, `ChainDO.admitBlock` atomically
+ *    credits one `public_utxos` row (spendable public balance) and recomputes the
+ *    real `value_pools_root`, `public_utxo_supply_lem` and `faucet_minted_lem`.
+ *
+ * It is still NOT a shielded (Groth16) mint: it never creates shielded notes and
+ * never touches the shielded note tree or the shielded/lockbox pools (shielded
+ * `zut…` addresses get `mint_state: "unsupported_address"`; the claim ledger still
+ * validates and records their address format). The `deriveValuePools()` schedule
+ * projection (`transparent_supply + shielded_pool_supply + lockbox_supply ==
+ * cumulative_issuance`) stays a pure function of the committed tip height; the live
+ * minted public coins are reported separately by `public_utxo_supply_lem` /
+ * `faucet_minted_lem` and committed by `value_pools_root`.
  *
  * Activation is fail-closed and requires ALL THREE explicitly (no `??` fallback):
  *   1. `TESTNET_FAUCET_ENABLED === "1"` (default OFF in code; only set in

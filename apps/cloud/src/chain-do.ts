@@ -671,7 +671,10 @@ export interface QuorumCertificate {
   signer_bitmap: string;
   total_validators: number;
   aggregate_sig: string;
-  /** Optional roots commitment; when present it must equal stateAt(height) roots. */
+  /**
+   * Optional roots commitment; when present it is signed inside the QC digest
+   * (`LEC_QC_V2`, Phase 8B Wave 7C-1 / Jack #717) and must equal stateAt(height) roots.
+   */
   roots?: string;
   round?: number;
 }
@@ -4964,7 +4967,8 @@ export class ChainDO {
    *  - per-height `finality_checkpoints` row is inserted and `epoch_finality` is upserted
    *    to the highest checkpoint in that epoch, so finality advances inside an epoch;
    *  - `roots` are computed from `stateAt(checkpoint.height)`, never the current meta,
-   *    and a supplied `qc.roots` must match them exactly.
+   *    and a supplied `qc.roots` must match them exactly (it is signed inside the
+   *    QC digest under `LEC_QC_V2` when present — `verifyFinalityQc`).
    */
   finalizeEpoch(
     epoch: number,

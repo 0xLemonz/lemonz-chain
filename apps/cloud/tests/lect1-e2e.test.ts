@@ -277,6 +277,7 @@ async function makeQc(
     height: p.height,
     checkpointHash: p.hash,
     validatorSetRoot: p.validatorSetRoot,
+    ...(p.roots ? { roots: p.roots } : {}),
   });
   const agg = new Uint8Array(7 * 64);
   const bitmap = new Uint8Array(1);
@@ -1147,7 +1148,7 @@ describe('Real 5/7 Ed25519 QC finality (Jack #683 / Bob #685)', () => {
     expect((await verifyFinalityQc({ ...qc5, epoch: 3 }, ctx)).reason).toMatch(/QC_EPOCH_MISMATCH/);
 
     // unknown validator pubkeys → every signature fails
-    const otherKeys = await resolveValidatorPubkeys({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'another-master-seed' });
+    const otherKeys = await resolveValidatorPubkeys({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'another-master-seed-with-32-plus-bytes-entropy' });
     expect((await verifyFinalityQc(qc5, { ...ctx, validatorPubkeys: otherKeys })).reason).toMatch(/QC_SIGNATURE_INVALID/);
 
     // non-canonical S+L in a signer slot rejected (strict RFC 8032)
@@ -1160,6 +1161,71 @@ describe('Real 5/7 Ed25519 QC finality (Jack #683 / Bob #685)', () => {
     expect((await verifyFinalityQc({ ...qc5, aggregate_sig: qc5.aggregate_sig.slice(0, -2) }, ctx)).reason).toMatch(/QC_BAD_AGGREGATE_SIG/);
     // duplicate configured pubkeys rejected by config parsing
     await expect(resolveValidatorPubkeys({ BOOTSTRAP_VALIDATORS: JSON.stringify([pubkeys![0], pubkeys![0], ...pubkeys!.slice(1, 6)]) })).rejects.toThrow(/duplicate/);
+  });
+
+  it('Phase 8B Wave 7C-1 (Jack #717): qc.roots is bound inside the signed digest (LEC_QC_V2) — tampered/malformed roots rejected; no-roots QCs stay LEC_QC_V1', async () => {
+    const seeds = deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: VALIDATOR_MASTER })!;
+    const pubkeys = await resolveValidatorPubkeys({ BOOTSTRAP_VALIDATOR_MASTER_SEED: VALIDATOR_MASTER });
+    const ctx = {
+      chainId: 'lec-cloud-1',
+      networkId: 1,
+      genesisHash: '12'.repeat(32),
+      validatorSetRoot: toHex(sha256(utf8Encode('LEC_BOOTSTRAP_7_V1'))),
+      validatorPubkeys: pubkeys,
+    };
+    const hash = '34'.repeat(32);
+    const p = { chainId: ctx.chainId, networkId: 1, genesisHash: ctx.genesisHash, validatorSetRoot: ctx.validatorSetRoot, height: 7, hash };
+    const roots = 'ab'.repeat(32);
+    const otherRoots = 'cd'.repeat(32);
+
+    const qcRoots = await makeQc(seeds, [0, 1, 2, 3, 4], { ...p, roots });
+    expect(qcRoots.roots).toBe(roots);
+    expect(await verifyFinalityQc(qcRoots, ctx)).toMatchObject({ ok: true, count: 5, required: 5 });
+
+    // Tampering with qc.roots after signing invalidates the 5/7 signatures.
+    expect((await verifyFinalityQc({ ...qcRoots, roots: otherRoots }, ctx)).reason).toMatch(/QC_SIGNATURE_INVALID/);
+    // Dropping roots switches back to the V1 digest ⇒ the V2 signatures no longer verify.
+    const { roots: _dropped, ...noRoots } = qcRoots;
+    expect((await verifyFinalityQc(noRoots, ctx)).reason).toMatch(/QC_SIGNATURE_INVALID/);
+    // Malformed roots rejected fail-closed before any signature work.
+    expect((await verifyFinalityQc({ ...qcRoots, roots: 'zz'.repeat(32) }, ctx)).reason).toMatch(/QC_BAD_ROOTS/);
+    expect((await verifyFinalityQc({ ...qcRoots, roots: 'ab' }, ctx)).reason).toMatch(/QC_BAD_ROOTS/);
+
+    // V1 and V2 digests are domain-separated and deterministic.
+    const d1 = qcMessageDigest({ chainId: ctx.chainId, networkId: 1, genesisHash: ctx.genesisHash, epoch: 0, height: 7, checkpointHash: hash, validatorSetRoot: ctx.validatorSetRoot });
+    const d2 = qcMessageDigest({ chainId: ctx.chainId, networkId: 1, genesisHash: ctx.genesisHash, epoch: 0, height: 7, checkpointHash: hash, validatorSetRoot: ctx.validatorSetRoot, roots });
+    expect(d1).toHaveLength(32);
+    expect(d2).toHaveLength(32);
+    expect(toHex(d1)).not.toBe(toHex(d2));
+
+    // buildFinalityQc with roots signs the V2 digest and round-trips.
+    const built = await buildFinalityQc({ ...p, seeds, roots });
+    expect(built.roots).toBe(roots);
+    expect(await verifyFinalityQc(built, ctx)).toMatchObject({ ok: true, count: 7 });
+    // ...and without roots stays V1 (live finalizer compatibility: height 7 / finalized 7).
+    const builtV1 = await buildFinalityQc({ ...p, seeds });
+    expect(builtV1.roots).toBeUndefined();
+    expect(await verifyFinalityQc(builtV1, ctx)).toMatchObject({ ok: true, count: 7 });
+  });
+
+  it('Phase 8B Wave 7C-1 (Jack #717): BOOTSTRAP_VALIDATOR_MASTER_SEED requires >= 32 bytes of entropy (64 hex or >= 32 UTF-8 bytes) — short seeds fail closed', async () => {
+    // A short UTF-8 seed was silently accepted before this fix.
+    expect(() => deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'another-master-seed' })).toThrow(/at least 32 bytes/);
+    expect(() => deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'short' })).toThrow(/at least 32 bytes/);
+    await expect(resolveValidatorPubkeys({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'short-seed' })).rejects.toThrow(/at least 32 bytes/);
+    // 31 ASCII chars → 31 B → rejected; 32 ASCII chars → accepted.
+    expect(() => deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'x'.repeat(31) })).toThrow(/at least 32 bytes/);
+    expect(deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'x'.repeat(32) })).toHaveLength(7);
+    // 64 hex chars → 32 decoded bytes → accepted (the live secret format: `openssl rand -hex 32`).
+    const hex32 = 'ab'.repeat(32);
+    const hexSeeds = deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: hex32 })!;
+    expect(hexSeeds).toHaveLength(7);
+    // 64 hex chars are decoded as 32 bytes, NOT hashed as 64 UTF-8 bytes: a 64-char
+    // non-hex UTF-8 seed of the same length derives different keys.
+    const utf8SixtyFour = deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: 'zz'.repeat(32) })!;
+    expect(toHex(utf8SixtyFour[0]!)).not.toBe(toHex(hexSeeds[0]!));
+    // The valid long UTF-8 test seed still derives 7 distinct keys.
+    expect(deriveValidatorSeeds({ BOOTSTRAP_VALIDATOR_MASTER_SEED: VALIDATOR_MASTER })).toHaveLength(7);
   });
 
   it('POST /v1/checkpoint: 5/7 QC advances finality; 4/7, side_blocks, bad (height,hash), roots mismatch, equivocation, regression, sticky reorg all rejected', async () => {

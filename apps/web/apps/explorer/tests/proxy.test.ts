@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LIVE_INDEXER_BASE,
   handleProxy,
+  isPrivateOrLoopbackHost,
   isSafeUpstreamHeaderValue,
   resolveUpstreamBase,
   type PagesFunctionContext,
@@ -117,10 +118,71 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(called).toBe(false);
   });
 
-  it('resolves an HTTPS upstream override or falls back to the live indexer', () => {
+  it('resolves a bare HTTPS origin override or falls back to the live indexer', () => {
     expect(resolveUpstreamBase()).toBe(LIVE_INDEXER_BASE);
-    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://indexer.example/app/' })).toBe('https://indexer.example/app');
+    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://indexer.example' })).toBe('https://indexer.example');
+    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://indexer.example/' })).toBe('https://indexer.example');
     expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'http://insecure.example' })).toBe(LIVE_INDEXER_BASE);
+    // Phase 8B Wave 7C-1 (Suçuk #718 P1): paths, credentials, query/fragment and
+    // loopback/private IP literals are all rejected (fall back to the pinned live base).
+    for (const bad of [
+      'https://indexer.example/app',
+      'https://user:pass@indexer.example',
+      'https://user@indexer.example',
+      'https://indexer.example/?x=1',
+      'https://indexer.example/?',
+      'https://indexer.example/#frag',
+      'https://localhost',
+      'https://foo.localhost',
+      'https://127.0.0.1',
+      'https://127.12.34.56',
+      'https://10.0.0.5',
+      'https://192.168.0.10',
+      'https://172.16.0.1',
+      'https://172.31.255.254',
+      'https://169.254.169.254',
+      'https://[::1]',
+      'https://[::]',
+      'https://[::ffff:127.0.0.1]',
+      'https://[::ffff:10.0.0.1]',
+      'https://[fe80::1]',
+      'https://[fc00::1]',
+      'not a url',
+    ]) {
+      expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: bad }), bad).toBe(LIVE_INDEXER_BASE);
+    }
+    // Public HTTPS hosts (incl. public IPs outside the private ranges) are allowed.
+    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://8.8.8.8' })).toBe('https://8.8.8.8');
+    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://172.32.0.1' })).toBe('https://172.32.0.1');
+    expect(resolveUpstreamBase({ LEC_LIVE_INDEXER_BASE: 'https://edge.example:8443' })).toBe('https://edge.example:8443');
+  });
+
+  it('isPrivateOrLoopbackHost flags loopback/private/link-local literals and allows public hosts', () => {
+    for (const h of ['localhost', 'app.localhost', '127.0.0.1', '10.1.2.3', '192.168.1.1', '172.16.0.1', '172.31.9.9', '0.0.0.0', '169.254.169.254', '100.64.0.1', '::1', '[::1]', '[::ffff:127.0.0.1]', '[::ffff:7f00:1]', '[::ffff:10.0.0.1]', '[fe80::1]', '[fc00::1]', '']) {
+      expect(isPrivateOrLoopbackHost(h), h).toBe(true);
+    }
+    for (const h of ['indexer.example', 'lec-edge.lemonz-chain.workers.dev', '8.8.8.8', '172.32.0.1', '100.63.0.1', '[2606:4700:4700::1111]']) {
+      expect(isPrivateOrLoopbackHost(h), h).toBe(false);
+    }
+  });
+
+  it('Phase 8B Wave 7C-1 (Suçuk #718 P1): EVERY local error response (400/403/404/405/502) and the 405 carries x-robots-tag: noindex, nofollow', async () => {
+    const failingFetch = (async () => {
+      throw new Error('network down');
+    }) as typeof fetch;
+    const cases: Array<{ req: Request; status: number; fetch?: typeof fetch }> = [
+      { req: makeRequest('https://lemonz-explorer.pages.dev/v1/tip', { method: 'POST' }), status: 405 },
+      { req: makeRequest('https://lemonz-explorer.pages.dev/not-v1'), status: 400 },
+      { req: makeRequest('https://lemonz-explorer.pages.dev/v1/tx/' + 'aa'.repeat(32)), status: 403 },
+      { req: makeRequest('https://lemonz-explorer.pages.dev/v1/shielded/unknown'), status: 404 },
+      { req: makeRequest('https://lemonz-explorer.pages.dev/v1/tip'), status: 502, fetch: failingFetch },
+    ];
+    for (const c of cases) {
+      const res = await handleProxy(c.req, c.fetch ? { fetchImpl: c.fetch } : {});
+      expect(res.status, c.req.url).toBe(c.status);
+      expect(res.headers.get('x-robots-tag'), `${c.status} ${c.req.method} ${c.req.url}`).toBe('noindex, nofollow');
+      if (c.req.method !== 'GET') expect(res.headers.get('allow')).toBe('GET');
+    }
   });
 
   it('forwards Cloud-LEC edge diagnostic headers (X-LEC-Load/Quota/Genesis/Node/Failover, Retry-After, ETag) and drops unsafe values', async () => {
@@ -183,7 +245,9 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(evil.headers.get('x-lec-failover')).toBeNull();
     expect(evil.headers.get('x-lec-genesis')).toBeNull();
     expect(evil.headers.get('etag')).toBeNull();
-    expect(evil.headers.get('x-robots-tag')).toBeNull();
+    // Phase 8B Wave 7C-1: the unsafe upstream value is dropped but the proxy's own
+    // `x-robots-tag: noindex, nofollow` default is always present.
+    expect(evil.headers.get('x-robots-tag')).toBe('noindex, nofollow');
   });
 
   it('Phase 8B Wave 5 — explicitly allows GET /v1/shielded/status and /v1/shielded/params (no query string)', async () => {
@@ -245,12 +309,12 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
       const { onRequest } = await import('../functions/v1/[[path]]');
       const ctx: PagesFunctionContext = {
         request: makeRequest('https://lemonz-explorer.pages.dev/v1/tip'),
-        env: { LEC_LIVE_INDEXER_BASE: 'https://indexer.example/app' },
+        env: { LEC_LIVE_INDEXER_BASE: 'https://indexer.example' },
       };
       const res = await onRequest(ctx);
       expect(res.status).toBe(200);
       expect(res.headers.get('cache-control')).toBe('no-store');
-      expect(seenUrl).toBe('https://indexer.example/app/v1/tip');
+      expect(seenUrl).toBe('https://indexer.example/v1/tip');
     } finally {
       globalThis.fetch = originalFetch;
     }

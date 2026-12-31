@@ -2176,8 +2176,19 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // verifier (pinned `vk2_shielded` / `vk8_shielded`) BEFORE the DO is called.
       // Any client-supplied `proof_verified` flag is stripped and re-attested ONLY
       // after the real Groth16 check succeeds.
+      //
+      // Phase 8B Wave 7C-1 (Suçuk #718 P0 — `/v1/sync` CPU ceiling DoS): shielded
+      // Groth16 verification costs ~2.6 ms per K=8 bundle, and the Free Worker limit
+      // is 10 ms CPU per request. The whole `/v1/sync` call may therefore carry at
+      // most `SHIELDED_MAX_ACTION_WEIGHT` (8) total shielded action weight across the
+      // entire branch (≤ 2 bundles of weight 8, or 4 × K=2) — summed from the actual
+      // `actionWeight` of each parsed bundle, NOT merely `rawShielded.length`.
+      // Both the per-block and the per-request ceilings are enforced here, BEFORE
+      // `resolveShieldedVerifier()` / `verifyBundle()` runs, so an attacker cannot
+      // burn CPU by stuffing many shielded bundles into a large branch.
       const parsedShieldedAll: Array<{ blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundle }> = [];
       const sanitizedBranch: Array<Record<string, unknown>> = [];
+      let totalShieldedWeight = 0;
       for (let bi = 0; bi < branchIn.length; bi++) {
         const item = branchIn[bi] as unknown;
         if (item === null || typeof item !== 'object' || Array.isArray(item)) {
@@ -2195,6 +2206,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           );
         }
         const sanitizedShielded: Array<{ bytes_hex: string; proof_verified: true }> = [];
+        let blockShieldedWeight = 0;
         for (let si = 0; si < rawShielded.length; si++) {
           const s = rawShielded[si] as { bytes_hex?: unknown } | null;
           if (!s || typeof s.bytes_hex !== 'string') {
@@ -2207,6 +2219,20 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} bytes_hex is not valid hex`);
           }
           const parsed = parseShieldedBundle(bundleBytes);
+          blockShieldedWeight += parsed.actionWeight;
+          if (blockShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+            throw new LecError(
+              'E-1112',
+              `SYNC_BRANCH: branch block ${bi + 1} shielded action weight ${blockShieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+            );
+          }
+          totalShieldedWeight += parsed.actionWeight;
+          if (totalShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+            throw new LecError(
+              'E-1112',
+              `SYNC_BRANCH: total shielded action weight ${totalShieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT} per /v1/sync call`,
+            );
+          }
           parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
           sanitizedShielded.push({ bytes_hex: toHex(bundleBytes), proof_verified: true });
         }

@@ -737,6 +737,90 @@ describe('syncBranch fail-closed LECS1 re-verification (Worker Groth16 gate → 
   });
 });
 
+// ═════════════════════════════ 4b) /v1/sync shielded CPU ceiling (Suçuk #718 P0) ═════════════════════════════
+
+describe('POST /v1/sync shielded weight ceiling (Phase 8B Wave 7C-1, Suçuk #718 P0)', () => {
+  it('rejects a multi-block branch whose total shielded weight exceeds 8 BEFORE the verifier is resolved (413 E-1112, zero DO calls)', async () => {
+    // No GATE_WASM_MODULE: reaching `resolveShieldedVerifier()` would answer 503
+    // E-1114 VERIFIER_UNAVAILABLE. A 413 E-1112 therefore proves the weight ceiling
+    // fires BEFORE any verifier/Groth16 work.
+    const F = await makeNode({ GATE_WASM_MODULE: undefined });
+    seedFixtureAnchors(F.tdo.sql);
+    const before = stateSnapshot(F);
+    const bundleHex = toHex(bundle2Bytes);
+    expect(parseShieldedBundle(bundle2Bytes).actionWeight).toBe(2);
+    // 5 blocks × 1 K=2 bundle = total weight 10 > 8. Each block carries 1 bundle
+    // (≤ SHIELDED_MAX_BUNDLES_PER_BLOCK) ⇒ only the total-weight cap catches it.
+    const branch = Array.from({ length: 5 }, () => ({ shielded_bundles: [{ bytes_hex: bundleHex }] }));
+    const res = await workerSync(F, branch);
+    expect(res.status, JSON.stringify(res.body)).toBe(413);
+    expect(res.body!.error.lec_code).toBe('E-1112');
+    expect(res.body!.error.message).toMatch(/total shielded action weight 10 > MAX_ACTION_WEIGHT=8/);
+    expect(F.namespace.countPathPrefix('/internal/sync')).toBe(0);
+    expect(stateSnapshot(F)).toEqual(before);
+
+    // Control: total weight exactly 8 (4 × K=2) clears the ceiling and reaches the
+    // verifier step (503 E-1114 without a wasm module) — never 413.
+    const atCap = await workerSync(F, branch.slice(0, 4));
+    expect(atCap.status, JSON.stringify(atCap.body)).toBe(503);
+    expect(atCap.body!.error.lec_code).toBe('E-1114');
+    expect(F.namespace.countPathPrefix('/internal/sync')).toBe(0);
+    expect(stateSnapshot(F)).toEqual(before);
+  });
+
+  it('rejects a single block with 2 × K=8 shielded bundles (weight 16, rawShielded.length === 2) before verification', async () => {
+    expect(parseShieldedBundle(bundle8Bytes).actionWeight).toBe(8);
+    const hex = toHex(bundle8Bytes);
+    const branch = [{ shielded_bundles: [{ bytes_hex: hex }, { bytes_hex: hex }] }];
+    expect(branch[0]!.shielded_bundles).toHaveLength(2); // count cap alone would admit this shape
+
+    // No-wasm node: 413 (not 503 E-1114) proves the weight gate ran before the verifier.
+    const F = await makeNode({ GATE_WASM_MODULE: undefined });
+    seedFixtureAnchors(F.tdo.sql);
+    const before = stateSnapshot(F);
+    const res = await workerSync(F, branch);
+    expect(res.status, JSON.stringify(res.body)).toBe(413);
+    expect(res.body!.error.lec_code).toBe('E-1112');
+    expect(res.body!.error.message).toMatch(/block 1 shielded action weight 16 > MAX_ACTION_WEIGHT=8/);
+    expect(F.namespace.countPathPrefix('/internal/sync')).toBe(0);
+    expect(stateSnapshot(F)).toEqual(before);
+
+    // Real-verifier node: same 413 before any DO call or state mutation.
+    const G = await makeNode();
+    seedFixtureAnchors(G.tdo.sql);
+    const beforeG = stateSnapshot(G);
+    const res2 = await workerSync(G, branch);
+    expect(res2.status, JSON.stringify(res2.body)).toBe(413);
+    expect(res2.body!.error.lec_code).toBe('E-1112');
+    expect(G.namespace.countPathPrefix('/internal/sync')).toBe(0);
+    expect(stateSnapshot(G)).toEqual(beforeG);
+  });
+
+  it('rejects mixed-weight branches that cross the cap across blocks (2+2+8=12) and lets a single K=8 (weight 8) reach the verifier', async () => {
+    const F = await makeNode({ GATE_WASM_MODULE: undefined });
+    seedFixtureAnchors(F.tdo.sql);
+    const hex2 = toHex(bundle2Bytes);
+    const hex8 = toHex(bundle8Bytes);
+    const mixed = [
+      { shielded_bundles: [{ bytes_hex: hex2 }] },
+      { shielded_bundles: [{ bytes_hex: hex2 }, { bytes_hex: hex8 }] },
+    ];
+    const res = await workerSync(F, mixed);
+    expect(res.status, JSON.stringify(res.body)).toBe(413);
+    expect(res.body!.error.lec_code).toBe('E-1112');
+    // Block 2 internally crosses 8 (2 + 8 = 10) before the per-request total is even reached.
+    expect(res.body!.error.message).toMatch(/block 2 shielded action weight 10 > MAX_ACTION_WEIGHT=8/);
+    expect(F.namespace.countPathPrefix('/internal/sync')).toBe(0);
+
+    // 4 blocks × K=2 (total exactly 8) + 1 K=8 block would be 16; a lone K=8 (8 ≤ 8)
+    // clears the gate and reaches the verifier (503 E-1114 without wasm).
+    const lone = await workerSync(F, [{ shielded_bundles: [{ bytes_hex: hex8 }] }]);
+    expect(lone.status, JSON.stringify(lone.body)).toBe(503);
+    expect(lone.body!.error.lec_code).toBe('E-1114');
+    expect(F.namespace.countPathPrefix('/internal/sync')).toBe(0);
+  });
+});
+
 // ═════════════════════════════ 5) LECBLK2 public-tx branch sync ═════════════════════════════
 
 describe('LECBLK2 public-tx branch sync (virtual UTXO overlay dry-run + atomic apply)', () => {

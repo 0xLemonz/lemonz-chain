@@ -14,6 +14,15 @@
  *                    genesis_hash[32] || u64le(epoch) || u64le(height) ||
  *                    checkpoint_hash[32] || validator_set_root[32])
  *
+ * Phase 8B Wave 7C-1 (Jack #717 — `qc.roots` signing integrity): the optional
+ * `roots` commitment is now bound INSIDE the signed digest under a distinct domain:
+ *   qc_msg = SHA-256("LEC_QC_V2\0" || utf8(chain_id) || u8(network_id) ||
+ *                    genesis_hash[32] || u64le(epoch) || u64le(height) ||
+ *                    checkpoint_hash[32] || validator_set_root[32] || roots[32])
+ * QCs without `roots` keep the exact `LEC_QC_V1` digest, so live finalizer QCs
+ * (height: 7 / finalized_height: 7) remain 100% compatible. A supplied `qc.roots`
+ * can no longer be tampered with outside the 5/7 Ed25519 quorum signature.
+ *
  * aggregate_sig = hex of 7 × 64-byte slots (slot i = validator i, 64 zero
  * bytes for non-signers, signer order = index order). signer_bitmap keeps the
  * existing little-endian bit order (bit i = validator i).
@@ -54,6 +63,7 @@ export interface FinalityQcLike {
   signer_bitmap: string;
   total_validators: number;
   aggregate_sig: string;
+  /** Optional roots commitment; when present it is bound inside the signed digest (`LEC_QC_V2`). */
   roots?: string;
   round?: number;
 }
@@ -119,6 +129,15 @@ export function deriveValidatorSeeds(env: FinalityEnvLike): Uint8Array[] | null 
   const master = env.BOOTSTRAP_VALIDATOR_MASTER_SEED?.trim();
   if (master) {
     const masterBytes = /^[0-9a-fA-F]{64}$/.test(master) ? fromHex(master) : utf8Encode(master);
+    // Phase 8B Wave 7C-1 (Jack #717 — min entropy): fail closed on a short master seed.
+    // 64 hex chars = 32 decoded bytes (the live secret was set with `openssl rand -hex 32`),
+    // otherwise the UTF-8 byte length itself must be >= 32 B.
+    if (masterBytes.length < 32) {
+      throw new LecError(
+        'E-1103',
+        `QC_INVALID: BOOTSTRAP_VALIDATOR_MASTER_SEED must provide at least 32 bytes of entropy (got ${masterBytes.length} B; use 64 hex chars or >= 32 UTF-8 bytes)`,
+      );
+    }
     const seeds: Uint8Array[] = [];
     for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
       seeds.push(sha256(concatBytes([utf8Encode('LEC_BOOTSTRAP_VALIDATOR_KEY_V1'), masterBytes, Uint8Array.from([i])])));
@@ -180,6 +199,9 @@ export async function tryResolveValidatorPubkeys(env: FinalityEnvLike): Promise<
 
 // ───────────────────────────── QC digest / verify / sign ─────────────────────────────
 
+/** Domain tag for a QC digest that includes the `roots` commitment. */
+export const QC_ROOTS_SIGNING_DOMAIN = 'LEC_QC_V2\0';
+
 export interface QcDigestParams {
   chainId: string;
   networkId: number;
@@ -188,6 +210,8 @@ export interface QcDigestParams {
   height: number;
   checkpointHash: string;
   validatorSetRoot: string;
+  /** Optional roots commitment; when supplied it is bound into the digest (V2 domain). */
+  roots?: string;
 }
 
 export function qcMessageDigest(p: QcDigestParams): Uint8Array {
@@ -196,9 +220,13 @@ export function qcMessageDigest(p: QcDigestParams): Uint8Array {
   if (!isHexOfLength(p.genesisHash, 32) || !isHexOfLength(p.checkpointHash, 32) || !isHexOfLength(p.validatorSetRoot, 32)) {
     throw new LecError('E-1103', 'QC_INVALID: 32-byte hex field expected');
   }
+  const roots = p.roots === undefined || p.roots === null ? null : p.roots;
+  if (roots !== null && !isHexOfLength(roots, 32)) {
+    throw new LecError('E-1103', 'QC_INVALID: qc.roots must be 32-byte hex');
+  }
   return sha256(
     concatBytes([
-      utf8Encode(QC_SIGNING_DOMAIN),
+      utf8Encode(roots === null ? QC_SIGNING_DOMAIN : QC_ROOTS_SIGNING_DOMAIN),
       utf8Encode(p.chainId),
       Uint8Array.from([p.networkId & 0xff]),
       fromHex(p.genesisHash),
@@ -206,6 +234,7 @@ export function qcMessageDigest(p: QcDigestParams): Uint8Array {
       u64le(BigInt(p.height)),
       fromHex(p.checkpointHash),
       fromHex(p.validatorSetRoot),
+      ...(roots === null ? [] : [fromHex(roots)]),
     ]),
   );
 }
@@ -264,6 +293,12 @@ export async function verifyFinalityQc(qc: FinalityQcLike, ctx: VerifyQcContext)
   if (qc.epoch !== Math.floor(qc.height / EPOCH_BLOCKS)) {
     return fail(`QC_EPOCH_MISMATCH: epoch ${qc.epoch} != floor(${qc.height}/${EPOCH_BLOCKS})`);
   }
+  // Phase 8B Wave 7C-1 (Jack #717): `qc.roots` is part of the signed digest (V2 domain)
+  // when present — a malformed value is rejected fail-closed.
+  const rootsPresent = qc.roots !== undefined && qc.roots !== null;
+  if (rootsPresent && (typeof qc.roots !== 'string' || !isHexOfLength(qc.roots, 32))) {
+    return fail('QC_BAD_ROOTS: qc.roots must be 32-byte hex when present');
+  }
   const pubkeys = ctx.validatorPubkeys;
   if (!pubkeys || pubkeys.length !== BOOTSTRAP_VALIDATORS) {
     return fail('QC_VALIDATORS_UNCONFIGURED: BOOTSTRAP_VALIDATORS / validator seed secret is not configured');
@@ -290,6 +325,7 @@ export async function verifyFinalityQc(qc: FinalityQcLike, ctx: VerifyQcContext)
     height: qc.height,
     checkpointHash: qc.checkpoint_hash.toLowerCase(),
     validatorSetRoot: qc.validator_set_root.toLowerCase(),
+    ...(rootsPresent ? { roots: (qc.roots as string).toLowerCase() } : {}),
   });
   const bitmapBytes = fromHex(qc.signer_bitmap);
   const seenSig = new Set<string>();
@@ -322,6 +358,8 @@ export interface BuildQcParams {
   height: number;
   hash: string;
   seeds: Uint8Array[];
+  /** Optional roots commitment; when present it is signed inside the digest (`LEC_QC_V2`). */
+  roots?: string;
   /** Epoch defaults to `floor(height / EPOCH_BLOCKS)`. */
   epoch?: number;
 }
@@ -336,6 +374,7 @@ export async function buildFinalityQc(p: BuildQcParams): Promise<FinalityQcLike>
   if (p.seeds.length !== BOOTSTRAP_VALIDATORS) {
     throw new LecError('E-1103', `QC_INVALID: ${BOOTSTRAP_VALIDATORS} validator seeds required to build a QC`);
   }
+  const roots = p.roots === undefined || p.roots === null ? undefined : p.roots.toLowerCase();
   const digest = qcMessageDigest({
     chainId: p.chainId,
     networkId: p.networkId,
@@ -344,6 +383,7 @@ export async function buildFinalityQc(p: BuildQcParams): Promise<FinalityQcLike>
     height: p.height,
     checkpointHash: p.hash.toLowerCase(),
     validatorSetRoot: p.validatorSetRoot.toLowerCase(),
+    ...(roots !== undefined ? { roots } : {}),
   });
   const slots: Uint8Array[] = [];
   const bitmap = new Uint8Array(Math.ceil(BOOTSTRAP_VALIDATORS / 8));
@@ -365,6 +405,7 @@ export async function buildFinalityQc(p: BuildQcParams): Promise<FinalityQcLike>
     signer_bitmap: toHex(bitmap),
     total_validators: BOOTSTRAP_VALIDATORS,
     aggregate_sig: toHex(agg),
+    ...(roots !== undefined ? { roots } : {}),
     round: 0,
   };
 }

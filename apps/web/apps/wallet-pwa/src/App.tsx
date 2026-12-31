@@ -53,6 +53,8 @@ import {
   type PublicAccountResponse,
   type PublicAddressCheck,
   type PublicEd25519Keypair,
+  type ShieldedParamsResponse,
+  type ShieldedStatusResponse,
   type TransportConfig,
   type VaultInfo,
   type ViewingKeyExportAck,
@@ -93,12 +95,14 @@ import {
   PublicSendCard,
   ReceiveScreen,
   SendScreen,
+  ShieldedPoolCard,
   UnlockWalletScreen,
   VaultScreen,
   type BalanceView,
   type FaucetUiState,
   type GraftingInfo,
   type PublicSendStatus,
+  type ShieldedSubmitUiState,
 } from './screens';
 import { DEFAULT_WALLET_NETWORK_ID } from './network';
 
@@ -148,6 +152,14 @@ export default function App() {
   const [pubAmount, setPubAmount] = useState('');
   const [pubSendStatus, setPubSendStatus] = useState<PublicSendStatus>({ phase: 'idle' });
   const [pubSendBusy, setPubSendBusy] = useState(false);
+  // Phase 8B Wave 5 — live Shielded pool status + params + raw LECS1 submit state.
+  const [shieldedStatus, setShieldedStatus] = useState<ShieldedStatusResponse | null>(null);
+  const [shieldedStatusError, setShieldedStatusError] = useState<string | null>(null);
+  const [shieldedParams, setShieldedParams] = useState<ShieldedParamsResponse | null>(null);
+  const [shieldedParamsError, setShieldedParamsError] = useState<string | null>(null);
+  const [shieldedLoading, setShieldedLoading] = useState(false);
+  const [shieldedSubmitBusy, setShieldedSubmitBusy] = useState(false);
+  const [shieldedSubmitState, setShieldedSubmitState] = useState<ShieldedSubmitUiState>({ phase: 'idle' });
   const [liveNode, setLiveNode] = useState<CloudStatusResponse | null>(null);
   const [liveNodeError, setLiveNodeError] = useState<string | null>(null);
   // Phase 8 Wave 4 (P2): single-flight /v1/status refresh shared by the card Refresh button,
@@ -396,6 +408,70 @@ export default function App() {
       cancelled = true;
     };
   }, [transport, trustTick, publicAddress]);
+
+  // Phase 8B Wave 5 — live Shielded pool status (`/v1/shielded/status`) + pinned params (`/v1/shielded/params`).
+  const refreshShielded = async (): Promise<void> => {
+    if (transport.trustState === 'blocked') {
+      setShieldedStatus(null);
+      setShieldedStatusError('E-0501');
+      setShieldedParams(null);
+      setShieldedParamsError('E-0501');
+      return;
+    }
+    setShieldedLoading(true);
+    try {
+      const st = await new IndexerClient(transport).shieldedStatus();
+      setShieldedStatus(st);
+      setShieldedStatusError(null);
+    } catch (e) {
+      if (!isAbortError(e)) {
+        setShieldedStatus(null);
+        setShieldedStatusError(fetchErrorCode(e, 'E-0404'));
+      }
+    }
+    try {
+      const p = await new IndexerClient(transport).shieldedParams();
+      setShieldedParams(p);
+      setShieldedParamsError(null);
+    } catch (e) {
+      if (!isAbortError(e)) {
+        setShieldedParams(null);
+        setShieldedParamsError(fetchErrorCode(e, 'E-0404'));
+      }
+    }
+    setShieldedLoading(false);
+  };
+
+  useEffect(() => {
+    void refreshShielded();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transport, trustTick]);
+
+  const handleShieldedSubmit = async (bytes: Uint8Array) => {
+    if (transport.trustState === 'blocked') {
+      setShieldedSubmitState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    setShieldedSubmitBusy(true);
+    setShieldedSubmitState({ phase: 'submitting' });
+    try {
+      const res = await new IndexerClient(transport).submitShieldedBundle(bytes);
+      setShieldedSubmitState({ phase: 'ok', response: res });
+      await refreshShielded();
+    } catch (e) {
+      if (isAbortError(e)) {
+        setShieldedSubmitBusy(false);
+        return;
+      }
+      const err = e as { message?: string };
+      setShieldedSubmitState({
+        phase: 'error',
+        errorCode: fetchErrorCode(e, 'E-0404'),
+        errorMessage: err?.message ?? String(e),
+      });
+    }
+    setShieldedSubmitBusy(false);
+  };
 
   // Tab-resume recovery (#8599): returning to the tab refreshes node status + balances once.
   useEffect(() => {
@@ -1355,6 +1431,7 @@ export default function App() {
         <ul className="list-disc space-y-1 ps-4">
           <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status؛ فاست فقط آدرس عمومی دریافت را می‌فرستد — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status; the faucet sends only your public receiving address — never /v1/tx/{txid}.'}</li>
           <li>{lang === 'fa' ? 'LEC عمومی (tut…): خواندن /v1/public/account و ارسال /v1/submit با تراکنش امضاشدهٔ LECT1 — شفاف، نه محرمانه؛ هرگز /v1/tx/{txid}.' : 'Public LEC (tut…): reads /v1/public/account and submits the signed LECT1 tx to /v1/submit — transparent, not private; still never /v1/tx/{txid}.'}</li>
+          <li>{lang === 'fa' ? 'استخر محرمانه: خواندن /v1/shielded/status و /v1/shielded/params؛ ارسال باندل خام LECS1 فقط همان بایت‌ها را به /v1/submit می‌فرستد — بدون اثبات ساختگی.' : 'Shielded pool: reads /v1/shielded/status and /v1/shielded/params; submitting a raw LECS1 bundle sends only those bytes to /v1/submit — no fabricated proof.'}</li>
           <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
           <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
         </ul>
@@ -1453,6 +1530,20 @@ export default function App() {
             onRefresh={() => {
               void refreshNodeStatus();
             }}
+          />
+          <ShieldedPoolCard
+            lang={lang}
+            status={shieldedStatus}
+            statusError={shieldedStatusError}
+            params={shieldedParams}
+            paramsError={shieldedParamsError}
+            loading={shieldedLoading}
+            blocked={trustState === 'blocked'}
+            onRefresh={() => void refreshShielded()}
+            onSubmit={(bytes) => void handleShieldedSubmit(bytes)}
+            submitBusy={shieldedSubmitBusy}
+            submitState={shieldedSubmitState}
+            onClearSubmitState={() => setShieldedSubmitState({ phase: 'idle' })}
           />
           <PublicLecCard
             lang={lang}

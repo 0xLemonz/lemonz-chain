@@ -30,6 +30,9 @@ export const LIVE_PROXY_HEADERS = {
  * and silently dropped every other `X-LEC-*` header ⇒ the explorer showed `load: —`.
  * `cache-control` stays the proxy's own `no-store` (never cache live breaker state).
  */
+/** Phase 8B Wave 5 — shielded pool GET routes explicitly allowed through the explorer proxy. */
+export const ALLOWED_SHIELDED_GET_PATHS: readonly string[] = ['/v1/shielded/status', '/v1/shielded/params'];
+
 const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-load',
   'x-lec-quota',
@@ -144,6 +147,16 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
   }
   if (url.pathname.startsWith('/v1/tx/')) {
     return jsonError(403, 'E-0404', 'tx lookup by id is not proxied; decode compact data locally');
+  }
+  // Phase 8B Wave 5 — explicit shielded read allowlist: only the two live
+  // shielded GET routes are proxied (no query string needed, none allowed).
+  if (url.pathname.startsWith('/v1/shielded/')) {
+    if (!ALLOWED_SHIELDED_GET_PATHS.includes(url.pathname)) {
+      return jsonError(404, 'E-0404', `shielded route ${url.pathname} is not proxied`);
+    }
+    if (url.search !== '') {
+      return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
+    }
   }
   for (const key of url.searchParams.keys()) {
     if (/viewkey|view_key|ivk|ovk|fvk|seed|mnemonic|spend_key|tx_key/i.test(key)) {

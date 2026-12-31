@@ -186,6 +186,53 @@ describe('explorer live indexer Pages Function proxy (/v1/*)', () => {
     expect(evil.headers.get('x-robots-tag')).toBeNull();
   });
 
+  it('Phase 8B Wave 5 — explicitly allows GET /v1/shielded/status and /v1/shielded/params (no query string)', async () => {
+    for (const path of ['/v1/shielded/status', '/v1/shielded/params']) {
+      let seenUrl = '';
+      let seenInit: RequestInit | undefined;
+      const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        seenUrl = String(input);
+        seenInit = init;
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch;
+      const res = await handleProxy(makeRequest(`https://lemonz-explorer-6zt.pages.dev${path}`), { fetchImpl });
+      expect(res.status).toBe(200);
+      expect(seenUrl).toBe(`${LIVE_INDEXER_BASE}${path}`);
+      expect(seenInit?.method).toBe('GET');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+    }
+  });
+
+  it('Phase 8B Wave 5 — refuses unknown /v1/shielded/* routes (404) and query strings on shielded routes (400) without calling upstream', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    const unknown = await handleProxy(makeRequest('https://lemonz-explorer-6zt.pages.dev/v1/shielded/prove'), { fetchImpl });
+    expect(unknown.status).toBe(404);
+    expect(((await unknown.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-0404');
+
+    const query = await handleProxy(makeRequest('https://lemonz-explorer-6zt.pages.dev/v1/shielded/status?x=1'), { fetchImpl });
+    expect(query.status).toBe(400);
+    expect(((await query.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-0903');
+    expect(called).toBe(false);
+  });
+
+  it('Phase 8B Wave 5 — the Explorer proxy stays read-only: POST /v1/submit and POST /v1/shielded/status are 405 without upstream calls', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    for (const path of ['/v1/submit', '/v1/shielded/status', '/v1/shielded/params']) {
+      const res = await handleProxy(makeRequest(`https://lemonz-explorer-6zt.pages.dev${path}`, { method: 'POST', body: '{}' }), { fetchImpl });
+      expect(res.status).toBe(405);
+      expect(res.headers.get('allow')).toBe('GET');
+    }
+    expect(called).toBe(false);
+  });
+
   it('exported onRequest wires Cloudflare Pages context and env override to the handler', async () => {
     let seenUrl = '';
     // onRequest uses global fetch; use a minimal stub for this wiring test.

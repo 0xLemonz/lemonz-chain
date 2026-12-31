@@ -273,13 +273,14 @@ export function BlockFeed({
       {blocks.length > 0 ? (
         <>
           <div className="hidden overflow-x-auto sm:block">
-            <table className="w-full min-w-[560px] border-collapse text-start text-xs">
+            <table className="w-full min-w-[640px] border-collapse text-start text-xs">
             <thead>
               <tr className="border-b border-borderSubtle text-[10px] uppercase tracking-wide text-fg3">
                 <th className="py-1.5 pe-2">height</th>
                 <th className="py-1.5 pe-2">hash</th>
                 <th className="py-1.5 pe-2">epoch</th>
                 <th className="py-1.5 pe-2">txs</th>
+                <th className="py-1.5 pe-2">shielded (b / lf)</th>
                 <th className="py-1.5 pe-2">finality</th>
                 <th className="py-1.5">timestamp</th>
               </tr>
@@ -304,6 +305,12 @@ export function BlockFeed({
                   </td>
                   <td className="py-2 pe-2 font-mono tabular-nums text-fg2">
                     <bdi dir="ltr">{b.txs.length}</bdi>
+                  </td>
+                  <td className="py-2 pe-2 font-mono tabular-nums text-violet" data-testid="feed-shielded">
+                    <bdi dir="ltr">
+                      {typeof b.shielded_bundle_count === 'number' ? b.shielded_bundle_count : '—'} /{' '}
+                      {typeof b.shielded_leaf_count === 'number' ? b.shielded_leaf_count : '—'}
+                    </bdi>
                   </td>
                   <td className="py-2 pe-2">
                     <FinalityBadge finality={b.finality} />
@@ -337,6 +344,13 @@ export function BlockFeed({
                   </span>
                   <span>
                     txs <bdi dir="ltr" className="font-mono tabular-nums text-fg2">{b.txs.length}</bdi>
+                  </span>
+                  <span className="text-violet" data-testid="feed-card-shielded">
+                    shielded{' '}
+                    <bdi dir="ltr" className="font-mono tabular-nums">
+                      {typeof b.shielded_bundle_count === 'number' ? b.shielded_bundle_count : '—'} b /{' '}
+                      {typeof b.shielded_leaf_count === 'number' ? b.shielded_leaf_count : '—'} lf
+                    </bdi>
                   </span>
                   <span className="ms-auto font-mono tabular-nums">
                     <bdi dir="ltr">{b.timestamp}</bdi>
@@ -765,6 +779,11 @@ export interface BlockDetailBlock {
   note_root?: string;
   note_tree_size?: number;
   value_pools_root?: string;
+  /** Phase 8B Wave 3/4 — `LECS1` shielded bundles/leaves admitted at this height. */
+  shielded_bundle_count?: number;
+  shielded_leaf_count?: number;
+  body_root?: string;
+  block_id?: string;
   txs: unknown[];
 }
 
@@ -823,6 +842,23 @@ export function BlockDetailCard({
             <bdi dir="ltr" className="font-mono tabular-nums">{block.note_tree_size ?? '—'}</bdi> · txs{' '}
             <bdi dir="ltr" className="font-mono tabular-nums">{block.txs.length}</bdi>
           </div>
+          {typeof block.shielded_bundle_count === 'number' || typeof block.shielded_leaf_count === 'number' ? (
+            <div className="text-violet" data-testid="block-shielded-counts">
+              shielded bundles{' '}
+              <bdi dir="ltr" className="font-mono tabular-nums">
+                {typeof block.shielded_bundle_count === 'number' ? block.shielded_bundle_count : '—'}
+              </bdi>{' '}
+              · shielded leaves{' '}
+              <bdi dir="ltr" className="font-mono tabular-nums">
+                {typeof block.shielded_leaf_count === 'number' ? block.shielded_leaf_count : '—'}
+              </bdi>
+            </div>
+          ) : null}
+          {block.body_root ? (
+            <div data-testid="block-body-root">
+              body_root <bdi dir="ltr" className="break-all font-mono">{block.body_root}</bdi>
+            </div>
+          ) : null}
           {publicTxs.length > 0 ? (
             <div className="mt-2 rounded-field border border-warning/50 bg-warning/5 p-2" data-testid="block-public-txs">
               <div className="flex flex-wrap items-center gap-2">

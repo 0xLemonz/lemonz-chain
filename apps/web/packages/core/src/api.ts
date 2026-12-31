@@ -113,6 +113,11 @@ export interface HeaderResponse {
   nullifier_tree_size?: number;
   finality_state?: 'FINALIZED_QC' | 'POW_UNFINALIZED' | string;
   validator_bitmap?: string;
+  /** Phase 8B Wave 3/4 — per-height shielded bundle/leaf counts + body commitment. */
+  shielded_bundle_count?: number;
+  shielded_leaf_count?: number;
+  body_root?: string;
+  block_id?: string;
 }
 
 export interface CompactBlockMetadataJson {
@@ -140,6 +145,13 @@ export interface CompactBlockJson {
   finality: string;
   /** Raw wire field (the live indexer emits `finality_state`). */
   finality_state?: string;
+  /** Phase 8B Wave 3/4 — `LECS1` shielded bundles admitted at this height. */
+  shielded_bundle_count?: number;
+  /** Phase 8B Wave 3 — `cm_out` leaves inserted into the BN254 NCT at this height. */
+  shielded_leaf_count?: number;
+  /** Phase 8B Wave 4 — committed block body root + body-committed block id. */
+  body_root?: string;
+  block_id?: string;
   /** Raw wire nested metadata (the live indexer emits this shape). */
   metadata?: CompactBlockMetadataJson;
   txs: Array<{
@@ -211,6 +223,10 @@ export function normalizeCompactBlockJson(raw: CompactBlockJson): CompactBlockJs
   };
   if (noteRoot !== undefined) out.note_root = noteRoot;
   if (nullifierRoot !== undefined) out.nullifier_root = nullifierRoot;
+  if (typeof raw.shielded_bundle_count === 'number' && Number.isFinite(raw.shielded_bundle_count)) out.shielded_bundle_count = raw.shielded_bundle_count;
+  if (typeof raw.shielded_leaf_count === 'number' && Number.isFinite(raw.shielded_leaf_count)) out.shielded_leaf_count = raw.shielded_leaf_count;
+  if (typeof raw.body_root === 'string' && raw.body_root) out.body_root = raw.body_root;
+  if (typeof raw.block_id === 'string' && raw.block_id) out.block_id = raw.block_id;
   if (noteTreeSize !== undefined) out.note_tree_size = noteTreeSize;
   if (nullifierTreeSize !== undefined) out.nullifier_tree_size = nullifierTreeSize;
   if (valuePoolsRoot !== undefined) out.value_pools_root = valuePoolsRoot;
@@ -294,7 +310,68 @@ export interface CloudStatusResponse {
   public_utxo_supply_lem?: string | number;
   faucet_minted_lem?: string | number;
   public_tx_count?: number;
+  /** Phase 8B — live BN254 Groth16 shielded pool (GET /v1/shielded/status mirrors these). */
+  shielded_circuit_version?: number;
+  shielded_domain_id?: number;
+  shielded_setup_label?: string;
+  shielded_note_tree_size?: number;
+  shielded_note_root?: string;
+  shielded_nullifier_count?: number;
+  shielded_valid_anchor_count?: number;
   ts?: number;
+}
+
+/** `GET /v1/shielded/status` — live shielded (BN254 Groth16 `LECS1`) chain + mempool status. */
+export interface ShieldedStatusResponse {
+  ok: boolean;
+  height?: number;
+  shielded_circuit_version?: number;
+  shielded_domain_id?: number;
+  /** Canonical BN254 Poseidon1 NCT state (depth 32). */
+  shielded_note_tree_size?: number;
+  shielded_note_root?: string;
+  note_tree_size?: number;
+  note_root?: string;
+  shielded_nullifier_count?: number;
+  shielded_valid_anchor_count?: number;
+  shielded_subtree_count?: number;
+  shielded_tx_count?: number;
+  shielded_block_count?: number;
+  shielded_last_height?: number | null;
+  shielded_pending_count?: number;
+  shielded_pending_includable?: number;
+  shielded_pending_nullifier_reservations?: number;
+  ts?: number;
+}
+
+/** `GET /v1/shielded/params` — pinned shielded circuit / Poseidon / NCT params (no chain state). */
+export interface ShieldedParamsResponse {
+  ok: boolean;
+  shielded_circuit_version?: number;
+  shielded_chain_id?: number;
+  shielded_domain_id?: number;
+  shielded_setup_label?: string;
+  shielded_wire_magic?: string;
+  shielded_wire_version?: number;
+  shielded_bundle_kinds?: number[];
+  shielded_public_inputs?: Record<string, number>;
+  vk2_shielded_sha256?: string;
+  vk8_shielded_sha256?: string;
+  empty_root_bn254?: string;
+  empty_roots_vector_sha256?: string;
+  poseidon_params_sha256?: string;
+  value_model?: string;
+}
+
+/** `POST /v1/submit` (LECS1 binary, Content-Type: application/lecs1) — accepted into the shielded mempool. */
+export interface ShieldedSubmitResponse {
+  ok: boolean;
+  txid?: string;
+  state?: 'accepted' | string;
+  bundleKind?: number;
+  actionWeight?: number;
+  verified?: boolean;
+  duplicate?: boolean;
 }
 
 export interface CloudPowWindowEntry {
@@ -885,9 +962,57 @@ export class IndexerClient {
         throw new IndexerError('E-0106', 'LECT1 tx magic mismatch', 0);
       }
     }
-    const res = await this.transport.fetch('/v1/submit', {
+    return this.postBinary<PublicSubmitResponse>('/v1/submit', bytes, 'application/lect1', opts);
+  }
+
+  // ---- Phase 8B — Shielded pool (`LECS1`, BN254 Groth16) endpoints --------------------
+
+  /** `GET /v1/shielded/status` — live shielded NCT size/root, nullifiers, tx/block counts, mempool. */
+  shieldedStatus(opts: IndexerRequestOptions = {}): Promise<ShieldedStatusResponse> {
+    return this.getJson<ShieldedStatusResponse>('/v1/shielded/status', opts);
+  }
+
+  /** `GET /v1/shielded/params` — pinned vk2/vk8 hashes, domain id, setup label, empty root. */
+  shieldedParams(opts: IndexerRequestOptions = {}): Promise<ShieldedParamsResponse> {
+    return this.getJson<ShieldedParamsResponse>('/v1/shielded/params', opts);
+  }
+
+  /**
+   * `POST /v1/submit` — submit a raw `LECS1` shielded bundle (binary wire,
+   * `Content-Type: application/lecs1`). The edge re-verifies the BN254 Groth16 proof
+   * through the pinned gate before enqueueing it in the shielded mempool. This client
+   * only checks the wire header/length locally; it never invents a proof.
+   */
+  async submitShieldedBundle(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<ShieldedSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 404 || bytes.length > 1172) {
+      throw new IndexerError('E-0106', 'LECS1 bundle bytes must be 404..1172 B', 0);
+    }
+    for (let i = 0; i < 5; i++) {
+      if (bytes[i] !== 'LECS1'.charCodeAt(i)) {
+        throw new IndexerError('E-0106', 'LECS1 bundle magic mismatch', 0);
+      }
+    }
+    const kind = bytes[6];
+    if (bytes[5] !== 1 || (kind !== 2 && kind !== 8) || bytes[7] !== 0) {
+      throw new IndexerError('E-0106', 'LECS1 wire header invalid (version 1, kind 2|8, flags 0)', 0);
+    }
+    const expected = 148 + 128 * kind;
+    if (bytes.length !== expected) {
+      throw new IndexerError('E-0106', `LECS1 bundle length ${bytes.length} B != ${expected} B for kind ${kind}`, 0);
+    }
+    return this.postBinary<ShieldedSubmitResponse>('/v1/submit', bytes, 'application/lecs1', opts);
+  }
+
+  /** Shared binary POST handler for `/v1/submit` (`LECT1` + `LECS1`): telemetry + fail-closed errors. */
+  private async postBinary<T>(
+    path: string,
+    bytes: Uint8Array,
+    contentType: string,
+    opts: IndexerRequestOptions = {},
+  ): Promise<T> {
+    const res = await this.transport.fetch(path, {
       method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/lect1' },
+      headers: { Accept: 'application/json', 'Content-Type': contentType },
       body: bytes as unknown as BodyInit,
       signal: opts.signal,
     });
@@ -905,12 +1030,12 @@ export class IndexerClient {
       retryAfterSec: parseRetryAfter(res.headers.get('retry-after')),
       etag: res.headers.get('etag'),
       status: res.status,
-      path: '/v1/submit',
+      path,
       at: Date.now(),
     };
     let body: unknown = null;
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-    if (contentType === '' || contentType.includes('json') || contentType.includes('text/plain')) {
+    const resContentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (resContentType === '' || resContentType.includes('json') || resContentType.includes('text/plain')) {
       try {
         body = await res.json();
       } catch {
@@ -935,7 +1060,7 @@ export class IndexerClient {
     if (body === null || typeof body !== 'object') {
       throw new IndexerError('E-0404', 'indexer returned a non-JSON response', res.status);
     }
-    return body as PublicSubmitResponse;
+    return body as T;
   }
 
   // ---- Cloud-LEC (apps/cloud) endpoints -------------------------------------------------

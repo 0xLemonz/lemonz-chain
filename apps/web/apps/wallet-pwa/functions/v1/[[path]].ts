@@ -16,7 +16,11 @@
  *     · `POST /v1/faucet`: `Content-Type: application/json` + shape gate + ACTUAL streamed
  *       byte cap of 1,024 B (Content-Length is never trusted),
  *     · `POST /v1/submit`: `Content-Type: application/lect1` + cheap `LECT1` transfer magic gate
- *       + ACTUAL streamed byte cap of 8,192 B (mirrors `LECT1_MAX_TX_BYTES`),
+ *       + ACTUAL streamed byte cap of 8,192 B (mirrors `LECT1_MAX_TX_BYTES`), OR
+ *       `Content-Type: application/lecs1` + cheap `LECS1` shielded bundle wire gate
+ *       (magic, version 1, kind 2|8, flags 0, exact length, total_len trailer)
+ *       + ACTUAL streamed byte cap of 1,172 B (mirrors `SHIELDED_MAX_BUNDLE_BYTES`);
+ *       JSON is always rejected with 415,
  *     · `redirect: 'manual'` and all 3xx rejected.
  * - `GET /v1/public/account` is allowlisted with a strict query allowlist
  *   (`address` = `tut1…` 46-char transparent testnet address OR `account_id` = 40 hex).
@@ -33,6 +37,9 @@ export const LIVE_PROXY_HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'cross-origin-resource-policy': 'same-origin',
+  // Wave 5 security checklist (Bob #710 / Suçuk #711): proxied responses stay out of
+  // search indexes; no `Access-Control-Allow-Origin: *` is ever added (same-origin only).
+  'x-robots-tag': 'noindex, nofollow',
 } as const;
 
 /** Actual streamed byte cap for `POST /v1/faucet` (wallet sends its compact 45/46-char testnet `tut…` public receiving address, ~60 B JSON; the 2.7 kB shielded `zut…` form is intentionally rejected here). */
@@ -44,9 +51,21 @@ export const MAX_SUBMIT_PROXY_BODY_BYTES = 8192;
 /** Canonical LECT1 transfer wire content type (binary); JSON is NOT accepted on /v1/submit. */
 export const SUBMIT_PROXY_CONTENT_TYPE = 'application/lect1';
 
+/** Canonical LECS1 shielded (BN254 Groth16) bundle content type on `POST /v1/submit`. */
+export const SHIELDED_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecs1';
+
 /** Minimum LECT1 transfer wire: base(51) + 1 input(130) + 1 output(28) + trailer(4). */
 export const MIN_LECT1_TRANSFER_BYTES = 51 + 130 + 28 + 4;
 const LECT1_MAGIC = 'LECT1';
+
+/**
+ * LECS1 shielded bundle wire caps (mirror `apps/cloud/src/shielded-v1.ts`):
+ * header(16) + proof(128) + K×action(128) + trailer(4) ⇒ K=2 → 404 B, K=8 → 1,172 B.
+ */
+export const SHIELDED_MAX_BUNDLE_BYTES = 16 + 128 + 8 * 128 + 4; // 1,172
+export const SHIELDED_MIN_BUNDLE_BYTES = 16 + 128 + 2 * 128 + 4; // 404
+export const SHIELDED_BUNDLE_KINDS: readonly number[] = [2, 8];
+const LECS1_MAGIC = 'LECS1';
 
 /** Query parameters allowlisted on `GET /v1/public/account`. */
 export const PUBLIC_ACCOUNT_QUERY_KEYS: readonly string[] = ['address', 'account_id'];
@@ -79,6 +98,8 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/subtrees',
   '/v1/faucet/balance',
   '/v1/public/account',
+  '/v1/shielded/status',
+  '/v1/shielded/params',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [/^\/v1\/headers\/\d+$/, /^\/v1\/bundles\/\d+$/];
 
@@ -403,8 +424,11 @@ async function handleSubmitPost(
     return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
   }
   const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (ct === SHIELDED_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldedSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
+  }
   if (ct !== SUBMIT_PROXY_CONTENT_TYPE) {
-    return jsonError(415, 'E-0903', `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}`);
+    return jsonError(415, 'E-0903', `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE} or ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}`);
   }
   const declared = request.headers.get('content-length');
   if (declared !== null) {
@@ -440,6 +464,78 @@ async function handleSubmitPost(
     {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': SUBMIT_PROXY_CONTENT_TYPE },
+      body: bytes as unknown as BodyInit,
+    },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
+function readU32LE(bytes: Uint8Array, off: number): number {
+  return (bytes[off]! | (bytes[off + 1]! << 8) | (bytes[off + 2]! << 16) | (bytes[off + 3]! << 24)) >>> 0;
+}
+
+/**
+ * `POST /v1/submit` with `Content-Type: application/lecs1` — raw shielded bundle.
+ * Same-origin/query gates already ran in `handleSubmitPost`; here we enforce the
+ * LECS1 byte cap (declared + ACTUAL streamed) and the cheap wire header gate
+ * (magic, version, kind, flags, exact length, total_len trailer) before forwarding.
+ * The edge re-parses, checks policy and verifies the BN254 Groth16 proof itself.
+ */
+async function handleShieldedSubmit(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > SHIELDED_MAX_BUNDLE_BYTES) {
+      return jsonError(413, 'E-1106', `shielded bundle exceeds ${SHIELDED_MAX_BUNDLE_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, SHIELDED_MAX_BUNDLE_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `shielded bundle exceeds ${SHIELDED_MAX_BUNDLE_BYTES} B`);
+  }
+  if (bytes.length < SHIELDED_MIN_BUNDLE_BYTES) {
+    return jsonError(400, 'E-1103', `LECS1 bundle truncated (${bytes.length} B < ${SHIELDED_MIN_BUNDLE_BYTES} B)`);
+  }
+  for (let i = 0; i < LECS1_MAGIC.length; i++) {
+    if (bytes[i] !== LECS1_MAGIC.charCodeAt(i)) {
+      return jsonError(400, 'E-1103', 'bundle magic invalid, expected LECS1');
+    }
+  }
+  if (bytes[5] !== 1) {
+    return jsonError(400, 'E-1103', 'LECS1 wire version must be 1');
+  }
+  const kind = bytes[6]!;
+  if (!SHIELDED_BUNDLE_KINDS.includes(kind)) {
+    return jsonError(400, 'E-1103', `unsupported LECS1 bundle kind ${kind} (expected 2 or 8)`);
+  }
+  if (bytes[7] !== 0) {
+    return jsonError(400, 'E-1103', 'LECS1 reserved flags byte must be 0');
+  }
+  const expectedLen = 148 + 128 * kind;
+  if (bytes.length !== expectedLen) {
+    return jsonError(400, 'E-1103', `LECS1 bundle length ${bytes.length} B != ${expectedLen} B for kind ${kind}`);
+  }
+  if (readU32LE(bytes, bytes.length - 4) !== bytes.length) {
+    return jsonError(400, 'E-1103', 'LECS1 total_len trailer does not match byte length');
+  }
+  const target = `${upstreamBase}${url.pathname}`;
+  return fetchUpstream(
+    target,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': SHIELDED_SUBMIT_PROXY_CONTENT_TYPE },
       body: bytes as unknown as BodyInit,
     },
     fetchImpl,
@@ -485,6 +581,9 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   if (url.pathname === '/v1/public/account') {
     const qErr = validatePublicAccountQuery(url);
     if (qErr) return qErr;
+  }
+  if ((url.pathname === '/v1/shielded/status' || url.pathname === '/v1/shielded/params') && url.search !== '') {
+    return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
   }
 
   const target = `${upstreamBase}${validated.path}${validated.search}`;

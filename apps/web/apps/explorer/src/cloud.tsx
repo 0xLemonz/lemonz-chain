@@ -22,6 +22,8 @@ import {
   type CloudPowWindowEntry,
   type CloudStatusResponse,
   type Lang,
+  type ShieldedParamsResponse,
+  type ShieldedStatusResponse,
 } from '@lec/core';
 import {
   Banner,
@@ -365,6 +367,213 @@ export function NodeStatusCard({
         </>
       )}
     </StatusCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 8B Wave 5 — Shielded pool panel (/v1/shielded/status + /v1/shielded/params)
+// ---------------------------------------------------------------------------------------------
+
+export const SHIELDED_SETUP_LABEL_FALLBACK = 'single-party testnet setup (NOT mainnet MPC ceremony)';
+
+export function ShieldedPanel({
+  status,
+  statusError,
+  params,
+  paramsError,
+  lang = 'en',
+  onRetry,
+}: {
+  status: ShieldedStatusResponse | null;
+  statusError: string | null;
+  params: ShieldedParamsResponse | null;
+  paramsError: string | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const fa = lang === 'fa';
+  const setupLabel =
+    typeof params?.shielded_setup_label === 'string' && params.shielded_setup_label.trim()
+      ? params.shielded_setup_label.trim()
+      : SHIELDED_SETUP_LABEL_FALLBACK;
+  const dash = <UnknownDash />;
+  const noteRoot =
+    typeof status?.shielded_note_root === 'string' && /^[0-9a-fA-F]{64}$/.test(status.shielded_note_root)
+      ? status.shielded_note_root
+      : null;
+  return (
+    <SectionCard
+      title={fa ? 'استخر محرمانه BN254 Groth16 (/v1/shielded/status)' : 'Shielded pool — BN254 Groth16 (/v1/shielded/status)'}
+      subtitle={
+        fa
+          ? 'وضعیت زندهٔ درخت یادداشت BN254 (عمق ۳۲)، نوليفایرها، تراکنش‌ها و بلاک‌های محرمانه LECS1'
+          : 'Live BN254 Poseidon1 note tree (depth 32), nullifiers, shielded txs and LECS1 blocks'
+      }
+      testId="shielded-panel"
+      actions={
+        <>
+          <span
+            data-testid="shielded-setup-badge"
+            title={
+              fa
+                ? 'کلیدهای پین‌شده از تنظیم تست‌نت تک‌نفره‌اند — تشریفات MPC مین‌نت نیست'
+                : 'Pinned keys come from a single-party testnet setup — NOT a mainnet MPC ceremony'
+            }
+            className="inline-flex items-center rounded-chip border border-violet/50 bg-violet/10 px-2 py-0.5 text-[10px] font-semibold text-violet"
+          >
+            {setupLabel}
+          </span>
+          <span
+            data-testid="shielded-value-model-badge"
+            title={
+              fa
+                ? 'در v1 هر اکشن یک value_balance عمومی دارد؛ مبلغ انتقال خالص روی زنجیره دیده می‌شود'
+                : 'In v1 every action has a public value_balance; the net transfer amount is visible on-chain'
+            }
+            className="inline-flex items-center rounded-chip border border-warning/50 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning"
+          >
+            {fa
+              ? 'v1 explicit value_balance — مبلغ خالص انتقال در v1 روی زنجیره دیده می‌شود'
+              : 'v1 explicit value_balance — net transfer amount is visible on-chain in v1'}
+          </span>
+          <StatusPill tone={status ? 'ok' : statusError ? 'warn' : 'neutral'} dot testId="shielded-status-pill">
+            {status ? (fa ? 'زنده' : 'live') : statusError ? (fa ? 'ناموجود' : 'unavailable') : fa ? 'در حال خواندن' : 'loading'}
+          </StatusPill>
+        </>
+      }
+    >
+      {statusError && !status ? (
+        <EmptyFailClosedState
+          code={statusError}
+          lang={lang}
+          onRetry={onRetry}
+          testId="shielded-fail-closed"
+          description={
+            fa
+              ? 'این نود /v1/shielded/status را ارائه نمی‌دهد یا در دسترس نیست — هیچ عددی ساخته نشد.'
+              : 'This node does not serve /v1/shielded/status or is unreachable — nothing was invented.'
+          }
+        />
+      ) : !status ? (
+        <p className="text-xs text-fg3">{fa ? 'در حال خواندن…' : 'Loading…'}</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+            <StatTile
+              testId="shielded-tree-size"
+              label="shielded_note_tree_size"
+              value={typeof status.shielded_note_tree_size === 'number' ? <Mono>{status.shielded_note_tree_size}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-nullifier-count"
+              label="shielded_nullifier_count"
+              value={typeof status.shielded_nullifier_count === 'number' ? <Mono>{status.shielded_nullifier_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-tx-count"
+              label="shielded_tx_count"
+              value={typeof status.shielded_tx_count === 'number' ? <Mono>{status.shielded_tx_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-block-count"
+              label="shielded_block_count"
+              value={typeof status.shielded_block_count === 'number' ? <Mono>{status.shielded_block_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-pending-count"
+              label="shielded_pending_count"
+              value={typeof status.shielded_pending_count === 'number' ? <Mono>{status.shielded_pending_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-pending-includable"
+              label="shielded_pending_includable"
+              value={typeof status.shielded_pending_includable === 'number' ? <Mono>{status.shielded_pending_includable}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-valid-anchor-count"
+              label="shielded_valid_anchor_count"
+              value={typeof status.shielded_valid_anchor_count === 'number' ? <Mono>{status.shielded_valid_anchor_count}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-circuit-version"
+              label="shielded_circuit_version"
+              value={typeof status.shielded_circuit_version === 'number' ? <Mono>v{status.shielded_circuit_version}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-domain-id"
+              label="shielded_domain_id"
+              value={typeof status.shielded_domain_id === 'number' ? <Mono>{status.shielded_domain_id}</Mono> : dash}
+            />
+            <StatTile
+              testId="shielded-last-height"
+              label="shielded_last_height"
+              value={
+                typeof status.shielded_last_height === 'number' ? <Mono>{status.shielded_last_height}</Mono> : dash
+              }
+            />
+          </div>
+          <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
+            <div className="text-fg3">shielded_note_root</div>
+            {noteRoot ? (
+              <CopyHash
+                value={noteRoot}
+                lang={lang}
+                truncate={{ head: 12, tail: 8 }}
+                testId="shielded-note-root"
+                buttonTestId="shielded-note-root-copy"
+              />
+            ) : (
+              dash
+            )}
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2" data-testid="shielded-params">
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">vk2_shielded_sha256</div>
+              {typeof params?.vk2_shielded_sha256 === 'string' ? (
+                <CopyHash value={params.vk2_shielded_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-vk2" buttonTestId="shielded-vk2-copy" />
+              ) : paramsError && !params ? (
+                <span className="text-danger" data-testid="shielded-params-error">
+                  {paramsError}
+                </span>
+              ) : (
+                dash
+              )}
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">vk8_shielded_sha256</div>
+              {typeof params?.vk8_shielded_sha256 === 'string' ? (
+                <CopyHash value={params.vk8_shielded_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-vk8" buttonTestId="shielded-vk8-copy" />
+              ) : (
+                dash
+              )}
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">shielded_wire_magic / version / kinds</div>
+              <bdi dir="ltr" className="font-mono text-fg2">
+                {typeof params?.shielded_wire_magic === 'string' ? params.shielded_wire_magic : '—'} · v
+                {typeof params?.shielded_wire_version === 'number' ? params.shielded_wire_version : '—'} ·{' '}
+                {Array.isArray(params?.shielded_bundle_kinds) ? params.shielded_bundle_kinds.join(',') : '—'}
+              </bdi>
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2">
+              <div className="text-fg3">empty_root_bn254</div>
+              {typeof params?.empty_root_bn254 === 'string' ? (
+                <CopyHash value={params.empty_root_bn254} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-empty-root" buttonTestId="shielded-empty-root-copy" />
+              ) : (
+                dash
+              )}
+            </div>
+          </div>
+          <Banner tone="info" className="mt-3">
+            <span data-testid="shielded-explorer-note">
+              {fa
+                ? 'وریفایر واقعی BN254 Groth16 روی زنجیره فعال است (vk2/vk8 پین‌شده، تنظیم تست‌نت تک‌نفره — تشریفات MPC مین‌نت نیست). اثبات‌ها در مرورگر ساخته نمی‌شوند؛ هر LECS1 ارسالی روی لبه با لچ-گروت16-گیت تأیید می‌شود.'
+                : 'The real BN254 Groth16 verifier is live on-chain (pinned vk2/vk8, single-party testnet setup — NOT a mainnet MPC ceremony). Proofs are not generated in this browser; every submitted LECS1 is re-verified at the edge through the Groth16 gate.'}
+            </span>
+          </Banner>
+        </>
+      )}
+    </SectionCard>
   );
 }
 

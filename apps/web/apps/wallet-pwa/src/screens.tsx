@@ -31,6 +31,9 @@ import {
   type PublicAccountResponse,
   type PublicAddressCheck,
   type SendEvaluation,
+  type ShieldedParamsResponse,
+  type ShieldedStatusResponse,
+  type ShieldedSubmitResponse,
   type TrustState,
   type ViewingKeyExportAck,
   type VaultInfo,
@@ -39,6 +42,20 @@ import {
   type ByocNodeValidation,
 } from '@lec/core';
 import { CopyHash, StatusPill } from '@lec/ui';
+import {
+  SHIELDED_DOMAIN_ID,
+  SHIELDED_MAX_BUNDLE_BYTES,
+  SHIELDED_PROVER_WASM_BUNDLED,
+  SHIELDED_SETUP_LABEL_FALLBACK,
+  SHIELDED_WIRE_MAGIC,
+  SHIELDED_WIRE_VERSION,
+  bytesToHex,
+  parseLecs1Hex,
+  parseLecs1Wire,
+  truncateMiddle,
+  type Lecs1Meta,
+  type Lecs1ParseResult,
+} from './shielded';
 
 /** Format a view amount (`number | string | bigint`) as a LEC decimal string; `—` when malformed. */
 export function lemText(v: number | string | bigint | null | undefined): string {
@@ -316,8 +333,8 @@ export function HomeScreen({
       <Banner tone="info">
         <span data-testid="shielded-phase8b-note">
           {lang === 'fa'
-            ? 'بخش محرمانه (zu…) فاز ۸B است و به ارتقای مدار BN254 Groth16 نیاز دارد. مسیر زندهٔ فعلی «Public LEC» (tut…) پایین‌تر است — شفاف، نه محرمانه.'
-            : 'Shielded (zu…) is Phase 8B — it requires the BN254 Groth16 circuit upgrade. The live path today is Public LEC (tut…) below — transparent, not private.'}
+            ? 'استخر محرمانه (LECS1، BN254 Groth16) وریفایر واقعی روی زنجیره دارد؛ ولی خرج‌کردن از مرورگر فعلاً به WASM پروور ark-groth16 نیاز دارد که در این بیلد نیست. مسیر زنده و قابل خرج امروز «Public LEC» (tut…) پایین‌تر است — شفاف، نه محرمانه.'
+            : 'The Shielded pool (LECS1, BN254 Groth16) has a real verifier live on-chain, but spending from this browser needs the ark-groth16 prover WASM, which is not in this build yet. The live spendable path today is Public LEC (tut…) below — transparent, not private.'}
         </span>
       </Banner>
       {kickingIdle ? (
@@ -1526,6 +1543,380 @@ export function FaucetCard({
 }
 
 
+
+// ---------------------------------------------------------------------------------------------
+// Phase 8B Wave 5 — Shielded pool (BN254 Groth16 `LECS1`) status + raw bundle drawer
+// ---------------------------------------------------------------------------------------------
+
+export type ShieldedSubmitUiState =
+  | { phase: 'idle' }
+  | { phase: 'submitting' }
+  | { phase: 'ok'; response: ShieldedSubmitResponse }
+  | { phase: 'error'; errorCode?: string | null; errorMessage?: string | null };
+
+function shieldNum(v: number | undefined | null): string {
+  return typeof v === 'number' && Number.isFinite(v) ? String(v) : '—';
+}
+
+export function ShieldedPoolCard({
+  lang,
+  status,
+  statusError,
+  params,
+  paramsError,
+  loading = false,
+  blocked,
+  onRefresh,
+  onSubmit,
+  submitBusy = false,
+  submitState,
+  onClearSubmitState,
+}: {
+  lang: Lang;
+  status: ShieldedStatusResponse | null;
+  statusError: string | null;
+  params: ShieldedParamsResponse | null;
+  paramsError: string | null;
+  loading?: boolean;
+  blocked: boolean;
+  onRefresh: () => void;
+  /** Submit a wire-valid raw `LECS1` bundle to `POST /v1/submit` (Content-Type: application/lecs1). */
+  onSubmit: (bytes: Uint8Array) => void;
+  submitBusy?: boolean;
+  submitState: ShieldedSubmitUiState;
+  onClearSubmitState?: () => void;
+}) {
+  const fa = lang === 'fa';
+  const [hexInput, setHexInput] = useState('');
+  const [parsed, setParsed] = useState<Lecs1ParseResult | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const setupLabel =
+    typeof params?.shielded_setup_label === 'string' && params.shielded_setup_label.trim()
+      ? params.shielded_setup_label.trim()
+      : SHIELDED_SETUP_LABEL_FALLBACK;
+  const noteRoot = typeof status?.shielded_note_root === 'string' && /^[0-9a-fA-F]{64}$/.test(status.shielded_note_root) ? status.shielded_note_root : null;
+
+  const onHexChange = (value: string) => {
+    setHexInput(value);
+    setFileError(null);
+    setParsed(value.trim() === '' ? null : parseLecs1Hex(value));
+  };
+
+  const onFilePicked = async (file: File | null) => {
+    if (!file) return;
+    setFileError(null);
+    if (file.size > SHIELDED_MAX_BUNDLE_BYTES) {
+      setHexInput('');
+      setParsed({ ok: false, code: 'E-1106', message: `file is ${file.size} B > ${SHIELDED_MAX_BUNDLE_BYTES} B cap` });
+      return;
+    }
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      setHexInput(bytesToHex(buf));
+      setParsed(parseLecs1Wire(buf));
+    } catch {
+      setFileError('could not read the selected file');
+    }
+  };
+
+  const meta: Lecs1Meta | null = parsed && parsed.ok ? parsed.meta : null;
+  const canSubmit = !!parsed && parsed.ok && !blocked && !submitBusy && submitState.phase !== 'submitting';
+
+  const stat = (labelEn: string, labelFa: string, value: string, testId: string) => (
+    <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid={testId}>
+      <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? labelFa : labelEn}</div>
+      <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+        {value}
+      </bdi>
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title={fa ? 'استخر محرمانه — BN254 Groth16 (LECS1)' : 'Shielded pool — BN254 Groth16 (LECS1)'}
+      subtitle={
+        fa
+          ? 'وضعیت زندهٔ درخت یادداشت BN254، نوليفایرها و mempool از /v1/shielded/status'
+          : 'Live BN254 note-tree, nullifier and mempool status from /v1/shielded/status'
+      }
+      testId="shielded-pool-card"
+      actions={
+        <>
+          <span
+            data-testid="shielded-setup-badge"
+            title={
+              fa
+                ? 'تنظیم کلیدها تک‌نفره و فقط برای تست‌نت است — تشریفات MPC مین‌نت نیست'
+                : 'Pinned keys come from a single-party testnet setup — NOT a mainnet MPC ceremony'
+            }
+            className="inline-flex items-center rounded-chip border border-violet/50 bg-violet/10 px-2 py-0.5 text-[10px] font-semibold text-violet"
+          >
+            {setupLabel}
+          </span>
+          <span
+            data-testid="shielded-value-model-badge"
+            title={
+              fa
+                ? 'در v1 هر اکشن یک value_balance عمومی دارد؛ مبلغ انتقال خالص روی زنجیره دیده می‌شود'
+                : 'In v1 every action has a public value_balance; the net transfer amount is visible on-chain'
+            }
+            className="inline-flex items-center rounded-chip border border-warning/50 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning"
+          >
+            {fa
+              ? 'v1 explicit value_balance — مبلغ خالص انتقال در v1 روی زنجیره دیده می‌شود'
+              : 'v1 explicit value_balance — net transfer amount is visible on-chain in v1'}
+          </span>
+          <Button variant="secondary" onClick={onRefresh} disabled={blocked || loading} data-testid="shielded-refresh">
+            {loading ? (fa ? 'در حال خواندن…' : 'Refreshing…') : fa ? 'به‌روزرسانی' : 'Refresh'}
+          </Button>
+        </>
+      }
+    >
+      <Banner tone="info">
+        <span data-testid="shielded-public-vs-shielded">
+          {fa
+            ? 'LEC عمومی (tut…، LECT1 با امضای Ed25519) همین حالا زنده و قابل خرج است — شفاف، نه محرمانه. استخر محرمانه (LECS1، BN254 Groth16) وریفایر واقعی روی زنجیره دارد (vk2/vk8 پین‌شده)؛ ولی خرج‌کردن از این مرورگر به WASM پروور ark-groth16 کامپایل‌شده (proving_key برای ShieldedActionCircuit<2>) نیاز دارد.'
+            : 'Public LEC (tut…, LECT1 signed with Ed25519) is live and spendable now — transparent, not private. The Shielded Pool (LECS1, BN254 Groth16) has a real verifier live on-chain (pinned vk2/vk8); spending from this browser needs the compiled ark-groth16 prover WASM (proving_key for ShieldedActionCircuit<2>).'}
+        </span>
+      </Banner>
+
+      {statusError && !status ? (
+        <p className="mt-3 text-[11px] text-danger" data-testid="shielded-status-error">
+          {fa ? 'خواندن وضعیت استخر محرمانه ناموفق بود — ' : 'Could not read /v1/shielded/status — '}
+          <bdi dir="ltr" className="font-mono">
+            {statusError}
+          </bdi>
+        </p>
+      ) : null}
+      {paramsError && !params ? (
+        <p className="mt-2 text-[11px] text-danger" data-testid="shielded-params-error">
+          {fa ? 'خواندن پارامترهای محرمانه ناموفق بود — ' : 'Could not read /v1/shielded/params — '}
+          <bdi dir="ltr" className="font-mono">
+            {paramsError}
+          </bdi>
+        </p>
+      ) : null}
+
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {stat('shielded_note_tree_size', 'اندازهٔ درخت یادداشت', status ? shieldNum(status.shielded_note_tree_size) : statusError ? '—' : '—', 'shielded-tree-size')}
+        {stat('shielded_tx_count', 'تعداد تراکنش', status ? shieldNum(status.shielded_tx_count) : '—', 'shielded-tx-count')}
+        {stat('shielded_pending_count', 'در انتظار mempool', status ? shieldNum(status.shielded_pending_count) : '—', 'shielded-pending-count')}
+        {stat('shielded_nullifier_count', 'نوليفایرهای مصرف‌شده', status ? shieldNum(status.shielded_nullifier_count) : '—', 'shielded-nullifier-count')}
+        {stat('shielded_valid_anchor_count', 'لنگرهای معتبر', status ? shieldNum(status.shielded_valid_anchor_count) : '—', 'shielded-valid-anchor-count')}
+        {stat('shielded_circuit_version', 'نسخهٔ مدار', status?.shielded_circuit_version !== undefined ? `v${status.shielded_circuit_version}` : params?.shielded_circuit_version !== undefined ? `v${params.shielded_circuit_version}` : '—', 'shielded-circuit-version')}
+        {stat('shielded_domain_id', 'domain_id', status?.shielded_domain_id !== undefined ? String(status.shielded_domain_id) : params?.shielded_domain_id !== undefined ? String(params.shielded_domain_id) : String(SHIELDED_DOMAIN_ID), 'shielded-domain-id')}
+        {stat('wire / kind', 'سیم / نوع', `${params?.shielded_wire_magic ?? SHIELDED_WIRE_MAGIC} v${params?.shielded_wire_version ?? SHIELDED_WIRE_VERSION}`, 'shielded-wire-info')}
+      </div>
+
+      <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
+        <div className="text-fg3">shielded_note_root</div>
+        {noteRoot ? (
+          <CopyHash value={noteRoot} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-note-root" buttonTestId="shielded-note-root-copy" />
+        ) : (
+          <span className="font-mono text-fg3" data-testid="shielded-note-root-unknown">
+            —
+          </span>
+        )}
+        {params ? (
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <div className="text-fg3">vk2_shielded_sha256</div>
+              {typeof params.vk2_shielded_sha256 === 'string' ? (
+                <CopyHash value={params.vk2_shielded_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-vk2" buttonTestId="shielded-vk2-copy" />
+              ) : (
+                <span className="font-mono text-fg3">—</span>
+              )}
+            </div>
+            <div>
+              <div className="text-fg3">vk8_shielded_sha256</div>
+              {typeof params.vk8_shielded_sha256 === 'string' ? (
+                <CopyHash value={params.vk8_shielded_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="shielded-vk8" buttonTestId="shielded-vk8-copy" />
+              ) : (
+                <span className="font-mono text-fg3">—</span>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <p
+        data-testid="shielded-proving-status"
+        data-prover-bundled={SHIELDED_PROVER_WASM_BUNDLED ? 'true' : 'false'}
+        className="mt-3 rounded-field border border-warning/40 bg-warning/5 px-2.5 py-2 text-[11px] leading-5 text-fg2"
+      >
+        {SHIELDED_PROVER_WASM_BUNDLED
+          ? fa
+            ? 'پروور ark-groth16 در مرورگر فعال است.'
+            : 'The ark-groth16 prover WASM is bundled in this build.'
+          : fa
+            ? 'اثبات محرمانه در مرورگر: در این بیلد موجود نیست — WASM پروور ark-groth16 (proving_key برای ShieldedActionCircuit<2>) داخل apps/web کامپایل نشده. هیچ دکمهٔ «ارسال محرمانه» ساختگی نمایش داده نمی‌شود؛ می‌توانی یک باندل خام واقعی LECS1 را پایین بررسی و به /v1/submit بفرستی (لبه اثبات Groth16 آن را دوباره تأیید می‌کند).'
+            : 'In-browser shielded proving: not available in this build — the ark-groth16 prover WASM (proving_key for ShieldedActionCircuit<2>) is not compiled into apps/web yet. No fake “Send Shielded” button is shown; you can inspect and submit a real raw LECS1 bundle below (the edge re-verifies its Groth16 proof).'}
+      </p>
+
+      <details className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3" data-testid="shielded-raw-drawer">
+        <summary className="cursor-pointer text-xs font-semibold text-fg" data-testid="shielded-raw-summary">
+          {fa ? 'بررسی / ارسال باندل خام LECS1' : 'Verify / Submit raw LECS1 bundle'}
+        </summary>
+        <p className="mt-2 text-[11px] leading-5 text-fg3">
+          {fa
+            ? 'هدر سیم LECS1 (magic، version، kind، flags، طول، trailer و فیلدهای متعارف < q) همین‌جا در مرورگر اعتبارسنجی می‌شود؛ اثبات Groth16 فقط روی لبه تأیید می‌شود. باندل به‌صورت باینری با Content-Type: application/lecs1 به /v1/submit فرستاده می‌شود.'
+            : 'The LECS1 wire header (magic, version, kind, flags, exact length, total_len trailer and canonical < q BN254 Fr fields) is validated here in the browser; the Groth16 proof itself is verified only by the edge. The bundle is posted binary to /v1/submit with Content-Type: application/lecs1.'}
+        </p>
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label={fa ? 'فایل باینری باندل (≤ 1,172 بایت)' : 'Bundle binary file (≤ 1,172 bytes)'} hint=".bin / .lecs1">
+            <input
+              type="file"
+              accept=".bin,.lecs1,application/octet-stream"
+              className="block w-full text-[11px] text-fg2 file:me-2 file:rounded-field file:border file:border-borderSubtle file:bg-surface2 file:px-2 file:py-1 file:text-[11px] file:text-fg"
+              onChange={(e) => void onFilePicked(e.target.files?.[0] ?? null)}
+              data-testid="shielded-file-input"
+            />
+          </Field>
+          <Field label={fa ? 'یا hex باندل LECS1' : 'or paste LECS1 bundle hex'} hint={fa ? '4c45435331… (پیشوند 0x و فاصله مجاز است)' : '4c45435331… (0x prefix and whitespace ok)'}>
+            <textarea
+              className={cx(inputClass, 'min-h-[72px] py-2 font-mono text-[11px]')}
+              dir="ltr"
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="4c45435331010200…"
+              value={hexInput}
+              onChange={(e) => onHexChange(e.target.value)}
+              data-testid="shielded-hex-input"
+            />
+          </Field>
+        </div>
+        {fileError ? (
+          <p className="mt-2 text-[11px] text-danger" role="alert" data-testid="shielded-file-error">
+            {fileError}
+          </p>
+        ) : null}
+        {parsed && !parsed.ok ? (
+          <p className="mt-2 text-[11px] text-danger" role="alert" data-testid="shielded-parse-error">
+            <bdi dir="ltr" className="font-mono">
+              {parsed.code}
+            </bdi>{' '}
+            — {parsed.message}
+          </p>
+        ) : null}
+        {meta ? (
+          <div className="mt-3 rounded-field border border-borderSubtle bg-surface2/60 p-2.5 text-[11px]" data-testid="shielded-raw-meta">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div>
+                <div className="text-fg3">wire version</div>
+                <bdi dir="ltr" className="font-mono text-fg" data-testid="shielded-raw-version">
+                  v{meta.wireVersion}
+                </bdi>
+              </div>
+              <div>
+                <div className="text-fg3">bundle kind / actions</div>
+                <bdi dir="ltr" className="font-mono text-fg" data-testid="shielded-raw-kind">
+                  {meta.kind} ({meta.actionWeight})
+                </bdi>
+              </div>
+              <div>
+                <div className="text-fg3">byte length / trailer</div>
+                <bdi dir="ltr" className="font-mono text-fg" data-testid="shielded-raw-length">
+                  {meta.byteLength} B / {meta.totalLenTrailer} ✓
+                </bdi>
+              </div>
+              <div>
+                <div className="text-fg3">fee_lem</div>
+                <bdi dir="ltr" className="font-mono text-fg" data-testid="shielded-raw-fee">
+                  {meta.feeLem.toString()}
+                </bdi>
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span
+                data-testid="shielded-raw-value-balance"
+                data-ok={meta.valueBalanceMatchesFee ? 'true' : 'false'}
+                className={cx(
+                  'rounded-chip border px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                  meta.valueBalanceMatchesFee ? 'border-success/50 bg-success/10 text-success' : 'border-danger/50 bg-danger/10 text-danger',
+                )}
+              >
+                Σ value_balance mod q = {meta.sumValueBalanceModQ.toString()} {meta.valueBalanceMatchesFee ? '== fee_lem ✓' : '!= fee_lem ✗'}
+              </span>
+              <span className="text-[10px] text-fg3">proof prefix{' '}<bdi dir="ltr" className="font-mono">{truncateMiddle(meta.proofHex, 16, 8)}</bdi></span>
+            </div>
+            <ul className="mt-2 space-y-1">
+              {meta.actions.map((a) => (
+                <li key={a.index} className="rounded-field border border-borderSubtle bg-canvas p-2" data-testid="shielded-raw-action">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[10px] text-fg3">action[{a.index}]</span>
+                    <span
+                      data-testid="shielded-raw-action-kind"
+                      className={cx(
+                        'rounded-chip px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                        a.isDummy ? 'bg-surface2 text-fg3' : 'bg-violet/10 text-violet',
+                      )}
+                    >
+                      {a.isDummy ? 'dummy (nf=0)' : 'spend'}
+                    </span>
+                  </div>
+                  <bdi dir="ltr" className="mt-1 block break-all font-mono text-[10px] text-fg2">
+                    anchor {truncateMiddle(a.anchorHex, 12, 8)} · nf {truncateMiddle(a.nfHex, 12, 8)} · cm_out {truncateMiddle(a.cmOutHex, 12, 8)} · vb {truncateMiddle(a.valueBalanceHex, 12, 8)}
+                  </bdi>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() => {
+              if (parsed && parsed.ok) onSubmit(parsed.bytes);
+            }}
+            disabled={!canSubmit}
+            data-testid="shielded-submit-button"
+          >
+            {submitBusy || submitState.phase === 'submitting'
+              ? fa
+                ? 'در حال ارسال…'
+                : 'Submitting…'
+              : fa
+                ? 'ارسال LECS1 به /v1/submit'
+                : 'Submit LECS1 to /v1/submit'}
+          </Button>
+          {submitState.phase !== 'idle' && onClearSubmitState ? (
+            <Button variant="ghost" onClick={onClearSubmitState} data-testid="shielded-submit-clear">
+              {fa ? 'پاک‌کردن وضعیت' : 'Clear status'}
+            </Button>
+          ) : null}
+          {blocked ? (
+            <span className="text-[11px] text-warning">{fa ? 'مسیر فعلی مسدود است' : 'Current route is blocked'}</span>
+          ) : null}
+        </div>
+        {submitState.phase === 'ok' ? (
+          <div className="mt-3 rounded-field border border-success/40 bg-success/5 p-2.5 text-[11px] text-fg2" data-testid="shielded-submit-result">
+            <div className="font-semibold text-success">
+              {fa ? 'پذیرفته شد در mempool محرمانه' : 'Accepted into the shielded mempool'}
+            </div>
+            <div className="mt-1 break-all font-mono text-[11px]" data-testid="shielded-submit-txid">
+              txid <bdi dir="ltr">{submitState.response.txid ?? '—'}</bdi>
+            </div>
+            <div className="mt-1 flex flex-wrap gap-2 text-fg3">
+              <span>state {submitState.response.state ?? '—'}</span>
+              <span>kind {submitState.response.bundleKind ?? '—'}</span>
+              <span>weight {submitState.response.actionWeight ?? '—'}</span>
+              <span>verified {submitState.response.verified === true ? 'true ✓' : String(submitState.response.verified ?? '—')}</span>
+              {submitState.response.duplicate ? <span>{fa ? '(تکراری)' : '(duplicate)'}</span> : null}
+            </div>
+          </div>
+        ) : null}
+        {submitState.phase === 'error' ? (
+          <div className="mt-3 rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger" role="alert" data-testid="shielded-submit-error">
+            {fa ? 'ارسال ناموفق: ' : 'Submit failed: '}
+            <bdi dir="ltr" className="font-mono">
+              {submitState.errorCode ?? 'E-0404'}
+            </bdi>
+            {submitState.errorMessage ? <span className="break-all"> — {submitState.errorMessage}</span> : null}
+          </div>
+        ) : null}
+      </details>
+    </SectionCard>
+  );
+}
 
 // ---------------------------------------------------------------------------------------------
 // Phase 8 Wave 2B — Public LEC (transparent `LECT1`) balance + send

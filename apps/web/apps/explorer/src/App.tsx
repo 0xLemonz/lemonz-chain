@@ -36,6 +36,8 @@ import {
   type ExplorerRoute,
   type FeeScheduleResponse,
   type Lang,
+  type ShieldedParamsResponse,
+  type ShieldedStatusResponse,
   type TipResponse,
   type TransportConfig,
   type ValuePools,
@@ -69,6 +71,7 @@ import {
   NodeStatusCard,
   PeersPanel,
   PowPanel,
+  ShieldedPanel,
   TipStrip,
   inspectBundle,
   type BundleFetchResult,
@@ -131,6 +134,11 @@ export default function App() {
   const [powError, setPowError] = useState<string | null>(null);
   const [peers, setPeers] = useState<CloudPeersResponse | null>(null);
   const [peersError, setPeersError] = useState<string | null>(null);
+  // Phase 8B Wave 5 — live shielded pool status + pinned params.
+  const [shieldedStatus, setShieldedStatus] = useState<ShieldedStatusResponse | null>(null);
+  const [shieldedError, setShieldedError] = useState<string | null>(null);
+  const [shieldedParams, setShieldedParams] = useState<ShieldedParamsResponse | null>(null);
+  const [shieldedParamsError, setShieldedParamsError] = useState<string | null>(null);
   const [bundleHeight, setBundleHeight] = useState('');
   const [bundleResult, setBundleResult] = useState<BundleFetchResult | null>(null);
   const [bundleLoading, setBundleLoading] = useState(false);
@@ -222,6 +230,10 @@ export default function App() {
     setPowError(code);
     setPeers(null);
     setPeersError(code);
+    setShieldedStatus(null);
+    setShieldedError(code);
+    setShieldedParams(null);
+    setShieldedParamsError(code);
   }, []);
 
   const fetchAll = useCallback(async () => {
@@ -332,6 +344,26 @@ export default function App() {
       if (isAbortError(e)) return;
       setPeers(null);
       setPeersError(fetchErrorCode(e, 'E-0404'));
+    }
+
+    // ---- Phase 8B Wave 5: /v1/shielded/status (live BN254 shielded pool) --------------
+    try {
+      setShieldedStatus(await client.shieldedStatus());
+      setShieldedError(null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setShieldedStatus(null);
+      setShieldedError(fetchErrorCode(e, 'E-0404'));
+    }
+
+    // ---- Phase 8B Wave 5: /v1/shielded/params (pinned vk2/vk8, domain id, setup label) -
+    try {
+      setShieldedParams(await client.shieldedParams());
+      setShieldedParamsError(null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setShieldedParams(null);
+      setShieldedParamsError(fetchErrorCode(e, 'E-0404'));
     }
 
     setLastUpdatedAt(Date.now());
@@ -454,6 +486,10 @@ export default function App() {
                     nullifier_tree_size: h.nullifier_tree_size,
                     nullifier_root: h.nullifier_root,
                     value_pools_root: h.value_pools_root,
+                    shielded_bundle_count: h.shielded_bundle_count,
+                    shielded_leaf_count: h.shielded_leaf_count,
+                    body_root: h.body_root,
+                    block_id: h.block_id,
                     finality: h.finality_state ?? 'UNKNOWN',
                     txs: [],
                   },
@@ -928,6 +964,14 @@ export default function App() {
             health={nodeHealth}
             errorCode={nodeError}
             load={liveLoadInfo}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
+          <ShieldedPanel
+            status={shieldedStatus}
+            statusError={shieldedError}
+            params={shieldedParams}
+            paramsError={shieldedParamsError}
             lang={lang}
             onRetry={() => void fetchAll()}
           />

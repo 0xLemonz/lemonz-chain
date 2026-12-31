@@ -95,6 +95,7 @@ import {
   type LightPowHeader,
 } from './light-pow';
 import { deriveValuePools } from './tokenomics';
+import { emptyRootsLeHex } from './poseidon-bn254';
 import {
   hasLect1Magic,
   lect1KindName,
@@ -122,11 +123,15 @@ import {
   NCT_SCHEMA_STATEMENTS,
   appendNctLeaves,
   computeShieldedTxid,
+  countNctLeaves,
   decodeNctFrontier,
   encodeAddedNullifiers,
   isValidAnchor,
+  listNctLeaves,
   loadNctState,
+  nctLeafExists,
   nctRootHex,
+  recordNctLeaf,
   recordNctSubtree,
   recordValidAnchor,
   rollbackShieldedState,
@@ -144,6 +149,23 @@ import {
   shieldedParamsStatic,
   type ParsedShieldedBundle,
 } from './shielded-v1';
+import {
+  MAX_SHIELDED_PENDING_MINTS,
+  SHIELDED_FAUCET_DRIP_LEM,
+  SHIELDED_LEAVES_DEFAULT_LIMIT,
+  SHIELDED_LEAVES_MAX_LIMIT,
+  SHIELDED_MAX_MINTS_PER_BLOCK,
+  SHIELDED_MAX_MINTS_WIRE,
+  SHIELDED_MINT_DOMAIN,
+  SHIELDED_MINT_RECORD_BYTES,
+  SHIELDED_MINT_LABEL,
+  SHIELDED_PENDING_UNSIGNED_TTL_SECONDS,
+  parseShieldedMintBody,
+  parseShieldedMintRecord,
+  shieldedMintTxid,
+  verifyShieldedMintRecord,
+  type ParsedShieldedMintRecord,
+} from './shielded-mint';
 
 // ───────────────────────────── ChainDO structural types ─────────────────────────────
 
@@ -468,10 +490,35 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     height INTEGER NOT NULL
   ) WITHOUT ROWID`,
   // Phase 8B Wave 2 — real depth-32 Poseidon1-BN254 NCT tables (nct_frontier,
-  // nct_subtrees, shielded_nullifiers, valid_anchors, nct_undo, shielded_txs,
-  // shielded_pending, pending_shielded_nullifiers). Additive: blocks without
-  // shielded bundles never touch these tables (zero re-genesis for blocks 0..4).
+  // nct_subtrees, nct_leaves, shielded_nullifiers, valid_anchors, nct_undo,
+  // shielded_txs, shielded_pending, pending_shielded_nullifiers). Additive: blocks
+  // without shielded bundles never touch these tables (zero re-genesis).
   ...NCT_SCHEMA_STATEMENTS,
+  // Phase 8B Wave 7C-3 — Client-Blind shielded faucet mints (`LECSM1`).
+  // `shielded_mints_pending` holds reserved (record NULL) then signed (record 144 B)
+  // records offered by GET /v1/work; `shielded_minted` is the canonical admitted set
+  // (UNIQUE cm + nonce, rolled back on reorg and re-queued into pending).
+  `CREATE TABLE IF NOT EXISTS shielded_mints_pending (
+    nonce TEXT PRIMARY KEY,
+    cm BLOB NOT NULL UNIQUE CHECK(length(cm) = 32),
+    value_lem INTEGER NOT NULL,
+    faucet_pk BLOB NOT NULL CHECK(length(faucet_pk) = 32),
+    record BLOB CHECK(record IS NULL OR length(record) = 144),
+    received_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS shielded_mints_pending_received ON shielded_mints_pending(received_at)`,
+  `CREATE TABLE IF NOT EXISTS shielded_minted (
+    cm BLOB PRIMARY KEY CHECK(length(cm) = 32),
+    height INTEGER NOT NULL,
+    mint_index INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    value_lem INTEGER NOT NULL,
+    nonce TEXT NOT NULL UNIQUE,
+    faucet_pk BLOB NOT NULL CHECK(length(faucet_pk) = 32),
+    record BLOB NOT NULL CHECK(length(record) = 144),
+    received_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS shielded_minted_height ON shielded_minted(height)`,
 ];
 
 // ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
@@ -522,6 +569,8 @@ export interface ChainMeta {
   public_utxo_supply_lem?: string;
   /** Phase 8 Wave 2A (additive, string decimal): cumulative faucet LECT1 mints. */
   faucet_minted_lem?: string;
+  /** Phase 8B Wave 7C-3 (additive, string decimal): admitted shielded-faucet mints. */
+  shielded_pool_supply_lem?: string;
 }
 
 function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
@@ -569,6 +618,7 @@ function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
     quota_day: m.quota_day,
     public_utxo_supply_lem: m.public_utxo_supply_lem ?? '0',
     faucet_minted_lem: m.faucet_minted_lem ?? '0',
+    shielded_pool_supply_lem: m.shielded_pool_supply_lem ?? '0',
   };
 }
 
@@ -656,6 +706,7 @@ export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
     quota_day: cborStr(o, 'quota_day'),
     public_utxo_supply_lem: cborStrOpt(o, 'public_utxo_supply_lem', '0'),
     faucet_minted_lem: cborStrOpt(o, 'faucet_minted_lem', '0'),
+    shielded_pool_supply_lem: cborStrOpt(o, 'shielded_pool_supply_lem', '0'),
   };
 }
 
@@ -886,6 +937,16 @@ export interface BlockShieldedBundleInput {
   proofVerified: boolean;
 }
 
+export interface BlockShieldedMintInput {
+  /** Canonical 144-byte `LECSM1` shielded-faucet mint record. */
+  bytes: Uint8Array;
+  /**
+   * Attested by the DO `/internal/block` (or `/internal/sync`) handler after a real
+   * Ed25519 verification of the operator signature (`verifyShieldedMintRecord`).
+   */
+  sigVerified: boolean;
+}
+
 export interface BlockCandidateInput {
   height: number;
   hash: string;
@@ -901,6 +962,8 @@ export interface BlockCandidateInput {
   publicTxs?: BlockPublicTxInput[];
   /** Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block. */
   shieldedBundles?: BlockShieldedBundleInput[];
+  /** Phase 8B Wave 7C-3: `LECSM1` shielded-faucet mint records carried by a `LECBLK4` block. */
+  shieldedMints?: BlockShieldedMintInput[];
   /**
    * Phase 8B Wave 4: canonical `body_root` over `(bundles, public_txs, shielded_bundles)`.
    * Verified against the parsed body when supplied (the `/internal/block` handler always
@@ -924,6 +987,8 @@ export interface AdmitBlockResult {
   shieldedBundleCount: number;
   /** Total `cm_out` leaves appended to the BN254 NCT by this block. */
   shieldedLeafCount: number;
+  /** Phase 8B Wave 7C-3: number of `LECSM1` shielded-mint records admitted in this block. */
+  shieldedMintCount: number;
   qcPhase: QcPhase;
   finalized: boolean;
   finalizedEpoch: number | null;
@@ -996,6 +1061,8 @@ export interface SyncBlockInput {
    * bundle without it (`E-1103 SHIELDED_NOT_VERIFIED`).
    */
   shielded_bundles?: Array<{ bytes_hex: string; proof_verified?: boolean }>;
+  /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records carried by this block. */
+  shielded_mints?: Array<{ bytes_hex: string; sig_verified?: boolean }>;
   /** Phase 8B Wave 4: optional canonical `body_root` claim, verified against the body. */
   body_root?: string;
   qc?: QuorumCertificate | null;
@@ -1012,6 +1079,8 @@ export interface SyncBlockView {
   bundles: Array<{ bytes_hex: string }>;
   public_txs?: Array<{ bytes_hex: string }>;
   shielded_bundles?: Array<{ bytes_hex: string }>;
+  /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records carried by this block. */
+  shielded_mints?: Array<{ bytes_hex: string }>;
   /** Phase 8B Wave 4: canonical body commitment (stored, or derived for legacy blocks). */
   body_root: string;
   /** Phase 8B Wave 4: body-committed block identifier. */
@@ -1139,6 +1208,7 @@ export class ChainDO {
     bundles: Uint8Array[];
     publicTxs: Uint8Array[];
     shieldedBundles: Uint8Array[];
+    shieldedMints: Uint8Array[];
   } {
     const bundles = queryAll<{ payload: unknown }>(
       this.sql,
@@ -1155,7 +1225,12 @@ export class ChainDO {
       `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
       height,
     ).map((r) => toBytes(r.raw));
-    return { bundles, publicTxs, shieldedBundles };
+    const shieldedMints = queryAll<{ record: unknown }>(
+      this.sql,
+      `SELECT record FROM shielded_minted WHERE height = ?1 ORDER BY mint_index ASC`,
+      height,
+    ).map((r) => toBytes(r.record));
+    return { bundles, publicTxs, shieldedBundles, shieldedMints };
   }
 
   /**
@@ -1176,7 +1251,7 @@ export class ChainDO {
       return row.body_root.toLowerCase();
     }
     const b = this.storedBlockBody(height);
-    return computeBodyRootHex(b.bundles, b.publicTxs, b.shieldedBundles);
+    return computeBodyRootHex(b.bundles, b.publicTxs, b.shieldedBundles, b.shieldedMints);
   }
 
   /** Body-committed block identifier `BLAKE3("LEC_BLOCK_ID_V1" || hash || body_root)`. */
@@ -1217,6 +1292,26 @@ export class ChainDO {
     );
     return BigInt(Number(row?.total ?? 0));
   }
+
+  // ─────────── Phase 8B Wave 7C-3 — shielded faucet supply helpers ───────────
+
+  /** Real admitted shielded-faucet mint supply (`Σ value_lem` of `shielded_minted`). */
+  shieldedPoolSupplyLem(): bigint {
+    const row = queryOne<{ total: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(value_lem), 0) AS total FROM shielded_minted`,
+    );
+    return BigInt(Number(row?.total ?? 0));
+  }
+
+  shieldedMintCount(): number {
+    return Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_minted`)?.c ?? 0);
+  }
+
+  shieldedPendingMintCount(): number {
+    return Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_mints_pending`)?.c ?? 0);
+  }
+
 
   private recordNoteRootSeen(root: string, height: number): void {
     this.sql.exec(
@@ -1856,6 +1951,325 @@ export class ChainDO {
     };
   }
 
+  // ─────────── Phase 8B Wave 7C-3 — Client-Blind shielded faucet mint (LECSM1) ───────────
+
+  /**
+   * Step 1 of `POST /v1/faucet/shielded`: validate + reserve one commitment.
+   *
+   * Inside one synchronous transaction:
+   *  - fail-closed triple-lock faucet gate (`isFaucetEnabled(this.env)` ⇒ 404);
+   *  - canonical `0 < cm < q` (already parsed by the caller; re-checked here);
+   *  - `cm` uniqueness across **pending**, **minted** and **existing NCT leaves** ⇒ 409;
+   *  - shared daily cap `MAX_FAUCET_CLAIMS_PER_DAY` (50/UTC day, clock-skew-safe rollover
+   *    in `faucet_state`; the same `claim_seq` yields the monotonic mint `nonce`);
+   *  - pending row cap `MAX_SHIELDED_PENDING_MINTS` (unsigned leftovers older than
+   *    `SHIELDED_PENDING_UNSIGNED_TTL_SECONDS` pruned first);
+   *  - inserts `(nonce, cm, value_lem, faucet_pk, record NULL, received_at)` and returns
+   *    the chain context the Worker needs to sign the `LEC_SHIELDED_MINT_V1` digest.
+   * The signed 144-byte record is attached by `commitShieldedMint`.
+   */
+  reserveShieldedMint(args: {
+    cmHex: string;
+    faucetPkHex: string;
+    nowSec?: number;
+  }): {
+    ok: true;
+    state: 'reserved';
+    mint_id: number;
+    nonce: string;
+    cm_hex: string;
+    value_lem: string;
+    chain_id: string;
+    network_id: number;
+    genesis_hash: string;
+    domain: string;
+  } {
+    if (
+      !isFaucetEnabled({
+        TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+        CHAIN_ID: this.env.CHAIN_ID,
+        NETWORK_ID: this.env.NETWORK_ID,
+      })
+    ) {
+      throw new LecError('E-0404', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node');
+    }
+    const cmParsed = parseShieldedMintBody({ cm_hex: args.cmHex });
+    if (typeof args.faucetPkHex !== 'string' || !/^[0-9a-f]{64}$/i.test(args.faucetPkHex)) {
+      throw new LecError('E-1103', 'INVALID_FAUCET_PK: faucet_pk must be 32-byte hex');
+    }
+    const faucetPkHex = args.faucetPkHex.toLowerCase();
+    const now = args.nowSec ?? this.nowSec();
+    const today = utcDay(now);
+    const meta = this.readMeta();
+    return this.ctx.storage.transactionSync(() => {
+      // 1) Uniqueness across pending + minted + existing NCT leaves.
+      const inPending = queryOne<{ nonce: string }>(
+        this.sql,
+        `SELECT nonce FROM shielded_mints_pending WHERE cm = ?1`,
+        toBlob(cmParsed.cm),
+      );
+      if (inPending) {
+        throw new LecError('E-1104', `DUPLICATE_CM: commitment ${cmParsed.cmHex.slice(0, 16)}… is already pending for a shielded mint`, {
+          httpStatus: 409,
+        });
+      }
+      const inMinted = queryOne<{ cm: unknown }>(
+        this.sql,
+        `SELECT cm FROM shielded_minted WHERE cm = ?1`,
+        toBlob(cmParsed.cm),
+      );
+      if (inMinted) {
+        throw new LecError('E-1104', `DUPLICATE_CM: commitment ${cmParsed.cmHex.slice(0, 16)}… was already minted`, {
+          httpStatus: 409,
+        });
+      }
+      if (nctLeafExists(this.sql, cmParsed.cm)) {
+        throw new LecError('E-1104', `DUPLICATE_CM: commitment ${cmParsed.cmHex.slice(0, 16)}… is already an NCT leaf`, {
+          httpStatus: 409,
+        });
+      }
+      // 2) Shared daily counter (same clock-skew-safe rollover as claimFaucet).
+      const state = queryOne<{ day_utc: string; claims_today: number; claim_seq: number }>(
+        this.sql,
+        `SELECT day_utc, claims_today, claim_seq FROM faucet_state WHERE id = 1`,
+      );
+      let todayCount: number;
+      let seq: number;
+      if (!state) {
+        todayCount = 0;
+        seq = 0;
+        this.sql.exec(
+          `INSERT INTO faucet_state (id, day_utc, claims_today, claim_seq, updated_at) VALUES (1, ?1, 0, 0, ?2)`,
+          today,
+          now,
+        );
+        this.dataWrites += 1;
+      } else if (state.day_utc < today) {
+        todayCount = 0;
+        seq = Number(state.claim_seq);
+        this.sql.exec(
+          `UPDATE faucet_state SET day_utc = ?1, claims_today = 0, updated_at = ?2 WHERE id = 1`,
+          today,
+          now,
+        );
+        this.dataWrites += 1;
+      } else {
+        todayCount = Number(state.claims_today);
+        seq = Number(state.claim_seq);
+      }
+      if (todayCount >= MAX_FAUCET_CLAIMS_PER_DAY) {
+        const retry = Math.max(1, secondsToUtcMidnight(now));
+        throw new LecError(
+          'E-1101',
+          `FAUCET_DAILY_CAP: ${MAX_FAUCET_CLAIMS_PER_DAY} claims/day reached; retry after ${retry}s`,
+          { retryAfterSeconds: retry },
+        );
+      }
+      // 3) Pending row cap: prune unsigned leftovers first, then fail closed.
+      const pendingCount = Number(
+        queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_mints_pending`)?.c ?? 0,
+      );
+      if (pendingCount >= MAX_SHIELDED_PENDING_MINTS) {
+        this.sql.exec(
+          `DELETE FROM shielded_mints_pending WHERE record IS NULL AND received_at < ?1`,
+          now - SHIELDED_PENDING_UNSIGNED_TTL_SECONDS,
+        );
+        this.dataWrites += 1;
+        const after = Number(
+          queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_mints_pending`)?.c ?? 0,
+        );
+        if (after >= MAX_SHIELDED_PENDING_MINTS) {
+          throw new LecError(
+            'E-1101',
+            `FAUCET_FULL: ${MAX_SHIELDED_PENDING_MINTS} shielded mints are pending; retry later`,
+            { retryAfterSeconds: 600 },
+          );
+        }
+      }
+      // 4) Reserve (record NULL until the Worker commits the signed 144-byte record).
+      const nonce = seq + 1;
+      this.sql.exec(
+        `INSERT INTO shielded_mints_pending (nonce, cm, value_lem, faucet_pk, record, received_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
+        nonce.toString(),
+        toBlob(cmParsed.cm),
+        Number(SHIELDED_FAUCET_DRIP_LEM),
+        toBlob(fromHex(faucetPkHex)),
+        now,
+      );
+      this.sql.exec(
+        `UPDATE faucet_state SET claims_today = ?1, claim_seq = ?2, updated_at = ?3 WHERE id = 1`,
+        todayCount + 1,
+        nonce,
+        now,
+      );
+      this.dataWrites += 2;
+      return {
+        ok: true as const,
+        state: 'reserved' as const,
+        mint_id: nonce,
+        nonce: nonce.toString(),
+        cm_hex: cmParsed.cmHex,
+        value_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
+        chain_id: meta.chain_id,
+        network_id: meta.network_id,
+        genesis_hash: meta.genesis_hash,
+        domain: SHIELDED_MINT_DOMAIN,
+      };
+    });
+  }
+
+  /**
+   * Step 2 of `POST /v1/faucet/shielded`: attach the Worker-signed 144-byte `LECSM1`
+   * record to the pending row reserved by `reserveShieldedMint`. Idempotent when the
+   * same record is committed again; rejects any record that does not match the
+   * reservation (cm / value / faucet_pk / nonce). The Ed25519 signature itself is
+   * verified at block admission (Worker `/v1/block` + DO `/internal/block`).
+   */
+  commitShieldedMint(args: { nonce: string; recordHex: string }): {
+    ok: true;
+    state: 'pending';
+    mint_id: number;
+    nonce: string;
+    cm_hex: string;
+    value_lem: string;
+    record_hex: string;
+  } {
+    if (typeof args.nonce !== 'string' || !/^\d+$/.test(args.nonce)) {
+      throw new LecError('E-1103', 'INVALID_NONCE: nonce must be a decimal string');
+    }
+    if (typeof args.recordHex !== 'string' || !/^[0-9a-fA-F]{288}$/.test(args.recordHex)) {
+      throw new LecError('E-1103', `INVALID_RECORD: record_hex must be ${SHIELDED_MINT_RECORD_BYTES * 2} hex characters`);
+    }
+    const recordBytes = new Uint8Array(SHIELDED_MINT_RECORD_BYTES);
+    for (let i = 0; i < recordBytes.length; i++) {
+      recordBytes[i] = parseInt(args.recordHex.slice(i * 2, i * 2 + 2), 16);
+    }
+    const rec = parseShieldedMintRecord(recordBytes);
+    return this.ctx.storage.transactionSync(() => {
+      const row = queryOne<{
+        nonce: string;
+        cm: unknown;
+        value_lem: number;
+        faucet_pk: unknown;
+        record: unknown | null;
+      }>(
+        this.sql,
+        `SELECT nonce, cm, value_lem, faucet_pk, record FROM shielded_mints_pending WHERE nonce = ?1`,
+        args.nonce,
+      );
+      if (!row) {
+        throw new LecError('E-0404', `SHIELDED_MINT_NOT_RESERVED: no pending reservation for nonce ${args.nonce}`);
+      }
+      if (rec.nonce.toString() !== args.nonce) {
+        throw new LecError('E-1103', 'SHIELDED_MINT_RECORD_MISMATCH: record nonce != reservation nonce');
+      }
+      if (toHex(toBytes(row.cm)) !== rec.cmHex) {
+        throw new LecError('E-1103', 'SHIELDED_MINT_RECORD_MISMATCH: record cm != reserved cm');
+      }
+      if (Number(row.value_lem) !== Number(rec.valueLem)) {
+        throw new LecError('E-1103', 'SHIELDED_MINT_RECORD_MISMATCH: record value != reserved value');
+      }
+      if (toHex(toBytes(row.faucet_pk)) !== rec.faucetPkHex) {
+        throw new LecError('E-1103', 'SHIELDED_MINT_RECORD_MISMATCH: record faucet_pk != reserved faucet_pk');
+      }
+      if (row.record !== null && row.record !== undefined) {
+        const prevHex = toHex(toBytes(row.record));
+        if (prevHex !== toHex(recordBytes)) {
+          throw new LecError('E-1108', 'IDEMPOTENCY_CONFLICT: reservation already committed with a different record');
+        }
+      } else {
+        this.sql.exec(
+          `UPDATE shielded_mints_pending SET record = ?1 WHERE nonce = ?2`,
+          toBlob(recordBytes),
+          args.nonce,
+        );
+        this.dataWrites += 1;
+      }
+      return {
+        ok: true as const,
+        state: 'pending' as const,
+        mint_id: Number(args.nonce),
+        nonce: args.nonce,
+        cm_hex: rec.cmHex,
+        value_lem: rec.valueLem.toString(),
+        record_hex: toHex(recordBytes),
+      };
+    });
+  }
+
+  /**
+   * Signed, unmined `LECSM1` records the next block should pack (oldest first, ≤
+   * `SHIELDED_MAX_MINTS_PER_BLOCK`). Each returned record is re-validated (canonical
+   * parse, cm not already minted / leaf) so a block built purely from this list passes
+   * admission; the Ed25519 signature is verified again at admission.
+   */
+  getPendingShieldedMintsHex(limit = SHIELDED_MAX_MINTS_PER_BLOCK): string[] {
+    const max = Math.max(1, Math.min(Math.floor(limit), SHIELDED_MAX_MINTS_WIRE));
+    const rows = queryAll<{ record: unknown }>(
+      this.sql,
+      `SELECT record FROM shielded_mints_pending WHERE record IS NOT NULL
+        ORDER BY received_at ASC, CAST(nonce AS INTEGER) ASC, nonce ASC LIMIT ?1`,
+      max,
+    );
+    const out: string[] = [];
+    for (const r of rows) {
+      let rec: ParsedShieldedMintRecord;
+      try {
+        rec = parseShieldedMintRecord(toBytes(r.record));
+      } catch {
+        continue;
+      }
+      const mined = queryOne<{ cm: unknown }>(
+        this.sql,
+        `SELECT cm FROM shielded_minted WHERE cm = ?1 OR nonce = ?2`,
+        toBlob(rec.cm),
+        rec.nonce.toString(),
+      );
+      if (mined) continue;
+      if (nctLeafExists(this.sql, rec.cm)) continue;
+      out.push(toHex(rec.raw));
+    }
+    return out;
+  }
+
+  /**
+   * `GET /v1/shielded/leaves?from=&limit=` — canonical NCT leaf pages (`nct_leaves`)
+   * so a browser wallet can build exact depth-32 BN254 Poseidon Merkle paths for real
+   * `LECS1` spending. Hard cap `limit ≤ SHIELDED_LEAVES_MAX_LIMIT` (512) per call;
+   * returns the current `note_tree_size`, `note_root` and the 33 canonical
+   * `empty_roots` as a path-building hint.
+   */
+  getNctLeavesPage(fromRaw: number, limitRaw: number) {
+    const from = Number.isSafeInteger(fromRaw) && fromRaw >= 0 ? Math.floor(fromRaw) : 0;
+    if (!Number.isSafeInteger(limitRaw) || limitRaw < 1 || limitRaw > SHIELDED_LEAVES_MAX_LIMIT) {
+      throw new LecError(
+        'E-1103',
+        `LEAVES_LIMIT: limit must be an integer in [1, ${SHIELDED_LEAVES_MAX_LIMIT}]`,
+      );
+    }
+    const limit = Math.floor(limitRaw);
+    const nct = loadNctState(this.sql);
+    const leaves = listNctLeaves(this.sql, from, limit);
+    return {
+      ok: true as const,
+      leaf_index_start: from,
+      leaf_index_end: leaves.length > 0 ? leaves[leaves.length - 1]!.leaf_index : from - 1,
+      count: leaves.length,
+      total: nct.treeSize,
+      nct_leaf_rows: countNctLeaves(this.sql),
+      note_tree_size: nct.treeSize,
+      note_root: nct.rootHex,
+      empty_roots_bn254: emptyRootsLeHex(),
+      leaves: leaves.map((l) => ({
+        leaf_index: l.leaf_index,
+        cm_hex: l.cm_hex,
+        height: l.height,
+        source: l.source,
+      })),
+    };
+  }
+
   // ─────────── Phase 7 Wave 2: L1 watchdog + combined /v1/work read view ───────────
 
   getWatchdog(): WatchdogView | null {
@@ -1974,6 +2388,7 @@ export class ChainDO {
         public_count: this.verifiedPublicPendingCount(m.tip_height),
         shielded_hex: shieldedHex,
         shielded_count: shieldedHex.length,
+        shielded_mints_hex: this.getPendingShieldedMintsHex(),
       },
     };
   }
@@ -2172,6 +2587,10 @@ export class ChainDO {
       shielded_nullifier_count: shieldedNullifiers,
       shielded_valid_anchor_count: validAnchors,
       shielded_subtree_count: subtrees,
+      shielded_pool_supply_lem: this.shieldedPoolSupplyLem().toString(),
+      shielded_mint_count: this.shieldedMintCount(),
+      shielded_pending_mint_count: this.shieldedPendingMintCount(),
+      shielded_leaf_count: countNctLeaves(this.sql),
     };
   }
 
@@ -2211,6 +2630,14 @@ export class ChainDO {
       shielded_pending_count: count(`shielded_pending WHERE verified = 1`),
       shielded_pending_includable: includable.length,
       shielded_pending_nullifier_reservations: count('pending_shielded_nullifiers'),
+      // Phase 8B Wave 7C-3 — Client-Blind shielded faucet mints + leaves
+      shielded_pool_supply_lem: this.shieldedPoolSupplyLem().toString(),
+      shielded_mint_count: count('shielded_minted'),
+      shielded_pending_mint_count: count('shielded_mints_pending'),
+      shielded_pending_mint_includable: this.getPendingShieldedMintsHex().length,
+      shielded_leaf_count: count('nct_leaves'),
+      shielded_mint_domain: SHIELDED_MINT_DOMAIN,
+      shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
       ts: now,
     };
   }
@@ -2534,17 +2961,57 @@ export class ChainDO {
         `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
       );
     }
+    // Phase 8B Wave 7C-3 — `LECBLK4` shielded-mint records (`LECSM1`): shape,
+    // canonical cm/value/nonce, operator signature attestation, faucet gate and
+    // pinned operator key BEFORE any state write.
+    const mintInputs = candidate.shieldedMints ?? [];
+    if (mintInputs.length > SHIELDED_MAX_MINTS_WIRE) {
+      throw new LecError(
+        'E-1112',
+        `block carries ${mintInputs.length} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`,
+      );
+    }
+    const parsedMints: ParsedShieldedMintRecord[] = [];
+    if (mintInputs.length > 0) {
+      const faucetEnabledHere = isFaucetEnabled({
+        TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+        CHAIN_ID: this.env.CHAIN_ID,
+        NETWORK_ID: this.env.NETWORK_ID,
+      });
+      if (!faucetEnabledHere) {
+        throw new LecError('E-1103', 'FAUCET_DISABLED: shielded mint in block but the testnet faucet is disabled');
+      }
+      const expectedFaucet = candidate.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+      if (!expectedFaucet) {
+        throw new LecError(
+          'E-1103',
+          'FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot validate a shielded mint without the pinned faucet operator pubkey',
+        );
+      }
+      for (let i = 0; i < mintInputs.length; i++) {
+        if (!mintInputs[i]!.sigVerified) {
+          throw new LecError('E-1103', `MINT_SIG_NOT_VERIFIED: shielded mint ${i} has no verified Ed25519 attestation`);
+        }
+        const rec = parseShieldedMintRecord(mintInputs[i]!.bytes);
+        if (rec.faucetPkHex !== expectedFaucet.toLowerCase()) {
+          throw new LecError('E-1103', `MINT_OPERATOR_MISMATCH: shielded mint ${i} faucet_pk does not match the pinned operator key`);
+        }
+        parsedMints.push(rec);
+      }
+    }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
     }
     // Phase 8B Wave 4 — canonical block body commitment: always computed over the
     // complete body in wire order (legacy bundles, LECT1 public txs, LECS1 shielded
-    // bundles). When the caller supplies `bodyRoot` (the `/internal/block` handler and
-    // `syncBranch` always do) it must equal the computed digest, fail-closed.
+    // bundles, LECSM1 shielded mints). When the caller supplies `bodyRoot` (the
+    // `/internal/block` handler and `syncBranch` always do) it must equal the
+    // computed digest, fail-closed.
     const computedBodyRoot = computeBodyRootHex(
       candidate.bundles.map((b) => b.bytes),
       (candidate.publicTxs ?? []).map((p) => p.bytes),
       (candidate.shieldedBundles ?? []).map((s) => s.bytes),
+      (candidate.shieldedMints ?? []).map((m) => m.bytes),
     );
     if (candidate.bodyRoot !== undefined) {
       if (typeof candidate.bodyRoot !== 'string' || !/^[0-9a-f]{64}$/i.test(candidate.bodyRoot)) {
@@ -2690,7 +3157,7 @@ export class ChainDO {
         throw new LecError('E-1110', 'POW_INVALID: candidate hash != canonical BLAKE3 header hash');
       }
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length,
+        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -2785,6 +3252,59 @@ export class ChainDO {
         throw new LecError('E-1104', 'DUPLICATE_TXID: shielded bundle already mined', { httpStatus: 409 });
       }
     }
+    // 4d) Phase 8B Wave 7C-3 — shielded-mint uniqueness: `cm` against minted set,
+    //     existing NCT leaves and the block's own bundle `cm_out` leaves; `nonce`
+    //     against minted records and the block itself.
+    if (parsedMints.length > 0) {
+      const blockBundleLeaves = new Set<string>();
+      for (const sb of parsedShielded) for (const a of sb.actions) blockBundleLeaves.add(toHex(a.cmOut));
+      const blockMintCms = new Set<string>();
+      const blockMintNonces = new Set<string>();
+      for (const rec of parsedMints) {
+        if (blockMintCms.has(rec.cmHex)) {
+          throw new LecError('E-1104', 'DUPLICATE_CM: same shielded mint commitment appears twice in one block', {
+            httpStatus: 409,
+          });
+        }
+        blockMintCms.add(rec.cmHex);
+        if (blockMintNonces.has(rec.nonce.toString())) {
+          throw new LecError('E-1104', 'DUPLICATE_MINT: same shielded mint nonce appears twice in one block', {
+            httpStatus: 409,
+          });
+        }
+        blockMintNonces.add(rec.nonce.toString());
+        if (blockBundleLeaves.has(rec.cmHex)) {
+          throw new LecError('E-1104', 'DUPLICATE_CM: shielded mint cm collides with a LECS1 cm_out leaf in the same block', {
+            httpStatus: 409,
+          });
+        }
+        const alreadyMinted = queryOne<{ cm: unknown }>(
+          this.sql,
+          `SELECT cm FROM shielded_minted WHERE cm = ?1`,
+          toBlob(rec.cm),
+        );
+        if (alreadyMinted) {
+          throw new LecError('E-1104', `DUPLICATE_CM: commitment ${rec.cmHex.slice(0, 16)}… was already minted`, {
+            httpStatus: 409,
+          });
+        }
+        const nonceUsed = queryOne<{ nonce: string }>(
+          this.sql,
+          `SELECT nonce FROM shielded_minted WHERE nonce = ?1`,
+          rec.nonce.toString(),
+        );
+        if (nonceUsed) {
+          throw new LecError('E-1104', `DUPLICATE_MINT: shielded mint nonce ${rec.nonce.toString()} was already used`, {
+            httpStatus: 409,
+          });
+        }
+        if (nctLeafExists(this.sql, rec.cm)) {
+          throw new LecError('E-1104', `DUPLICATE_CM: commitment ${rec.cmHex.slice(0, 16)}… is already an NCT leaf`, {
+            httpStatus: 409,
+          });
+        }
+      }
+    }
 
     // 5) Apply atomically.
     return this.ctx.storage.transactionSync(() => {
@@ -2812,10 +3332,11 @@ export class ChainDO {
         candidate.timestamp,
         epoch,
         // Phase 8B Wave 3: a shielded bundle counts as one tx and its action weight
-        // (`kind`) is added to `action_count` so the empty-block streak resets on a
-        // shielded-only block; legacy blocks keep the exact pre-Wave-3 numbers.
-        parsed.length + parsedPublic.length + parsedShielded.length,
-        actionWeight + shieldedWeight,
+        // (`kind`) is added to `action_count`; a LECSM1 mint counts as one tx so the
+        // empty-block streak resets on a mint block; legacy blocks keep the exact
+        // pre-Wave-3 numbers.
+        parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
+        actionWeight + shieldedWeight + parsedMints.length,
         toBlob(cumBytes),
         finality,
         blockQcPhase,
@@ -3026,17 +3547,43 @@ export class ChainDO {
       let shieldedLeafCount = 0;
       let shieldedRootHex: string | null = null;
       const shieldedNfHex: string[] = [];
-      if (parsedShielded.length > 0) {
+      // Phase 8B Wave 7C-3 — canonical leaf order: every LECS1 bundle `cm_out` leaf in
+      // bundle/action order, then every LECSM1 shielded-mint `cm` leaf in wire order.
+      const leavesToAppend: bigint[] = [];
+      for (const sb of parsedShielded) for (const a of sb.actions) leavesToAppend.push(a.cmOutFr);
+      for (const rec of parsedMints) leavesToAppend.push(rec.cmFr);
+      if (leavesToAppend.length > 0) {
         const stored = loadNctState(this.sql);
         const prevState: NctState = { treeSize: stored.treeSize, frontier: stored.frontier.slice() };
         const snap = snapshotNctState(prevState);
-        const leaves: bigint[] = [];
-        for (const sb of parsedShielded) for (const a of sb.actions) leaves.push(a.cmOutFr);
-        const appended = appendNctLeaves(prevState, leaves);
-        shieldedLeafCount = leaves.length;
+        const appended = appendNctLeaves(prevState, leavesToAppend);
+        shieldedLeafCount = leavesToAppend.length;
         shieldedRootHex = writeNctState(this.sql, appended.state, candidate.height);
         for (const sub of appended.completedSubtrees) {
           recordNctSubtree(this.sql, sub, candidate.height, candidate.hash.toLowerCase());
+        }
+        // `nct_leaves` provenance rows (same canonical leaf order as the tree append).
+        let leafPos = prevState.treeSize;
+        for (const sb of parsedShielded) {
+          const sbTxid = computeShieldedTxid(sb.raw);
+          for (const a of sb.actions) {
+            recordNctLeaf(this.sql, {
+              leafIndex: leafPos++,
+              cm: a.cmOut,
+              height: candidate.height,
+              source: 'shielded_tx',
+              txid: sbTxid,
+            });
+          }
+        }
+        for (const rec of parsedMints) {
+          recordNctLeaf(this.sql, {
+            leafIndex: leafPos++,
+            cm: rec.cm,
+            height: candidate.height,
+            source: 'mint',
+            txid: shieldedMintTxid(rec.raw),
+          });
         }
         const addedNfBytes: Uint8Array[] = [];
         for (const sb of parsedShielded) {
@@ -3105,6 +3652,40 @@ export class ChainDO {
             sb.raw.length,
           );
         }
+        // Phase 8B Wave 7C-3 — apply `LECSM1` shielded mints: insert into the canonical
+        // `shielded_minted` set, drain the pending reservation, archive with an indexed
+        // ref (`shielded_mint:${height}:${idx}`) and account the real minted supply.
+        let mintIdx = 0;
+        for (const rec of parsedMints) {
+          this.sql.exec(
+            `INSERT INTO shielded_minted (cm, height, mint_index, block_hash, value_lem, nonce, faucet_pk, record, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+            toBlob(rec.cm),
+            candidate.height,
+            mintIdx,
+            toBlob(blockHashBytes),
+            Number(rec.valueLem),
+            rec.nonce.toString(),
+            toBlob(rec.faucetPk),
+            toBlob(rec.raw),
+            now,
+          );
+          this.sql.exec(
+            `DELETE FROM shielded_mints_pending WHERE cm = ?1 OR nonce = ?2`,
+            toBlob(rec.cm),
+            rec.nonce.toString(),
+          );
+          this.sql.exec(
+            `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+            `shielded_mint:${candidate.height}:${String(mintIdx).padStart(2, '0')}`,
+            String(candidate.height),
+            toBlob(rec.raw),
+            toBlob(sha256(rec.raw)),
+            rec.raw.length,
+          );
+          mintIdx += 1;
+        }
         recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
       }
 
@@ -3142,9 +3723,9 @@ export class ChainDO {
       nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = leafIndex;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
-      if (parsedShielded.length > 0 && shieldedRootHex !== null) {
+      if (leavesToAppend.length > 0 && shieldedRootHex !== null) {
         // Real BN254 NCT state commits to the chain's canonical note_root; the
-        // tree size counts the appended shielded cm_out leaves on top of the
+        // tree size counts the appended shielded cm_out / mint leaves on top of the
         // legacy action accounting so non-shielded blocks stay byte-identical.
         nextMeta.note_tree_size = nextMeta.note_tree_size + shieldedLeafCount;
         nextMeta.note_root = shieldedRootHex;
@@ -3164,10 +3745,16 @@ export class ChainDO {
       }
       nextMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       nextMeta.faucet_minted_lem = this.faucetMintedLem().toString();
+      nextMeta.shielded_pool_supply_lem = this.shieldedPoolSupplyLem().toString();
       this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
 
-      this.dataWrites += 6 + actionWeight + parsedPublic.length + (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0);
+      this.dataWrites +=
+        6 +
+        actionWeight +
+        parsedPublic.length +
+        (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0) +
+        (parsedMints.length > 0 ? 4 + parsedMints.length : 0);
       return {
         ok: true as const,
         height: candidate.height,
@@ -3177,6 +3764,7 @@ export class ChainDO {
         publicTxCount: parsedPublic.length,
         shieldedBundleCount: parsedShielded.length,
         shieldedLeafCount,
+        shieldedMintCount: parsedMints.length,
         qcPhase: nextMeta.qc_phase,
         finalized,
         finalizedEpoch: finalized ? epoch : null,
@@ -3423,6 +4011,11 @@ export class ChainDO {
         `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
         height,
       );
+      const shieldedMints = queryAll<{ record: unknown }>(
+        this.sql,
+        `SELECT record FROM shielded_minted WHERE height = ?1 ORDER BY mint_index ASC`,
+        height,
+      );
       const hashHex = toHex(toBytes(r.hash));
       // Phase 8B Wave 4 — export the body_root + body-committed block_id. Legacy blocks
       // (mined before the commitment existed) derive body_root deterministically from
@@ -3441,6 +4034,9 @@ export class ChainDO {
           : {}),
         ...(shielded.length > 0
           ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) }
+          : {}),
+        ...(shieldedMints.length > 0
+          ? { shielded_mints: shieldedMints.map((m) => ({ bytes_hex: toHex(toBytes(m.record)) })) }
           : {}),
         body_root: bodyRoot,
         block_id: this.blockIdHexFor(hashHex, bodyRoot),
@@ -3512,7 +4108,7 @@ export class ChainDO {
   syncBranch(
     branch: SyncBlockInput[],
     nowSec?: number,
-    opts: { publicSigsVerified?: boolean; faucetOperatorPubkey?: string | null } = {},
+    opts: { publicSigsVerified?: boolean; faucetOperatorPubkey?: string | null; mintSigsVerified?: boolean } = {},
   ): SyncBranchResult {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
@@ -3555,6 +4151,7 @@ export class ChainDO {
     const branchBundleBytes: Uint8Array[][] = [];
     const branchPublicBytes: Uint8Array[][] = [];
     const branchShieldedBytes: Uint8Array[][] = [];
+    const branchMintBytes: Uint8Array[][] = [];
     const branchBodyRoots: string[] = [];
     let totalBundleHexChars = 0;
     const addHexBudget = (hexLen: number): void => {
@@ -3659,8 +4256,53 @@ export class ChainDO {
         }
         shieldedBytes.push(rawSb);
       }
+      // Phase 8B Wave 7C-3 — `LECSM1` shielded-mint records in a peer branch block.
+      const rawMintsIn = item.shielded_mints ?? [];
+      if (!Array.isArray(rawMintsIn) || rawMintsIn.length > SHIELDED_MAX_MINTS_WIRE) {
+        throw new LecError(
+          'E-1112',
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawMintsIn) ? rawMintsIn.length : 'invalid'} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`,
+        );
+      }
+      const mintBytes: Uint8Array[] = [];
+      if (rawMintsIn.length > 0) {
+        const faucetEnabledHere = isFaucetEnabled({
+          TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+          CHAIN_ID: this.env.CHAIN_ID,
+          NETWORK_ID: this.env.NETWORK_ID,
+        });
+        if (!faucetEnabledHere) {
+          throw new LecError('E-1103', `FAUCET_DISABLED: branch block ${i + 1} carries a shielded mint but the testnet faucet is disabled`);
+        }
+        const expectedFaucet = opts.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
+        if (!expectedFaucet) {
+          throw new LecError(
+            'E-1103',
+            `FAUCET_OPERATOR_KEY_UNCONFIGURED: branch block ${i + 1} shielded mint cannot be validated without the pinned faucet operator pubkey`,
+          );
+        }
+        for (let mi = 0; mi < rawMintsIn.length; mi++) {
+          const mm = rawMintsIn[mi];
+          if (typeof mm?.bytes_hex !== 'string') {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} shielded mint ${mi} without bytes_hex`);
+          }
+          addHexBudget(mm.bytes_hex.length);
+          const rawMint = fromHex(mm.bytes_hex);
+          const rec = parseShieldedMintRecord(rawMint);
+          if (rec.faucetPkHex !== expectedFaucet.toLowerCase()) {
+            throw new LecError('E-1103', `MINT_OPERATOR_MISMATCH: branch block ${i + 1} shielded mint ${mi} faucet_pk does not match the pinned operator key`);
+          }
+          if (mm.sig_verified !== true && opts.mintSigsVerified !== true) {
+            throw new LecError(
+              'E-1103',
+              `MINT_SIG_NOT_VERIFIED: branch block ${i + 1} shielded mint ${mi} has no verified Ed25519 attestation`,
+            );
+          }
+          mintBytes.push(rawMint);
+        }
+      }
       // Canonical body commitment over the complete branch body (wire order).
-      const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes);
+      const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes, mintBytes);
       if (item.body_root !== undefined) {
         if (typeof item.body_root !== 'string' || !/^[0-9a-f]{64}$/i.test(item.body_root)) {
           throw new LecError('E-1103', `BODY_ROOT_INVALID: branch block ${i + 1} body_root must be 32-byte hex`);
@@ -3696,6 +4338,7 @@ export class ChainDO {
       branchBundleBytes.push(bundleBytes);
       branchPublicBytes.push(publicBytes);
       branchShieldedBytes.push(shieldedBytes);
+      branchMintBytes.push(mintBytes);
       branchBodyRoots.push(bodyRoot);
     }
 
@@ -3862,6 +4505,31 @@ export class ChainDO {
     )) {
       simShieldedNf.add(toHex(toBytes(r.nf)));
     }
+    // Phase 8B Wave 7C-3 — dry-run shielded-mint set + NCT leaf set at forkHeight.
+    const simShieldedMintCms = new Set<string>();
+    for (const r of queryAll<{ cm: unknown }>(
+      this.sql,
+      `SELECT cm FROM shielded_minted WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simShieldedMintCms.add(toHex(toBytes(r.cm)));
+    }
+    const simShieldedMintNonces = new Set<string>();
+    for (const r of queryAll<{ nonce: string }>(
+      this.sql,
+      `SELECT nonce FROM shielded_minted WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simShieldedMintNonces.add(String(r.nonce));
+    }
+    const simLeafCms = new Set<string>();
+    for (const r of queryAll<{ cm: unknown }>(
+      this.sql,
+      `SELECT cm FROM nct_leaves WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simLeafCms.add(toHex(toBytes(r.cm)));
+    }
     // Phase 8B Wave 4 — dry-run `LECT1` public state at forkHeight: virtual UTXO overlay
     // (the fork-height UTXO set = live rows of height ≤ forkHeight not spent by a surviving
     // tx), surviving-chain txids and burned mint nonces, so every suffix header's
@@ -3929,6 +4597,7 @@ export class ChainDO {
       bundles: Uint8Array[];
       publicTxs: Uint8Array[];
       shieldedBundles: Uint8Array[];
+      shieldedMints: Uint8Array[];
       bodyRoot: string;
       qc: QuorumCertificate | null;
       transition: ValidatorSetTransition | null;
@@ -4020,6 +4689,36 @@ export class ChainDO {
           'E-1112',
           `shielded action weight ${shieldWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
         );
+      }
+      // Phase 8B Wave 7C-3 — dry-run `LECSM1` shielded mints of this branch block.
+      const mintBytes: Uint8Array[] = branchMintBytes[i - 1]!;
+      const parsedMints = mintBytes.map((b) => parseShieldedMintRecord(b));
+      {
+        const seenCms = new Set<string>();
+        const seenNonces = new Set<string>();
+        for (const rec of parsedMints) {
+          if (seenCms.has(rec.cmHex)) {
+            throw new LecError('E-1104', `DUPLICATE_CM: branch block ${i} repeats a shielded mint commitment`, { httpStatus: 409 });
+          }
+          seenCms.add(rec.cmHex);
+          if (seenNonces.has(rec.nonce.toString())) {
+            throw new LecError('E-1104', `DUPLICATE_MINT: branch block ${i} repeats a shielded mint nonce`, { httpStatus: 409 });
+          }
+          seenNonces.add(rec.nonce.toString());
+          if (simShieldedMintCms.has(rec.cmHex) || simLeafCms.has(rec.cmHex)) {
+            throw new LecError('E-1104', `DUPLICATE_CM: branch block ${i} shielded mint commitment already exists`, { httpStatus: 409 });
+          }
+          if (simShieldedMintNonces.has(rec.nonce.toString())) {
+            throw new LecError('E-1104', `DUPLICATE_MINT: branch block ${i} shielded mint nonce ${rec.nonce.toString()} already used`, { httpStatus: 409 });
+          }
+        }
+        for (const sb of parsedShielded) {
+          for (const a of sb.actions) {
+            if (seenCms.has(toHex(a.cmOut))) {
+              throw new LecError('E-1104', `DUPLICATE_CM: branch block ${i} shielded mint cm collides with a LECS1 cm_out leaf`, { httpStatus: 409 });
+            }
+          }
+        }
       }
       // Phase 8B Wave 4 — dry-run the block's `LECT1` public txs against the virtual
       // fork-height UTXO overlay (mirrors `admitBlock`; signatures were verified by the
@@ -4130,7 +4829,7 @@ export class ChainDO {
       let simShieldLeafCount = 0;
       let simShieldRootHex: string | null = null;
       const simShieldNfHex: string[] = [];
-      if (parsedShielded.length > 0) {
+      if (parsedShielded.length > 0 || parsedMints.length > 0) {
         const simLeaves: bigint[] = [];
         const simAddedNf = new Set<string>();
         for (const sb of parsedShielded) {
@@ -4146,6 +4845,14 @@ export class ChainDO {
               simShieldNfHex.push(hex);
             }
           }
+        }
+        // Canonical leaf order: LECS1 bundle cm_out leaves first, then mints in wire order.
+        for (const sb of parsedShielded) for (const a of sb.actions) simLeafCms.add(toHex(a.cmOut));
+        for (const rec of parsedMints) {
+          simLeaves.push(rec.cmFr);
+          simShieldedMintCms.add(rec.cmHex);
+          simShieldedMintNonces.add(rec.nonce.toString());
+          simLeafCms.add(rec.cmHex);
         }
         const simOut = appendNctLeaves(simNct, simLeaves);
         simNct = simOut.state;
@@ -4169,7 +4876,7 @@ export class ChainDO {
         this.verifiedPublicPendingCount(forkHeight) +
         this.getPendingShieldedHex(now).length;
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length,
+        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
         consecutiveEmptyBlocks: streak,
         verifiedPendingTxs: verifiedPending,
       });
@@ -4216,7 +4923,7 @@ export class ChainDO {
       nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
-      if (parsedShielded.length > 0 && simShieldRootHex !== null) {
+      if ((parsedShielded.length > 0 || parsedMints.length > 0) && simShieldRootHex !== null) {
         nextMeta.note_tree_size = nextMeta.note_tree_size + simShieldLeafCount;
         nextMeta.note_root = simShieldRootHex;
         if (simShieldNfHex.length > 0) {
@@ -4236,7 +4943,7 @@ export class ChainDO {
         nextMeta.finalized_epoch = epoch;
       }
       for (const nf of seenNf) spentSuffix.add(nf);
-      if (parsed.length > 0 || parsedPublic.length > 0 || parsedShielded.length > 0) streak = 0;
+      if (parsed.length > 0 || parsedPublic.length > 0 || parsedShielded.length > 0 || parsedMints.length > 0) streak = 0;
       else streak += 1;
       simMeta = nextMeta;
       simTarget = h.target;
@@ -4249,6 +4956,7 @@ export class ChainDO {
         bundles,
         publicTxs: publicBytes,
         shieldedBundles: shieldedBytes,
+        shieldedMints: mintBytes,
         bodyRoot: branchBodyRoots[i - 1]!,
         qc,
         transition,
@@ -4548,6 +5256,46 @@ export class ChainDO {
         }
         this.dataWrites += 1 + policy.spendNullifiers.length;
       }
+      // Phase 8B Wave 7C-3 — requeue orphaned shielded mints (`LECSM1`) whose cm is
+      // not already minted / leaf on the surviving branch, then drop the orphaned
+      // `shielded_minted` rows (mirror of the shielded bundle requeue + `rollbackShieldedState`).
+      const orphanMintRows = queryAll<{
+        cm: unknown;
+        value_lem: number;
+        nonce: string;
+        faucet_pk: unknown;
+        record: unknown;
+      }>(
+        this.sql,
+        `SELECT cm, value_lem, nonce, faucet_pk, record FROM shielded_minted
+          WHERE height > ?1 ORDER BY height ASC, mint_index ASC`,
+        forkHeight,
+      );
+      for (const r of orphanMintRows) {
+        const cmBlob = toBlob(toBytes(r.cm));
+        const recBlob = toBlob(toBytes(r.record));
+        const existsMinted = queryOne<{ cm: unknown }>(
+          this.sql,
+          `SELECT cm FROM shielded_minted WHERE height <= ?1 AND (cm = ?2 OR nonce = ?3)`,
+          forkHeight,
+          cmBlob,
+          String(r.nonce),
+        );
+        if (existsMinted) continue;
+        this.sql.exec(
+          `INSERT OR IGNORE INTO shielded_mints_pending (nonce, cm, value_lem, faucet_pk, record, received_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+          String(r.nonce),
+          cmBlob,
+          Number(r.value_lem),
+          toBlob(toBytes(r.faucet_pk)),
+          recBlob,
+          now,
+        );
+        this.dataWrites += 1;
+        requeuedShielded += 1;
+      }
+      this.sql.exec(`DELETE FROM shielded_minted WHERE height > ?1`, forkHeight);
       // Phase 8B Wave 2 — atomically roll back shielded NCT state / nullifiers /
       // subtrees / anchors above the fork using `nct_undo` (restores the NCT frontier).
       // Phase 8B Wave 4 fix: the post-fork meta MUST be the exact state at `forkHeight`
@@ -4562,6 +5310,7 @@ export class ChainDO {
       // Recompute the real public supply fields on the unwound state.
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
+      forkMeta.shielded_pool_supply_lem = this.shieldedPoolSupplyLem().toString();
       this.replaceMeta(forkMeta);
     });
 
@@ -4578,6 +5327,7 @@ export class ChainDO {
         bundles: p.bundles.map((bytes) => ({ bytes, proofVerified: true })),
         publicTxs: p.publicTxs.map((bytes) => ({ bytes, sigVerified: true })),
         shieldedBundles: p.shieldedBundles.map((bytes) => ({ bytes, proofVerified: true })),
+        shieldedMints: p.shieldedMints.map((bytes) => ({ bytes, sigVerified: true })),
         bodyRoot: p.bodyRoot,
         faucetOperatorPubkey: opts.faucetOperatorPubkey ?? null,
         qc: p.qc,
@@ -4807,6 +5557,7 @@ export class ChainDO {
         nullifier_tree_size: st.nullifier_tree_size,
         shielded_bundle_count: 0,
         shielded_leaf_count: 0,
+        shielded_mint_count: 0,
         body_root: EMPTY_BODY_ROOT_HEX,
         block_id: this.blockIdHexFor(m.genesis_hash.toLowerCase(), EMPTY_BODY_ROOT_HEX),
         finalized_epoch: m.finalized_epoch,
@@ -4830,6 +5581,11 @@ export class ChainDO {
       `SELECT COUNT(*) AS c, COALESCE(SUM(kind), 0) AS s FROM shielded_txs WHERE height = ?1`,
       height,
     );
+    const mintRow = queryOne<{ c: number }>(
+      this.sql,
+      `SELECT COUNT(*) AS c FROM shielded_minted WHERE height = ?1`,
+      height,
+    );
     return {
       snapshot: { height: m.tip_height, hash: m.tip_hash, tree_size: m.note_tree_size, checkpoint_epoch: m.finalized_epoch, provenance: 'state' },
       height,
@@ -4846,6 +5602,7 @@ export class ChainDO {
       nullifier_tree_size: post.nullifier_tree_size,
       shielded_bundle_count: Number(shieldedRow?.c ?? 0),
       shielded_leaf_count: Number(shieldedRow?.s ?? 0),
+      shielded_mint_count: Number(mintRow?.c ?? 0),
       ...(() => {
         const bodyRoot = this.blockBodyRootHex(height);
         return { body_root: bodyRoot, block_id: this.blockIdHexFor(toHex(row.hash), bodyRoot) };
@@ -4875,6 +5632,10 @@ export class ChainDO {
       // Phase 8 Wave 2A — real on-chain sums (the fields above stay the schedule projection).
       public_utxo_supply_lem: Number(this.publicUtxoSupplyLem()),
       testnet_faucet_minted_lem: Number(m.faucet_minted_lem ?? '0'),
+      // Phase 8B Wave 7C-3 — real shielded-faucet mint supply (v1: mints are the only
+      // shielded issuance; transfers conserve value).
+      shielded_pool_supply_lem: this.shieldedPoolSupplyLem().toString(),
+      shielded_mint_count: this.shieldedMintCount(),
       public_tx_count: publicTxCount,
       public_utxo_count: this.publicUtxoEntries().length,
       turnstile_root: m.turnstile_root,
@@ -5605,7 +6366,64 @@ export class ChainDO {
         return jsonResponse(this.getStatus(now ? Number(now) : undefined));
       }
       if (request.method === 'GET' && path === '/internal/shielded/params') {
-        return jsonResponse({ ...shieldedParamsStatic(), ...this.getShieldedStateView() });
+        return jsonResponse({
+          ...shieldedParamsStatic(),
+          ...this.getShieldedStateView(),
+          shielded_faucet_enabled: isFaucetEnabled({
+            TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+            CHAIN_ID: this.env.CHAIN_ID,
+            NETWORK_ID: this.env.NETWORK_ID,
+          }),
+          shielded_mint_domain: SHIELDED_MINT_DOMAIN,
+          shielded_mint_record_bytes: SHIELDED_MINT_RECORD_BYTES,
+          shielded_max_mints_per_block: SHIELDED_MAX_MINTS_PER_BLOCK,
+          shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
+          shielded_mint_label: SHIELDED_MINT_LABEL,
+        });
+      }
+      if (request.method === 'GET' && path === '/internal/shielded/leaves') {
+        const fromRaw = Number(url.searchParams.get('from') ?? '0');
+        const limitRaw = Number(url.searchParams.get('limit') ?? String(SHIELDED_LEAVES_DEFAULT_LIMIT));
+        return jsonResponse(this.getNctLeavesPage(fromRaw, limitRaw));
+      }
+      if (request.method === 'POST' && path === '/internal/faucet/shielded') {
+        if (
+          !isFaucetEnabled({
+            TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+            CHAIN_ID: this.env.CHAIN_ID,
+            NETWORK_ID: this.env.NETWORK_ID,
+          })
+        ) {
+          throw new LecError('E-0404', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node');
+        }
+        const body = (await request.json()) as { cm_hex?: unknown; faucet_pk_hex?: unknown; nowSec?: number };
+        return jsonResponse(
+          this.reserveShieldedMint({
+            cmHex: String(body.cm_hex ?? ''),
+            faucetPkHex: String(body.faucet_pk_hex ?? ''),
+            nowSec: body.nowSec,
+          }),
+          200,
+        );
+      }
+      if (request.method === 'POST' && path === '/internal/faucet/shielded/commit') {
+        if (
+          !isFaucetEnabled({
+            TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+            CHAIN_ID: this.env.CHAIN_ID,
+            NETWORK_ID: this.env.NETWORK_ID,
+          })
+        ) {
+          throw new LecError('E-0404', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node');
+        }
+        const body = (await request.json()) as { nonce?: unknown; record_hex?: unknown };
+        return jsonResponse(
+          this.commitShieldedMint({
+            nonce: String(body.nonce ?? ''),
+            recordHex: String(body.record_hex ?? ''),
+          }),
+          200,
+        );
       }
       if (request.method === 'GET' && path === '/internal/shielded/status') {
         return jsonResponse(this.getShieldedStatusView());
@@ -5734,6 +6552,8 @@ export class ChainDO {
             bundles: Array<{ bytes_hex: string; proofVerified: boolean }>;
             public_txs?: Array<{ bytes_hex: string }>;
             shielded_bundles?: Array<{ bytes_hex: string }>;
+            /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records (`LECBLK4`). */
+            shielded_mints?: Array<{ bytes_hex: string }>;
             /** Phase 8B Wave 4: canonical body_root over the complete body (required). */
             body_root?: string;
             qc?: QuorumCertificate | null;
@@ -5817,6 +6637,63 @@ export class ChainDO {
           }
           return { bytes: rawSb, proofVerified: true };
         });
+        // Phase 8B Wave 7C-3 — `LECBLK4` shielded-mint records (`LECSM1`): defense in
+        // depth, re-verify every Ed25519 operator signature asynchronously here.
+        const rawMintsIn = c.shielded_mints ?? [];
+        if (!Array.isArray(rawMintsIn) || rawMintsIn.length > SHIELDED_MAX_MINTS_WIRE) {
+          throw new LecError(
+            'E-1112',
+            `block carries ${Array.isArray(rawMintsIn) ? rawMintsIn.length : 'invalid'} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`,
+          );
+        }
+        const shieldedMints: BlockShieldedMintInput[] = [];
+        if (rawMintsIn.length > 0) {
+          const faucetEnabledHere = isFaucetEnabled({
+            TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
+            CHAIN_ID: this.env.CHAIN_ID,
+            NETWORK_ID: this.env.NETWORK_ID,
+          });
+          if (!faucetEnabledHere) {
+            throw new LecError('E-1103', 'FAUCET_DISABLED: shielded mint in block but the testnet faucet is disabled');
+          }
+          let opPk: string | null = null;
+          try {
+            opPk = await resolveFaucetOperatorPubkey(this.env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (!opPk) {
+            throw new LecError(
+              'E-1103',
+              'FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot validate a shielded mint without the pinned faucet operator pubkey',
+            );
+          }
+          const chainNow = this.readMeta();
+          for (let i = 0; i < rawMintsIn.length; i++) {
+            const mi = rawMintsIn[i]!;
+            if (typeof mi?.bytes_hex !== 'string') {
+              throw new LecError('E-1103', `SHIELDED_MINT_INVALID: shielded_mints[${i}].bytes_hex required`);
+            }
+            let rawMint: Uint8Array;
+            try {
+              rawMint = fromHex(mi.bytes_hex);
+            } catch {
+              throw new LecError('E-1103', `SHIELDED_MINT_INVALID: shielded_mints[${i}].bytes_hex is not valid hex`);
+            }
+            const rec = parseShieldedMintRecord(rawMint);
+            const v = await verifyShieldedMintRecord(rec, {
+              chainId: chainNow.chain_id,
+              networkId: chainNow.network_id,
+              genesisHashHex: chainNow.genesis_hash,
+              faucetOperatorPubkeyHex: opPk,
+            });
+            if (!v.ok) {
+              throw new LecError('E-1103', `MINT_SIG_INVALID: shielded mint ${i} ${v.reason}`);
+            }
+            shieldedMints.push({ bytes: rawMint, sigVerified: true });
+          }
+        }
         // Defense in depth: a non-transition QC attached to a block must carry real
         // Ed25519 signatures (verified asynchronously here before admitBlock).
         if (c.qc && !c.transition) {
@@ -5851,6 +6728,7 @@ export class ChainDO {
             bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
             publicTxs,
             shieldedBundles,
+            shieldedMints,
             bodyRoot: c.body_root,
             faucetOperatorPubkey,
             qc: c.qc ?? null,
@@ -5946,8 +6824,61 @@ export class ChainDO {
           if (err instanceof LecError) throw err;
           throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
         }
+        // Phase 8B Wave 7C-3 — defense in depth: re-verify every `LECSM1` shielded-mint
+        // Ed25519 signature of the branch asynchronously here and re-attest it.
+        const metaSync = this.readMeta();
+        const branchSanitized: SyncBlockInput[] = [];
+        for (let bi = 0; bi < body.branch.length; bi++) {
+          const item = body.branch[bi]!;
+          const rawMints = item.shielded_mints ?? [];
+          if (!Array.isArray(rawMints) || rawMints.length > SHIELDED_MAX_MINTS_WIRE) {
+            throw new LecError(
+              'E-1112',
+              `SYNC_BRANCH: branch block ${bi + 1} carries ${Array.isArray(rawMints) ? rawMints.length : 'invalid'} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`,
+            );
+          }
+          if (rawMints.length === 0) {
+            branchSanitized.push(item);
+            continue;
+          }
+          if (!faucetOperatorPubkey) {
+            throw new LecError(
+              'E-1103',
+              `FAUCET_OPERATOR_KEY_UNCONFIGURED: branch block ${bi + 1} shielded mint cannot be validated without the pinned faucet operator pubkey`,
+            );
+          }
+          const sanitizedMints: Array<{ bytes_hex: string; sig_verified: true }> = [];
+          for (let mi = 0; mi < rawMints.length; mi++) {
+            const mm = rawMints[mi]!;
+            if (typeof mm?.bytes_hex !== 'string') {
+              throw new LecError('E-1103', `SHIELDED_MINT_INVALID: branch block ${bi + 1} shielded_mints[${mi}].bytes_hex required`);
+            }
+            let rawMint: Uint8Array;
+            try {
+              rawMint = fromHex(mm.bytes_hex);
+            } catch {
+              throw new LecError('E-1103', `SHIELDED_MINT_INVALID: branch block ${bi + 1} shielded_mints[${mi}].bytes_hex is not valid hex`);
+            }
+            const rec = parseShieldedMintRecord(rawMint);
+            const v = await verifyShieldedMintRecord(rec, {
+              chainId: metaSync.chain_id,
+              networkId: metaSync.network_id,
+              genesisHashHex: metaSync.genesis_hash,
+              faucetOperatorPubkeyHex: faucetOperatorPubkey,
+            });
+            if (!v.ok) {
+              throw new LecError('E-1103', `MINT_SIG_INVALID: branch block ${bi + 1} shielded mint ${mi} ${v.reason}`);
+            }
+            sanitizedMints.push({ bytes_hex: toHex(rawMint), sig_verified: true });
+          }
+          branchSanitized.push({ ...item, shielded_mints: sanitizedMints });
+        }
         return jsonResponse(
-          this.syncBranch(body.branch, body.nowSec, { publicSigsVerified: true, faucetOperatorPubkey }),
+          this.syncBranch(branchSanitized, body.nowSec, {
+            publicSigsVerified: true,
+            faucetOperatorPubkey,
+            mintSigsVerified: true,
+          }),
           202,
         );
       }

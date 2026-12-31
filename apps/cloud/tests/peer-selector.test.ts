@@ -16,6 +16,7 @@ import {
 } from '../src/peer-selector';
 import { toHex, utf8Encode } from '../src/crypto';
 import { MAX_FUTURE_DRIFT_SECONDS } from '../src/light-pow';
+import { MAX_WORK_RESPONSE_BYTES } from '../src/types';
 import type { PeerCard } from '../src/peer-card';
 import {
   TEST_CHAIN,
@@ -330,9 +331,9 @@ describe('peer-selector — probe contract (redirect/timeout/cap/pins)', () => {
     expect(res.reason).toBe('redirect_forbidden');
   });
 
-  it('response body > 4 KiB is rejected without unbounded buffering (response_too_large)', async () => {
+  it('response body > MAX_WORK_RESPONSE_BYTES (16 KiB) is rejected without unbounded buffering (response_too_large)', async () => {
     const card = (await signCard({ now: NOW })) as unknown as PeerCard;
-    const big = JSON.stringify({ ...workBody(NOW), padding: 'x'.repeat(5000) });
+    const big = JSON.stringify({ ...workBody(NOW), padding: 'x'.repeat(MAX_WORK_RESPONSE_BYTES + 1024) });
     const { fetchImpl } = makeFetch(() => jsonRes(big, { headers: okWorkHeaders() }));
     const res = await probeWork(card, PINS, MINER_ID, NOW, { fetchImpl });
     expect(res.healthy).toBe(false);

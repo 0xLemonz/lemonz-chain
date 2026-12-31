@@ -22,6 +22,7 @@ var LECT1_MAX_VALUE_LEM = 10n ** 16n;
 var PUBLIC_BLOCK_MAX_TXS = 8;
 var LECBLK2_MAGIC = "LECBLK2";
 var LECBLK3_MAGIC = "LECBLK3";
+var LECBLK4_MAGIC = "LECBLK4";
 var MAX_SUPPLY_LEM = 21000000n * 100000000n;
 var REQUESTS_LIMIT = 1e5;
 var ROWS_READ_LIMIT = 5e6;
@@ -44,7 +45,7 @@ var ALARM_BOOST_MAX_PER_DAY = 2880;
 var MINER_GUARD_CRON = "*/15 * * * *";
 var MAX_PROBES = 3;
 var PROBE_TIMEOUT_MS = 3e3;
-var MAX_WORK_RESPONSE_BYTES = 4096;
+var MAX_WORK_RESPONSE_BYTES = 16 * 1024;
 var PEER_SELECT_NOISE_WEIGHT = 0.35;
 var PEER_SELECT_EWMA_WEIGHT = 0.25;
 var LEASE_RATIO_BOTH_BOOST = 0.59;
@@ -778,6 +779,63 @@ function parseShieldedBundle(bytes) {
   };
 }
 
+// src/faucet.ts
+var LEM_PER_LEC = 1e8;
+var FAUCET_DRIP_LEM = 10 * LEM_PER_LEC;
+
+// src/lect1.ts
+var MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+var ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+var ED25519_P = (1n << 255n) - 19n;
+
+// src/shielded-mint.ts
+var SHIELDED_FAUCET_DRIP_LEM = 1000000000n;
+var SHIELDED_MINT_RECORD_BYTES = 144;
+var SHIELDED_MAX_MINTS_PER_BLOCK = 4;
+var SHIELDED_MAX_MINTS_WIRE = 8;
+function readU64LE2(bytes, off) {
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
+  return v;
+}
+function parseShieldedMintRecord(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== SHIELDED_MINT_RECORD_BYTES) {
+    throw new LecError(
+      "E-1103",
+      `SHIELDED_MINT: record must be exactly ${SHIELDED_MINT_RECORD_BYTES} B, got ${bytes instanceof Uint8Array ? bytes.length : typeof bytes}`
+    );
+  }
+  const cm = bytes.slice(0, 32);
+  const cmFr = le32ToFrCanonical(cm);
+  if (cmFr === null || cmFr === 0n) {
+    throw new LecError("E-1103", "SHIELDED_MINT: cm must be a non-zero canonical BN254 Fr element (< q)");
+  }
+  const valueLem = readU64LE2(bytes, 32);
+  if (valueLem !== SHIELDED_FAUCET_DRIP_LEM) {
+    throw new LecError(
+      "E-1103",
+      `SHIELDED_MINT_VALUE_INVALID: record value_lem ${valueLem.toString()} != fixed drip ${SHIELDED_FAUCET_DRIP_LEM.toString()}`
+    );
+  }
+  const nonce = readU64LE2(bytes, 40);
+  if (nonce === 0n) {
+    throw new LecError("E-1103", "SHIELDED_MINT: nonce must be > 0");
+  }
+  const faucetPk = bytes.slice(48, 80);
+  const sig = bytes.slice(80, 144);
+  return {
+    raw: bytes,
+    cm,
+    cmHex: toHex(cm),
+    cmFr,
+    valueLem,
+    nonce,
+    faucetPk,
+    faucetPkHex: toHex(faucetPk),
+    sig
+  };
+}
+
 // src/light-pow.ts
 var CLOUD_HEADER_BYTES = 316;
 var CLOUD_HEADER_PREFIX_BYTES = 308;
@@ -898,14 +956,16 @@ function bytesToBigIntBE(bytes) {
   return v;
 }
 var BODY_ROOT_DOMAIN = "LEC_BODY_ROOT_V1";
+var BODY_ROOT_DOMAIN_V2 = "LEC_BODY_ROOT_V2";
 function u32le(n) {
   if (!Number.isInteger(n) || n < 0 || n > 4294967295) throw new Error(`u32le: out of range ${n}`);
   const out = new Uint8Array(4);
   new DataView(out.buffer).setUint32(0, n, true);
   return out;
 }
-function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = []) {
-  const h = new Blake3Hasher().update(utf8Encode(BODY_ROOT_DOMAIN));
+function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
+  const hasMints = shieldedMints.length > 0;
+  const h = new Blake3Hasher().update(utf8Encode(hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN));
   const writeSection = (items) => {
     h.update(u32le(items.length));
     for (const item of items) {
@@ -917,16 +977,18 @@ function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = []) {
   writeSection(bundles);
   writeSection(publicTxs);
   writeSection(shieldedBundles);
+  if (hasMints) writeSection(shieldedMints);
   return h.finalize(32);
 }
-function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = []) {
-  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles));
+function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints));
 }
 var EMPTY_BODY_ROOT_HEX = computeBodyRootHex([], [], []);
 var MAGIC_BYTES = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
-function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = []) {
+var MAGIC_BYTES_V4 = Array.from(LECBLK4_MAGIC, (c) => c.charCodeAt(0));
+function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
   if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
       "E-1112",
@@ -941,6 +1003,9 @@ function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = []) 
       "E-1112",
       `block carries ${shieldedBundles.length} shielded bundles; max ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`
     );
+  }
+  if (shieldedMints.length > SHIELDED_MAX_MINTS_WIRE) {
+    throw new LecError("E-1112", `block carries ${shieldedMints.length} shielded mints; max ${SHIELDED_MAX_MINTS_WIRE}`);
   }
   let shieldedWeight = 0;
   for (const sb of shieldedBundles) {
@@ -958,9 +1023,12 @@ function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = []) 
       );
     }
   }
+  for (const m of shieldedMints) {
+    parseShieldedMintRecord(m);
+  }
   const headerBytes = encodeLightPowHeader(header);
-  const version = shieldedBundles.length > 0 ? 3 : publicTxs.length > 0 ? 2 : 1;
-  let total = CLOUD_BLOCK_MIN_BYTES + (version >= 2 ? 1 : 0) + (version === 3 ? 1 : 0);
+  const version = shieldedMints.length > 0 ? 4 : shieldedBundles.length > 0 ? 3 : publicTxs.length > 0 ? 2 : 1;
+  let total = CLOUD_BLOCK_MIN_BYTES + (version >= 2 ? 1 : 0) + (version >= 3 ? 1 : 0) + (version === 4 ? 1 : 0);
   for (const b of bundles) {
     if (b.length > MAX_TX_BODY_BYTES) {
       throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: bundle is ${b.length} B > ${MAX_TX_BODY_BYTES} B`);
@@ -976,11 +1044,17 @@ function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = []) 
   for (const s of shieldedBundles) {
     total += 4 + s.length;
   }
+  for (const m of shieldedMints) {
+    total += 4 + m.length;
+  }
   if (total > MAX_BLOCK_BYTES) {
     throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: block is ${total} B > ${MAX_BLOCK_BYTES} B`);
   }
   const out = new Uint8Array(total);
-  out.set(version === 3 ? MAGIC_BYTES_V3 : version === 2 ? MAGIC_BYTES_V2 : MAGIC_BYTES, 0);
+  out.set(
+    version === 4 ? MAGIC_BYTES_V4 : version === 3 ? MAGIC_BYTES_V3 : version === 2 ? MAGIC_BYTES_V2 : MAGIC_BYTES,
+    0
+  );
   out.set(headerBytes, CLOUD_BLOCK_MAGIC_BYTES);
   let o = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
   out[o++] = bundles.length;
@@ -1000,13 +1074,22 @@ function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = []) 
       o += p.length;
     }
   }
-  if (version === 3) {
+  if (version >= 3) {
     out[o++] = shieldedBundles.length;
     for (const s of shieldedBundles) {
       dv.setUint32(o, s.length, true);
       o += 4;
       out.set(s, o);
       o += s.length;
+    }
+  }
+  if (version === 4) {
+    out[o++] = shieldedMints.length;
+    for (const m of shieldedMints) {
+      dv.setUint32(o, m.length, true);
+      o += 4;
+      out.set(m, o);
+      o += m.length;
     }
   }
   dv.setUint32(o, total, true);
@@ -1901,6 +1984,26 @@ function parseWorkBody(body, nowSec, pins) {
       if (out.length > 0) pendingShielded = out;
     }
   }
+  let pendingShieldedMints;
+  if (pend !== null && typeof pend === "object" && !Array.isArray(pend)) {
+    const arr = pend.shielded_mints_hex;
+    if (Array.isArray(arr)) {
+      const out = [];
+      for (const item of arr.slice(0, SHIELDED_MAX_MINTS_WIRE)) {
+        if (out.length >= SHIELDED_MAX_MINTS_PER_BLOCK) break;
+        if (typeof item !== "string" || item.length !== SHIELDED_MINT_RECORD_BYTES * 2 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        let bytes;
+        try {
+          bytes = fromHex(item);
+          parseShieldedMintRecord(bytes);
+        } catch {
+          continue;
+        }
+        out.push(bytes);
+      }
+      if (out.length > 0) pendingShieldedMints = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -1923,7 +2026,8 @@ function parseWorkBody(body, nowSec, pins) {
     expected_target: b.expected_target,
     ...tip_target !== void 0 ? { tip_target } : {},
     ...pendingPublic ? { pendingPublic } : {},
-    ...pendingShielded ? { pendingShielded } : {}
+    ...pendingShielded ? { pendingShielded } : {},
+    ...pendingShieldedMints ? { pendingShieldedMints } : {}
   };
 }
 function concatBytes(...parts) {
@@ -2203,7 +2307,8 @@ async function runMinerTick(deps) {
       minedHeader,
       [],
       work.pendingPublic ?? [],
-      work.pendingShielded ?? []
+      work.pendingShielded ?? [],
+      work.pendingShieldedMints ?? []
     );
     const post = await postBlock(new URL(node.card.url).origin, wire, deps.minerId, {
       ...deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}

@@ -1,0 +1,9 @@
+{
+  "value_lem": "1000000000",
+  "cm_mint_le_hex": "b2affc12201b3c793029bf107f1b19824db4d7a166f1b53d63d896b7f610b31a",
+  "anchor_le_hex": "4b991d9d91c5ed948acd436f1a3dc5c4cd8fdfb26d40350f6742faa76cfdc500",
+  "nf_le_hex": "07b389f0fc50245165b25401665c27ebb02b067614069383e7b16bccc9394e22",
+  "cm_out0_le_hex": "9e6fb9a3c3127d8bcdd1472211ba3fb099d60d7f2a53895fdc28a7b03f40fe13",
+  "cm_out1_le_hex": "376efed8a63ea659576c1abadf0ea23e14f650dc82065ce14523e1ae04ad0223",
+  "witness_bytes": 2555
+}

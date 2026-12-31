@@ -76,6 +76,7 @@ import {
 import {
   buildFinalityQc,
   deriveValidatorSeeds,
+  resolveFaucetOperatorPubkey,
   resolveFaucetSeed,
   tryResolveValidatorPubkeys,
 } from './finality';
@@ -114,6 +115,22 @@ import {
   type ParsedShieldedBundle,
 } from './shielded-v1';
 import { EMPTY_ROOT_BN254_HEX } from './poseidon-bn254';
+import {
+  MAX_SHIELDED_FAUCET_BODY_BYTES,
+  SHIELDED_FAUCET_DRIP_LEM,
+  SHIELDED_LEAVES_DEFAULT_LIMIT,
+  SHIELDED_LEAVES_MAX_LIMIT,
+  SHIELDED_MAX_MINTS_PER_BLOCK,
+  SHIELDED_MAX_MINTS_WIRE,
+  SHIELDED_MINT_DOMAIN,
+  SHIELDED_MINT_LABEL,
+  SHIELDED_MINT_RECORD_BYTES,
+  encodeShieldedMintRecord,
+  parseShieldedMintBody,
+  parseShieldedMintRecord,
+  shieldedMintDigest,
+  verifyShieldedMintRecord,
+} from './shielded-mint';
 import {
   EdgeQuotaClient,
   loadHeaderValue,
@@ -1050,7 +1067,13 @@ interface PowWindowBody {
   window: Array<{ height: number; timestamp: number; target: string }>;
   mempool: { verified_pending: number; oldest_received_at: number | null };
   consecutive_empty_blocks: number;
-  pending?: { public_hex: string[]; public_count: number; shielded_hex?: string[]; shielded_count?: number };
+  pending?: {
+    public_hex: string[];
+    public_count: number;
+    shielded_hex?: string[];
+    shielded_count?: number;
+    shielded_mints_hex?: string[];
+  };
 }
 
 /**
@@ -1253,12 +1276,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/fee-schedule' ||
           path === '/v1/shielded/params' ||
           path === '/v1/shielded/status' ||
+          path === '/v1/shielded/leaves' ||
           path === '/v1/public/account' ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
           /^\/v1\/headers\/\d+$/.test(path) ||
           path === '/v1/faucet/balance')) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/checkpoint' || path === '/v1/sync'));
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/faucet/shielded' || path === '/v1/checkpoint' || path === '/v1/sync'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -1273,7 +1297,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     // Testnet-only faucet gate: fail-closed (404, zero quota leases) unless the node
     // explicitly opted in with TESTNET_FAUCET_ENABLED=1 on a testnet CHAIN_ID.
-    if ((path === '/v1/faucet' || path === '/v1/faucet/balance') && !isFaucetEnabled(env)) {
+    if ((path === '/v1/faucet' || path === '/v1/faucet/balance' || path === '/v1/faucet/shielded') && !isFaucetEnabled(env)) {
       const err = new LecError('E-0404', FAUCET_DISABLED_MESSAGE);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
@@ -1424,6 +1448,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         shielded_note_root: s.shielded_note_root ?? EMPTY_ROOT_BN254_HEX,
         shielded_nullifier_count: s.shielded_nullifier_count ?? 0,
         shielded_valid_anchor_count: s.shielded_valid_anchor_count ?? 0,
+        // Phase 8B Wave 7C-3 — real shielded-faucet supply / mint / leaf counters.
+        shielded_pool_supply_lem: s.shielded_pool_supply_lem ?? '0',
+        shielded_mint_count: s.shielded_mint_count ?? 0,
+        shielded_pending_mint_count: s.shielded_pending_mint_count ?? 0,
+        shielded_leaf_count: typeof s.shielded_leaf_count === 'number' ? s.shielded_leaf_count : 0,
+        shielded_mint_domain: SHIELDED_MINT_DOMAIN,
+        shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
+        shielded_faucet_enabled: isFaucetEnabled(env),
         faucet_drip_total_lem: s.faucet_drip_total_lem ?? 0,
         faucet: faucetStatusSummary(
           env,
@@ -1464,6 +1496,158 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+    // ---- GET /v1/shielded/leaves?from=&limit= — canonical NCT leaf pages for wallets ----
+    if (method === 'GET' && path === '/v1/shielded/leaves') {
+      const fromRaw = url.searchParams.get('from');
+      const limitRaw = url.searchParams.get('limit');
+      if (fromRaw !== null && !/^\d{1,10}$/.test(fromRaw)) {
+        throw new LecError('E-1103', 'INVALID_QUERY: from must be a non-negative decimal integer');
+      }
+      if (limitRaw !== null && !/^\d{1,10}$/.test(limitRaw)) {
+        throw new LecError('E-1103', 'INVALID_QUERY: limit must be a positive decimal integer');
+      }
+      const from = fromRaw === null ? 0 : Number(fromRaw);
+      const limit = limitRaw === null ? SHIELDED_LEAVES_DEFAULT_LIMIT : Number(limitRaw);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHIELDED_LEAVES_MAX_LIMIT) {
+        throw new LecError(
+          'E-1103',
+          `LEAVES_LIMIT: limit must be an integer in [1, ${SHIELDED_LEAVES_MAX_LIMIT}]`,
+        );
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const r = await doRpc(env, `/internal/shielded/leaves?from=${from}&limit=${limit}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+    // ---- POST /v1/faucet/shielded — Client-Blind Mint (Phase 8B Wave 7C-3) ----
+    // Only `{"cm_hex":"<64 hex>"}` crosses the wire: the client computes the note
+    // commitment locally and keeps r/rho/rcm/nsk/nk on its device. The Worker signs the
+    // Ed25519 `LEC_SHIELDED_MINT_V1` authorization (~0.1 ms, zero Groth16 on Worker).
+    if (method === 'POST' && path === '/v1/faucet/shielded') {
+      const sLoad = quota.currentLoad();
+      if (sLoad !== 'ok') {
+        headerCtx = baseCtx();
+        const retry = Math.max(1, secondsToUtcMidnight(nowOf(env)));
+        const err = new LecError(
+          'E-1102',
+          `QUOTA_SHED: shielded faucet paused while node load is "${sLoad}" (fast-fail so tip/block traffic is never starved)`,
+          { retryAfterSeconds: retry },
+        );
+        return finalize(
+          jsonResponse(503, err.toBody(), headerCtx, { 'Cache-Control': 'no-store', 'Retry-After': String(retry) }),
+          headerCtx,
+        );
+      }
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_SHIELDED_FAUCET_BODY_BYTES) {
+          throw new LecError(
+            'E-1106',
+            `PAYLOAD_TOO_LARGE: shielded faucet body ${declared} exceeds ${MAX_SHIELDED_FAUCET_BODY_BYTES} B`,
+          );
+        }
+      }
+      const ct = (request.headers.get('content-type') ?? '').toLowerCase();
+      if (!ct.startsWith('application/json')) {
+        throw new LecError('E-1103', 'INVALID_BODY: content-type must be application/json');
+      }
+      const buf = await readBodyCapped(request, MAX_SHIELDED_FAUCET_BODY_BYTES);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(buf));
+      } catch {
+        throw new LecError('E-1103', 'INVALID_BODY: body must be valid JSON');
+      }
+      const mintBody = parseShieldedMintBody(parsed);
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_written', FAUCET_CLAIMS_WRITE_COST);
+      let faucetSeed: Uint8Array | null = null;
+      try {
+        faucetSeed = resolveFaucetSeed(env);
+      } catch (err) {
+        faucetSeed = null;
+        throw new LecError('E-1103', `FAUCET_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!faucetSeed) {
+        throw new LecError('E-1107', 'FAUCET_KEY_UNCONFIGURED: shielded faucet signing key is not configured on this node');
+      }
+      const { key, publicKeyHex } = await getCachedSigningKey(faucetSeed);
+      // Step 1: reserve (uniqueness pending/minted/leaf + daily cap + nonce).
+      const res = await doRpc(env, '/internal/faucet/shielded', {
+        method: 'POST',
+        body: { cm_hex: mintBody.cmHex, faucet_pk_hex: publicKeyHex, nowSec: nowOf(env) },
+      });
+      if (res.status !== 200) throw mapDoError(res);
+      const reserved = res.body as {
+        ok: true;
+        mint_id: number;
+        nonce: string;
+        cm_hex: string;
+        value_lem: string;
+        chain_id: string;
+        network_id: number;
+        genesis_hash: string;
+      };
+      // Step 2: sign the canonical `LEC_SHIELDED_MINT_V1` digest + commit the record.
+      const valueLem = BigInt(reserved.value_lem);
+      const nonce = BigInt(reserved.nonce);
+      if (valueLem !== SHIELDED_FAUCET_DRIP_LEM) {
+        throw new LecError('E-1103', 'SHIELDED_MINT_VALUE_INVALID: reserved value differs from the fixed drip');
+      }
+      const digest = shieldedMintDigest({
+        chainId: reserved.chain_id,
+        networkId: reserved.network_id,
+        genesisHashHex: reserved.genesis_hash,
+        cm: mintBody.cm,
+        valueLem,
+        nonce,
+      });
+      const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, digest));
+      const record = encodeShieldedMintRecord({
+        cm: mintBody.cm,
+        valueLem,
+        nonce,
+        faucetPk: fromHex(publicKeyHex),
+        sig,
+      });
+      const com = await doRpc(env, '/internal/faucet/shielded/commit', {
+        method: 'POST',
+        body: { nonce: reserved.nonce, record_hex: toHex(record) },
+      });
+      if (com.status !== 200) throw mapDoError(com);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        jsonResponse(
+          202,
+          {
+            ok: true,
+            state: 'pending',
+            mint_id: reserved.mint_id,
+            nonce: reserved.nonce,
+            cm_hex: reserved.cm_hex,
+            value_lem: reserved.value_lem,
+            record_hex: toHex(record),
+            domain: SHIELDED_MINT_DOMAIN,
+            label: SHIELDED_MINT_LABEL,
+            testnet_only: true,
+          },
+          headerCtx,
+          { 'Cache-Control': 'no-store' },
+        ),
+        headerCtx,
+      );
     }
     if (method === 'POST' && path === '/v1/faucet') {
       // Quota-state fast-fail (steering #649–#651): when the node is not in `ok` load
@@ -1834,9 +2018,11 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         // Phase 8 Wave 2A: verified pending LECT1 txs to pack into a LECBLK2 block.
         // Phase 8B Wave 3: verified pending LECS1 shielded bundles (≤ 2, weight ≤ 8)
         // to pack into a LECBLK3 block.
+        // Phase 8B Wave 7C-3: signed pending LECSM1 shielded mints (≤ 4) → LECBLK4.
         pending: {
           public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
           shielded_hex: Array.isArray(wt.pending?.shielded_hex) ? wt.pending.shielded_hex : [],
+          shielded_mints_hex: Array.isArray(wt.pending?.shielded_mints_hex) ? wt.pending.shielded_mints_hex : [],
         },
         ts: now,
       };
@@ -1977,6 +2163,16 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           );
         }
       }
+      // Phase 8B Wave 7C-3 — `LECBLK4` shielded-mint records (`LECSM1`): canonical parse
+      // (already run by `parseBlockWire`) + block-wide count cap before any DO work.
+      const shieldedMintsRaw = block.shieldedMints ?? [];
+      if (shieldedMintsRaw.length > SHIELDED_MAX_MINTS_WIRE) {
+        throw new LecError('E-1112', `block carries ${shieldedMintsRaw.length} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`);
+      }
+      const parsedMints = shieldedMintsRaw.map((m) => parseShieldedMintRecord(m));
+      if (parsedMints.length > 0 && !isFaucetEnabled(env)) {
+        throw new LecError('E-1103', 'FAUCET_DISABLED: shielded mint in block but the testnet faucet is disabled');
+      }
       if (block.header.height > BigInt(Number.MAX_SAFE_INTEGER) || block.header.timestamp > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new LecError('E-1110', 'POW_INVALID: header height/timestamp outside the safe integer range');
       }
@@ -2007,7 +2203,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         nowSec: nowOf(env),
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShielded.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShielded.length + parsedMints.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -2055,10 +2251,39 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume('rows_written', 4);
+      // Phase 8B Wave 7C-3 — verify every `LECSM1` shielded-mint Ed25519 signature
+      // against the pinned faucet operator key before the block reaches the DO (the
+      // DO `/internal/block` handler re-verifies as defense in depth).
+      if (parsedMints.length > 0) {
+        let opPk: string | null = null;
+        try {
+          opPk = await resolveFaucetOperatorPubkey(env);
+        } catch (err) {
+          if (err instanceof LecError) throw err;
+          throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!opPk) {
+          throw new LecError(
+            'E-1103',
+            'FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot validate a shielded mint without the pinned faucet operator pubkey',
+          );
+        }
+        for (let i = 0; i < parsedMints.length; i++) {
+          const v = await verifyShieldedMintRecord(parsedMints[i]!, {
+            chainId: win.chain.chain_id,
+            networkId: win.chain.network_id,
+            genesisHashHex: win.chain.genesis_hash,
+            faucetOperatorPubkeyHex: opPk,
+          });
+          if (!v.ok) {
+            throw new LecError('E-1103', `MINT_SIG_INVALID: shielded mint ${i} ${v.reason}`);
+          }
+        }
+      }
       // Phase 8B Wave 4 — canonical body commitment over the complete wire body
-      // (bundles + public txs + shielded bundles); the DO re-computes it and rejects
-      // any mismatch fail-closed (`BODY_ROOT_MISMATCH`).
-      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw);
+      // (bundles + public txs + shielded bundles + shielded mints); the DO re-computes
+      // it and rejects any mismatch fail-closed (`BODY_ROOT_MISMATCH`).
+      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw, shieldedMintsRaw);
       const r = await doRpc(env, '/internal/block', {
         method: 'POST',
         body: {
@@ -2073,6 +2298,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
             public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
             shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
+            shielded_mints: shieldedMintsRaw.map((m) => ({ bytes_hex: toHex(m) })),
             body_root: blockBodyRoot,
             qc: null,
             transition: null,
@@ -2236,10 +2462,40 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           parsedShieldedAll.push({ blockIndex: bi, bundleIndex: si, parsed });
           sanitizedShielded.push({ bytes_hex: toHex(bundleBytes), proof_verified: true });
         }
+        // Phase 8B Wave 7C-3 — `LECSM1` shielded-mint records in a peer branch block:
+        // strip any client flag, strict-parse each record, bound the count; the DO
+        // `/internal/sync` handler re-verifies every Ed25519 signature asynchronously.
+        const rawMints = itemObj.shielded_mints ?? [];
+        if (!Array.isArray(rawMints)) {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded_mints must be an array`);
+        }
+        if (rawMints.length > SHIELDED_MAX_MINTS_WIRE) {
+          throw new LecError(
+            'E-1112',
+            `SYNC_BRANCH: branch block ${bi + 1} carries ${rawMints.length} shielded mints > ${SHIELDED_MAX_MINTS_WIRE}`,
+          );
+        }
+        const sanitizedMints: Array<{ bytes_hex: string }> = [];
+        for (let mi = 0; mi < rawMints.length; mi++) {
+          const mm = rawMints[mi] as { bytes_hex?: unknown } | null;
+          if (!mm || typeof mm.bytes_hex !== 'string') {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded mint ${mi} without bytes_hex`);
+          }
+          let mintBytes: Uint8Array;
+          try {
+            mintBytes = fromHex(mm.bytes_hex);
+          } catch {
+            throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded mint ${mi} bytes_hex is not valid hex`);
+          }
+          parseShieldedMintRecord(mintBytes);
+          sanitizedMints.push({ bytes_hex: toHex(mintBytes) });
+        }
         const rest: Record<string, unknown> = { ...itemObj };
         delete rest.shielded_bundles;
+        delete rest.shielded_mints;
         delete rest.proof_verified;
         if (sanitizedShielded.length > 0) rest.shielded_bundles = sanitizedShielded;
+        if (sanitizedMints.length > 0) rest.shielded_mints = sanitizedMints;
         sanitizedBranch.push(rest);
       }
       if (parsedShieldedAll.length > 0) {

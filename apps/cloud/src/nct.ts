@@ -23,7 +23,7 @@
  * derives it from `(treeSize, frontier)` deterministically.
  */
 
-import { sha256, toBlob, toBytes } from './crypto';
+import { sha256, toBlob, toBytes, toHex } from './crypto';
 import { queryAll, queryOne, type SqlStorageLike } from './sql';
 import {
   emptyRootsBn254,
@@ -270,6 +270,17 @@ export const NCT_SCHEMA_STATEMENTS: readonly string[] = [
     height INTEGER NOT NULL,
     tree_size INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  // Phase 8B Wave 7C-3 — every appended BN254 note commitment (leaf cell) with its
+  // provenance (`mint` = client-blind shielded faucet mint record, `shielded_tx` =
+  // `LECS1` bundle `cm_out`). Rolled back with the NCT on reorg (`height > forkHeight`).
+  `CREATE TABLE IF NOT EXISTS nct_leaves (
+    leaf_index INTEGER PRIMARY KEY,
+    cm BLOB NOT NULL CHECK(length(cm) = 32),
+    height INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx')),
+    txid BLOB NOT NULL CHECK(length(txid) = 32)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`,
   `CREATE TABLE IF NOT EXISTS nct_undo (
     height INTEGER PRIMARY KEY,
     prev_tree_size INTEGER NOT NULL,
@@ -365,6 +376,62 @@ export function recordNctSubtree(
   );
 }
 
+/** Record one appended NCT leaf (`nct_leaves` row). */
+export function recordNctLeaf(
+  sql: SqlStorageLike,
+  leaf: { leafIndex: number; cm: Uint8Array; height: number; source: 'mint' | 'shielded_tx'; txid: Uint8Array },
+): void {
+  if (!Number.isSafeInteger(leaf.leafIndex) || leaf.leafIndex < 0 || leaf.leafIndex >= NCT_MAX_LEAVES) {
+    throw new RangeError(`recordNctLeaf: bad leafIndex ${String(leaf.leafIndex)}`);
+  }
+  if (leaf.cm.length !== 32) throw new RangeError('recordNctLeaf: cm must be 32 bytes');
+  if (leaf.txid.length !== 32) throw new RangeError('recordNctLeaf: txid must be 32 bytes');
+  if (leaf.source !== 'mint' && leaf.source !== 'shielded_tx') throw new RangeError('recordNctLeaf: bad source');
+  sql.exec(
+    `INSERT INTO nct_leaves (leaf_index, cm, height, source, txid) VALUES (?1, ?2, ?3, ?4, ?5)`,
+    leaf.leafIndex,
+    toBlob(leaf.cm),
+    leaf.height,
+    leaf.source,
+    toBlob(leaf.txid),
+  );
+}
+
+export interface NctLeafRow {
+  leaf_index: number;
+  cm_hex: string;
+  height: number;
+  source: 'mint' | 'shielded_tx';
+  txid_hex: string;
+}
+
+/** Page through `nct_leaves` in canonical leaf order (`leaf_index ≥ from`). */
+export function listNctLeaves(sql: SqlStorageLike, from: number, limit: number): NctLeafRow[] {
+  const rows = queryAll<{ leaf_index: number; cm: unknown; height: number; source: string; txid: unknown }>(
+    sql,
+    `SELECT leaf_index, cm, height, source, txid FROM nct_leaves
+      WHERE leaf_index >= ?1 ORDER BY leaf_index ASC LIMIT ?2`,
+    from,
+    limit,
+  );
+  return rows.map((r) => ({
+    leaf_index: Number(r.leaf_index),
+    cm_hex: toHex(toBytes(r.cm)),
+    height: Number(r.height),
+    source: r.source === 'mint' ? 'mint' : 'shielded_tx',
+    txid_hex: toHex(toBytes(r.txid)),
+  }));
+}
+
+export function countNctLeaves(sql: SqlStorageLike): number {
+  return Number(queryOne<{ c: number }>(sql, `SELECT COUNT(*) AS c FROM nct_leaves`)?.c ?? 0);
+}
+
+/** Whether a commitment already exists as an NCT leaf (any height). */
+export function nctLeafExists(sql: SqlStorageLike, cm: Uint8Array): boolean {
+  return queryOne<{ leaf_index: number }>(sql, `SELECT leaf_index FROM nct_leaves WHERE cm = ?1 LIMIT 1`, toBlob(cm)) !== null;
+}
+
 export function recordValidAnchor(sql: SqlStorageLike, anchorHex: string, height: number, treeSize: number): void {
   sql.exec(
     `INSERT INTO valid_anchors (anchor, height, tree_size) VALUES (?1, ?2, ?3) ON CONFLICT(anchor) DO NOTHING`,
@@ -420,6 +487,7 @@ export function rollbackShieldedState(
   sql.exec(`DELETE FROM shielded_nullifiers WHERE height > ?1`, forkHeight);
   sql.exec(`DELETE FROM valid_anchors WHERE height > ?1 AND height > 0`, forkHeight);
   sql.exec(`DELETE FROM shielded_txs WHERE height > ?1`, forkHeight);
+  sql.exec(`DELETE FROM nct_leaves WHERE height > ?1`, forkHeight);
   sql.exec(`DELETE FROM nct_undo WHERE height > ?1`, forkHeight);
   if (!undoRow) {
     return { restored: false, prevNoteRoot: null, prevNullifierRoot: null };

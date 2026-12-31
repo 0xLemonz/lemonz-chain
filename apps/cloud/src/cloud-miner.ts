@@ -53,6 +53,12 @@ import {
   parseShieldedBundle,
 } from './shielded-v1';
 import {
+  SHIELDED_MAX_MINTS_PER_BLOCK,
+  SHIELDED_MAX_MINTS_WIRE,
+  SHIELDED_MINT_RECORD_BYTES,
+  parseShieldedMintRecord,
+} from './shielded-mint';
+import {
   assertAllowedRegistryUrl,
   selectWorkNode,
   shouldFailover,
@@ -101,6 +107,8 @@ export interface WorkInfo {
   pendingPublic?: Uint8Array[];
   /** Phase 8B Wave 3: validated pending LECS1 shielded bundles (≤ 2, weight ≤ 8) to pack into a LECBLK3 block. */
   pendingShielded?: Uint8Array[];
+  /** Phase 8B Wave 7C-3: validated `LECSM1` shielded-mint records to pack into a `LECBLK4` block. */
+  pendingShieldedMints?: Uint8Array[];
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -251,6 +259,31 @@ export function parseWorkBody(
       if (out.length > 0) pendingShielded = out;
     }
   }
+  // Phase 8B Wave 7C-3: optional `pending.shielded_mints_hex` — signed `LECSM1`
+  // shielded-faucet mint records (144 B each). Cheap canonical shape gate: valid
+  // hex, `parseShieldedMintRecord` (canonical non-zero cm, fixed drip, nonce > 0),
+  // ≤ SHIELDED_MAX_MINTS_PER_BLOCK (4) records. The Ed25519 signature is verified
+  // again by `/v1/block` admission.
+  let pendingShieldedMints: Uint8Array[] | undefined;
+  if (pend !== null && typeof pend === 'object' && !Array.isArray(pend)) {
+    const arr = (pend as Record<string, unknown>).shielded_mints_hex;
+    if (Array.isArray(arr)) {
+      const out: Uint8Array[] = [];
+      for (const item of arr.slice(0, SHIELDED_MAX_MINTS_WIRE)) {
+        if (out.length >= SHIELDED_MAX_MINTS_PER_BLOCK) break;
+        if (typeof item !== 'string' || item.length !== SHIELDED_MINT_RECORD_BYTES * 2 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        let bytes: Uint8Array;
+        try {
+          bytes = fromHex(item);
+          parseShieldedMintRecord(bytes);
+        } catch {
+          continue;
+        }
+        out.push(bytes);
+      }
+      if (out.length > 0) pendingShieldedMints = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -274,6 +307,7 @@ export function parseWorkBody(
     ...(tip_target !== undefined ? { tip_target } : {}),
     ...(pendingPublic ? { pendingPublic } : {}),
     ...(pendingShielded ? { pendingShielded } : {}),
+    ...(pendingShieldedMints ? { pendingShieldedMints } : {}),
   };
 }
 
@@ -697,6 +731,7 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
       [],
       work.pendingPublic ?? [],
       work.pendingShielded ?? [],
+      work.pendingShieldedMints ?? [],
     );
     const post = await postBlock(new URL(node.card.url).origin, wire, deps.minerId, {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),

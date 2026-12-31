@@ -129,6 +129,13 @@ export const LECBLK2_MAGIC = 'LECBLK2';
  * byte-identical for every block without one.
  */
 export const LECBLK3_MAGIC = 'LECBLK3';
+/**
+ * Phase 8B Wave 7C-3 — fourth-generation block wire magic: `LECBLK3` body plus the
+ * `LECBLK4` shielded-mint section (`mint_count(u8) | (u32 len | LECSM1 record)*`).
+ * Emitted iff a block carries at least one signed shielded-faucet mint record;
+ * `LECBLK1`/`LECBLK2`/`LECBLK3` stay byte-identical for every block without mints.
+ */
+export const LECBLK4_MAGIC = 'LECBLK4';
 export const PUBLIC_UTXO_ROOT_DOMAIN = 'LEC_PUBLIC_UTXO_ROOT_V1\0';
 /** Binary domain tag for the LECT1 signing digest (NUL-terminated, never JSON). */
 export const LECT1_SIGHASH_DOMAIN = 'LECT1_SIGN_V1\0';
@@ -184,7 +191,9 @@ export const ALARM_BOOST_MAX_PER_DAY = 2_880;
 export const MINER_GUARD_CRON = '*/15 * * * *';
 export const MAX_PROBES = 3;
 export const PROBE_TIMEOUT_MS = 3000;
-export const MAX_WORK_RESPONSE_BYTES = 4096;
+// 16 KiB: a work body may carry up to 8 public_hex + 2 shielded_hex (LECS1) +
+// 4 shielded_mints_hex (144 B records) — 4 KiB truncated legitimate work JSON.
+export const MAX_WORK_RESPONSE_BYTES = 16 * 1024;
 export const PEER_SELECT_NOISE_WEIGHT = 0.35;
 export const PEER_SELECT_EWMA_WEIGHT = 0.25;
 export const WORK_CACHE_TTL_SECONDS = 2;

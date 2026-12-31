@@ -38,6 +38,7 @@ import { fromHex, toHex, utf8Encode } from './crypto';
 import {
   LECBLK2_MAGIC,
   LECBLK3_MAGIC,
+  LECBLK4_MAGIC,
   LECT1_MAX_TX_BYTES,
   LecError,
   MAX_BLOCK_BYTES,
@@ -51,6 +52,11 @@ import {
   SHIELDED_MAX_BUNDLES_PER_BLOCK,
   parseShieldedBundle,
 } from './shielded-v1';
+import {
+  SHIELDED_MAX_MINTS_WIRE,
+  SHIELDED_MINT_RECORD_BYTES,
+  parseShieldedMintRecord,
+} from './shielded-mint';
 
 // ───────────────────────────── Locked constants ─────────────────────────────
 
@@ -517,6 +523,12 @@ export function chooseForkTip(candidates: readonly ForkCandidate[]): ForkCandida
  * ancestor.
  */
 export const BODY_ROOT_DOMAIN = 'LEC_BODY_ROOT_V1';
+/**
+ * Phase 8B Wave 7C-3 — body-root domain used ONLY when a block carries
+ * `LECSM1` shielded-mint records (`LECBLK4`). `LECBLK1/2/3` blocks keep
+ * `LEC_BODY_ROOT_V1` so every historical `body_root` / `block_id` is unchanged.
+ */
+export const BODY_ROOT_DOMAIN_V2 = 'LEC_BODY_ROOT_V2';
 export const BLOCK_ID_DOMAIN = 'LEC_BLOCK_ID_V1';
 
 function u32le(n: number): Uint8Array {
@@ -531,8 +543,10 @@ export function computeBodyRoot(
   bundles: readonly Uint8Array[],
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
+  shieldedMints: readonly Uint8Array[] = [],
 ): Uint8Array {
-  const h = new Blake3Hasher().update(utf8Encode(BODY_ROOT_DOMAIN));
+  const hasMints = shieldedMints.length > 0;
+  const h = new Blake3Hasher().update(utf8Encode(hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN));
   const writeSection = (items: readonly Uint8Array[]): void => {
     h.update(u32le(items.length));
     for (const item of items) {
@@ -544,6 +558,7 @@ export function computeBodyRoot(
   writeSection(bundles);
   writeSection(publicTxs);
   writeSection(shieldedBundles);
+  if (hasMints) writeSection(shieldedMints);
   return h.finalize(32);
 }
 
@@ -552,8 +567,9 @@ export function computeBodyRootHex(
   bundles: readonly Uint8Array[],
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
+  shieldedMints: readonly Uint8Array[] = [],
 ): string {
-  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles));
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints));
 }
 
 /** `body_root` of a block with no bundles, no public txs and no shielded bundles. */
@@ -667,16 +683,19 @@ export interface ParsedBlockWire {
   publicTxs: Uint8Array[];
   /** `LECS1` shielded bundles (empty for LECBLK1/LECBLK2 blocks). */
   shieldedBundles: Uint8Array[];
+  /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records (empty unless `LECBLK4`). */
+  shieldedMints: Uint8Array[];
   /** `Σ actionWeight` of the shielded bundles (0 when none; always ≤ 8). */
   shieldedWeight: number;
-  /** 1 = `LECBLK1`, 2 = `LECBLK2`, 3 = `LECBLK3` (public + shielded). */
-  wireVersion: 1 | 2 | 3;
+  /** 1 = `LECBLK1`, 2 = `LECBLK2`, 3 = `LECBLK3` (public + shielded), 4 = `LECBLK4` (+ mints). */
+  wireVersion: 1 | 2 | 3 | 4;
   totalBytes: number;
 }
 
 const MAGIC_BYTES = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
+const MAGIC_BYTES_V4 = Array.from(LECBLK4_MAGIC, (c) => c.charCodeAt(0));
 
 function magicMatches(bytes: Uint8Array, magic: readonly number[]): boolean {
   for (let i = 0; i < magic.length; i++) {
@@ -694,13 +713,21 @@ function magicMatches(bytes: Uint8Array, magic: readonly number[]): boolean {
  *   LECBLK3: `"LECBLK3"(7) | header(316) | bundle_count(u8 ≤ 2) | (u32 LE len | bundle)* |
  *             public_count(u8 ≤ 8) | (u32 LE len | LECT1)* |
  *             shielded_count(u8 ∈ [1, 2]) | (u32 LE len | LECS1)* | u32 LE total_len`
+ *   LECBLK4: `"LECBLK4"(7) | header(316) | bundle_count(u8 ≤ 2) | (u32 LE len | bundle)* |
+ *             public_count(u8 ≤ 8) | (u32 LE len | LECT1)* |
+ *             shielded_count(u8 ∈ [0, 2]) | (u32 LE len | LECS1)* |
+ *             mint_count(u8 ∈ [1, 8]) | (u32 LE len=144 | LECSM1 record)* | u32 LE total_len`
  *
  * LECBLK1 stays byte-identical for blocks without public txs, LECBLK2 stays
- * byte-identical for public-only blocks; `LECBLK3` is emitted ONLY when the block
- * carries at least one `LECS1` shielded bundle, and a `LECBLK3` with zero shielded
- * bundles is rejected as a non-canonical encoding. Every `LECS1` bundle is run through
- * `parseShieldedBundle` (magic, exact length, trailer, canonical `< q` scalars,
- * `fee_lem < q`) and the block-wide shielded action weight must stay ≤ 8.
+ * byte-identical for public-only blocks, LECBLK3 is emitted ONLY when the block
+ * carries at least one `LECS1` shielded bundle (and no mints), and `LECBLK4` is
+ * emitted ONLY when the block carries at least one `LECSM1` shielded-mint record
+ * (with or without public txs / shielded bundles). A LECBLK3 with zero shielded
+ * bundles and a LECBLK4 with zero mint records are rejected as non-canonical.
+ * Every `LECS1` bundle is run through `parseShieldedBundle` (magic, exact length,
+ * trailer, canonical `< q` scalars, `fee_lem < q`), every `LECSM1` record through
+ * `parseShieldedMintRecord` (exact 144 B, canonical non-zero `cm < q`, fixed drip
+ * value, `nonce > 0`) and the block-wide shielded action weight must stay ≤ 8.
  */
 export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   if (bytes.length > MAX_BLOCK_BYTES) {
@@ -709,15 +736,17 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   if (bytes.length < CLOUD_BLOCK_MIN_BYTES) {
     throw new LecError('E-1103', `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
   }
-  let wireVersion: 1 | 2 | 3;
-  if (magicMatches(bytes, MAGIC_BYTES_V3)) {
+  let wireVersion: 1 | 2 | 3 | 4;
+  if (magicMatches(bytes, MAGIC_BYTES_V4)) {
+    wireVersion = 4;
+  } else if (magicMatches(bytes, MAGIC_BYTES_V3)) {
     wireVersion = 3;
   } else if (magicMatches(bytes, MAGIC_BYTES_V2)) {
     wireVersion = 2;
   } else if (magicMatches(bytes, MAGIC_BYTES)) {
     wireVersion = 1;
   } else {
-    throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2 or LECBLK3');
+    throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2, LECBLK3 or LECBLK4');
   }
   const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
   const header = decodeLightPowHeader(headerBytes);
@@ -753,7 +782,7 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   const publicTxs: Uint8Array[] = [];
   if (wireVersion >= 2) {
     if (cursor + 1 > trailerOff) {
-      throw new LecError('E-1103', `BLOCK_WIRE: missing public_count in ${wireVersion === 3 ? 'LECBLK3' : 'LECBLK2'} body`);
+      throw new LecError('E-1103', `BLOCK_WIRE: missing public_count in ${wireVersion === 4 ? 'LECBLK4' : wireVersion === 3 ? 'LECBLK3' : 'LECBLK2'} body`);
     }
     const publicCount = bytes[cursor++]!;
     if (publicCount > PUBLIC_BLOCK_MAX_TXS) {
@@ -778,10 +807,12 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   }
   const shieldedBundles: Uint8Array[] = [];
   let shieldedWeight = 0;
-  if (wireVersion === 3) {
-    if (cursor + 1 > trailerOff) throw new LecError('E-1103', 'BLOCK_WIRE: missing shielded_count in LECBLK3 body');
+  if (wireVersion >= 3) {
+    if (cursor + 1 > trailerOff) {
+      throw new LecError('E-1103', `BLOCK_WIRE: missing shielded_count in ${wireVersion === 4 ? 'LECBLK4' : 'LECBLK3'} body`);
+    }
     const shieldedCount = bytes[cursor++]!;
-    if (shieldedCount === 0) {
+    if (shieldedCount === 0 && wireVersion === 3) {
       throw new LecError(
         'E-1103',
         'BLOCK_WIRE: non-canonical LECBLK3 with zero shielded bundles (encode public-only blocks as LECBLK2)',
@@ -822,6 +853,44 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
       shieldedBundles.push(rawShielded);
     }
   }
+  // Phase 8B Wave 7C-3 — `LECBLK4` shielded-mint section: `mint_count(u8 ∈ [1, 8]) |
+  // (u32 LE len=144 | LECSM1 record)*`. Strict structural + canonical decode; the
+  // Ed25519 signature is verified asynchronously by the Worker/DO admission layer.
+  const shieldedMints: Uint8Array[] = [];
+  if (wireVersion === 4) {
+    if (cursor + 1 > trailerOff) throw new LecError('E-1103', 'BLOCK_WIRE: missing mint_count in LECBLK4 body');
+    const mintCount = bytes[cursor++]!;
+    if (mintCount === 0) {
+      throw new LecError(
+        'E-1103',
+        'BLOCK_WIRE: non-canonical LECBLK4 with zero shielded mints (encode without mints as LECBLK3/LECBLK2/LECBLK1)',
+      );
+    }
+    if (mintCount > SHIELDED_MAX_MINTS_WIRE) {
+      throw new LecError(
+        'E-1112',
+        `block carries ${mintCount} shielded mints; max ${SHIELDED_MAX_MINTS_WIRE}`,
+      );
+    }
+    for (let i = 0; i < mintCount; i++) {
+      if (cursor + 4 > trailerOff) throw new LecError('E-1103', `BLOCK_WIRE: truncated shielded mint length at index ${i}`);
+      const len = dv.getUint32(cursor, true);
+      cursor += 4;
+      if (len !== SHIELDED_MINT_RECORD_BYTES) {
+        throw new LecError(
+          'E-1103',
+          `BLOCK_WIRE: shielded mint ${i} length ${len} != ${SHIELDED_MINT_RECORD_BYTES}`,
+        );
+      }
+      if (cursor + len > trailerOff) {
+        throw new LecError('E-1103', `BLOCK_WIRE: shielded mint ${i} overruns the block body`);
+      }
+      const record = bytes.slice(cursor, cursor + len);
+      cursor += len;
+      parseShieldedMintRecord(record);
+      shieldedMints.push(record);
+    }
+  }
   if (cursor !== trailerOff) {
     throw new LecError(
       'E-1103',
@@ -834,6 +903,7 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
     bundles,
     publicTxs,
     shieldedBundles,
+    shieldedMints,
     shieldedWeight,
     wireVersion,
     totalBytes: bytes.length,
@@ -842,15 +912,17 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
 
 /**
  * Encode a block into canonical wire bytes:
- *  - no public txs and no shielded bundles ⇒ exact legacy `LECBLK1` layout (byte-identical);
+ *  - no public txs, no shielded bundles and no mints ⇒ exact legacy `LECBLK1` layout (byte-identical);
  *  - public txs only ⇒ `LECBLK2` (byte-identical);
- *  - at least one shielded bundle ⇒ `LECBLK3` carrying both public txs and shielded bundles.
+ *  - at least one shielded bundle, no mints ⇒ `LECBLK3` (byte-identical);
+ *  - at least one shielded-mint record ⇒ `LECBLK4` (carries every section).
  */
 export function encodeBlockWire(
   header: LightPowHeader,
   bundles: readonly Uint8Array[],
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
+  shieldedMints: readonly Uint8Array[] = [],
 ): Uint8Array {
   if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
@@ -866,6 +938,9 @@ export function encodeBlockWire(
       'E-1112',
       `block carries ${shieldedBundles.length} shielded bundles; max ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
     );
+  }
+  if (shieldedMints.length > SHIELDED_MAX_MINTS_WIRE) {
+    throw new LecError('E-1112', `block carries ${shieldedMints.length} shielded mints; max ${SHIELDED_MAX_MINTS_WIRE}`);
   }
   let shieldedWeight = 0;
   for (const sb of shieldedBundles) {
@@ -884,9 +959,17 @@ export function encodeBlockWire(
       );
     }
   }
+  for (const m of shieldedMints) {
+    parseShieldedMintRecord(m);
+  }
   const headerBytes = encodeLightPowHeader(header);
-  const version: 1 | 2 | 3 = shieldedBundles.length > 0 ? 3 : publicTxs.length > 0 ? 2 : 1;
-  let total = CLOUD_BLOCK_MIN_BYTES + (version >= 2 ? 1 : 0) + (version === 3 ? 1 : 0);
+  const version: 1 | 2 | 3 | 4 =
+    shieldedMints.length > 0 ? 4 : shieldedBundles.length > 0 ? 3 : publicTxs.length > 0 ? 2 : 1;
+  let total =
+    CLOUD_BLOCK_MIN_BYTES +
+    (version >= 2 ? 1 : 0) +
+    (version >= 3 ? 1 : 0) +
+    (version === 4 ? 1 : 0);
   for (const b of bundles) {
     if (b.length > MAX_TX_BODY_BYTES) {
       throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: bundle is ${b.length} B > ${MAX_TX_BODY_BYTES} B`);
@@ -902,11 +985,17 @@ export function encodeBlockWire(
   for (const s of shieldedBundles) {
     total += 4 + s.length;
   }
+  for (const m of shieldedMints) {
+    total += 4 + m.length;
+  }
   if (total > MAX_BLOCK_BYTES) {
     throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: block is ${total} B > ${MAX_BLOCK_BYTES} B`);
   }
   const out = new Uint8Array(total);
-  out.set(version === 3 ? MAGIC_BYTES_V3 : version === 2 ? MAGIC_BYTES_V2 : MAGIC_BYTES, 0);
+  out.set(
+    version === 4 ? MAGIC_BYTES_V4 : version === 3 ? MAGIC_BYTES_V3 : version === 2 ? MAGIC_BYTES_V2 : MAGIC_BYTES,
+    0,
+  );
   out.set(headerBytes, CLOUD_BLOCK_MAGIC_BYTES);
   let o = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
   out[o++] = bundles.length;
@@ -926,13 +1015,22 @@ export function encodeBlockWire(
       o += p.length;
     }
   }
-  if (version === 3) {
+  if (version >= 3) {
     out[o++] = shieldedBundles.length;
     for (const s of shieldedBundles) {
       dv.setUint32(o, s.length, true);
       o += 4;
       out.set(s, o);
       o += s.length;
+    }
+  }
+  if (version === 4) {
+    out[o++] = shieldedMints.length;
+    for (const m of shieldedMints) {
+      dv.setUint32(o, m.length, true);
+      o += 4;
+      out.set(m, o);
+      o += m.length;
     }
   }
   dv.setUint32(o, total, true);

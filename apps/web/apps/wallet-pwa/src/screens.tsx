@@ -249,6 +249,15 @@ export function OnboardingScreen({
   );
 }
 
+/** Honest scan-state copy for the activity ledger: before the first sync there is no
+ * error to report yet — show “not synced yet” with NO E-0403 badge. */
+export function scanStateLabel(scanComplete: boolean, notSyncedYet: boolean, lang: Lang): string {
+  const fa = lang === 'fa';
+  if (scanComplete) return fa ? 'کامل' : 'complete';
+  if (notSyncedYet) return fa ? 'هنوز همگام‌نشده' : 'not synced yet';
+  return fa ? 'ناتمام — E-0403' : 'incomplete — E-0403';
+}
+
 // ---------------------------------------------------------------------------------------------
 // Home — 4-state Observed balance + sync progress + grafting status
 // ---------------------------------------------------------------------------------------------
@@ -1624,7 +1633,7 @@ export function ShieldedPoolCard({
 
   const stat = (labelEn: string, labelFa: string, value: string, testId: string) => (
     <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid={testId}>
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? labelFa : labelEn}</div>
+      <div className="break-words text-[10px] font-semibold uppercase tracking-wide text-fg3 [overflow-wrap:anywhere]">{fa ? labelFa : labelEn}</div>
       <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
         {value}
       </bdi>

@@ -826,16 +826,16 @@ export function BlockDetailCard({
       {block ? (
         <div className="mt-2 space-y-1">
           <div>
-            hash <bdi dir="ltr" className="font-mono">{block.hash}</bdi>
+            hash <bdi dir="ltr" className="break-all font-mono">{block.hash}</bdi>
           </div>
           <div>
-            prev <bdi dir="ltr" className="font-mono">{block.prev_hash}</bdi>
+            prev <bdi dir="ltr" className="break-all font-mono">{block.prev_hash}</bdi>
           </div>
           <div>
-            note_root <bdi dir="ltr" className="font-mono">{block.note_root ?? '—'}</bdi>
+            note_root <bdi dir="ltr" className="break-all font-mono">{block.note_root ?? '—'}</bdi>
           </div>
           <div>
-            value_pools_root <bdi dir="ltr" className="font-mono">{block.value_pools_root ?? '—'}</bdi>
+            value_pools_root <bdi dir="ltr" className="break-all font-mono">{block.value_pools_root ?? '—'}</bdi>
           </div>
           <div>
             note_tree_size{' '}

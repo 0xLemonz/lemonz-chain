@@ -288,6 +288,13 @@ describe('shared UI components (SSR)', () => {
     expect(icon).toContain('aria-label="Wallet"');
   });
 
+  it('StatTile labels wrap instead of clipping long identifiers (break-words + overflow-wrap:anywhere)', () => {
+    const html = renderToStaticMarkup(<StatTile label="SHIELDED_VALID_ANCHOR_COUNT" value={<span>2</span>} testId="tile" />);
+    const labelTag = html.match(/<div class="([^"]*)">SHIELDED_VALID_ANCHOR_COUNT<\/div>/)?.[1] ?? '';
+    expect(labelTag).toContain('break-words');
+    expect(labelTag).toContain('[overflow-wrap:anywhere]');
+  });
+
   it('bidi helpers exported from @lec/ui', () => {
     expect(stripDangerousBidi('x\u202Ey\u200Bz')).toBe('xyz');
     expect(sanitizeLabel('a\nb', 10)).toBe('a b');

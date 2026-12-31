@@ -167,6 +167,8 @@ export interface AnchorNoteInput {
   scanComplete: boolean;
   finalizedHeight: number | null;
   lastHeight: number | null;
+  /** On-chain `shielded_note_tree_size` from `/v1/shielded/status` — `0` means the pool has no notes yet. */
+  shieldedNoteTreeSize?: number | null;
   lang: Lang;
 }
 
@@ -178,6 +180,13 @@ export function anchorStatusNote(input: AnchorNoteInput): string {
     return fa
       ? `لنگر Spend-before-Sync: بلاک ${h} · ${s} ثانیه اعتبار`
       : `Spend-before-Sync anchor: block ${h} · valid for ${s} s`;
+  }
+  // Wave 7A: an honestly empty shielded pool (0 notes on-chain) has no anchor to give —
+  // say so calmly instead of the misleading “sync before spending” E-0604 error.
+  if (input.scanComplete && input.shieldedNoteTreeSize === 0) {
+    return fa
+      ? 'هنوز هیچ نوت شیلددی روی زنجیره ثبت نشده — استخر خصوصی خالی است (۰ نوت).'
+      : 'No shielded notes on-chain yet — pool is empty (0 notes).';
   }
   const scanned = input.lastHeight !== null ? String(input.lastHeight) : '—';
   if (input.scanComplete && input.finalizedHeight === 0) {

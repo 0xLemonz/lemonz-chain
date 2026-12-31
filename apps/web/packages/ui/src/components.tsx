@@ -262,7 +262,7 @@ export function StatTile({
               : 'border-borderSubtle bg-canvas',
       )}
     >
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{label}</div>
+      <div className="break-words text-[10px] font-semibold uppercase tracking-wide text-fg3 [overflow-wrap:anywhere]">{label}</div>
       <div className="mt-0.5 text-fg">{value}</div>
       {hint ? <div className="mt-0.5 text-[11px] leading-4 text-fg3">{hint}</div> : null}
     </div>

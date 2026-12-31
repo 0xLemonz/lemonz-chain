@@ -98,6 +98,7 @@ import {
   ShieldedPoolCard,
   UnlockWalletScreen,
   VaultScreen,
+  scanStateLabel,
   type BalanceView,
   type FaucetUiState,
   type GraftingInfo,
@@ -859,6 +860,7 @@ export default function App() {
           scanComplete: rep.scan_complete === true,
           finalizedHeight,
           lastHeight: newLast,
+          shieldedNoteTreeSize: shieldedStatus?.shielded_note_tree_size ?? null,
           lang,
         }),
       );
@@ -867,6 +869,25 @@ export default function App() {
     }
     setSyncing(false);
   };
+
+  // Phase 8B Wave 7A — gentle one-shot auto-sync. Once a wallet is unlocked, live WASM is
+  // ready and the transport is connected (not blocked), run ONE sync so the user sees the
+  // real sync progress without tapping “Sync now” on every refresh. The guard stores the
+  // wallet instance that was auto-synced, so it never loops or double-fires for the same
+  // unlocked wallet (a new wallet instance — create/restore/unlock — syncs once again).
+  // No polling is added; the manual “Sync now” button still calls handleSync directly.
+  const autoSyncedWalletRef = useRef<WasmLecWallet | null>(null);
+  useEffect(() => {
+    if (!walletReady(onboarding)) return;
+    const wallet = walletRef.current;
+    if (!wasm || !wallet) return;
+    if (transport.trustState === 'blocked') return;
+    if (autoSyncedWalletRef.current === wallet) return;
+    autoSyncedWalletRef.current = wallet;
+    void handleSync();
+    // Only re-evaluated when the wallet unlocks, WASM arrives, or the transport changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboarding.step, wasm, transport, trustState]);
 
   const handleNewAddress = () => {
     if (!wasm || !walletRef.current) return;
@@ -1340,6 +1361,8 @@ export default function App() {
 
   const activeAddress = addresses[activeIndex] ?? addresses[0] ?? '';
   const networkName = NETWORKS[networkId].name;
+  // Before the first sync ever runs there is no scan error to report — neutral idle state.
+  const notSyncedYet = progress === null && lastHeight === null && syncErrorCode === null;
 
   const sidebar = (
     <div className="flex h-full flex-col">
@@ -1419,8 +1442,8 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className="text-fg3">{lang === 'fa' ? 'وضعیت اسکن' : 'Scan state'}</dt>
-            <dd className="text-fg2">
-              {balance.scanComplete ? (lang === 'fa' ? 'کامل' : 'complete') : lang === 'fa' ? 'ناتمام — E-0403' : 'incomplete — E-0403'}
+            <dd className="text-fg2" data-testid="scan-state">
+              {scanStateLabel(balance.scanComplete, notSyncedYet, lang)}
             </dd>
           </div>
         </dl>
@@ -1510,7 +1533,7 @@ export default function App() {
             balance={balance}
             progress={progress}
             grafting={grafting}
-            kickingIdle={progress === null && lastHeight === null && syncErrorCode === null}
+            kickingIdle={notSyncedYet}
             trustState={trustState}
             syncing={syncing}
             syncErrorCode={syncErrorCode}

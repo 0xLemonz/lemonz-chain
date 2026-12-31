@@ -70,6 +70,16 @@ function UnknownDash({ badge = 'E-0404' }: { badge?: string }) {
   );
 }
 
+/** Legitimately-empty value (e.g. `shielded_last_height: null` while the pool is empty) —
+ * a plain `—` with NO error chip. `UnknownDash` stays only for missing/failed fields. */
+function PlainDash() {
+  return (
+    <bdi dir="ltr" className="font-mono text-sm tabular-nums text-fg3">
+      —
+    </bdi>
+  );
+}
+
 function Mono({ children }: { children: ReactNode }) {
   return (
     <bdi dir="ltr" className="font-mono text-sm font-semibold tabular-nums text-fg">
@@ -508,7 +518,14 @@ export function ShieldedPanel({
               testId="shielded-last-height"
               label="shielded_last_height"
               value={
-                typeof status.shielded_last_height === 'number' ? <Mono>{status.shielded_last_height}</Mono> : dash
+                typeof status.shielded_last_height === 'number' ? (
+                  <Mono>{status.shielded_last_height}</Mono>
+                ) : status.shielded_last_height === null ? (
+                  // Valid empty shielded pool: `null` is a real answer, not a fetch failure.
+                  <PlainDash />
+                ) : (
+                  dash
+                )
               }
             />
           </div>

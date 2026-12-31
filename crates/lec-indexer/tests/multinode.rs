@@ -46,7 +46,10 @@ fn mine_next(node: &mut Node, interval: Option<u64>) -> (BlockHeader, Vec<StateT
         let ts = parent_time + delta;
         prefix[345..353].copy_from_slice(&ts.to_le_bytes());
     }
-    for nonce in 0u64..8 {
+    // One Equihash(144,5) probe finds a solution with probability ≈ 87% (~2 expected per
+    // nonce), so 8 nonces had a small but non-zero chance of running out on CI. 1024
+    // probes make exhaustion astronomically unlikely without relaxing any PoW check.
+    for nonce in 0u64..1024 {
         prefix[tpl.nonce_offset..tpl.nonce_offset + 8].copy_from_slice(&nonce.to_le_bytes());
         let sol = match lec_pow::solve_with_threads(&prefix, 4).expect("solver") {
             Some(s) => s,
@@ -64,7 +67,7 @@ fn mine_next(node: &mut Node, interval: Option<u64>) -> (BlockHeader, Vec<StateT
         assert!(res.accepted);
         return (header, tpl.txs);
     }
-    panic!("no PoW solution in 8 nonces");
+    panic!("no PoW solution in 1024 nonces");
 }
 
 fn cp_u64(dst: &mut [u8; 32], v: u64) {

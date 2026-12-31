@@ -145,17 +145,36 @@ fn api_json(resp: &lec_pool::ApiResponse) -> JsonValue {
     parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
 }
 
-/// Solve one pool job (Equihash 144,5) with up to 8 nonce offsets.
+/// Upper bound on Equihash nonce probes used by the test mining helpers below.
+///
+/// One probe yields at least one Equihash(144,5) solution with probability ≈ 87% (mean
+/// ≈ 2 solutions per nonce), and each solution clears a block target of difficulty `D`
+/// with probability `1/D`. These tests mine blocks back-to-back on wall-clock timestamps
+/// (clamped to a 10 s LWMA-1 minimum step), so `D` can rise above 1 mid-test; a fixed
+/// 8-nonce budget therefore had a non-zero chance of running out on CI. 1024 probes keep
+/// the exhaustion probability below ~1e-25 even at D = 16, while the expected cost stays
+/// ~1–2 probes at D = 1. Every candidate is still checked by the real consensus/pool
+/// verification (`verify_share` / `validate_pow` / `submit_block`); no PoW rule is relaxed.
+const MAX_NONCE_PROBES: u64 = 1_024;
+
+/// Solve one pool job (Equihash 144,5) until a share that also clears the job's block
+/// target (i.e. a block candidate) is found.
 fn solve_job(job: &MiningJob) -> ([u8; 32], Vec<u8>) {
-    for nonce_val in 0u64..8 {
+    for nonce_val in 0u64..MAX_NONCE_PROBES {
         let mut nonce = [0u8; 32];
         nonce[..8].copy_from_slice(&nonce_val.to_le_bytes());
         let input = lec_pool::job_input(job, &nonce).unwrap();
-        if let Some(sol) = lec_pow::solve_with_threads(&input, 4).unwrap() {
-            return (nonce, sol);
+        let Some(sol) = lec_pow::solve_with_threads(&input, 4).unwrap() else {
+            continue;
+        };
+        // share_ratio = 1 in this test, so the share target equals the block target:
+        // only a solution that meets the block target is accepted as a block candidate.
+        match lec_pool::verify_share(job, &nonce, &sol) {
+            Ok(verified) if verified.block_candidate => return (nonce, sol),
+            _ => continue,
         }
     }
-    panic!("no Equihash solution found in 8 nonces");
+    panic!("no block-candidate Equihash solution found in {MAX_NONCE_PROBES} nonces");
 }
 
 /// Mine the next block (empty mempool or template txs) directly against `lemonzd`.
@@ -164,7 +183,7 @@ fn mine_template_block(node: &Arc<Mutex<Node>>) -> (BlockHeader, Vec<[u8; 32]>) 
         let mut n = node.lock().unwrap();
         n.get_block_template(None).unwrap()
     };
-    for nonce in 0u64..8 {
+    for nonce in 0u64..MAX_NONCE_PROBES {
         let mut prefix = tpl.header_prefix.clone();
         prefix[tpl.nonce_offset..tpl.nonce_offset + 8].copy_from_slice(&nonce.to_le_bytes());
         let Some(sol) = lec_pow::solve_with_threads(&prefix, 4).unwrap() else {
@@ -182,7 +201,7 @@ fn mine_template_block(node: &Arc<Mutex<Node>>) -> (BlockHeader, Vec<[u8; 32]>) 
         let txids = tpl.txs.iter().map(|t| t.txid).collect();
         return (header, txids);
     }
-    panic!("no block solution in 8 nonces");
+    panic!("no block solution in {MAX_NONCE_PROBES} nonces");
 }
 
 fn patch_compact_json(v: &JsonValue, full_ct: &HashMap<String, Vec<u8>>) -> JsonValue {

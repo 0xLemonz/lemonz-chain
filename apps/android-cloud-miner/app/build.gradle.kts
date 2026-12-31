@@ -22,10 +22,39 @@ android {
         // Provisioned per release; empty ⇒ fail-closed E-0510 until pinning is configured.
         buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"\"")
         // Cloud-LEC Phase 7 One-Tap bundle pins (assets/one-tap/manifest.json).
-        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"0eba36c45f5d95b15ca97f39bd0b782d549d9cdfc7e85dae5d503ddd9aa684cb\"")
+        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"4c4c5b0819ba89a4c108e2e8d6d97cec032ee17765baa034e90ab24c91f80838\"")
         buildConfigField("String", "ONE_TAP_BUNDLE_VERSION", "\"1.0.0\"")
         // Risk acknowledgement text version; must equal RISK_ACK_VERSION in core.
         buildConfigField("String", "RISK_ACK_VERSION", "\"p7.1\"")
+    }
+
+    // Optional release signing — enabled ONLY when all four owner environment variables
+    // are set at build time:
+    //   LEC_ANDROID_KEYSTORE_PATH, LEC_ANDROID_KEYSTORE_PASSWORD,
+    //   LEC_ANDROID_KEY_ALIAS, LEC_ANDROID_KEY_PASSWORD
+    // Never commit a keystore or password. When any variable is missing the release build
+    // falls back to an unsigned APK and debug builds keep their default debug keystore
+    // (zero hardcoded secrets). See docs/RELEASE-SIGNING.md.
+    val releaseKeystorePath = System.getenv("LEC_ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val releaseKeystorePassword = System.getenv("LEC_ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = System.getenv("LEC_ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val releaseKeyPassword = System.getenv("LEC_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasReleaseSigning = listOf(
+        releaseKeystorePath,
+        releaseKeystorePassword,
+        releaseKeyAlias,
+        releaseKeyPassword,
+    ).all { it != null }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
@@ -36,6 +65,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false

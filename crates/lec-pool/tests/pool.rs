@@ -760,7 +760,9 @@ fn end_to_end_pool_mining_share_credit_and_shielded_payout() {
             break (nonce, sol);
         }
         nonce_val += 1;
-        assert!(nonce_val < 4, "solver failed to find a solution");
+        // One probe finds a solution with probability ≈ 87% (~2 expected per nonce);
+        // 1024 probes keep exhaustion negligible instead of flaking at 4.
+        assert!(nonce_val < 1024, "solver failed to find a solution in 1024 nonces");
     };
     // Direct verify_share against the job also succeeds and is a block candidate.
     let verified = verify_share(&job, &nonce, &solution).unwrap();

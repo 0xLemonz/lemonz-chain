@@ -61,7 +61,11 @@ export class NodeSqlStorage implements SqlStorageLike {
   }
 
   exec<T = Record<string, unknown>>(query: string, ...bindings: SqlBinding[]): SqlCursorLike<T> {
-    const params = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+    // node:sqlite quirk: a zero-length `Uint8Array` created from an empty ArrayBuffer
+    // view is bound as NULL (NOT NULL constraint); normalise it to a plain empty array.
+    const params = bindings.map((b) =>
+      b instanceof ArrayBuffer ? (b.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(b)) : b,
+    );
     const trimmed = query.trim();
     const upper = trimmed.toUpperCase();
     const returnsRows =

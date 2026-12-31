@@ -53,6 +53,11 @@ import {
   parseShieldedBundle,
 } from './shielded-v1';
 import {
+  SHIELDED_V2_MAX_BUNDLE_BYTES,
+  hasShieldedV2Magic,
+  parseShieldedBundleV2,
+} from './shielded-v2';
+import {
   SHIELDED_MAX_MINTS_WIRE,
   SHIELDED_MINT_RECORD_BYTES,
   parseShieldedMintRecord,
@@ -830,10 +835,22 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
       }
       const len = dv.getUint32(cursor, true);
       cursor += 4;
-      if (len > SHIELDED_MAX_BUNDLE_BYTES) {
+      // Phase 9B Wave 2B — dual-track length limit: an item whose first bytes are the
+      // `LECS2` magic may be up to `SHIELDED_V2_MAX_BUNDLE_BYTES` (1,252 B, K=8 v2);
+      // every other item stays capped at the v1 `SHIELDED_MAX_BUNDLE_BYTES` (1,172 B).
+      const looksV2 =
+        len >= 5 &&
+        cursor + 5 <= trailerOff &&
+        bytes[cursor] === 0x4c &&
+        bytes[cursor + 1] === 0x45 &&
+        bytes[cursor + 2] === 0x43 &&
+        bytes[cursor + 3] === 0x53 &&
+        bytes[cursor + 4] === 0x32;
+      const itemLimit = looksV2 ? SHIELDED_V2_MAX_BUNDLE_BYTES : SHIELDED_MAX_BUNDLE_BYTES;
+      if (len > itemLimit) {
         throw new LecError(
           'E-1106',
-          `PAYLOAD_TOO_LARGE: shielded bundle ${i} is ${len} B > ${SHIELDED_MAX_BUNDLE_BYTES} B`,
+          `PAYLOAD_TOO_LARGE: shielded bundle ${i} is ${len} B > ${itemLimit} B`,
         );
       }
       if (len === 0 || cursor + len > trailerOff) {
@@ -841,8 +858,11 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
       }
       const rawShielded = bytes.slice(cursor, cursor + len);
       cursor += len;
-      // Strict `LECS1` decode: magic, exact length/trailer, canonical `< q` scalars.
-      const parsedShielded = parseShieldedBundle(rawShielded);
+      // Strict decode by magic: `LECS1` (v1) or `LECS2` (v2, Phase 9B Wave 2B) — magic,
+      // exact length/trailer, canonical `< q` scalars.
+      const parsedShielded = hasShieldedV2Magic(rawShielded)
+        ? parseShieldedBundleV2(rawShielded)
+        : parseShieldedBundle(rawShielded);
       shieldedWeight += parsedShielded.actionWeight;
       if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
         throw new LecError(
@@ -944,14 +964,16 @@ export function encodeBlockWire(
   }
   let shieldedWeight = 0;
   for (const sb of shieldedBundles) {
-    if (sb.length > SHIELDED_MAX_BUNDLE_BYTES) {
+    const isV2 = hasShieldedV2Magic(sb);
+    const itemLimit = isV2 ? SHIELDED_V2_MAX_BUNDLE_BYTES : SHIELDED_MAX_BUNDLE_BYTES;
+    if (sb.length > itemLimit) {
       throw new LecError(
         'E-1106',
-        `PAYLOAD_TOO_LARGE: shielded bundle is ${sb.length} B > ${SHIELDED_MAX_BUNDLE_BYTES} B`,
+        `PAYLOAD_TOO_LARGE: shielded bundle is ${sb.length} B > ${itemLimit} B`,
       );
     }
-    // Strict `LECS1` decode (also rejects non-canonical `< q` scalars / bad trailers).
-    shieldedWeight += parseShieldedBundle(sb).actionWeight;
+    // Strict decode by magic (`LECS1` v1 / `LECS2` v2; canonical `< q` / trailers).
+    shieldedWeight += isV2 ? parseShieldedBundleV2(sb).actionWeight : parseShieldedBundle(sb).actionWeight;
     if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
       throw new LecError(
         'E-1112',

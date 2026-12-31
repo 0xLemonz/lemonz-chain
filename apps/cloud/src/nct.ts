@@ -297,7 +297,8 @@ export const NCT_SCHEMA_STATEMENTS: readonly string[] = [
     kind INTEGER NOT NULL,
     height INTEGER NOT NULL,
     raw BLOB NOT NULL CHECK(length(raw) <= 32768),
-    received_at INTEGER NOT NULL
+    received_at INTEGER NOT NULL,
+    bundle_version INTEGER NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS shielded_txs_height ON shielded_txs(height)`,
   `CREATE TABLE IF NOT EXISTS shielded_pending (
@@ -306,7 +307,8 @@ export const NCT_SCHEMA_STATEMENTS: readonly string[] = [
     fee_lem TEXT NOT NULL,
     raw BLOB NOT NULL CHECK(length(raw) <= 32768),
     received_at INTEGER NOT NULL,
-    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1))
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1)),
+    bundle_version INTEGER NOT NULL DEFAULT 1
   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS pending_shielded_nullifiers (
     nf BLOB PRIMARY KEY,

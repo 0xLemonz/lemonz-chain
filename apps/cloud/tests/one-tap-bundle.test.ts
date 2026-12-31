@@ -36,7 +36,7 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       const filesA = listFiles(dirA).map((p) => path.relative(dirA, p)).sort();
       const filesB = listFiles(dirB).map((p) => path.relative(dirB, p)).sort();
       expect(filesA).toEqual(filesB);
-      expect(filesA).toEqual(['manifest.json', 'miner/worker.mjs', 'node/gate.wasm', 'node/worker.mjs']);
+      expect(filesA).toEqual(['manifest.json', 'miner/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm', 'node/worker.mjs']);
       for (const rel of filesA) {
         expect(readFileSync(path.join(dirA, rel)).equals(readFileSync(path.join(dirB, rel))), rel).toBe(true);
       }
@@ -69,7 +69,7 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       expect(manifest.security.one_tap_bundles_contain_no_secrets).toBe(true);
 
       // Every manifest file entry matches the actual bytes on disk.
-      expect(manifest.files.map((f) => f.path)).toEqual(['miner/worker.mjs', 'node/gate.wasm', 'node/worker.mjs']);
+      expect(manifest.files.map((f) => f.path)).toEqual(['miner/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm', 'node/worker.mjs']);
       for (const f of manifest.files) {
         const buf = readFileSync(path.join(dirA, f.path));
         expect(sha256(buf), f.path).toBe(f.sha256);
@@ -82,7 +82,7 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       // Profiles: node (worker+wasm, ChainDO), miner, both (= node + miner workers).
       expect(manifest.profiles.node!.workers).toHaveLength(1);
       expect(manifest.profiles.node!.workers[0]!.name).toBe('lec-node');
-      expect(manifest.profiles.node!.workers[0]!.modules).toEqual(['node/worker.mjs', 'node/gate.wasm']);
+      expect(manifest.profiles.node!.workers[0]!.modules).toEqual(['node/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm']);
       expect(manifest.profiles.miner!.workers[0]!.name).toBe('lec-cloud-miner');
       expect(manifest.profiles.both!.workers.map((w) => w.name)).toEqual(['lec-node', 'lec-cloud-miner']);
       expect(manifest.schedules.miner).toEqual(['* * * * *']);
@@ -104,6 +104,7 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       const nodeBundle = readFileSync(path.join(dirA, 'node/worker.mjs'), 'utf8');
       const minerBundle = readFileSync(path.join(dirA, 'miner/worker.mjs'), 'utf8');
       expect(nodeBundle).toContain('./gate.wasm');
+      expect(nodeBundle).toContain('./gate_v2.wasm');
       expect(minerBundle).toContain('LEC_LPOW_V1');
       expect(minerBundle).toContain('LEC_MINER_NONCE_V1');
       expect(minerBundle).toContain('X-LEC-Miner-Id');
@@ -120,6 +121,8 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       expect(minerBundle).not.toContain('Access-Control-Allow-Origin');
       // gate.wasm is a byte-identical copy of the pinned wasm artifact.
       expect(readFileSync(path.join(dirA, 'node/gate.wasm')).equals(readFileSync(path.join(ROOT, 'wasm/lec_groth16_gate.wasm')))).toBe(true);
+      // Phase 9B Wave 2B: gate_v2.wasm is a byte-identical copy of the v2 gate artifact.
+      expect(readFileSync(path.join(dirA, 'node/gate_v2.wasm')).equals(readFileSync(path.join(ROOT, 'wasm/lec_groth16_gate_v2.wasm')))).toBe(true);
 
       // --check against a fresh dir succeeds; against a tampered copy it fails.
       execFileSync(process.execPath, [SCRIPT, '--check', '--out', dirA], { cwd: ROOT, stdio: 'pipe' });
@@ -142,6 +145,6 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
     }
     execFileSync(process.execPath, [SCRIPT, '--check'], { cwd: ROOT, stdio: 'pipe' });
     const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8')) as { files: Array<{ path: string }> };
-    expect(manifest.files.length).toBe(3);
+    expect(manifest.files.length).toBe(4);
   });
 });

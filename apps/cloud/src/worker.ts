@@ -46,6 +46,9 @@ import {
   LECT1_KIND_SHIELD,
   LECSHIELD1_MEDIA_TYPE,
   LECUNSHIELD1_MEDIA_TYPE,
+  LECS2_MEDIA_TYPE,
+  LECUNSHIELD2_MEDIA_TYPE,
+  LECS2_SUBMIT_MAX_BYTES,
   LECT1_SHIELD_MAX_TX_BYTES,
   LECT1_MAX_TX_BYTES,
   LECT1_NETWORK_ID,
@@ -136,6 +139,21 @@ import {
   shieldedGateError,
   type ParsedShieldedBundle,
 } from './shielded-v1';
+import {
+  SHIELDED_V2_CIRCUIT_VERSION,
+  SHIELDED_V2_DOMAIN_ID,
+  SHIELDED_V2_MAX_BUNDLE_BYTES,
+  SHIELDED_V2_SETUP_LABEL,
+  SHIELDED_VK2_V2_PIN,
+  SHIELDED_VK8_V2_PIN,
+  ShieldedV2Verifier,
+  checkShieldedV2Policy,
+  hasShieldedV2Magic,
+  isShieldedV2DeadlineExpired,
+  parseShieldedBundleV2,
+  shieldedV2GateError,
+  type ParsedShieldedBundleV2,
+} from './shielded-v2';
 import { EMPTY_ROOT_BN254_HEX } from './poseidon-bn254';
 import {
   MAX_SHIELDED_FAUCET_BODY_BYTES,
@@ -198,6 +216,9 @@ export const SUBMIT_ALLOWED_CONTENT_TYPES = [
   'application/lect1',
   // Phase 9 Wave 2A (D-16) — dedicated media type for `LECT1` v1 kind=3 (Shield).
   'application/lecshield1',
+  // Phase 9B Wave 2B (D-10) — circuit-v2 `LECS2` media types: unshield exit + z→z.
+  'application/lecs2',
+  'application/lecunshield2',
   // Phase 10 Wave 2A — token factory (`LECTK1`) and AMM (`LECAMM1`) public txs.
   'application/lectk1',
   'application/lecamm1',
@@ -291,6 +312,8 @@ export interface WorkerEnv {
    * **fail-closed** (`503 E-1114 VERIFIER_UNAVAILABLE`), never a silent mock.
    */
   GATE_WASM_MODULE?: WebAssembly.Module | null;
+  /** Phase 9B Wave 2B — compiled `lec_groth16_gate_v2.wasm` (zero imports, v2 VK pins). */
+  GATE_V2_WASM_MODULE?: WebAssembly.Module | null;
   PINNED_VERIFIER_KEYS?: PinnedCircuitKey[] | null;
   PINNED_VK_2_B64?: string;
   PINNED_VK_2_SHA256?: string;
@@ -542,6 +565,7 @@ export function resetAllIsolateState(): void {
   bucketSets.clear();
   verifierCache.clear();
   shieldedVerifierCache.clear();
+  shieldedV2VerifierCache.clear();
   selfRegistryCache = null;
   resetSigningKeyCache();
 }
@@ -626,6 +650,8 @@ export type ResolvedVerifier =
   | { kind: 'failed'; message: string };
 
 let isolateGateWasm: WebAssembly.Module | null = null;
+/** Phase 9B Wave 2B — isolate-level `lec_groth16_gate_v2.wasm` module (v2 gate). */
+let isolateGateV2Wasm: WebAssembly.Module | null = null;
 /**
  * Suçuk #636 / Jack #637 (P0): workerd hands every invocation a fresh `env` proxy, so
  * the old `WeakMap<object, …>` keyed by `env` missed on every request and rebuilt the
@@ -677,9 +703,16 @@ export function injectGateWasm<T extends object>(env: T, mod: WebAssembly.Module
   return env;
 }
 
+/** Phase 9B Wave 2B — production entry registers the v2 gate wasm module once per isolate. */
+export function injectGateV2Wasm<T extends object>(env: T, mod: WebAssembly.Module): T {
+  isolateGateV2Wasm = mod;
+  return env;
+}
+
 /** Test helper: clear the isolate-level injected wasm module. */
 export function clearInjectedGateWasmForTest(): void {
   isolateGateWasm = null;
+  isolateGateV2Wasm = null;
 }
 
 function keysFromEnvVars(env: WorkerEnv): PinnedCircuitKey[] | null {
@@ -804,6 +837,51 @@ export function resolveShieldedVerifier(env: WorkerEnv): Promise<ResolvedShielde
       if (oldest !== undefined) shieldedVerifierCache.delete(oldest);
     }
     shieldedVerifierCache.set(key, cached);
+  }
+  return cached;
+}
+
+// ───────────────────────────── Shielded v2 (`LECS2`) verifier resolution (Phase 9B Wave 2B) ─────────────────────────────
+
+export type ResolvedShieldedV2Verifier =
+  | { kind: 'wasm'; verifier: ShieldedV2Verifier }
+  | { kind: 'failed'; message: string }
+  | { kind: 'none' };
+
+const shieldedV2VerifierCache = new Map<string, Promise<ResolvedShieldedV2Verifier>>();
+
+function shieldedV2VerifierCacheKey(env: WorkerEnv): string | null {
+  const mod = env.GATE_V2_WASM_MODULE ?? isolateGateV2Wasm ?? null;
+  if (!mod) return null;
+  return `${isolateKeyOf(env)}|mod=${wasmModuleId(mod)}|shielded-v2`;
+}
+
+/**
+ * Resolve the dedicated `lec_groth16_gate_v2.wasm` verifier (embedded pinned
+ * `vk2_v2_shielded.bin` / `vk8_v2_shielded.bin`, circuit version 2, domain 5,505,026).
+ * Fail-closed: a missing module ⇒ `none` (503 E-1114 on `LECS2` submit).
+ */
+export function resolveShieldedV2Verifier(env: WorkerEnv): Promise<ResolvedShieldedV2Verifier> {
+  const mod = env.GATE_V2_WASM_MODULE ?? isolateGateV2Wasm ?? null;
+  if (!mod) return Promise.resolve({ kind: 'none' });
+  const key = shieldedV2VerifierCacheKey(env)!;
+  let cached = shieldedV2VerifierCache.get(key);
+  if (!cached) {
+    cached = (async (): Promise<ResolvedShieldedV2Verifier> => {
+      try {
+        const verifier = await ShieldedV2Verifier.create(mod);
+        return { kind: 'wasm', verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'shielded_v2_verifier_unavailable', message }));
+        return { kind: 'failed', message };
+      }
+    })();
+    if (shieldedV2VerifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = shieldedV2VerifierCache.keys().next().value;
+      if (oldest !== undefined) shieldedV2VerifierCache.delete(oldest);
+    }
+    shieldedV2VerifierCache.set(key, cached);
   }
   return cached;
 }
@@ -1492,6 +1570,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         shielded_setup_label: SHIELDED_SETUP_LABEL,
         vk2_shielded_sha256: SHIELDED_VK2_PIN,
         vk8_shielded_sha256: SHIELDED_VK8_PIN,
+        // Phase 9B Wave 2B — circuit v2 (`LECS2`) static metadata (additive).
+        circuit_version_v2: SHIELDED_V2_CIRCUIT_VERSION,
+        vk2_v2_sha256: SHIELDED_VK2_V2_PIN,
+        vk8_v2_sha256: SHIELDED_VK8_V2_PIN,
+        unshield_v2_enabled: true,
+        shielded_v2_circuit_version: SHIELDED_V2_CIRCUIT_VERSION,
+        shielded_v2_domain_id: SHIELDED_V2_DOMAIN_ID,
+        shielded_v2_setup_label: SHIELDED_V2_SETUP_LABEL,
         empty_root_bn254: EMPTY_ROOT_BN254_HEX,
         shielded_note_tree_size: s.shielded_note_tree_size ?? 0,
         shielded_note_root: s.shielded_note_root ?? EMPTY_ROOT_BN254_HEX,
@@ -2097,11 +2183,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       const bodyCap =
         submitCt === LECSHIELD1_MEDIA_TYPE
           ? LECT1_SHIELD_MAX_TX_BYTES
-          : submitCt === LECTK1_MEDIA_TYPE
-            ? LECTK1_SUBMIT_MAX_BYTES
-            : submitCt === LECAMM1_MEDIA_TYPE
-              ? LECAMM1_SUBMIT_MAX_BYTES
-              : MAX_TX_BODY_BYTES;
+          : submitCt === LECS2_MEDIA_TYPE || submitCt === LECUNSHIELD2_MEDIA_TYPE
+            ? LECS2_SUBMIT_MAX_BYTES
+            : submitCt === LECTK1_MEDIA_TYPE
+              ? LECTK1_SUBMIT_MAX_BYTES
+              : submitCt === LECAMM1_MEDIA_TYPE
+                ? LECAMM1_SUBMIT_MAX_BYTES
+                : MAX_TX_BODY_BYTES;
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
@@ -2110,6 +2198,85 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         }
       }
       const buf = await readBodyCapped(request, bodyCap);
+      // Phase 9B Wave 2B (D-10) — circuit-v2 `LECS2`: `application/lecunshield2` ⇔ exit
+      // only (`unshield_amount_lem > 0`, action_kind 0x01); `application/lecs2` ⇔ z→z
+      // only (`unshield_amount_lem == 0`, action_kind 0x00). `application/lecunshield1`
+      // was already rejected 501 above and never reaches this branch.
+      const isV2Media = submitCt === LECS2_MEDIA_TYPE || submitCt === LECUNSHIELD2_MEDIA_TYPE;
+      if (isV2Media || hasShieldedV2Magic(buf)) {
+        if (!isV2Media) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: LECS2 shielded bundle requires Content-Type ${LECUNSHIELD2_MEDIA_TYPE} (unshield) or ${LECS2_MEDIA_TYPE} (z→z), got ${submitCt}`,
+          );
+        }
+        if (!hasShieldedV2Magic(buf)) {
+          throw new LecError('E-1103', `MEDIA_MAGIC_MISMATCH: ${submitCt} requires magic LECS2`);
+        }
+        if (buf.length > SHIELDED_V2_MAX_BUNDLE_BYTES) {
+          throw new LecError(
+            'E-1106',
+            `PAYLOAD_TOO_LARGE: LECS2 bundle ${buf.length} B exceeds ${SHIELDED_V2_MAX_BUNDLE_BYTES} B`,
+          );
+        }
+        const sb2 = parseShieldedBundleV2(buf);
+        const policy2 = checkShieldedV2Policy(sb2);
+        if (!policy2.ok) throw new LecError('E-1103', policy2.message);
+        if (submitCt === LECUNSHIELD2_MEDIA_TYPE && sb2.unshieldAmountLem === 0n) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: ${LECUNSHIELD2_MEDIA_TYPE} requires an Unshield exit bundle (unshield_amount_lem > 0, action_kind 0x01)`,
+          );
+        }
+        if (submitCt === LECS2_MEDIA_TYPE && sb2.unshieldAmountLem > 0n) {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: ${LECS2_MEDIA_TYPE} requires a z→z bundle (unshield_amount_lem == 0, action_kind 0x00); use ${LECUNSHIELD2_MEDIA_TYPE} for exits`,
+          );
+        }
+        // 1) cheap DO pre-check (anchors, nullifiers, deadline, exit solvency, pending cm)
+        //    BEFORE any Groth16 verification; returns `tip_height` for the deadline re-check.
+        const preRes = await doRpc(env, '/internal/shield-v2-precheck', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf) },
+        });
+        if (preRes.status !== 200) throw mapDoError(preRes);
+        const preBody = (preRes.body ?? {}) as { tip_height?: unknown };
+        const tipHeight = typeof preBody.tip_height === 'number' ? preBody.tip_height : 0;
+        // 2) `current_height > deadline_height` ⇒ 400 DEADLINE_EXPIRED BEFORE the gate
+        //    (Suçuk #756 / Jack #755: never spend pairing CPU on expired bytes).
+        if (isShieldedV2DeadlineExpired(sb2, tipHeight)) {
+          throw new LecError(
+            'E-1103',
+            `DEADLINE_EXPIRED: LECS2 deadline_height ${sb2.deadlineHeight.toString()} < current_height ${tipHeight}`,
+            { httpStatus: 400 },
+          );
+        }
+        // 3) real Groth16 v2 proof through the dedicated gate-v2 wasm (embedded v2 VK pins).
+        const srv2 = await resolveShieldedV2Verifier(env);
+        if (srv2.kind === 'failed') {
+          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv2.message}`);
+        }
+        if (srv2.kind === 'none') {
+          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded v2 proof verifier configured');
+        }
+        const gate2 = srv2.verifier.verifyBundle(sb2);
+        if (!gate2.ok) throw shieldedV2GateError(gate2);
+        // 4) enqueue in ChainDO (`bundle_version = 2`, nullifier / cm reservations).
+        const writeLease2 = await quota.acquire('rows_written');
+        if (!writeLease2.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease2, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r2 = await doRpc(env, '/internal/submit-shielded', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, v2: true, nowSec: nowOf(env) },
+        });
+        if (r2.status !== 202 && r2.status !== 200) throw mapDoError(r2);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r2.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
       // Phase 10 Wave 2A — `application/lectk1` ⇔ LECTK1 and `application/lecamm1`
       // ⇔ LECAMM1, strictly (media ↔ magic mismatch is 400, never a fallback).
       if (hasLectK1Magic(buf)) {
@@ -2539,13 +2706,35 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         );
       }
       const parsedShielded: ParsedShieldedBundle[] = [];
+      const parsedShieldedV2: ParsedShieldedBundleV2[] = [];
+      // Phase 9B Wave 2B — dual-track shielded items in wire order (v1 LECS1 / v2 LECS2).
+      const parsedShieldedAll: Array<{ v: 1; sb: ParsedShieldedBundle } | { v: 2; sb: ParsedShieldedBundleV2 }> = [];
       let shieldedWeight = 0;
       for (let i = 0; i < shieldedRaw.length; i++) {
-        const sb = parseShieldedBundle(shieldedRaw[i]!);
-        const policy = checkShieldedPolicy(sb);
-        if (!policy.ok) throw new LecError('E-1103', policy.message);
-        parsedShielded.push(sb);
-        shieldedWeight += sb.actionWeight;
+        const rawSb = shieldedRaw[i]!;
+        if (hasShieldedV2Magic(rawSb)) {
+          const sb2 = parseShieldedBundleV2(rawSb);
+          const policy2 = checkShieldedV2Policy(sb2);
+          if (!policy2.ok) throw new LecError('E-1103', policy2.message);
+          // Deadline vs this block's height, BEFORE any gate / DO work.
+          if (isShieldedV2DeadlineExpired(sb2, block.header.height)) {
+            throw new LecError(
+              'E-1103',
+              `DEADLINE_EXPIRED: LECS2 shielded bundle ${i} deadline_height ${sb2.deadlineHeight.toString()} < block height ${block.header.height.toString()}`,
+              { httpStatus: 400 },
+            );
+          }
+          parsedShieldedV2.push(sb2);
+          parsedShieldedAll.push({ v: 2, sb: sb2 });
+          shieldedWeight += sb2.actionWeight;
+        } else {
+          const sb = parseShieldedBundle(rawSb);
+          const policy = checkShieldedPolicy(sb);
+          if (!policy.ok) throw new LecError('E-1103', policy.message);
+          parsedShielded.push(sb);
+          parsedShieldedAll.push({ v: 1, sb });
+          shieldedWeight += sb.actionWeight;
+        }
       }
       if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
         throw new LecError(
@@ -2602,7 +2791,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         nowSec: nowOf(env),
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShielded.length + parsedMints.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShieldedAll.length + parsedMints.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -2625,23 +2814,40 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // re-verified at the edge through the real `lec-groth16-gate.wasm` shielded
       // verifier (`ShieldedVerifier`, pinned `vk2_shielded` / `vk8_shielded`). A miner's
       // word that a proof is valid is NEVER trusted.
-      if (parsedShielded.length > 0) {
+      if (parsedShieldedAll.length > 0) {
         // Anchor history first: fail-fast 422 BAD_ANCHOR before any pairing work.
         const anchorRes = await doRpc(env, '/internal/shielded/anchor-check', {
           method: 'POST',
-          body: { anchors: parsedShielded.flatMap((sb) => sb.actions.map((a) => toHex(a.anchor))) },
+          body: { anchors: parsedShieldedAll.flatMap((it) => it.sb.actions.map((a) => toHex(a.anchor))) },
         });
         if (anchorRes.status !== 200) throw mapDoError(anchorRes);
-        const srv = await resolveShieldedVerifier(env);
-        if (srv.kind === 'failed') {
-          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        if (parsedShielded.length > 0) {
+          const srv = await resolveShieldedVerifier(env);
+          if (srv.kind === 'failed') {
+            throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+          }
+          if (srv.kind === 'none') {
+            throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
+          }
+          for (let i = 0; i < parsedShielded.length; i++) {
+            const gateResult = srv.verifier.verifyBundle(parsedShielded[i]!);
+            if (!gateResult.ok) throw shieldedGateError(gateResult);
+          }
         }
-        if (srv.kind === 'none') {
-          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
-        }
-        for (let i = 0; i < parsedShielded.length; i++) {
-          const gateResult = srv.verifier.verifyBundle(parsedShielded[i]!);
-          if (!gateResult.ok) throw shieldedGateError(gateResult);
+        if (parsedShieldedV2.length > 0) {
+          // Phase 9B Wave 2B — every `LECS2` bundle is re-verified on the dedicated
+          // gate-v2 wasm (embedded vk2_v2 / vk8_v2 pins, circuit version 2).
+          const srv2 = await resolveShieldedV2Verifier(env);
+          if (srv2.kind === 'failed') {
+            throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv2.message}`);
+          }
+          if (srv2.kind === 'none') {
+            throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded v2 proof verifier configured');
+          }
+          for (let i = 0; i < parsedShieldedV2.length; i++) {
+            const gateResult2 = srv2.verifier.verifyBundle(parsedShieldedV2[i]!);
+            if (!gateResult2.ok) throw shieldedV2GateError(gateResult2);
+          }
         }
       }
       const writeLease = await quota.acquire('rows_written');
@@ -2811,7 +3017,10 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // Both the per-block and the per-request ceilings are enforced here, BEFORE
       // `resolveShieldedVerifier()` / `verifyBundle()` runs, so an attacker cannot
       // burn CPU by stuffing many shielded bundles into a large branch.
-      const parsedShieldedAll: Array<{ blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundle }> = [];
+      const parsedShieldedAll: Array<
+        | { blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundle }
+        | { blockIndex: number; bundleIndex: number; parsed: ParsedShieldedBundleV2 }
+      > = [];
       const sanitizedBranch: Array<Record<string, unknown>> = [];
       let totalShieldedWeight = 0;
       let totalVerifyWeight = 0;
@@ -2844,7 +3053,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           } catch {
             throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded bundle ${si} bytes_hex is not valid hex`);
           }
-          const parsed = parseShieldedBundle(bundleBytes);
+          const parsed: ParsedShieldedBundle | ParsedShieldedBundleV2 = hasShieldedV2Magic(bundleBytes)
+            ? parseShieldedBundleV2(bundleBytes)
+            : parseShieldedBundle(bundleBytes);
+          if (hasShieldedV2Magic(bundleBytes)) {
+            const policy2 = checkShieldedV2Policy(parsed as ParsedShieldedBundleV2);
+            if (!policy2.ok) throw new LecError('E-1103', policy2.message);
+          }
           blockShieldedWeight += parsed.actionWeight;
           if (blockShieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
             throw new LecError(
@@ -2945,22 +3160,44 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         sanitizedBranch.push(rest);
       }
       if (parsedShieldedAll.length > 0) {
-        const srv = await resolveShieldedVerifier(env);
-        if (srv.kind === 'failed') {
-          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
-        }
-        if (srv.kind === 'none') {
-          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
-        }
+        let srv: ResolvedShieldedVerifier | null = null;
+        let srv2: ResolvedShieldedV2Verifier | null = null;
         for (const entry of parsedShieldedAll) {
-          const gateResult = srv.verifier.verifyBundle(entry.parsed);
-          if (!gateResult.ok) {
-            const gateErr = shieldedGateError(gateResult);
-            throw new LecError(
-              gateErr.lecCode,
-              `branch block ${entry.blockIndex + 1} shielded bundle ${entry.bundleIndex}: ${gateErr.message}`,
-              { httpStatus: gateErr.httpStatus },
-            );
+          const isV2 = hasShieldedV2Magic(entry.parsed.raw);
+          if (isV2) {
+            if (!srv2) {
+              srv2 = await resolveShieldedV2Verifier(env);
+              if (srv2.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv2.message}`);
+              if (srv2.kind === 'none') {
+                throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded v2 proof verifier configured');
+              }
+            }
+            const gateResult2 = srv2.verifier.verifyBundle(entry.parsed as ParsedShieldedBundleV2);
+            if (!gateResult2.ok) {
+              const gateErr = shieldedV2GateError(gateResult2);
+              throw new LecError(
+                gateErr.lecCode,
+                `branch block ${entry.blockIndex + 1} shielded bundle ${entry.bundleIndex}: ${gateErr.message}`,
+                { httpStatus: gateErr.httpStatus },
+              );
+            }
+          } else {
+            if (!srv) {
+              srv = await resolveShieldedVerifier(env);
+              if (srv.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+              if (srv.kind === 'none') {
+                throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
+              }
+            }
+            const gateResult = srv.verifier.verifyBundle(entry.parsed as ParsedShieldedBundle);
+            if (!gateResult.ok) {
+              const gateErr = shieldedGateError(gateResult);
+              throw new LecError(
+                gateErr.lecCode,
+                `branch block ${entry.blockIndex + 1} shielded bundle ${entry.bundleIndex}: ${gateErr.message}`,
+                { httpStatus: gateErr.httpStatus },
+              );
+            }
           }
         }
       }

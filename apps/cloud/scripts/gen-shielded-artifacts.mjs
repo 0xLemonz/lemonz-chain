@@ -69,6 +69,16 @@ if (vk2.sha !== manifest.k2.vk_sha256 || vk2.bytes.length !== manifest.k2.vk_byt
 if (vk8.sha !== manifest.k8.vk_sha256 || vk8.bytes.length !== manifest.k8.vk_bytes) {
   throw new Error('vk8_shielded.bin pin/size mismatch vs manifest.json');
 }
+// Phase 9B Wave 2B — circuit-v2 verifying keys (additive; v1 pins above untouched).
+const vk2V2 = readVk('vk2_v2_shielded.bin');
+const vk8V2 = readVk('vk8_v2_shielded.bin');
+const manifestV2 = JSON.parse(fs.readFileSync(path.join(FIX, 'manifest_v2.json'), 'utf8'));
+if (vk2V2.sha !== manifestV2.k2.vk_sha256 || vk2V2.bytes.length !== manifestV2.k2.vk_bytes) {
+  throw new Error('vk2_v2_shielded.bin pin/size mismatch vs manifest_v2.json');
+}
+if (vk8V2.sha !== manifestV2.k8.vk_sha256 || vk8V2.bytes.length !== manifestV2.k8.vk_bytes) {
+  throw new Error('vk8_v2_shielded.bin pin/size mismatch vs manifest_v2.json');
+}
 
 const emptyRoots = JSON.parse(fs.readFileSync(path.join(FIX, 'empty_roots_bn254.json'), 'utf8'));
 
@@ -85,6 +95,14 @@ export const SHIELDED_VK8_BYTES_LEN = ${vk8.bytes.length};
 export const SHIELDED_VK2_B64 = ${JSON.stringify(vk2.b64)};
 export const SHIELDED_VK8_B64 = ${JSON.stringify(vk8.b64)};
 
+// Phase 9B Wave 2B — circuit v2 (LECS2) verifying keys, single-party testnet setup.
+export const SHIELDED_VK2_V2_SHA256 = ${JSON.stringify(vk2V2.sha)};
+export const SHIELDED_VK8_V2_SHA256 = ${JSON.stringify(vk8V2.sha)};
+export const SHIELDED_VK2_V2_BYTES_LEN = ${vk2V2.bytes.length};
+export const SHIELDED_VK8_V2_BYTES_LEN = ${vk8V2.bytes.length};
+export const SHIELDED_VK2_V2_B64 = ${JSON.stringify(vk2V2.b64)};
+export const SHIELDED_VK8_V2_B64 = ${JSON.stringify(vk8V2.b64)};
+
 /** Canonical EMPTY_ROOTS_BN254[0..=32] (32-byte LE hex), from empty_roots_bn254.json. */
 export const EMPTY_ROOTS_BN254_LE_HEX: readonly string[] = [
 ${emptyRoots.le_hex.map((v) => `  ${JSON.stringify(v)},`).join('\n')}
@@ -100,6 +118,10 @@ const targets = [
   [path.join(CLOUD, 'keys/vk8_shielded.bin'), vk8.bytes],
   [path.join(CLOUD, 'keys/vk2_shielded.sha256'), `${vk2.sha}\n`],
   [path.join(CLOUD, 'keys/vk8_shielded.sha256'), `${vk8.sha}\n`],
+  [path.join(CLOUD, 'keys/vk2_v2_shielded.bin'), vk2V2.bytes],
+  [path.join(CLOUD, 'keys/vk8_v2_shielded.bin'), vk8V2.bytes],
+  [path.join(CLOUD, 'keys/vk2_v2_shielded.sha256'), `${vk2V2.sha}\n`],
+  [path.join(CLOUD, 'keys/vk8_v2_shielded.sha256'), `${vk8V2.sha}\n`],
 ];
 
 let changed = 0;
@@ -122,5 +144,7 @@ if (!CHECK) {
   console.log(`  poseidon params_sha256=${poseidon.params_sha256}`);
   console.log(`  vk2 sha256=${vk2.sha} (${vk2.bytes.length} B)`);
   console.log(`  vk8 sha256=${vk8.sha} (${vk8.bytes.length} B)`);
+  console.log(`  vk2_v2 sha256=${vk2V2.sha} (${vk2V2.bytes.length} B)`);
+  console.log(`  vk8_v2 sha256=${vk8V2.sha} (${vk8V2.bytes.length} B)`);
   console.log(`  empty_root_bn254=${emptyRoots.le_hex[32]}`);
 }

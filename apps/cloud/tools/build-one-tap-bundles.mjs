@@ -56,12 +56,19 @@ function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
-/** esbuild plugin: keep `import gateWasm from './gate.wasm'` external as `./gate.wasm`. */
+/**
+ * esbuild plugin: keep `import gateWasm from './gate.wasm'` external as `./gate.wasm`
+ * and (Phase 9B Wave 2B) `import gateV2Wasm from '../wasm/lec_groth16_gate_v2.wasm'`
+ * external as `./gate_v2.wasm`.
+ */
 function wasmExternalPlugin() {
   return {
     name: 'lec-wasm-external',
     setup(b) {
-      b.onResolve({ filter: /\.wasm$/ }, () => ({ path: './gate.wasm', external: true }));
+      b.onResolve({ filter: /\.wasm$/ }, (args) => ({
+        path: args.path.endsWith('lec_groth16_gate_v2.wasm') ? './gate_v2.wasm' : './gate.wasm',
+        external: true,
+      }));
     },
   };
 }
@@ -119,7 +126,7 @@ function workerDescriptor(kind, files) {
       ...base,
       name: 'lec-node',
       main: 'node/worker.mjs',
-      modules: ['node/worker.mjs', 'node/gate.wasm'],
+      modules: ['node/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm'],
       durable_objects: [{ binding: 'CHAIN_DO', class_name: 'ChainDO', sqlite: true }],
       crons: ['*/15 * * * *'],
       vars_required: [
@@ -157,6 +164,7 @@ async function buildInto(outDir) {
 
   await bundleJs('src/entry.ts', path.join(outDir, 'node', 'worker.mjs'));
   copyFileSync(path.join(ROOT, 'wasm', 'lec_groth16_gate.wasm'), path.join(outDir, 'node', 'gate.wasm'));
+  copyFileSync(path.join(ROOT, 'wasm', 'lec_groth16_gate_v2.wasm'), path.join(outDir, 'node', 'gate_v2.wasm'));
   await bundleJs('src/miner-entry.ts', path.join(outDir, 'miner', 'worker.mjs'));
 
   const relFiles = listFilesRel(outDir);

@@ -212,6 +212,17 @@ import {
   type ParsedShieldedBundle,
 } from './shielded-v1';
 import {
+  SHIELDED_V2_CIRCUIT_VERSION,
+  SHIELDED_V2_DOMAIN_ID,
+  checkShieldedV2Policy,
+  computeShieldedV2Txid,
+  hasShieldedV2Magic,
+  isShieldedV2DeadlineExpired,
+  parseShieldedBundleV2,
+  shieldedV2ParamsStatic,
+  type ParsedShieldedBundleV2,
+} from './shielded-v2';
+import {
   MAX_SHIELDED_PENDING_MINTS,
   SHIELDED_FAUCET_DRIP_LEM,
   SHIELDED_LEAVES_DEFAULT_LIMIT,
@@ -603,6 +614,32 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     received_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS shield_txs_height ON shield_txs(height)`,
+  // ── Phase 9B Wave 2B — `Unshield` (z→t, `LECS2` circuit v2) accounting ──
+  // One row per admitted exit bundle. Derived sums: `unshieldedOutLem()` =
+  // Σ unshield_amount_lem (gross pool debit), `unshieldFeesBurnedLem()` = Σ fee_lem,
+  // `totalBurnedLem()` = asset_fees + unshield fees. The payout `public_utxos` row
+  // (txid = LECS2 txid, vout 0) is a plain transparent UTXO (no `public_txs` row).
+  `CREATE TABLE IF NOT EXISTS unshield_txs (
+    txid BLOB PRIMARY KEY CHECK(length(txid) = 32),
+    bundle_kind INTEGER NOT NULL CHECK(bundle_kind IN (2,8)),
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    ext_data_hash BLOB NOT NULL CHECK(length(ext_data_hash) = 32),
+    recipient_pkh BLOB NOT NULL CHECK(length(recipient_pkh) = 32),
+    unshield_amount_lem INTEGER NOT NULL CHECK(unshield_amount_lem > 0),
+    fee_lem INTEGER NOT NULL DEFAULT 0 CHECK(fee_lem >= 0),
+    payout_value_lem INTEGER NOT NULL CHECK(payout_value_lem > 0),
+    deadline_height INTEGER NOT NULL DEFAULT 0,
+    received_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS unshield_txs_height ON unshield_txs(height)`,
+  // Jack #755 — explicit reverse journal for public (transparent) UTXOs (LECT1 txs
+  // + unshield payouts): concatenated outpoint keys `txid[32] ‖ vout u32le`.
+  `CREATE TABLE IF NOT EXISTS public_undo (
+    height INTEGER PRIMARY KEY,
+    created_outpoints_blob BLOB NOT NULL,
+    spent_outpoints_blob BLOB NOT NULL
+  ) WITHOUT ROWID`,
   // ── Phase 10 Wave 2A — LECTK1 token factory + LECAMM1 AMM tables (additive) ──
   ...TOKEN_SCHEMA_STATEMENTS,
   ...AMM_SCHEMA_STATEMENTS,
@@ -1209,6 +1246,11 @@ export interface SubmitShieldedBundleResult {
   actionWeight: number;
   verified: true;
   duplicate?: boolean;
+  /** Phase 9B Wave 2B — `1` (LECS1, omitted on v1 responses) / `2` (LECS2). */
+  bundleVersion?: 1 | 2;
+  /** Phase 9B Wave 2B — present on v2 responses only. */
+  circuit_version?: number;
+  action_kind?: 'shielded_transfer' | 'unshield';
 }
 
 export interface SyncStateView {
@@ -1300,6 +1342,42 @@ function cumulativeFromBytes(v: unknown): string {
   return BigInt(`0x${hex}`).toString(10);
 }
 
+/**
+ * Phase 9B Wave 2B — `public_undo` outpoint blob codec: concatenated 36-byte
+ * records `txid[32] ‖ vout u32le`. Keys use the canonical `outpointKey()` text form
+ * (`<64-hex txid>:<vout>`).
+ */
+const PUBLIC_UNDO_OUTPOINT_BYTES = 36;
+
+export function encodeOutpointKeysBlob(keys: readonly string[]): Uint8Array {
+  const out = new Uint8Array(keys.length * PUBLIC_UNDO_OUTPOINT_BYTES);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < keys.length; i++) {
+    const [txidHex, voutRaw] = keys[i]!.split(':');
+    if (!txidHex || !isHexOfLength(txidHex, 32)) throw new Error(`public_undo: bad outpoint key ${keys[i]}`);
+    const vout = Number(voutRaw);
+    if (!Number.isInteger(vout) || vout < 0 || vout > 0xffffffff) {
+      throw new Error(`public_undo: bad outpoint vout ${keys[i]}`);
+    }
+    out.set(fromHex(txidHex), i * PUBLIC_UNDO_OUTPOINT_BYTES);
+    dv.setUint32(i * PUBLIC_UNDO_OUTPOINT_BYTES + 32, vout >>> 0, true);
+  }
+  return out;
+}
+
+export function decodeOutpointKeysBlob(blob: Uint8Array): Array<{ txid: Uint8Array; vout: number }> {
+  if (blob.length % PUBLIC_UNDO_OUTPOINT_BYTES !== 0) {
+    throw new Error('public_undo: outpoint blob length must be a multiple of 36');
+  }
+  const out: Array<{ txid: Uint8Array; vout: number }> = [];
+  for (let off = 0; off < blob.length; off += PUBLIC_UNDO_OUTPOINT_BYTES) {
+    const txid = blob.slice(off, off + 32);
+    const vout = new DataView(blob.buffer, blob.byteOffset + off + 32, 4).getUint32(0, true);
+    out.push({ txid, vout });
+  }
+  return out;
+}
+
 // ───────────────────────────── ChainDO ─────────────────────────────
 
 export class ChainDO {
@@ -1340,6 +1418,10 @@ export class ChainDO {
     // existing table, so add the columns in place when missing.
     this.ensureColumn('blocks', 'body_root', 'body_root TEXT');
     this.ensureColumn('blocks', 'block_id', 'block_id BLOB');
+    // Phase 9B Wave 2B (D-15) — guarded additive column on pre-v2 DO databases:
+    // 1 = LECS1 (default; every existing row untouched), 2 = LECS2.
+    this.ensureColumn('shielded_txs', 'bundle_version', 'bundle_version INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('shielded_pending', 'bundle_version', 'bundle_version INTEGER NOT NULL DEFAULT 1');
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`,
@@ -1535,7 +1617,36 @@ export class ChainDO {
 
   /** Stage 1: `Unshield` (z→t) is disabled on circuit v1 ⇒ always 0 (never invented). */
   unshieldedOutLem(): bigint {
-    return 0n;
+    const row = queryOne<{ total: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(unshield_amount_lem), 0) AS total FROM unshield_txs`,
+    );
+    return BigInt(Number(row?.total ?? 0));
+  }
+
+  /** Phase 9B Wave 2B — Σ exit fee carved out of the gross amount (burned). */
+  unshieldFeesBurnedLem(): bigint {
+    const row = queryOne<{ total: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(fee_lem), 0) AS total FROM unshield_txs`,
+    );
+    return BigInt(Number(row?.total ?? 0));
+  }
+
+  unshieldTxCount(): number {
+    return Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM unshield_txs`)?.c ?? 0);
+  }
+
+  unshieldLastHeight(): number | null {
+    const r = queryOne<{ h: number | null }>(this.sql, `SELECT MAX(height) AS h FROM unshield_txs`);
+    return r?.h !== null && r?.h !== undefined ? Number(r.h) : null;
+  }
+
+  unshieldPendingCount(): number {
+    return Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_pending WHERE verified = 1 AND bundle_version = 2`)
+        ?.c ?? 0,
+    );
   }
 
   /** Cumulative admitted shielded-faucet (`LECSM1`) mint value. */
@@ -1601,10 +1712,10 @@ export class ChainDO {
     return BigInt(Number(row?.t ?? 0));
   }
 
-  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`). */
+  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`) + Phase 9B v2 unshield exit fees. */
   totalBurnedLem(): bigint {
     const row = queryOne<{ t: number | null }>(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
-    return BigInt(Number(row?.t ?? 0));
+    return BigInt(Number(row?.t ?? 0)) + this.unshieldFeesBurnedLem();
   }
 
   /** Phase 10 Wave 2A (D-13) — V3 `value_pools_root` (active from the first token/AMM block). */
@@ -3841,6 +3952,14 @@ export class ChainDO {
       value_pools_v2_active: m.value_pools_v2 === true,
       shielded_mint_domain: SHIELDED_MINT_DOMAIN,
       shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
+      // Phase 9B Wave 2B — circuit v2 / Unshield (z→t) counters (all real table sums).
+      shielded_v2_circuit_version: SHIELDED_V2_CIRCUIT_VERSION,
+      shielded_v2_domain_id: SHIELDED_V2_DOMAIN_ID,
+      unshield_tx_count: this.unshieldTxCount(),
+      unshield_last_height: this.unshieldLastHeight(),
+      unshield_pending_count: this.unshieldPendingCount(),
+      unshield_fee_burned_lem: this.unshieldFeesBurnedLem().toString(),
+      total_burned_lem: ts.total_burned_lem.toString(),
       ts: now,
     };
   }
@@ -3882,10 +4001,286 @@ export class ChainDO {
    *     reservations (`409 NULLIFIER_SPENT`); `nf == 0` dummy actions are skipped
    *     from the nullifier set (so a dummy bundle may be re-submitted freely)
    */
+  /**
+   * Phase 9B Wave 2B — cheap DO pre-check RPC for `LECS2` (`POST /internal/shield-v2-precheck`).
+   * Runs BEFORE any Groth16 verification (CPU DoS protection per Suçuk #756 / Jack #755):
+   *   - strict parse + `checkShieldedV2Policy` (canonical `< q`, domain 5,505,026, H-1
+   *     signed-64 `Σ vb == unshield_amount`, exit/z→z canonical rules, testnet fee 0,
+   *     `ext_data_hash == recomputed`);
+   *   - anchors in canonical history (`422 E-1105`);
+   *   - nullifiers unique in bundle, unspent (`shielded_nullifiers`), unreserved
+   *     (`pending_shielded_nullifiers`) → `409 E-1104`;
+   *   - deadline: `deadline_height != 0 && current_height > deadline_height` →
+   *     `400 E-1103 DEADLINE_EXPIRED` (current_height = tip_height);
+   *   - exit solvency: `shielded_pool_supply_lem >= unshield_amount_lem` else
+   *     `409 E-1115 TURNSTILE_VIOLATION`;
+   *   - every `cm_out` free (`409 DUPLICATE_CM`).
+   * Returns `{ ok: true, tip_height }` so the edge can re-check the deadline before the gate.
+   */
+  precheckShieldedV2Bundle(bytes: Uint8Array): {
+    ok: true;
+    tip_height: number;
+    bundle_kind: 2 | 8;
+    action_kind: 'shielded_transfer' | 'unshield';
+    action_weight: number;
+    txid: string;
+    unshield_amount_lem: string;
+    deadline_height: string;
+  } {
+    const bundle = parseShieldedBundleV2(bytes);
+    const policy = checkShieldedV2Policy(bundle);
+    if (!policy.ok) throw new LecError('E-1103', policy.message);
+    const meta = this.readMeta();
+    const tipHeight = meta.tip_height;
+    const txidHex = toHex(computeShieldedV2Txid(bytes));
+    for (const a of bundle.actions) {
+      const anchorHex = toHex(a.anchor);
+      if (!isValidAnchor(this.sql, anchorHex)) {
+        throw new LecError(
+          'E-1105',
+          `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 },
+        );
+      }
+    }
+    // Deadline BEFORE any pool/nullifier work (cheap, height-dependent).
+    if (isShieldedV2DeadlineExpired(bundle, tipHeight)) {
+      throw new LecError(
+        'E-1103',
+        `DEADLINE_EXPIRED: LECS2 deadline_height ${bundle.deadlineHeight.toString()} < current_height ${tipHeight}`,
+        { httpStatus: 400 },
+      );
+    }
+    const seen = new Set<string>();
+    for (const nf of policy.spendNullifiers) {
+      const hex = toHex(nf);
+      if (seen.has(hex)) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside LECS2 bundle', { httpStatus: 409 });
+      }
+      seen.add(hex);
+      if (queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf))) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain', { httpStatus: 409 });
+      }
+      const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+        this.sql,
+        `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+        toBlob(nf),
+      );
+      if (reserved && Number(reserved.expires_at) > this.nowSec()) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending shielded transaction', {
+          httpStatus: 409,
+        });
+      }
+    }
+    if (policy.unshieldAmountLem > 0n && this.shieldedPoolSupplyLem() < policy.unshieldAmountLem) {
+      throw new LecError(
+        'E-1115',
+        `TURNSTILE_VIOLATION: unshield_amount_lem ${policy.unshieldAmountLem.toString()} exceeds shielded_pool_supply_lem ${this.shieldedPoolSupplyLem().toString()}`,
+        { httpStatus: 409 },
+      );
+    }
+    for (const a of bundle.actions) {
+      const cmHex = toHex(a.cmOut);
+      const taken = this.cmTakenForNewPending(a.cmOut);
+      if (taken !== null && taken !== `stx:${txidHex}`) {
+        throw new LecError(
+          'E-1104',
+          `DUPLICATE_CM: commitment ${cmHex.slice(0, 16)}… is ${taken}`,
+          { httpStatus: 409 },
+        );
+      }
+    }
+    return {
+      ok: true,
+      tip_height: tipHeight,
+      bundle_kind: bundle.kind,
+      action_kind: bundle.actionKind === 0x01 ? 'unshield' : 'shielded_transfer',
+      action_weight: bundle.actionWeight,
+      txid: txidHex,
+      unshield_amount_lem: bundle.unshieldAmountLem.toString(),
+      deadline_height: bundle.deadlineHeight.toString(),
+    };
+  }
+
+  /**
+   * Phase 9B Wave 2B — validate and enqueue one real `LECS2` shielded bundle
+   * (proof verified by the edge `ShieldedV2Verifier` through `lec_groth16_gate_v2.wasm`).
+   * Mirrors `submitShieldedBundle` (v1) with the v2 policy, deadline, exit solvency
+   * (`E-1115`) and `bundle_version = 2` reservation; dual-track.
+   */
+  submitShieldedV2Bundle(
+    bytes: Uint8Array,
+    opts: { nowSec?: number; verified?: boolean } = {},
+  ): SubmitShieldedBundleResult {
+    const now = opts.nowSec ?? this.nowSec();
+    const bundle: ParsedShieldedBundleV2 = parseShieldedBundleV2(bytes);
+    const policy = checkShieldedV2Policy(bundle);
+    if (!policy.ok) throw new LecError('E-1103', policy.message);
+    if (opts.verified !== true) {
+      throw new LecError('E-1103', 'PROOF_NOT_VERIFIED: LECS2 bundle requires edge Groth16 v2 verification');
+    }
+    const txidBytes = computeShieldedV2Txid(bytes);
+    const txidHex = toHex(txidBytes);
+    const actionKindName = bundle.actionKind === 0x01 ? ('unshield' as const) : ('shielded_transfer' as const);
+    const meta = this.readMeta();
+    // Deadline is rejected BEFORE any state mutation (impossible to include at tip+1).
+    if (bundle.deadlineHeight !== 0n && BigInt(meta.tip_height + 1) > bundle.deadlineHeight) {
+      throw new LecError(
+        'E-1103',
+        `DEADLINE_EXPIRED: LECS2 deadline_height ${bundle.deadlineHeight.toString()} cannot be included at height ${meta.tip_height + 1}`,
+        { httpStatus: 400 },
+      );
+    }
+    for (const a of bundle.actions) {
+      const anchorHex = toHex(a.anchor);
+      if (!isValidAnchor(this.sql, anchorHex)) {
+        throw new LecError(
+          'E-1105',
+          `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 },
+        );
+      }
+    }
+    return this.ctx.storage.transactionSync(() => {
+      this.purgeExpiredShieldedPending(now);
+      const seen = new Set<string>();
+      for (const nf of policy.spendNullifiers) {
+        const hex = toHex(nf);
+        if (seen.has(hex)) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside LECS2 bundle', { httpStatus: 409 });
+        }
+        seen.add(hex);
+        const spent = queryOne<{ nf: unknown }>(
+          this.sql,
+          `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf),
+        );
+        if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain', { httpStatus: 409 });
+        const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf),
+        );
+        if (reserved && Number(reserved.expires_at) > now) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending shielded transaction', {
+            httpStatus: 409,
+          });
+        }
+        if (reserved) {
+          this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+        }
+      }
+      const minedSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM shielded_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (minedSame) {
+        return {
+          ok: true as const,
+          txid: txidHex,
+          state: 'accepted' as const,
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true as const,
+          duplicate: true,
+          bundleVersion: 2 as const,
+          circuit_version: SHIELDED_V2_CIRCUIT_VERSION,
+          action_kind: actionKindName,
+        };
+      }
+      const pendingSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM shielded_pending WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (pendingSame) {
+        return {
+          ok: true as const,
+          txid: txidHex,
+          state: 'accepted' as const,
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true as const,
+          duplicate: true,
+          bundleVersion: 2 as const,
+          circuit_version: SHIELDED_V2_CIRCUIT_VERSION,
+          action_kind: actionKindName,
+        };
+      }
+      const pendingCount = Number(
+        queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_pending WHERE verified = 1`)?.c ?? 0,
+      );
+      if (pendingCount >= 1024) {
+        throw new LecError('E-1107', 'NODE_PAUSED: shielded mempool full (1024 pending shielded bundles)');
+      }
+      // Exit solvency pre-check (fail-closed E-1115 TURNSTILE_VIOLATION, 409).
+      if (policy.unshieldAmountLem > 0n) {
+        const pool = this.shieldedPoolSupplyLem();
+        if (pool < policy.unshieldAmountLem) {
+          throw new LecError(
+            'E-1115',
+            `TURNSTILE_VIOLATION: unshield_amount_lem ${policy.unshieldAmountLem.toString()} exceeds shielded_pool_supply_lem ${pool.toString()}`,
+            { httpStatus: 409 },
+          );
+        }
+      }
+      for (const a of bundle.actions) {
+        const cmHex = toHex(a.cmOut);
+        const reserved = queryOne<{ source: string; ref: string }>(
+          this.sql,
+          `SELECT source, ref FROM pending_cm WHERE cm = ?1`,
+          toBlob(a.cmOut),
+        );
+        if (reserved && String(reserved.ref) !== `stx:${txidHex}`) {
+          throw new LecError(
+            'E-1104',
+            `DUPLICATE_CM: commitment ${cmHex.slice(0, 16)}… is already reserved by pending ${String(reserved.source)} flow`,
+            { httpStatus: 409 },
+          );
+        }
+      }
+      this.sql.exec(
+        `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified, bundle_version) VALUES (?1, ?2, ?3, ?4, ?5, 1, 2)`,
+        toBlob(txidBytes),
+        bundle.kind,
+        bundle.feeLem.toString(10),
+        toBlob(bytes),
+        now,
+      );
+      for (const a of bundle.actions) {
+        this.reservePendingCm(a.cmOut, 'shielded_tx', `stx:${txidHex}`, now);
+      }
+      for (const nf of policy.spendNullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(txidBytes),
+          now + 3600,
+        );
+      }
+      this.dataWrites += 1 + policy.spendNullifiers.length + bundle.actions.length;
+      return {
+        ok: true as const,
+        txid: txidHex,
+        state: 'accepted' as const,
+        bundleKind: bundle.kind,
+        actionWeight: bundle.actionWeight,
+        verified: true as const,
+        bundleVersion: 2 as const,
+        circuit_version: SHIELDED_V2_CIRCUIT_VERSION,
+        action_kind: actionKindName,
+      };
+    });
+  }
+
   submitShieldedBundle(
     bytes: Uint8Array,
     opts: { nowSec?: number; verified?: boolean } = {},
   ): SubmitShieldedBundleResult {
+    // Phase 9B Wave 2B — dual-track dispatch by wire magic (`LECS2` → v2, `LECS1` → v1).
+    if (hasShieldedV2Magic(bytes)) return this.submitShieldedV2Bundle(bytes, opts);
     const now = opts.nowSec ?? this.nowSec();
     const bundle: ParsedShieldedBundle = parseShieldedBundle(bytes);
     const policy = checkShieldedPolicy(bundle);
@@ -4045,29 +4440,59 @@ export class ChainDO {
     const out: string[] = [];
     const chosenNf = new Set<string>();
     let weight = 0;
+    // Phase 9B Wave 2B — running exit-solvency budget across the chosen bundles.
+    let poolRemaining = this.shieldedPoolSupplyLem();
+    const tipHeight = this.readMeta().tip_height;
     for (const r of rows) {
       if (out.length >= maxCount) break;
       if (Number(r.kind) !== 2 && Number(r.kind) !== 8) continue;
-      let sb: ParsedShieldedBundle;
-      try {
-        sb = parseShieldedBundle(toBytes(r.raw));
-      } catch {
-        continue;
+      const raw = toBytes(r.raw);
+      let actionWeight: number;
+      let actions: Array<{ anchor: Uint8Array; nf: Uint8Array; isDummy: boolean }>;
+      let spendNullifiers: Uint8Array[];
+      let exitAmount = 0n;
+      if (hasShieldedV2Magic(raw)) {
+        let sb: ParsedShieldedBundleV2;
+        try {
+          sb = parseShieldedBundleV2(raw);
+        } catch {
+          continue;
+        }
+        if (sb.kind !== Number(r.kind)) continue;
+        const policy = checkShieldedV2Policy(sb);
+        if (!policy.ok) continue;
+        // Deadline vs the next block height (a bundle that can no longer be included is stale).
+        if (sb.deadlineHeight !== 0n && BigInt(tipHeight + 1) > sb.deadlineHeight) continue;
+        if (policy.unshieldAmountLem > 0n && policy.unshieldAmountLem > poolRemaining) continue;
+        exitAmount = policy.unshieldAmountLem;
+        actionWeight = sb.actionWeight;
+        actions = sb.actions;
+        spendNullifiers = policy.spendNullifiers;
+      } else {
+        let sb: ParsedShieldedBundle;
+        try {
+          sb = parseShieldedBundle(raw);
+        } catch {
+          continue;
+        }
+        if (sb.kind !== Number(r.kind)) continue;
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) continue;
+        actionWeight = sb.actionWeight;
+        actions = sb.actions;
+        spendNullifiers = policy.spendNullifiers;
       }
-      if (sb.kind !== Number(r.kind)) continue;
-      if (weight + sb.actionWeight > SHIELDED_MAX_ACTION_WEIGHT) continue;
-      const policy = checkShieldedPolicy(sb);
-      if (!policy.ok) continue;
+      if (weight + actionWeight > SHIELDED_MAX_ACTION_WEIGHT) continue;
       const txidHex = toHex(toBytes(r.txid));
       let ok = true;
-      for (const a of sb.actions) {
+      for (const a of actions) {
         if (!isValidAnchor(this.sql, toHex(a.anchor))) {
           ok = false;
           break;
         }
       }
       if (!ok) continue;
-      for (const nf of policy.spendNullifiers) {
+      for (const nf of spendNullifiers) {
         const hex = toHex(nf);
         if (chosenNf.has(hex)) {
           ok = false;
@@ -4093,9 +4518,10 @@ export class ChainDO {
         }
       }
       if (!ok) continue;
-      for (const nf of policy.spendNullifiers) chosenNf.add(toHex(nf));
-      weight += sb.actionWeight;
-      out.push(toHex(toBytes(r.raw)));
+      if (exitAmount > 0n) poolRemaining -= exitAmount;
+      for (const nf of spendNullifiers) chosenNf.add(toHex(nf));
+      weight += actionWeight;
+      out.push(toHex(raw));
     }
     return out;
   }
@@ -4168,22 +4594,65 @@ export class ChainDO {
       );
     }
     const parsedShielded: ParsedShieldedBundle[] = [];
+    const parsedShieldedV2: ParsedShieldedBundleV2[] = [];
+    // Phase 9B Wave 2B — wire-order union of v1/v2 shielded bundles (leaf order,
+    // txid and nullifier loops all follow wire order across both tracks).
+    const shieldedItems: Array<{ v: 1; sb: ParsedShieldedBundle } | { v: 2; sb: ParsedShieldedBundleV2 }> = [];
     let shieldedWeight = 0;
     for (let i = 0; i < shieldedInputs.length; i++) {
       if (!shieldedInputs[i]!.proofVerified) {
         throw new LecError('E-1103', `PROOF_NOT_VERIFIED: shielded bundle ${i} has no edge Groth16 attestation`);
       }
-      const sb = parseShieldedBundle(shieldedInputs[i]!.bytes);
-      const policy = checkShieldedPolicy(sb);
-      if (!policy.ok) throw new LecError('E-1103', policy.message);
-      parsedShielded.push(sb);
-      shieldedWeight += sb.actionWeight;
+      const rawSb = shieldedInputs[i]!.bytes;
+      if (hasShieldedV2Magic(rawSb)) {
+        // Phase 9B Wave 2B — dual-track: `LECS2` (circuit v2, domain 5,505,026).
+        const sb = parseShieldedBundleV2(rawSb);
+        const policy = checkShieldedV2Policy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        // Deadline vs this block height (fail-closed before any state write / proof work).
+        if (sb.deadlineHeight !== 0n && BigInt(candidate.height) > sb.deadlineHeight) {
+          throw new LecError(
+            'E-1103',
+            `DEADLINE_EXPIRED: LECS2 shielded bundle ${i} deadline_height ${sb.deadlineHeight.toString()} < block height ${candidate.height}`,
+            { httpStatus: 400 },
+          );
+        }
+        parsedShieldedV2.push(sb);
+        shieldedItems.push({ v: 2, sb });
+        shieldedWeight += sb.actionWeight;
+      } else {
+        const sb = parseShieldedBundle(rawSb);
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        parsedShielded.push(sb);
+        shieldedItems.push({ v: 1, sb });
+        shieldedWeight += sb.actionWeight;
+      }
     }
     if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
       throw new LecError(
         'E-1112',
         `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
       );
+    }
+    // Phase 9B Wave 2B (D-12, Jack #755) — whole-block exit solvency simulation BEFORE
+    // any state write: `shielded_pool_supply >= unshield_lem` (u64 > 0), fail-closed
+    // `E-1115 TURNSTILE_VIOLATION` (409). A throw rolls back the whole transaction.
+    if (parsedShieldedV2.length > 0) {
+      let poolSim = this.shieldedPoolSupplyLem();
+      for (const it of shieldedItems) {
+        if (it.v !== 2) continue;
+        const amt = it.sb.unshieldAmountLem;
+        if (amt === 0n) continue;
+        if (amt > poolSim) {
+          throw new LecError(
+            'E-1115',
+            `TURNSTILE_VIOLATION: unshield_amount_lem ${amt.toString()} exceeds shielded_pool_supply_lem ${poolSim.toString()}`,
+            { httpStatus: 409 },
+          );
+        }
+        poolSim -= amt;
+      }
     }
     // Phase 8B Wave 7C-3 — `LECBLK4` shielded-mint records (`LECSM1`): shape,
     // canonical cm/value/nonce, operator signature attestation, faucet gate and
@@ -4318,15 +4787,15 @@ export class ChainDO {
     }
     if (parsedShieldTxs.length > 0) {
       const blockLeafCms = new Set<string>();
-      for (const sb of parsedShielded) {
-        for (const a of sb.actions) {
+      for (const it of shieldedItems) {
+        for (const a of it.sb.actions) {
           const hex = toHex(a.cmOut);
           if (blockLeafCms.has(hex)) {
-            throw new LecError('E-1104', `DUPLICATE_CM: LECS1 cm_out ${hex.slice(0, 16)}… repeats inside one block`, { httpStatus: 409 });
+            throw new LecError('E-1104', `DUPLICATE_CM: shielded cm_out ${hex.slice(0, 16)}… repeats inside one block`, { httpStatus: 409 });
           }
           blockLeafCms.add(hex);
           if (nctLeafExists(this.sql, a.cmOut)) {
-            throw new LecError('E-1104', `DUPLICATE_CM: LECS1 cm_out ${hex.slice(0, 16)}… is already an NCT leaf`, { httpStatus: 409 });
+            throw new LecError('E-1104', `DUPLICATE_CM: shielded cm_out ${hex.slice(0, 16)}… is already an NCT leaf`, { httpStatus: 409 });
           }
         }
       }
@@ -4437,7 +4906,7 @@ export class ChainDO {
         throw new LecError('E-1110', 'POW_INVALID: candidate hash != canonical BLAKE3 header hash');
       }
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
+        bundleCount: parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -4487,8 +4956,8 @@ export class ChainDO {
     // 4b) Real shielded bundles: canonical anchor history + non-zero nullifier
     //     double-spend check (`nf == 0` dummy actions are never nullifiers).
     const shieldedSeenNf = new Set<string>();
-    for (const sb of parsedShielded) {
-      for (const a of sb.actions) {
+    for (const it of shieldedItems) {
+      for (const a of it.sb.actions) {
         const anchorHex = toHex(a.anchor);
         if (!isValidAnchor(this.sql, anchorHex)) {
           throw new LecError(
@@ -4516,8 +4985,8 @@ export class ChainDO {
     //     closes the remaining all-dummy (`nf == 0`) replay with a clean 409 instead of
     //     a primary-key error inside the apply transaction.
     const shieldedSeenTxid = new Set<string>();
-    for (const sb of parsedShielded) {
-      const sbTxid = computeShieldedTxid(sb.raw);
+    for (const it of shieldedItems) {
+      const sbTxid = it.v === 2 ? computeShieldedV2Txid(it.sb.raw) : computeShieldedTxid(it.sb.raw);
       const sbTxidHex = toHex(sbTxid);
       if (shieldedSeenTxid.has(sbTxidHex)) {
         throw new LecError('E-1104', 'DUPLICATE_TXID: shielded bundle appears twice in one block', { httpStatus: 409 });
@@ -4537,7 +5006,7 @@ export class ChainDO {
     //     against minted records and the block itself.
     if (parsedMints.length > 0) {
       const blockBundleLeaves = new Set<string>();
-      for (const sb of parsedShielded) for (const a of sb.actions) blockBundleLeaves.add(toHex(a.cmOut));
+      for (const it of shieldedItems) for (const a of it.sb.actions) blockBundleLeaves.add(toHex(a.cmOut));
       const blockMintCms = new Set<string>();
       const blockMintNonces = new Set<string>();
       for (const rec of parsedMints) {
@@ -4624,6 +5093,10 @@ export class ChainDO {
         toBlob(fromHex(computedBlockId)),
       );
 
+      // Phase 9B Wave 2B — `public_undo` journal: every transparent outpoint created /
+      // spent by LECT1 txs or `Unshield` payouts in this block (Jack #755).
+      const publicUndoSpent: string[] = [];
+      const publicUndoCreated: string[] = [];
       // Phase 8 Wave 2A — apply LECT1 public txs atomically inside this transaction.
       // Any invalid tx throws and rolls back the whole block admission (atomic LECBLK2).
       if (parsedPublic.length > 0) {
@@ -4633,7 +5106,7 @@ export class ChainDO {
           NETWORK_ID: this.env.NETWORK_ID,
         });
         const expectedFaucet = candidate.faucetOperatorPubkey ?? this.env.FAUCET_OPERATOR_PUBKEY ?? null;
-        const spentOutpoints: string[] = [];
+        const spentOutpoints: string[] = publicUndoSpent;
         for (const pt of parsedPublic) {
           const existing = queryOne<{ txid: unknown }>(
             this.sql,
@@ -4785,6 +5258,7 @@ export class ChainDO {
                 Number(o.valueLem),
                 candidate.height,
               );
+              publicUndoCreated.push(outpointKey(pt.txidHex, vout));
             }
           } else {
             let inSum = 0n;
@@ -4848,6 +5322,7 @@ export class ChainDO {
                 Number(o.valueLem),
                 candidate.height,
               );
+              publicUndoCreated.push(outpointKey(pt.txidHex, vout));
             }
           }
           this.sql.exec(
@@ -4943,14 +5418,15 @@ export class ChainDO {
       // bundle/action order, then every LECSM1 shielded-mint `cm` leaf in wire order,
       // then Phase 9 Wave 2A every `Shield` (`LECT1 kind=3`) `cm_out` leaf in tx order.
       const leavesToAppend: bigint[] = [];
-      for (const sb of parsedShielded) for (const a of sb.actions) leavesToAppend.push(a.cmOutFr);
+      // Phase 9B Wave 2B — wire order across v1 (`LECS1`) and v2 (`LECS2`) bundles.
+      for (const it of shieldedItems) for (const a of it.sb.actions) leavesToAppend.push(a.cmOutFr);
       for (const rec of parsedMints) leavesToAppend.push(rec.cmFr);
       for (const st of parsedShieldTxs) leavesToAppend.push(le32ToFrCanonical(st.tx.cmOut!)!);
       // Cross-flow pending reservations held for any leaf admitted in this block are
       // evicted (and the admitted reservations dropped) inside the same transaction.
       {
         const admittedCms = new Set<string>();
-        for (const sb of parsedShielded) for (const a of sb.actions) admittedCms.add(toHex(a.cmOut));
+        for (const it of shieldedItems) for (const a of it.sb.actions) admittedCms.add(toHex(a.cmOut));
         for (const rec of parsedMints) admittedCms.add(rec.cmHex);
         for (const st of parsedShieldTxs) admittedCms.add(toHex(st.tx.cmOut!));
         this.evictPendingCmConflicts(admittedCms);
@@ -4967,9 +5443,9 @@ export class ChainDO {
         }
         // `nct_leaves` provenance rows (same canonical leaf order as the tree append).
         let leafPos = prevState.treeSize;
-        for (const sb of parsedShielded) {
-          const sbTxid = computeShieldedTxid(sb.raw);
-          for (const a of sb.actions) {
+        for (const it of shieldedItems) {
+          const sbTxid = it.v === 2 ? computeShieldedV2Txid(it.sb.raw) : computeShieldedTxid(it.sb.raw);
+          for (const a of it.sb.actions) {
             recordNctLeaf(this.sql, {
               leafIndex: leafPos++,
               cm: a.cmOut,
@@ -4998,8 +5474,8 @@ export class ChainDO {
           });
         }
         const addedNfBytes: Uint8Array[] = [];
-        for (const sb of parsedShielded) {
-          for (const a of sb.actions) {
+        for (const it of shieldedItems) {
+          for (const a of it.sb.actions) {
             if (a.isDummy) continue;
             addedNfBytes.push(a.nf);
             shieldedNfHex.push(toHex(a.nf));
@@ -5018,8 +5494,9 @@ export class ChainDO {
           meta.nullifier_root.toLowerCase(),
           addedNfBytes.length === 0 ? null : toBlob(encodeAddedNullifiers(addedNfBytes)),
         );
-        for (const sb of parsedShielded) {
-          const sbTxid = computeShieldedTxid(sb.raw);
+        for (const it of shieldedItems) {
+          const sb = it.sb;
+          const sbTxid = it.v === 2 ? computeShieldedV2Txid(sb.raw) : computeShieldedTxid(sb.raw);
           const sbTxidHex = toHex(sbTxid);
           for (const a of sb.actions) {
             if (a.isDummy) continue;
@@ -5046,18 +5523,59 @@ export class ChainDO {
             this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(a.nf));
           }
           this.sql.exec(
-            `INSERT INTO shielded_txs (txid, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+            `INSERT INTO shielded_txs (txid, kind, height, raw, received_at, bundle_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
             toBlob(sbTxid),
             sb.kind,
             candidate.height,
             toBlob(sb.raw),
             now,
+            it.v,
           );
           this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(sbTxid));
+          if (it.v === 2 && it.sb.unshieldAmountLem > 0n) {
+            // Phase 9B Wave 2B (D-12, Jack #755) — atomic `Unshield` (z→t) apply inside the
+            // same `transactionSync`: mint the transparent payout UTXO to
+            // `recipient_pkh_32[0..20]` (`unshield_amount − fee`), record `unshield_txs`.
+            // Derived sums then update automatically: pool −= unshield_amount,
+            // transparent += unshield_amount − fee, total_unshielded_out += amount,
+            // burned += fee.
+            const payout = it.sb.unshieldAmountLem - sb.feeLem;
+            if (payout < 1n || payout > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError('E-1106', 'VALUE_OVERFLOW: unshield payout out of range');
+            }
+            if (it.sb.unshieldAmountLem > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new LecError('E-1106', 'VALUE_OVERFLOW: unshield_amount_lem exceeds safe integer');
+            }
+            const accountId = it.sb.recipientPkh32.slice(0, 20);
+            this.sql.exec(
+              `INSERT INTO public_utxos (txid, vout, account_id, value_lem, height, spent_at, spent_txid)
+               VALUES (?1, 0, ?2, ?3, ?4, NULL, NULL)`,
+              toBlob(sbTxid),
+              toBlob(accountId),
+              Number(payout),
+              candidate.height,
+            );
+            publicUndoCreated.push(outpointKey(sbTxidHex, 0));
+            this.sql.exec(
+              `INSERT INTO unshield_txs (txid, bundle_kind, height, block_hash, ext_data_hash, recipient_pkh, unshield_amount_lem, fee_lem, payout_value_lem, deadline_height, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+              toBlob(sbTxid),
+              sb.kind,
+              candidate.height,
+              toBlob(blockHashBytes),
+              toBlob(it.sb.extDataHashBytes),
+              toBlob(it.sb.recipientPkh32),
+              Number(it.sb.unshieldAmountLem),
+              Number(sb.feeLem),
+              Number(payout),
+              Number(it.sb.deadlineHeight),
+              now,
+            );
+          }
           this.sql.exec(
             `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
              VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
-            `shielded:${candidate.height}:${sb.kind}`,
+            `${it.v === 2 ? 'shielded2' : 'shielded'}:${candidate.height}:${sb.kind}`,
             String(candidate.height),
             toBlob(sb.raw),
             toBlob(sha256(sb.raw)),
@@ -5099,6 +5617,17 @@ export class ChainDO {
           mintIdx += 1;
         }
         recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
+      }
+      // Phase 9B Wave 2B (D-13, Jack #755) — explicit reverse journal for public UTXOs:
+      // written for every block that creates/spends transparent outpoints (LECT1 txs +
+      // unshield payouts). Consumed first by the reorg unwind.
+      if (publicUndoCreated.length > 0 || publicUndoSpent.length > 0) {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO public_undo (height, created_outpoints_blob, spent_outpoints_blob) VALUES (?1, ?2, ?3)`,
+          candidate.height,
+          toBlob(encodeOutpointKeysBlob(publicUndoCreated)),
+          toBlob(encodeOutpointKeysBlob(publicUndoSpent)),
+        );
       }
 
       // epoch_finality row when a boundary QC finalized this epoch.
@@ -5174,7 +5703,11 @@ export class ChainDO {
           ammLecReserveNow,
           totalBurnedNow,
         );
-      } else if (meta.value_pools_v2 === true || parsedShieldTxs.length > 0) {
+      } else if (
+        meta.value_pools_v2 === true ||
+        parsedShieldTxs.length > 0 ||
+        parsedShieldedV2.some((sb) => sb.unshieldAmountLem > 0n)
+      ) {
         nextMeta.value_pools_v2 = true;
         nextMeta.value_pools_root = this.valuePoolsRootV2Hex(
           utxoRootHexNow,
@@ -5194,13 +5727,15 @@ export class ChainDO {
       this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
 
+      const unshieldExitCount = parsedShieldedV2.filter((sb) => sb.unshieldAmountLem > 0n).length;
       this.dataWrites +=
         6 +
         actionWeight +
         parsedPublic.length +
-        (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0) +
+        (shieldedItems.length > 0 ? 4 + shieldedItems.length : 0) +
         (parsedMints.length > 0 ? 4 + parsedMints.length : 0) +
         (parsedShieldTxs.length > 0 ? 4 + parsedShieldTxs.length : 0) +
+        (unshieldExitCount > 0 ? 2 * unshieldExitCount : 0) +
         (parsedTokenCount > 0 ? 4 + parsedTokenCount * 6 : 0);
       return {
         ok: true as const,
@@ -5209,7 +5744,7 @@ export class ChainDO {
         actionWeight,
         bundleCount: parsed.length,
         publicTxCount: parsedPublic.length,
-        shieldedBundleCount: parsedShielded.length,
+        shieldedBundleCount: shieldedItems.length,
         shieldedLeafCount,
         shieldedMintCount: parsedMints.length,
         shieldTxCount: parsedShieldTxs.length,
@@ -5678,8 +6213,13 @@ export class ChainDO {
         if (s.proof_verified !== true) {
           let txidBlob: ArrayBuffer | null = null;
           try {
-            parseShieldedBundle(rawSb);
-            txidBlob = toBlob(computeShieldedTxid(rawSb));
+            if (hasShieldedV2Magic(rawSb)) {
+              parseShieldedBundleV2(rawSb);
+              txidBlob = toBlob(computeShieldedV2Txid(rawSb));
+            } else {
+              parseShieldedBundle(rawSb);
+              txidBlob = toBlob(computeShieldedTxid(rawSb));
+            }
           } catch {
             txidBlob = null;
           }
@@ -5870,8 +6410,14 @@ export class ChainDO {
         )?.total ?? 0,
       ),
     );
-    const simUnshieldedOut = 0n;
-    let simValuePoolsV2 = Number(forkShieldRow?.c ?? 0) > 0;
+    const simUnshieldedOutForkRow = queryOne<{ total: number | null; fee: number | null; c: number }>(
+      this.sql,
+      `SELECT COALESCE(SUM(unshield_amount_lem), 0) AS total, COALESCE(SUM(fee_lem), 0) AS fee, COUNT(*) AS c FROM unshield_txs WHERE height <= ?1`,
+      forkHeight,
+    );
+    let simUnshieldedOut = BigInt(Number(simUnshieldedOutForkRow?.total ?? 0));
+    let simUnshieldFeesBurned = BigInt(Number(simUnshieldedOutForkRow?.fee ?? 0));
+    let simValuePoolsV2 = Number(forkShieldRow?.c ?? 0) > 0 || Number(simUnshieldedOutForkRow?.c ?? 0) > 0;
     simMeta.value_pools_v2 = simValuePoolsV2;
     const forkMeta: ChainMeta = { ...simMeta };
     let simTarget = st.target;
@@ -6093,7 +6639,7 @@ export class ChainDO {
     // with the actual fork-height state so a post-rollback admit replay matches headers.
     forkMeta.value_pools_v3 = simValuePoolsV3;
     forkMeta.amm_lec_reserve_lem = simLedger.ammLecReserveLem().toString();
-    forkMeta.total_burned_lem = simLedger.totalBurnedLem().toString();
+    forkMeta.total_burned_lem = (simLedger.totalBurnedLem() + simUnshieldFeesBurned).toString();
     const simTokenNonces = new Map<string, string>();
     for (const r of queryAll<{ signer_pkh: unknown; nonce: string; txid: unknown }>(
       this.sql,
@@ -6175,12 +6721,49 @@ export class ChainDO {
       }
       const actionWeight = assertBlockShape(parsed);
       const shieldedBytes: Uint8Array[] = branchShieldedBytes[i - 1]!;
-      const parsedShielded = shieldedBytes.map((b) => parseShieldedBundle(b));
+      const parsedShielded: ParsedShieldedBundle[] = [];
+      const parsedShieldedV2: ParsedShieldedBundleV2[] = [];
+      const shieldedItems: Array<{ v: 1; sb: ParsedShieldedBundle } | { v: 2; sb: ParsedShieldedBundleV2 }> = [];
+      for (const b of shieldedBytes) {
+        if (hasShieldedV2Magic(b)) {
+          const sb = parseShieldedBundleV2(b);
+          parsedShieldedV2.push(sb);
+          shieldedItems.push({ v: 2, sb });
+        } else {
+          const sb = parseShieldedBundle(b);
+          parsedShielded.push(sb);
+          shieldedItems.push({ v: 1, sb });
+        }
+      }
+      const poolAtBlockStart = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
+      let blockExitDebit = 0n;
       let shieldWeight = 0;
-      for (const sb of parsedShielded) {
-        const policy = checkShieldedPolicy(sb);
-        if (!policy.ok) throw new LecError('E-1103', policy.message);
-        for (const a of sb.actions) {
+      for (const it of shieldedItems) {
+        if (it.v === 2) {
+          const policy = checkShieldedV2Policy(it.sb);
+          if (!policy.ok) throw new LecError('E-1103', policy.message);
+          if (it.sb.deadlineHeight !== 0n && BigInt(i) > it.sb.deadlineHeight) {
+            throw new LecError(
+              'E-1103',
+              `DEADLINE_EXPIRED: branch block ${i} LECS2 deadline_height ${it.sb.deadlineHeight.toString()} < block height ${i}`,
+              { httpStatus: 400 },
+            );
+          }
+          if (policy.unshieldAmountLem > 0n) {
+            blockExitDebit += policy.unshieldAmountLem;
+            if (blockExitDebit > poolAtBlockStart) {
+              throw new LecError(
+                'E-1115',
+                `TURNSTILE_VIOLATION: branch block ${i} unshield_amount_lem exceeds shielded_pool_supply_lem ${poolAtBlockStart.toString()}`,
+                { httpStatus: 409 },
+              );
+            }
+          }
+        } else {
+          const policy = checkShieldedPolicy(it.sb);
+          if (!policy.ok) throw new LecError('E-1103', policy.message);
+        }
+        for (const a of it.sb.actions) {
           const anchorHex = toHex(a.anchor);
           if (!simAnchors.has(anchorHex)) {
             throw new LecError(
@@ -6195,7 +6778,7 @@ export class ChainDO {
             throw new LecError('E-1104', `NULLIFIER_SPENT: branch block ${i} re-spends a shielded nullifier`);
           }
         }
-        shieldWeight += sb.actionWeight;
+        shieldWeight += it.sb.actionWeight;
       }
       if (shieldWeight > SHIELDED_MAX_ACTION_WEIGHT) {
         throw new LecError(
@@ -6225,8 +6808,8 @@ export class ChainDO {
             throw new LecError('E-1104', `DUPLICATE_MINT: branch block ${i} shielded mint nonce ${rec.nonce.toString()} already used`, { httpStatus: 409 });
           }
         }
-        for (const sb of parsedShielded) {
-          for (const a of sb.actions) {
+        for (const it of shieldedItems) {
+          for (const a of it.sb.actions) {
             if (seenCms.has(toHex(a.cmOut))) {
               throw new LecError('E-1104', `DUPLICATE_CM: branch block ${i} shielded mint cm collides with a LECS1 cm_out leaf`, { httpStatus: 409 });
             }
@@ -6250,7 +6833,7 @@ export class ChainDO {
       }> = [];
       const blockShieldCms = new Set<string>();
       const blockBundleCms = new Set<string>();
-      for (const sb of parsedShielded) for (const a of sb.actions) blockBundleCms.add(toHex(a.cmOut));
+      for (const it of shieldedItems) for (const a of it.sb.actions) blockBundleCms.add(toHex(a.cmOut));
       const blockMintCms = new Set<string>();
       for (const rec of parsedMints) blockMintCms.add(rec.cmHex);
       for (let pi = 0; pi < publicBytes.length; pi++) {
@@ -6405,11 +6988,11 @@ export class ChainDO {
       let simShieldLeafCount = 0;
       let simShieldRootHex: string | null = null;
       const simShieldNfHex: string[] = [];
-      if (parsedShielded.length > 0 || parsedMints.length > 0 || parsedShieldTxsLocal.length > 0) {
+      if (shieldedItems.length > 0 || parsedMints.length > 0 || parsedShieldTxsLocal.length > 0) {
         const simLeaves: bigint[] = [];
         const simAddedNf = new Set<string>();
-        for (const sb of parsedShielded) {
-          for (const a of sb.actions) {
+        for (const it of shieldedItems) {
+          for (const a of it.sb.actions) {
             simLeaves.push(a.cmOutFr);
             if (!a.isDummy) {
               const hex = toHex(a.nf);
@@ -6422,9 +7005,9 @@ export class ChainDO {
             }
           }
         }
-        // Canonical leaf order: LECS1 bundle cm_out leaves first, then mints in wire order,
-        // then Phase 9 Wave 2A shield cm_out leaves in tx order.
-        for (const sb of parsedShielded) for (const a of sb.actions) simLeafCms.add(toHex(a.cmOut));
+        // Canonical leaf order: LECS1/LECS2 bundle cm_out leaves in wire order first, then
+        // mints in wire order, then Phase 9 Wave 2A shield cm_out leaves in tx order.
+        for (const it of shieldedItems) for (const a of it.sb.actions) simLeafCms.add(toHex(a.cmOut));
         for (const rec of parsedMints) {
           simLeaves.push(rec.cmFr);
           simShieldedMintCms.add(rec.cmHex);
@@ -6443,6 +7026,21 @@ export class ChainDO {
         simShieldRootHex = nctRootHex(simNct);
         simAnchors.add(simShieldRootHex);
       }
+      // Phase 9B Wave 2B — apply v2 `Unshield` exits of this branch block: payout UTXO
+      // to `recipient_pkh_32[0..20]`, pool debit, burned fee (mirrors `admitBlock`).
+      for (const it of shieldedItems) {
+        if (it.v !== 2 || it.sb.unshieldAmountLem === 0n) continue;
+        const payout = it.sb.unshieldAmountLem - it.sb.feeLem;
+        simUnshieldedOut += it.sb.unshieldAmountLem;
+        simUnshieldFeesBurned += it.sb.feeLem;
+        const sbTxid = computeShieldedV2Txid(it.sb.raw);
+        simPublicUtxos.set(outpointKey(toHex(sbTxid), 0), {
+          txid: sbTxid,
+          vout: 0,
+          valueLem: payout,
+          accountId: it.sb.recipientPkh32.slice(0, 20),
+        });
+      }
       const seenNf = new Set<string>();
       for (const p of parsed) {
         for (const nf of p.nullifiers) {
@@ -6459,7 +7057,7 @@ export class ChainDO {
         this.verifiedPublicPendingCount(forkHeight) +
         this.getPendingShieldedHex(now).length;
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
+        bundleCount: parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length,
         consecutiveEmptyBlocks: streak,
         verifiedPendingTxs: verifiedPending,
       });
@@ -6506,7 +7104,7 @@ export class ChainDO {
       nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
-      if ((parsedShielded.length > 0 || parsedMints.length > 0 || parsedShieldTxsLocal.length > 0) && simShieldRootHex !== null) {
+      if ((shieldedItems.length > 0 || parsedMints.length > 0 || parsedShieldTxsLocal.length > 0) && simShieldRootHex !== null) {
         nextMeta.note_tree_size = nextMeta.note_tree_size + simShieldLeafCount;
         nextMeta.note_root = simShieldRootHex;
         if (simShieldNfHex.length > 0) {
@@ -6518,12 +7116,13 @@ export class ChainDO {
       // Phase 8B Wave 4 + Phase 9 Wave 2A — value-pool commitment after this block's
       // LECT1 txs: V1 UTXO-set root until the first shield block, then the V2 composite
       // (mirrors `admitBlock`).
+      let transparentNow = 0n;
+      for (const u of simPublicUtxos.values()) transparentNow += u.valueLem;
+      const poolNow = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
+      const totalBurnedNow = simLedger.totalBurnedLem() + simUnshieldFeesBurned;
       if (simValuePoolsV3 || blockTokenTxCount > 0) {
         simValuePoolsV3 = true;
         const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
-        let transparentNow = 0n;
-        for (const u of simPublicUtxos.values()) transparentNow += u.valueLem;
-        const poolNow = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
         nextMeta.value_pools_v3 = true;
         nextMeta.value_pools_root = computeValuePoolsRootV3(
           utxoRootNow,
@@ -6532,14 +7131,15 @@ export class ChainDO {
           simShieldedIn,
           simUnshieldedOut,
           simLedger.ammLecReserveLem(),
-          simLedger.totalBurnedLem(),
+          totalBurnedNow,
         );
-      } else if (simValuePoolsV2 || parsedShieldTxsLocal.length > 0) {
+      } else if (
+        simValuePoolsV2 ||
+        parsedShieldTxsLocal.length > 0 ||
+        parsedShieldedV2.some((sb) => sb.unshieldAmountLem > 0n)
+      ) {
         simValuePoolsV2 = true;
         const utxoRootNow = publicUtxoRoot([...simPublicUtxos.values()]);
-        let transparentNow = 0n;
-        for (const u of simPublicUtxos.values()) transparentNow += u.valueLem;
-        const poolNow = simShieldedFaucetMinted + simShieldedIn - simUnshieldedOut;
         nextMeta.value_pools_v2 = true;
         nextMeta.value_pools_root = computeValuePoolsRootV2(
           utxoRootNow,
@@ -6551,6 +7151,9 @@ export class ChainDO {
       } else if (parsedPublic.length > 0 || simMeta.value_pools_root.toLowerCase() !== ZERO_NOTE_ROOT_HEX) {
         nextMeta.value_pools_root = publicUtxoRoot([...simPublicUtxos.values()]);
       }
+      nextMeta.public_utxo_supply_lem = transparentNow.toString();
+      nextMeta.shielded_pool_supply_lem = poolNow.toString();
+      nextMeta.total_burned_lem = totalBurnedNow.toString();
       nextMeta.cumulative_work = cumulative;
       if (finalized && qc) {
         nextMeta.finalized_height = i;
@@ -6561,8 +7164,9 @@ export class ChainDO {
       if (
         parsed.length > 0 ||
         parsedPublic.length > 0 ||
-        parsedShielded.length > 0 ||
-        parsedMints.length > 0
+        shieldedItems.length > 0 ||
+        parsedMints.length > 0 ||
+        parsedShieldTxsLocal.length > 0
       ) {
         streak = 0;
       } else streak += 1;
@@ -6683,6 +7287,26 @@ export class ChainDO {
         `SELECT txid, kind, raw FROM public_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
         forkHeight,
       );
+      // Phase 9B Wave 2B (D-14, Jack #755) — `public_undo`-driven unwind (primary):
+      // restore outpoints spent above the fork, delete outpoints created above it.
+      const publicUndoRows = queryAll<{ height: number; created_outpoints_blob: unknown; spent_outpoints_blob: unknown }>(
+        this.sql,
+        `SELECT height, created_outpoints_blob, spent_outpoints_blob FROM public_undo WHERE height > ?1 ORDER BY height DESC`,
+        forkHeight,
+      );
+      for (const row of publicUndoRows) {
+        for (const op of decodeOutpointKeysBlob(toBytes(row.spent_outpoints_blob))) {
+          this.sql.exec(
+            `UPDATE public_utxos SET spent_at = NULL, spent_txid = NULL WHERE txid = ?1 AND vout = ?2`,
+            toBlob(op.txid),
+            op.vout,
+          );
+        }
+        for (const op of decodeOutpointKeysBlob(toBytes(row.created_outpoints_blob))) {
+          this.sql.exec(`DELETE FROM public_utxos WHERE txid = ?1 AND vout = ?2`, toBlob(op.txid), op.vout);
+        }
+      }
+      this.sql.exec(`DELETE FROM public_undo WHERE height > ?1`, forkHeight);
       this.sql.exec(
         `UPDATE public_utxos SET spent_at = NULL, spent_txid = NULL WHERE spent_txid IN (SELECT txid FROM public_txs WHERE height > ?1)`,
         forkHeight,
@@ -6692,6 +7316,9 @@ export class ChainDO {
       // Phase 9 Wave 2A — orphaned `Shield` accounting rows are rolled back with the
       // public UTXOs (re-inserted by `admitBlock` replay if the surviving branch wins).
       this.sql.exec(`DELETE FROM shield_txs WHERE height > ?1`, forkHeight);
+      // Phase 9B Wave 2B — orphaned `Unshield` rows (pool supply / burned fee restored
+      // by the derived sums after this delete).
+      this.sql.exec(`DELETE FROM unshield_txs WHERE height > ?1`, forkHeight);
       // Phase 10 Wave 2A — reverse-replay asset_undo / amm_undo above the fork and drop
       // token index rows > fork (assets/balances/pools/LPs restored to fork state).
       this.rollbackTokenLedger(forkHeight);
@@ -6942,9 +7569,76 @@ export class ChainDO {
         forkHeight,
       );
       for (const r of orphanShieldedRows) {
+        const rawOrphanSb = toBytes(r.raw);
+        const txidBlob = toBlob(toBytes(r.txid));
+        const txidHex = toHex(toBytes(r.txid));
+        if (hasShieldedV2Magic(rawOrphanSb)) {
+          // Phase 9B Wave 2B — conditional requeue of an orphaned `LECS2` bundle:
+          // anchors canonical, nullifiers unspent on the winning branch, txid absent,
+          // and for an exit the payout outpoint must not exist on the surviving state.
+          let sb2: ParsedShieldedBundleV2;
+          try {
+            sb2 = parseShieldedBundleV2(rawOrphanSb);
+          } catch {
+            continue;
+          }
+          const policy2 = checkShieldedV2Policy(sb2);
+          if (!policy2.ok) continue;
+          if (sb2.actions.some((a) => !simAnchors.has(toHex(a.anchor)))) continue;
+          if (policy2.spendNullifiers.some((nf) => simShieldedNf.has(toHex(nf)))) {
+            console.log(JSON.stringify({ event: 'unshield_requeue_dropped', txid: txidHex, reason: 'nullifier_spent_on_winning_branch' }));
+            continue;
+          }
+          if (sb2.unshieldAmountLem > 0n) {
+            if (
+              simPublicUtxos.has(outpointKey(txidHex, 0)) ||
+              queryOne<{ txid: unknown }>(this.sql, `SELECT txid FROM unshield_txs WHERE txid = ?1`, txidBlob)
+            ) {
+              console.log(JSON.stringify({ event: 'unshield_requeue_dropped', txid: txidHex, reason: 'payout_in_winning_branch' }));
+              continue;
+            }
+          }
+          const alreadyPending2 = queryOne<{ txid: unknown }>(
+            this.sql,
+            `SELECT txid FROM shielded_pending WHERE txid = ?1`,
+            txidBlob,
+          );
+          if (!alreadyPending2) {
+            this.sql.exec(
+              `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified, bundle_version) VALUES (?1, ?2, ?3, ?4, ?5, 1, 2)`,
+              txidBlob,
+              sb2.kind,
+              sb2.feeLem.toString(10),
+              toBlob(rawOrphanSb),
+              now,
+            );
+            requeuedShielded += 1;
+          }
+          for (const nf of policy2.spendNullifiers) {
+            const res = queryOne<{ txid: unknown; expires_at: number }>(
+              this.sql,
+              `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+              toBlob(nf),
+            );
+            if (res && Number(res.expires_at) > now && toHex(toBytes(res.txid)) !== txidHex) continue;
+            this.sql.exec(
+              `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+               ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+              toBlob(nf),
+              txidBlob,
+              now + 3600,
+            );
+          }
+          for (const a of sb2.actions) {
+            if (simLeafCms.has(toHex(a.cmOut)) || simShieldedMintCms.has(toHex(a.cmOut))) continue;
+            this.reservePendingCm(a.cmOut, 'shielded_tx', `stx:${txidHex}`, now);
+          }
+          this.dataWrites += 1 + policy2.spendNullifiers.length;
+          continue;
+        }
         let sb: ParsedShieldedBundle;
         try {
-          sb = parseShieldedBundle(toBytes(r.raw));
+          sb = parseShieldedBundle(rawOrphanSb);
         } catch {
           continue;
         }
@@ -6952,8 +7646,6 @@ export class ChainDO {
         if (!policy.ok) continue;
         if (sb.actions.some((a) => !simAnchors.has(toHex(a.anchor)))) continue;
         if (policy.spendNullifiers.some((nf) => simShieldedNf.has(toHex(nf)))) continue;
-        const txidBlob = toBlob(toBytes(r.txid));
-        const txidHex = toHex(toBytes(r.txid));
         const alreadyPending = queryOne<{ txid: unknown }>(
           this.sql,
           `SELECT txid FROM shielded_pending WHERE txid = ?1`,
@@ -6961,11 +7653,11 @@ export class ChainDO {
         );
         if (!alreadyPending) {
           this.sql.exec(
-            `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)`,
+            `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified, bundle_version) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1)`,
             txidBlob,
             sb.kind,
             sb.feeLem.toString(10),
-            toBlob(toBytes(r.raw)),
+            toBlob(rawOrphanSb),
             now,
           );
           requeuedShielded += 1;
@@ -7045,6 +7737,7 @@ export class ChainDO {
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       forkMeta.shielded_pool_supply_lem = this.shieldedPoolSupplyLem().toString();
+      forkMeta.total_burned_lem = this.totalBurnedLem().toString();
       this.replaceMeta(forkMeta);
     });
 
@@ -7400,6 +8093,10 @@ export class ChainDO {
       value_pools_root_v3: m.value_pools_v3 === true ? this.valuePoolsRootV3Hex() : null,
       amm_lec_reserve_lem: this.ammLecReserveLem().toString(),
       total_burned_lem: this.totalBurnedLem().toString(),
+      // Phase 9B Wave 2B — circuit v2 Unshield (z→t) counters.
+      unshield_tx_count: this.unshieldTxCount(),
+      unshield_pending_count: this.unshieldPendingCount(),
+      unshield_fee_burned_lem: this.unshieldFeesBurnedLem().toString(),
       asset_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM assets`)?.c ?? 0),
       pool_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM amm_pools`)?.c ?? 0),
       public_tx_count: publicTxCount,
@@ -8134,6 +8831,9 @@ export class ChainDO {
       if (request.method === 'GET' && path === '/internal/shielded/params') {
         return jsonResponse({
           ...shieldedParamsStatic(),
+          // Phase 9B Wave 2B — v2 metadata (`circuit_version_v2: 2`, `vk2_v2_sha256`,
+          // `vk8_v2_sha256`, `unshield_v2_enabled: true`); every v1 field stays untouched.
+          ...shieldedV2ParamsStatic(),
           ...this.getShieldedStateView(),
           shielded_faucet_enabled: isFaucetEnabled({
             TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED,
@@ -8213,6 +8913,17 @@ export class ChainDO {
           nowSec: body.nowSec,
         });
         return jsonResponse(res, 202);
+      }
+      // Phase 9B Wave 2B — cheap `LECS2` pre-check RPC (anchors, nullifiers, deadline,
+      // exit solvency, pending cm) BEFORE any Groth16 verification; returns `tip_height`
+      // so the edge can re-check the deadline before calling the v2 gate.
+      if (request.method === 'POST' && path === '/internal/shield-v2-precheck') {
+        const body = (await request.json()) as { bytes_hex?: string };
+        if (typeof body.bytes_hex !== 'string') {
+          throw new LecError('E-1103', 'bytes_hex required');
+        }
+        const res = this.precheckShieldedV2Bundle(fromHex(body.bytes_hex));
+        return jsonResponse(res, 200);
       }
       if (request.method === 'POST' && path === '/internal/submit') {
         const body = (await request.json()) as {
@@ -8385,8 +9096,14 @@ export class ChainDO {
           } catch {
             throw new LecError('E-1103', `SHIELDED_INVALID: shielded_bundles[${i}].bytes_hex is not valid hex`);
           }
-          parseShieldedBundle(rawSb);
-          const sbTxidBlob = toBlob(computeShieldedTxid(rawSb));
+          if (hasShieldedV2Magic(rawSb)) {
+            parseShieldedBundleV2(rawSb);
+          } else {
+            parseShieldedBundle(rawSb);
+          }
+          const sbTxidBlob = toBlob(
+            hasShieldedV2Magic(rawSb) ? computeShieldedV2Txid(rawSb) : computeShieldedTxid(rawSb),
+          );
           const verifiedAtEdge = queryOne<{ txid: unknown }>(
             this.sql,
             `SELECT txid FROM shielded_pending WHERE txid = ?1 AND verified = 1`,

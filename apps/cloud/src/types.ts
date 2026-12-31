@@ -134,6 +134,18 @@ export const LECT1_SHIELD_MAX_TX_BYTES = 4096;
 export const LECSHIELD1_MEDIA_TYPE = 'application/lecshield1';
 /** Reserved Stage-2 media type for `Unshield` (z→t) — fail-closed until circuit v2 ships. */
 export const LECUNSHIELD1_MEDIA_TYPE = 'application/lecunshield1';
+/**
+ * Phase 9B Wave 2B — circuit-v2 `LECS2` media types (strict, D-10):
+ *   - `application/lecunshield2` ⇔ `LECS2` exit only (`unshield_amount_lem > 0`, action_kind 0x01)
+ *   - `application/lecs2`        ⇔ `LECS2` z→z only  (`unshield_amount_lem == 0`, action_kind 0x00)
+ * `application/lecunshield1` stays `501 UNSHIELD_DISABLED` forever.
+ */
+export const LECS2_MEDIA_TYPE = 'application/lecs2';
+export const LECUNSHIELD2_MEDIA_TYPE = 'application/lecunshield2';
+/** Streamed request-body cap for both v2 media types (`413 E-1106` before any DO hop). */
+export const LECS2_SUBMIT_MAX_BYTES = 2048;
+/** Exact maximum `LECS2` bundle length (K = 8 → 1,252 B). */
+export const SHIELDED_V2_MAX_BUNDLE_BYTES = 1252;
 /** `value_pools_root` V2 composite commitment domain (first shield block onward). */
 export const VALUE_POOLS_ROOT_V2_DOMAIN = 'LEC_VALUE_POOLS_V2\0';
 /** Derived (read-only) Turnstile root v1 domain. */
@@ -406,7 +418,8 @@ export type LecErrorCode =
   | 'E-1111'
   | 'E-1112'
   | 'E-1113'
-  | 'E-1114';
+  | 'E-1114'
+  | 'E-1115';
 
 export const ERROR_HTTP_STATUS: Record<LecErrorCode, number> = {
   'E-0404': 404,
@@ -424,6 +437,7 @@ export const ERROR_HTTP_STATUS: Record<LecErrorCode, number> = {
   'E-1112': 413,
   'E-1113': 500,
   'E-1114': 503,
+  'E-1115': 409,
 };
 
 export const ERROR_NAME: Record<LecErrorCode, string> = {
@@ -442,6 +456,7 @@ export const ERROR_NAME: Record<LecErrorCode, string> = {
   'E-1112': 'BUNDLE_WEIGHT_EXCEEDED',
   'E-1113': 'ARCHIVE_CONFLICT',
   'E-1114': 'VERIFIER_UNAVAILABLE',
+  'E-1115': 'TURNSTILE_VIOLATION',
 };
 
 export interface ApiErrorBody {

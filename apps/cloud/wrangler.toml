@@ -39,8 +39,17 @@ CIRCUIT_VERSION = "3"
 PQ_CAPABILITY_REQUIRED = "1"
 # Optional https-only failover origin advertised via X-LEC-Failover in limit/shed.
 # FAILOVER_URL = "https://node2.example.org"
+# Phase 7 Wave 2: lease ceiling override (0.59 for both+Alarm-Boost; default 0.65).
+# LEASE_CEILING_RATIO = "0.59"
+# Optional Layer-1 watchdog (Account Analytics:Read token, never logged):
+# CF_ANALYTICS_TOKEN = ""   # set via `wrangler secret put CF_ANALYTICS_TOKEN`
+# CF_ACCOUNT_ID = ""
 # The single Durable Object name that hosts ChainDO (including quota_lease).
 CHAIN_DO_NAME = "lec-cloud-1"
+
+# Phase 7 Wave 2: Layer-1 watchdog / midnight-resume cron (96 req/day = 0.10%).
+[triggers]
+crons = ["*/15 * * * *"]
 
 # Pinned Groth16 verifying-key artifacts (base64 + SHA-256 pin). DEV fixtures pending
 # the Phase 6 ceremony — replace with `node scripts/embed-pinned-keys.mjs` output for

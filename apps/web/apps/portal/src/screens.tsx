@@ -30,6 +30,7 @@ import {
   type DexPhase,
   type DexState,
 } from './dex';
+import { MinerPanel } from './miner/MinerPanel';
 
 export const WALLET_URL = 'https://wallet.lemonz.example';
 export const EXPLORER_URL = 'https://explorer.lemonz.example';
@@ -1075,12 +1076,13 @@ export function MinerControlCard({
     >
       <p className="text-[11px] leading-5 text-fg3">
         {lang === 'fa'
-          ? 'ماینر یک CLI جدا (Node) است — مرورگر هرگز ماین نمی‌کند. دستور آمادهٔ کپی (با نود https و پین genesis_hash + pvk_sha256):'
-          : 'Mining is a separate Node CLI — the browser never mines. Copy-ready command (with an https node and pinned genesis_hash + pvk_sha256):'}
+          ? 'ماینر CLI جدا (Node) با نود https و پین genesis_hash + pvk_sha256 — یا ماینر اختیاری مرورگر در پایین (پیش‌فرض خاموش، فقط همان دامنه).'
+          : 'A separate Node CLI (with an https node and pinned genesis_hash + pvk_sha256) — or the optional browser miner below (default Off, same-origin only).'}
       </p>
       <div className="mt-2 flex items-center gap-2">
         <CopyHash value={cmd} lang={lang} testId="miner-cli" buttonTestId="miner-cli-copy" />
       </div>
+      <MinerPanel lang={lang} />
     </SectionCard>
   );
 }

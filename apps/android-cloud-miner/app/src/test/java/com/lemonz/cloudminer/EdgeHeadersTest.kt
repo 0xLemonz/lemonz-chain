@@ -195,4 +195,13 @@ class EdgeHeadersTest {
             }
         }
     }
+
+    @Test
+    fun parsesOptionalSoloQuotaField() {
+        val q = EdgeHeaders.parseQuotaHeader("read=10;write=20;req=30;solo=45;reset=1800086400")
+        assertNotNull(q)
+        assertEquals(45, q!!.soloPct)
+        assertEquals(30, q.maxPct)
+        assertNull(EdgeHeaders.parseQuotaHeader("read=10;write=20;req=30;reset=1800086400")!!.soloPct)
+    }
 }

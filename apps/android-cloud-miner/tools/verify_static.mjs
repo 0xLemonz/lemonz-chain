@@ -107,6 +107,33 @@ const required = [
   "app/src/test/java/com/lemonz/cloudminer/KeystoreManagerTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/LogScrubberTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/PoolModelsTest.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudModels.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/OnboardingStateMachine.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudApiTransport.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/MultipartWriter.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudflareApi.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/SupabaseApi.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/KeystoreSecretBox.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/TokenStore.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/OneTapBundles.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/DeployService.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudMonitor.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudViewModel.kt",
+  "app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt",
+  "app/src/main/assets/one-tap/manifest.json",
+  "app/src/main/assets/one-tap/node/worker.mjs",
+  "app/src/main/assets/one-tap/node/gate.wasm",
+  "app/src/main/assets/one-tap/miner/worker.mjs",
+  "app/src/test/java/com/lemonz/cloudminer/CloudTestSupport.kt",
+  "app/src/test/java/com/lemonz/cloudminer/OnboardingStateMachineTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/CloudApiTransportTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/CloudflareApiTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/SupabaseApiTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/KeystoreSecretBoxTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/TokenStoreTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/OneTapBundlesTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/DeployServiceTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt",
   "tools/vectors.json",
   "README.md",
 ];
@@ -207,7 +234,7 @@ for (const f of ktFiles) {
   ok(!/\bTODO\b|\btodo\s*\(|NotImplementedError|not implemented/i.test(src), `no TODO/stubs in ${f}`);
 }
 ok(ktFiles.length >= 30, `kotlin file count (${ktFiles.length})`);
-ok(testCount >= 65, `unit test count (@Test = ${testCount})`);
+ok(testCount >= 150, `unit test count (@Test = ${testCount})`);
 
 // ------------------------------------------------------------------------------------------
 // 3. Manifest / gradle / network config
@@ -315,7 +342,10 @@ ok(!/android\.webkit\.|WebViewClient|WebChromeClient|loadUrl\(/.test(allKt), "no
 ok(!/webview/i.test(manifest), "no WebView in manifest");
 // No secrets / external CDN endpoints hardcoded in the app.
 const mainSrc = ktFiles.filter((f) => f.includes("/src/main/java/")).map(read).join("\n");
-ok(!/DATABASE_URL|service_role|serviceRoleKey/i.test(mainSrc), "no hardcoded DATABASE_URL / service_role");
+ok(
+  !/postgres(?:ql)?:\/\/[^\s"']*:[^\s"']*@|eyJhbGciOi|DATABASE_URL\s*=\s*["']postgres/i.test(mainSrc),
+  "no hardcoded DATABASE_URL / service_role secret values",
+);
 ok(!/fonts\.googleapis|fonts\.gstatic|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare|googleapis\.com/i.test(mainSrc), "zero external CDN references");
 // No keystore/signing material committed in the Android project tree.
 const allFiles = [...walk("app"), ...walk("gradle"), ...walk("tools")];
@@ -688,9 +718,16 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
   const coreSymbols = new Set();
   for (const f of walk(coreDir).filter((p) => p.endsWith(".kt"))) {
     const src = read(f);
-    const re =
-      /^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public |internal |private )?(?:data |sealed |enum |abstract |open |value |annotation |const )*(?:class|interface|object|fun|val|var|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
-    for (const m of src.matchAll(re)) coreSymbols.add(m[1]);
+    const reClass =
+      /^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public |internal |private )?(?:data |sealed |enum |abstract |open |value |annotation |const )*(?:class|interface|object|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+    for (const m of src.matchAll(reClass)) coreSymbols.add(m[1]);
+    // top-level functions, including extension functions (`fun JsonVal.fieldOrNull(...)`)
+    const reFun =
+      /^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public |internal |private )?(?:inline |suspend |operator |infix )*fun\s+(?:<[^>]+>\s+)?(?:[A-Za-z0-9_.<>?,\s]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
+    for (const m of src.matchAll(reFun)) coreSymbols.add(m[1]);
+    const reProp =
+      /^(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public |internal |private )?(?:const )?(?:val|var)\s+(?:[A-Za-z0-9_.<>?,\s]+\.)?([A-Za-z_][A-Za-z0-9_]*)/gm;
+    for (const m of src.matchAll(reProp)) coreSymbols.add(m[1]);
   }
   const unresolved = [];
   for (const f of walk(mainRoot).filter((p) => p.endsWith(".kt"))) {
@@ -700,6 +737,135 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
     }
   }
   ok(unresolved.length === 0, "every com.lemonz.cloudminer.core.* import resolves to a core top-level symbol", unresolved.join(", "));
+}
+
+// ------------------------------------------------------------------------------------------
+// 8. Cloud-LEC Phase 7 — One-Tap Deploy security & asset gates (Blueprint §8, #600)
+// ------------------------------------------------------------------------------------------
+{
+  const cloudCoreDir = "app/src/main/java/com/lemonz/cloudminer/core/cloud";
+  const cloudFeatureDir = "app/src/main/java/com/lemonz/cloudminer/feature/cloud";
+  const cloudSources = [...walk(cloudCoreDir), ...walk(cloudFeatureDir)]
+    .filter((p) => p.endsWith(".kt"))
+    .map(read)
+    .join("\n");
+  const cloudScreens = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt");
+  const cloudVm = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudViewModel.kt");
+
+  for (const sym of [
+    "enum class CloudRole",
+    "enum class ArchiveChoice",
+    "enum class TokenMode",
+    "object CloudErrorCodes",
+    "enum class DeployStep",
+    "data class MonitorSnapshot",
+    "class OnboardingStateMachine",
+    "object CloudHostAllowlist",
+    "object CloudRedactor",
+    "class CloudApiTransport",
+    "object MultipartWriter",
+    "class CloudflareApi",
+    "class SupabaseApi",
+    "interface SecretBoxCipher",
+    "class KeystoreSecretBox",
+    "class TokenStore",
+    "class OneTapBundles",
+    "class DeployService",
+    "class CloudMonitor",
+    "object CloudBudget",
+    "object RiskText",
+    "class CloudViewModel",
+    "fun CloudFlow",
+  ]) {
+    ok(allKt.includes(sym), `cloud symbol present: ${sym}`);
+  }
+  for (const code of ["E-0701", "E-0702", "E-0703", "E-0704", "E-0705", "E-0706"]) {
+    ok(cloudSources.includes(code), `cloud error code ${code}`);
+  }
+  // S-01 / risk gate: mandatory FA+EN warning + verbatim ToS sentence + version.
+  ok(cloudSources.includes("از اکانت اصلی خود استفاده نکنید"), "risk warning FA title present");
+  ok(cloudSources.includes("Do NOT use your primary account"), "risk warning EN title present");
+  ok(cloudSources.includes("ToS") && cloudSources.includes("Terms of Service"), "ToS responsibility notice present");
+  ok(cloudSources.includes('const val RISK_ACK_VERSION: String = "p7.1"'), "RISK_ACK_VERSION p7.1 constant");
+  ok(appGradleCode.includes("RISK_ACK_VERSION") && appGradleCode.includes("ONE_TAP_BUNDLE_SHA256"), "gradle buildConfig fields for risk ack + bundle pin");
+  ok(appGradleCode.includes("p7.1"), "gradle RISK_ACK_VERSION equals p7.1");
+  ok(cloudVm.includes("ONE_TAP_BUNDLE_SHA256"), "ViewModel pins the bundle manifest sha256");
+
+  // S-04 / #600: zero logging of tokens/headers in cloud code; no global-key auth.
+  ok(!/\bLog\.[a-z]\(|\bprintln\(|HttpLoggingInterceptor/i.test(cloudSources), "no logging calls in cloud sources (#600)");
+  ok(!/global\s*api\s*key|x-auth-key|x-auth-email/i.test(mainSrc), "no Global API Key auth references");
+  ok(!/X-Auth-Email|X-Auth-Key/i.test(mainSrc), "only Bearer API tokens (no email/key headers)");
+  // S-05 / #600: zeroize CharArray/ByteArray in finally.
+  ok(cloudSources.includes("fill('\\u0000')"), "CharArray tokens zeroized with fill('\\u0000')");
+  ok(cloudSources.includes(".fill(0)"), "ByteArray secrets zeroized with fill(0)");
+  // S-13: no token channel into saved state / plaintext prefs / intent extras.
+  ok(!/SavedStateHandle/.test(cloudVm), "CloudViewModel never uses SavedStateHandle");
+  ok(!/SharedPreferences/.test(cloudVm + cloudSources), "cloud code uses no SharedPreferences");
+  ok(!/putExtra\(/.test(cloudVm), "no Intent extras in CloudViewModel");
+  ok(!/rememberSaveable/.test(cloudScreens), "token screens use remember(), not rememberSaveable");
+  // S-03: https-only host allowlist of exactly 3 deploy hosts.
+  const transportSrc = read(`${cloudCoreDir}/CloudApiTransport.kt`);
+  ok(transportSrc.includes("api.cloudflare.com") && transportSrc.includes("api.supabase.com") && transportSrc.includes(".workers.dev"), "allowlist names the three deploy hosts");
+  ok(transportSrc.includes("redirect rejected") && transportSrc.includes("300..399"), "3xx redirects rejected E-0706");
+  ok(!/http:\/\//.test(cloudSources), "no cleartext http:// URL in cloud sources");
+  // S-09 / #594: secret only via secret_text; raw zu address rejected in metadata.
+  ok(cloudSources.includes('"secret_text"'), "secrets-bulk uses secret_text only");
+  ok(cloudSources.includes("MINER_SECRET_SEED") && cloudSources.includes("FORBIDDEN_METADATA_BINDINGS"), "MINER_SECRET_SEED guarded against metadata bindings");
+  ok(cloudSources.includes("lec_storage_contract_check()"), "Supabase contract-check SQL gate present");
+  ok(cloudSources.includes("sbp_fc"), "Supabase sbp_fc scope preflight present");
+  ok(read(`${cloudCoreDir}/KeystoreSecretBox.kt`).includes("AES/GCM/NoPadding") && read(`${cloudCoreDir}/KeystoreSecretBox.kt`).includes("lemonz_cloud_secrets_v1"), "KeystoreSecretBox AES-256-GCM alias");
+  ok(read(`${cloudCoreDir}/TokenStore.kt`).includes("wipeDeployToken") && read(`${cloudCoreDir}/TokenStore.kt`).includes("wipeAll"), "TokenStore wipeDeployToken + wipeAll present");
+  ok(read(`${cloudCoreDir}/OnboardingStateMachine.kt`).includes("risk_ack_required"), "state machine hard-blocks TokenEntry without Agree");
+
+  // UI action labels required by the brief.
+  for (const label of [
+    "Wipe deploy token now",
+    "Revoke & Wipe",
+    "Clear Clipboard",
+    "Switch Node",
+    "Delete deployment",
+    "PAUSED",
+  ]) {
+    ok(cloudScreens.includes(label), `cloud UI label present: ${label}`);
+  }
+
+  // Network security config: system trust only + cleartext=false for the 3 cloud hosts.
+  const nscCode = stripXmlComments(read("app/src/main/res/xml/network_security_config.xml"));
+  const domainConfigs = [...nscCode.matchAll(/<domain-config([^>]*)>([\s\S]*?)<\/domain-config>/g)].map((m) => ({
+    attrs: m[1],
+    body: m[2],
+  }));
+  for (const host of ["api.cloudflare.com", "api.supabase.com", "workers.dev"]) {
+    const cfg = domainConfigs.find((c) => c.body.includes(`>${host}</domain>`) || c.body.includes(`.${host}</domain>`));
+    ok(cfg && cfg.attrs.includes('cleartextTrafficPermitted="false"'), `cloud domain-config cleartext=false: ${host}`);
+    ok(cfg && cfg.body.includes('<certificates src="system"') && !cfg.body.includes('src="user"'), `cloud domain-config system trust only: ${host}`);
+  }
+  const workersCfg = domainConfigs.find((c) => c.body.includes(">workers.dev</domain>"));
+  ok(workersCfg && workersCfg.body.includes('includeSubdomains="true"'), "workers.dev domain-config includes subdomains");
+
+  // S-08: one-tap assets are self-consistent (sha256 + size) and pinned by BuildConfig.
+  const manifestText = read("app/src/main/assets/one-tap/manifest.json");
+  const manifest = JSON.parse(manifestText);
+  const manifestSha = crypto.createHash("sha256").update(Buffer.from(manifestText, "utf8")).digest("hex");
+  const gradleShaLine = appGradleCode.split("\n").find((l) => l.includes("ONE_TAP_BUNDLE_SHA256")) || "";
+  const gradleShaMatch = /([0-9a-f]{64})/.exec(gradleShaLine);
+  ok(gradleShaMatch && gradleShaMatch[1] === manifestSha, "BuildConfig ONE_TAP_BUNDLE_SHA256 matches manifest sha256", `${manifestSha}`);
+  ok(manifest.schema === 1 && manifest.chain_id === "lec-cloud-1" && manifest.circuit_version === 3, "one-tap manifest schema/chain/circuit packed");
+  for (const target of [manifest.node, manifest.miner]) {
+    for (const f of target.files) {
+      const bytes = fs.readFileSync(path.join(PROJECT_ROOT, "app/src/main/assets/one-tap", f.name));
+      const ref = crypto.createHash("sha256").update(bytes).digest("hex");
+      ok(ref === f.sha256 && bytes.length === f.size, `one-tap asset sha256+size: ${f.name}`);
+    }
+  }
+  for (const mig of manifest.migrations) {
+    const ref = crypto.createHash("sha256").update(Buffer.from(mig.statements.join("\n"), "utf8")).digest("hex");
+    ok(ref === mig.sha256 && mig.statements.length > 0, `one-tap migration sha256: ${mig.file}`);
+  }
+  const nodeMigs = manifest.node.migrations;
+  ok(nodeMigs && !Array.isArray(nodeMigs) && Array.isArray(nodeMigs.new_sqlite_classes) && nodeMigs.new_sqlite_classes.includes("ChainDO"), "one-tap node migrations is an object with ChainDO");
+  ok(JSON.stringify(manifest.node.bindings).includes("MINER_SECRET_SEED") === false, "seed is not a plain_text binding in manifest");
+  ok(manifest.miner.alarm_boost && manifest.miner.alarm_boost.migrations.new_sqlite_classes.includes("MinerDO"), "one-tap miner alarm boost migration has MinerDO");
 }
 
 // ------------------------------------------------------------------------------------------

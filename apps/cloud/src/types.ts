@@ -110,10 +110,55 @@ export const ALARM_WRITES_PER_BLOCK = 8;
 export const LEDGER_WRITE_CEILING = 430;
 export const LEDGER_DAY_ROW_WRITES = 2;
 
+// Phase 7 Wave 2 (§6.2 / §6.7) — solo-request budget carved out of the lease.
+/** Daily cap for unauthenticated `GET /v1/work` solo miners (= 10% of the 65k lease). */
+export const SOLO_REQ_CAP = 6_500;
+/** Grant quantum for the solo ledger source (≤ 13 ledger writes/day at the cap). */
+export const SOLO_QUANTUM = 500;
+/** `floor(6500 / 1440)` = 4 cron-only solo miners per node. */
+export const SOLO_MAX_CLIENTS = 4;
+export const SOLO_MAX_CLIENTS_HARD = 32;
+export const SOLO_MIN_INTERVAL_S = 60;
+export const SOLO_MAX_INTERVAL_S = 3600;
+export const SOLO_SHARE_RATIO = 0.1;
+
+// Phase 7 Wave 2 (§5 / §6.2) — Cloud Miner Worker + peer selection constants.
+export const HASHES_PER_INVOCATION = 96;
+export const CPU_GUARD_MS = 6;
+export const MINER_NONCE_DOMAIN = 'LEC_MINER_NONCE_V1';
+export const MINER_SECRET_SEED_BYTES = 32;
+export const MINER_CRON = '* * * * *';
+export const ECO_CRON = '*/2 * * * *';
+export const ALARM_BOOST_MS = 30_000;
+export const ALARM_BOOST_MAX_PER_DAY = 2_880;
+export const MINER_GUARD_CRON = '*/15 * * * *';
+export const MAX_PROBES = 3;
+export const PROBE_TIMEOUT_MS = 3000;
+export const MAX_WORK_RESPONSE_BYTES = 4096;
+export const PEER_SELECT_NOISE_WEIGHT = 0.35;
+export const PEER_SELECT_EWMA_WEIGHT = 0.25;
+export const WORK_CACHE_TTL_SECONDS = 2;
+export const WORK_ROWS_READ_COST = 65;
+export const WORK_CLIENT_BURST = 2;
+export const WORK_CLIENT_REFILL_S = 50;
+export const BLOCK_CLIENT_BURST = 2;
+export const BLOCK_CLIENT_REFILL_S = 30;
+export const LEASE_RATIO_BOTH_BOOST = 0.59;
+export const WATCHDOG_CRON = '*/15 * * * *';
+export const WATCHDOG_SOFT = 0.65;
+export const WATCHDOG_HARD = 0.85;
+export const WATCHDOG_SHED = 0.95;
+
+/** Effective lease ratio for `both + Alarm-Boost` (kept ≤ 77% worst-case). */
+export const REQUESTS_LEASE_CAP_BOTH_BOOST = Math.floor(REQUESTS_LIMIT * LEASE_RATIO_BOTH_BOOST);
+export const ROWS_READ_LEASE_CAP_BOTH_BOOST = Math.floor(ROWS_READ_LIMIT * LEASE_RATIO_BOTH_BOOST);
+export const ROWS_WRITTEN_LEASE_CAP_BOTH_BOOST = Math.floor(ROWS_WRITTEN_LIMIT * LEASE_RATIO_BOTH_BOOST);
+
 export const QUANTA = {
   requests: 2_500,
   rows_read: 10_000,
   rows_written: 1_000,
+  solo_requests: SOLO_QUANTUM,
 } as const;
 
 export type QuotaResource = keyof typeof QUANTA;
@@ -122,13 +167,28 @@ export const DAILY_LIMITS: Record<QuotaResource, number> = {
   requests: REQUESTS_LIMIT,
   rows_read: ROWS_READ_LIMIT,
   rows_written: ROWS_WRITTEN_LIMIT,
+  solo_requests: REQUESTS_LIMIT,
 };
 
 export const LEASE_CAPS: Record<QuotaResource, number> = {
   requests: REQUESTS_LEASE_CAP,
   rows_read: ROWS_READ_LEASE_CAP,
   rows_written: ROWS_WRITTEN_LEASE_CAP,
+  solo_requests: SOLO_REQ_CAP,
 };
+
+/** Lease caps for a given ceiling ratio (default 0.65; 0.59 for both+Alarm-Boost). */
+export function leaseCapsForRatio(ratio: number = LEASE_CEILING_RATIO): Record<QuotaResource, number> {
+  if (!Number.isFinite(ratio) || ratio <= 0 || ratio > LEASE_CEILING_RATIO) {
+    throw new RangeError(`lease ceiling ratio must be in (0, ${LEASE_CEILING_RATIO}], got ${ratio}`);
+  }
+  return {
+    requests: Math.floor(REQUESTS_LIMIT * ratio),
+    rows_read: Math.floor(ROWS_READ_LIMIT * ratio),
+    rows_written: Math.floor(ROWS_WRITTEN_LIMIT * ratio),
+    solo_requests: Math.min(SOLO_REQ_CAP, Math.floor(REQUESTS_LIMIT * ratio * SOLO_SHARE_RATIO)),
+  };
+}
 
 // Locked thresholds (Agent #555 / Suçuk #554): ok < 65% · warn >= 65% · limit >= 85%.
 // paused >= 95% (maps to X-LEC-Load: shed); `shed` never fires between 85–95%.
@@ -342,12 +402,34 @@ export interface QuotaLedgerView {
   active_leases: number;
   state: LoadState;
   updated_at: number;
+  /** Phase 7 Wave 2: solo-request reservations (`solo_requests` ledger source). */
+  solo_req_reserved?: number;
+  /** Phase 7 Wave 2: account-wide usage ratio from the L1 watchdog (0..1). */
+  external_ratio?: number;
+  /** Phase 7 Wave 2: watchdog freshness state (`ok|unknown|stale`). */
+  watchdog_state?: string;
 }
 
 export interface QuotaHeaderValues {
   readPct: number;
   writePct: number;
   reqPct: number;
+  /** Solo-budget percentage relative to `SOLO_REQ_CAP` (0..100). */
+  soloPct?: number;
   resetAt: number;
   load: LoadState;
+}
+
+/** Phase 7 Wave 2 — L1 account-usage watchdog snapshot (GraphQL reconciler). */
+export interface WatchdogView {
+  day_utc: string;
+  req_used: number;
+  do_req_used: number;
+  rows_read_used: number;
+  rows_written_used: number;
+  duration_used: number;
+  storage_used: number;
+  external_ratio: number;
+  state: string;
+  updated_at: number;
 }

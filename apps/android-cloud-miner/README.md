@@ -68,13 +68,12 @@ secret/CDN scan; the APK is explicitly **debug-signed** — no release keystore 
 tools/run_unit_tests_jvm.sh
 ```
 
-Compiles all pure-JVM core sources (16 non-Compose files + the two Android-dependent core files
-against tiny compile-time stubs in `tools/jvm-harness/stubs/`) and **all 14 test files** with the
-pinned **Kotlin 2.1.21** compiler and runs **69 JUnit 4.13.2 tests in 13 classes** — including
-`EdgeHeadersTest`, `NodeUrlPolicyTest`, `BidiSanitizerTest`, `PaymentUriGuardTest`,
-`PoolApiClientTest`, `DualPinningClientTest`, plus the Rust-vector tests (`Blake3Test`, `LecHashTest`,
-`ShieldedAddressValidatorTest`). Compose UI files are not part of this harness (they need AGP/Compose);
-they are checked structurally by `verify_static.mjs` and compiled by CI.
+Compiles all pure-JVM core sources (including the Phase 7 `core/cloud/` package: state machine,
+Cloudflare/Supabase REST clients, strict transport, multipart writer, Keystore secret box, token
+store, one-tap bundle verifier, deploy service and token-free monitor) and **all 24 test files** with
+the pinned **Kotlin 2.1.21** compiler and runs **198 JUnit 4.13.2 tests in 22 classes**. Compose UI
+files are not part of this harness (they need AGP/Compose); they are checked structurally by
+`verify_static.mjs` and compiled by CI.
 
 ### 2) Static verification
 
@@ -87,4 +86,32 @@ Checks required files, balanced Kotlin delimiters, no PoW symbols, no `TODO`/stu
 `X-LEC-*` / `relay !== gateway` / BYOC / bidi / identity-pin / hardening symbols, the ZK Eclipse locked
 Bezier paths in the drawables, obsidian/citrine palette tokens, no WebView, no hardcoded secrets/CDN,
 no keystore files, backup rules covering every domain, and JS mirrors of the BLAKE3/digest/bech32m
-vectors, X-LEC thresholds and the bidi sanitizer. Current: **348/348 checks PASS**.
+vectors, X-LEC thresholds and the bidi sanitizer. Current: **528/528 checks PASS**.
+
+## Cloud-LEC Phase 7 — One-Tap Deploy (Wave 2B)
+
+`Cloud-LEC One-Tap Deploy` deploys the bundled Cloud-LEC Worker(s) to the user's own dedicated
+Cloudflare account (and optionally Supabase archive) directly from the phone:
+
+* **Flow (`core/cloud/OnboardingStateMachine.kt`)**: RoleSelect → RiskWarning (mandatory FA+EN
+  warning incl. “از اکانت اصلی خود استفاده نکنید / Do NOT use your primary account” and the ToS
+  sentence; entering TokenEntry without pressing `Agree` is hard-blocked) → TokenEntry (Scoped★
+  default, Full-Access double confirm) → [ArchiveStage] → [Supabase token] → LiveDeployWizard
+  (7 idempotent steps, Resume/Retry) → LiveMonitorDashboard (token-free).
+* **Credentials**: tokens are verified first, encrypted with AES-256-GCM in Android Keystore
+  (`lemonz_cloud_secrets_v1`, StrongBox→TEE) with AAD `cloud-cred-v1|provider|accountId`, stored
+  as ciphertext under `noBackupFilesDir/cloud-creds/`, and every temporary `CharArray`/`ByteArray`
+  is zeroized in `finally`. `Wipe deploy token` deletes ciphertext instantly (monitor keeps
+  working); `Revoke & Wipe` also deletes the Keystore alias.
+* **Transport**: strict HTTPS only, host allowlist `api.cloudflare.com`, `api.supabase.com`,
+  `*.workers.dev`, **no redirects** (3xx → `E-0706`), `Authorization`/`Cookie` headers stripped,
+  error messages redacted (`Bearer`, `sbp_*`, `cf_*`, secret pairs).
+* **Secrets**: `NODE_KEY`, `MINER_SECRET_SEED` and `SUPABASE_SERVICE_ROLE_KEY` travel only through
+  `PATCH …/secrets-bulk` as `secret_text`; metadata is guarded against secret bindings and raw
+  `zu…` payout addresses (only `PAYOUT_ADDR_HASH`/`MINER_PK` hashes are uploaded).
+* **Gates**: `lec_storage_contract_check()` must return `ok=true` for every row (`E-0702`) before
+  the monitor; health/status pins (`genesis_hash`, `pvk_sha256`, `circuit_version`) must match
+  (`E-0703`, fail-closed); bundle files are SHA-256 verified (`E-0705`, non-retryable).
+* **Assets**: `app/src/main/assets/one-tap/{manifest.json,node/worker.mjs,node/gate.wasm,miner/worker.mjs}`
+  are built deterministically from `apps/cloud/` by `node tools/build_one_tap_assets.mjs`, which also
+  keeps `BuildConfig.ONE_TAP_BUNDLE_SHA256` in sync with the manifest SHA-256.

@@ -46,7 +46,7 @@ describe('quota locks and thresholds (P0-01 / #554-#555)', () => {
     expect(REQUESTS_LIMIT).toBe(100_000);
     expect(ROWS_READ_LIMIT).toBe(5_000_000);
     expect(ROWS_WRITTEN_LIMIT).toBe(100_000);
-    expect(QUANTA).toEqual({ requests: 2_500, rows_read: 10_000, rows_written: 1_000 });
+    expect(QUANTA).toEqual({ requests: 2_500, rows_read: 10_000, rows_written: 1_000, solo_requests: 500 });
     expect(RING_FENCE_ALARM).toBe(11_520);
     expect(LEDGER_WRITE_CEILING).toBe(430);
     expect(maxDailyRowsWritten()).toBe(76_950);
@@ -93,7 +93,7 @@ describe('quota locks and thresholds (P0-01 / #554-#555)', () => {
       },
       T0,
     );
-    expect(header).toBe(`read=2;write=1;req=2;reset=${Date.UTC(2026, 11, 31, 0, 0, 0) / 1000}`);
+    expect(header).toBe(`read=2;write=1;req=2;solo=0;reset=${Date.UTC(2026, 11, 31, 0, 0, 0) / 1000}`);
   });
 });
 

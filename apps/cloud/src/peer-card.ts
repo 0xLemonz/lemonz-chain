@@ -25,6 +25,10 @@ import {
   PEER_FORBIDDEN_CAPABILITIES,
   PEER_QUORUM_K,
   PEER_QUORUM_MIN_OPERATORS,
+  SOLO_MAX_CLIENTS_HARD,
+  SOLO_MAX_INTERVAL_S,
+  SOLO_MIN_INTERVAL_S,
+  SOLO_REQ_CAP,
 } from './types';
 import { canonicalJson, fromHex, isHexOfLength, toHex, utf8Encode } from './crypto';
 
@@ -64,6 +68,13 @@ export class PeerCardError extends Error {
   }
 }
 
+export interface PeerSoloAdmission {
+  enabled: boolean;
+  req_per_day: number;
+  max_clients: number;
+  min_interval_s: number;
+}
+
 export interface PeerCard {
   node_id: string;
   url: string;
@@ -78,6 +89,10 @@ export interface PeerCard {
   finalized_height: number;
   head_root: string;
   checkpoint_hash: string;
+  /** Phase 7 Wave 2: SHA-256 pin of the pinned verifying key set the node runs. */
+  pvk_sha256?: string;
+  /** Phase 7 Wave 2: explicit solo-miner opt-in (`req_per_day ≤ 6,500`). */
+  solo_admission?: PeerSoloAdmission;
   ts: number;
   valid_until: number;
   sig: string;
@@ -431,6 +446,52 @@ export function validatePeerCard(card: unknown, opts: ValidatePeerCardOptions): 
     throw new PeerCardError('INVALID_FIELD', 'ts/valid_until must be unix seconds');
   }
   if (!isHexOfLength(c.sig, 64)) throw new PeerCardError('INVALID_FIELD', 'sig must be 64-byte hex');
+  // Phase 7 Wave 2 additive fields (covered automatically by the signature because
+  // `peerCardSigningBytes` is canonical JSON of every field except `sig`).
+  if (c.pvk_sha256 !== undefined && !isHexOfLength(c.pvk_sha256, 32)) {
+    throw new PeerCardError('INVALID_FIELD', 'pvk_sha256 must be 32-byte hex (64 chars)');
+  }
+  let soloAdmission: PeerSoloAdmission | undefined;
+  if (c.solo_admission !== undefined) {
+    const s = c.solo_admission as Record<string, unknown> | null;
+    if (s === null || typeof s !== 'object' || Array.isArray(s)) {
+      throw new PeerCardError('INVALID_FIELD', 'solo_admission must be an object');
+    }
+    if (typeof s.enabled !== 'boolean') {
+      throw new PeerCardError('INVALID_FIELD', 'solo_admission.enabled must be a boolean');
+    }
+    if (typeof s.req_per_day !== 'number' || !Number.isSafeInteger(s.req_per_day) || s.req_per_day < 0 || s.req_per_day > SOLO_REQ_CAP) {
+      throw new PeerCardError(
+        'INVALID_FIELD',
+        `solo_admission.req_per_day must be an integer in [0, ${SOLO_REQ_CAP}] (fail-closed)`,
+      );
+    }
+    if (
+      typeof s.max_clients !== 'number' ||
+      !Number.isSafeInteger(s.max_clients) ||
+      s.max_clients < 1 ||
+      s.max_clients > SOLO_MAX_CLIENTS_HARD
+    ) {
+      throw new PeerCardError('INVALID_FIELD', `solo_admission.max_clients must be an integer in [1, ${SOLO_MAX_CLIENTS_HARD}]`);
+    }
+    if (
+      typeof s.min_interval_s !== 'number' ||
+      !Number.isSafeInteger(s.min_interval_s) ||
+      s.min_interval_s < SOLO_MIN_INTERVAL_S ||
+      s.min_interval_s > SOLO_MAX_INTERVAL_S
+    ) {
+      throw new PeerCardError(
+        'INVALID_FIELD',
+        `solo_admission.min_interval_s must be an integer in [${SOLO_MIN_INTERVAL_S}, ${SOLO_MAX_INTERVAL_S}]`,
+      );
+    }
+    soloAdmission = {
+      enabled: s.enabled,
+      req_per_day: s.req_per_day,
+      max_clients: s.max_clients,
+      min_interval_s: s.min_interval_s,
+    };
+  }
 
   if (c.chain_id !== opts.chainId) {
     throw new PeerCardError('WRONG_CHAIN', `chain_id ${c.chain_id} does not match ${opts.chainId}`);
@@ -483,6 +544,8 @@ export function validatePeerCard(card: unknown, opts: ValidatePeerCardOptions): 
     finalized_height: c.finalized_height,
     head_root: c.head_root.toLowerCase(),
     checkpoint_hash: c.checkpoint_hash.toLowerCase(),
+    ...(c.pvk_sha256 !== undefined ? { pvk_sha256: (c.pvk_sha256 as string).toLowerCase() } : {}),
+    ...(soloAdmission !== undefined ? { solo_admission: soloAdmission } : {}),
     ts: c.ts,
     valid_until: c.valid_until,
     sig: c.sig.toLowerCase(),

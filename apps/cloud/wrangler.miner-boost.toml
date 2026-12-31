@@ -1,0 +1,36 @@
+# Cloud-LEC Phase 7 Wave 2A — opt-in Alarm-Boost Cloud Miner Worker reference config.
+# `I'm a miner` + Alarm-Boost: the same miner Worker plus `MinerDO` (SQLite DO,
+# one `miner_state` row) whose 30 s alarm doubles the tick cadence (2,880
+# ticks/day = 276,480 hashes/day, hard-capped at 2,880 alarms/day). The cron
+# `*/15 * * * *` only keeps the alarm armed (96 req/day).
+#
+# DO budget: rows written ≤ 5,856/day (5.86%), DO req ≤ 2,977/day (2.98%),
+# duration ≤ 540 GB-s/day (4.15%) — all ≤ 77% of the Workers Free ceiling.
+
+name = "lec-cloud-miner"
+main = "src/miner-entry.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+CHAIN_ID = "lec-cloud-1"
+NETWORK_ID = "1"
+CIRCUIT_VERSION = "3"
+MINER_PAYOUT_ADDRESS = "cloud-miner"
+ALARM_BOOST = "1"
+PEERS_JSON = ""
+
+[[durable_objects.bindings]]
+name = "MINER_DO"
+class_name = "MinerDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MinerDO"]
+
+[triggers]
+crons = ["*/15 * * * *"]

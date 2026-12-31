@@ -9,6 +9,8 @@ package com.lemonz.cloudminer.core
 sealed class JsonVal {
     data object Null : JsonVal()    data class Bool(val value: Boolean) : JsonVal()
     data class Num(val value: Long) : JsonVal()
+    /** Floating-point JSON number (Cloud-LEC worker/Supabase responses may contain decimals). */
+    data class Frac(val value: Double) : JsonVal()
     data class Str(val value: String) : JsonVal()
     data class Arr(val items: List<JsonVal>) : JsonVal()
     data class Obj(val fields: Map<String, JsonVal>) : JsonVal()
@@ -24,6 +26,7 @@ sealed class JsonVal {
             Null -> sb.append("null")
             is Bool -> sb.append(if (value) "true" else "false")
             is Num -> sb.append(value.toString())
+            is Frac -> sb.append(value.toString())
             is Str -> writeString(sb, value)
             is Arr -> {
                 sb.append('[')
@@ -195,14 +198,27 @@ sealed class JsonVal {
             throw IllegalArgumentException("unterminated string")
         }
 
-        private fun parseNumber(): Num {
+        private fun parseNumber(): JsonVal {
             val start = i
             if (s[i] == '-') i++
             while (i < s.length && s[i] in '0'..'9') i++
-            if (i < s.length && (s[i] == '.' || s[i] == 'e' || s[i] == 'E')) {
-                throw IllegalArgumentException("floating point numbers are not supported")
+            var fractional = false
+            if (i < s.length && s[i] == '.') {
+                fractional = true
+                i++
+                while (i < s.length && s[i] in '0'..'9') i++
+            }
+            if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+                fractional = true
+                i++
+                if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+                while (i < s.length && s[i] in '0'..'9') i++
             }
             val text = s.substring(start, i)
+            if (fractional) {
+                val d = text.toDoubleOrNull() ?: throw IllegalArgumentException("bad number $text")
+                return Frac(d)
+            }
             return Num(text.toLongOrNull() ?: throw IllegalArgumentException("bad integer $text"))
         }
     }
@@ -224,6 +240,13 @@ fun JsonVal.long(name: String): Long =
     (field(name) as? JsonVal.Num)?.value ?: throw IllegalArgumentException("field $name is not an integer")
 
 fun JsonVal.longOrNull(name: String): Long? = (fieldOrNull(name) as? JsonVal.Num)?.value
+
+/** Numeric accessor accepting both integers ([JsonVal.Num]) and decimals ([JsonVal.Frac]). */
+fun JsonVal.doubleOrNull(name: String): Double? = when (val v = fieldOrNull(name)) {
+    is JsonVal.Num -> v.value.toDouble()
+    is JsonVal.Frac -> v.value
+    else -> null
+}
 
 fun JsonVal.bool(name: String): Boolean =
     (field(name) as? JsonVal.Bool)?.value ?: throw IllegalArgumentException("field $name is not a bool")

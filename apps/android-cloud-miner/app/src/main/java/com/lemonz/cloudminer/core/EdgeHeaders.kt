@@ -46,12 +46,16 @@ enum class LoadLevel(val wire: String) {
     }
 }
 
-/** Parsed `X-LEC-Quota: read=<pct>;write=<pct>;req=<pct>;reset=<unix>` (percentages 0..100). */
+/**
+ * Parsed `X-LEC-Quota: read=<pct>;write=<pct>;req=<pct>;reset=<unix>` (percentages 0..100).
+ * Phase 7 adds the optional `solo=<pct>` field (solo-miner ledger share); older edges omit it.
+ */
 data class LoadQuota(
     val read: Int,
     val write: Int,
     val req: Int,
     val reset: Long,
+    val soloPct: Int? = null,
 ) {
     val maxPct: Int get() = maxOf(read, write, req)
 }
@@ -194,6 +198,7 @@ object EdgeHeaders {
         var write: Int? = null
         var req: Int? = null
         var reset: Long? = null
+        var solo: Int? = null
         for (part in value.split(";")) {
             val idx = part.indexOf('=')
             if (idx <= 0) continue
@@ -201,7 +206,7 @@ object EdgeHeaders {
             val v = part.substring(idx + 1).trim()
             if (v.isEmpty()) continue
             when (k) {
-                "read", "write", "req" -> {
+                "read", "write", "req", "solo" -> {
                     if (!PCT_RE.matches(v)) return null
                     val n = v.toIntOrNull() ?: return null
                     if (n < 0 || n > 100) return null
@@ -209,6 +214,7 @@ object EdgeHeaders {
                         "read" -> read = n
                         "write" -> write = n
                         "req" -> req = n
+                        "solo" -> solo = n
                     }
                 }
                 "reset" -> {
@@ -221,7 +227,7 @@ object EdgeHeaders {
             }
         }
         if (read == null || write == null || req == null || reset == null) return null
-        return LoadQuota(read = read, write = write, req = req, reset = reset)
+        return LoadQuota(read = read, write = write, req = req, reset = reset, soloPct = solo)
     }
 
     /** Derive the load level from quota percentages (ok < 65 · warn >= 65 · limit >= 85). */

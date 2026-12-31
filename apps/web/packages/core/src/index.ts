@@ -1,3 +1,4 @@
+export * from './blake3';
 export * from './tokens';
 export * from './errors';
 export * from './address';

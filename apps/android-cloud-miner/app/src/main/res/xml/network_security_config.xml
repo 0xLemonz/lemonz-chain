@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Bootstrap-only network security config (Blueprint §8.6.3).
+  Network security config (Blueprint §8.4, Phase 7 §8.4).
   * Cleartext traffic is forbidden everywhere (https only; remote http is never allowed).
   * Loopback http (127.0.0.1 / localhost) is only ever permitted in a debug build via a
-  * debug-only override that this release config intentionally does NOT contain.
-  * Only the pinned bootstrap gateway is allowed, with its SPKI pin set in XML.
-  * NO user-installed CAs (no <certificates src="user"/>), NO debug overrides that
-    trust user CAs.
-  Operational pin rotation (current + next, 24h cooldown) comes from the signed
-  /v1/pool/pins manifest verified in DualPinningClient.
+    debug-only override that this release config intentionally does NOT contain.
+  * Pool gateway keeps its bootstrap SPKI pin-set (rotated via signed /v1/pool/pins).
+  * Cloud-LEC One-Tap targets: api.cloudflare.com, api.supabase.com and *.workers.dev —
+    system trust only, cleartextTrafficPermitted="false", NO SPKI pins (Cloudflare/Supabase
+    rotate short-lived certificates; the defense is scoped tokens + host allowlist +
+    redirect rejection in CloudApiTransport).
+  * NO user-installed CAs (no <certificates src="user"/>), NO debug overrides.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
@@ -23,6 +24,24 @@
             <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
             <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
         </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">api.cloudflare.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">api.supabase.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">workers.dev</domain>
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

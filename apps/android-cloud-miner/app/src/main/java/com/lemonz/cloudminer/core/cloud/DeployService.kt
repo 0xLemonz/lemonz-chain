@@ -1,0 +1,584 @@
+package com.lemonz.cloudminer.core
+
+import java.io.Closeable
+import java.security.SecureRandom
+
+/**
+ * Mutable (non-UI) runtime context for one deploy run. Holds the only copies of the
+ * Cloudflare/Supabase tokens, the generated 32-byte node/miner seeds and the
+ * `service_role` key; [close] zeroizes them all in `finally` (S-05), even on failure.
+ */
+class DeployContext(
+    val role: CloudRole,
+    val archive: ArchiveChoice,
+    val cfToken: CharArray,
+    var sbToken: CharArray? = null,
+    var accountId: String = "",
+    var accountName: String? = null,
+    var manualAccountId: String? = null,
+    var subdomain: String? = null,
+    var nodeUrl: String? = null,
+    var minerUrl: String? = null,
+    var supabaseProjectRef: String? = null,
+    var payoutAddress: String? = null,
+    var peersJson: String = "[]",
+    var peersRegistryUrl: String? = null,
+    var alarmBoost: Boolean = false,
+    val network: ShieldedAddressValidator.LecNetwork = ShieldedAddressValidator.LecNetwork.DEVNET,
+    var nodeSecretSeed: ByteArray? = null,
+    var minerSecretSeed: ByteArray? = null,
+    var minerId: String? = null,
+    var payoutAddrHash: String? = null,
+    var minerPk: String? = null,
+    var supabaseServiceRoleKey: CharArray? = null,
+) : Closeable {
+    val cfTokenZeroized: Boolean get() = cfToken.all { it == '\u0000' }
+
+    override fun close() {
+        cfToken.fill('\u0000')
+        sbToken?.fill('\u0000')
+        supabaseServiceRoleKey?.fill('\u0000')
+        nodeSecretSeed?.fill(0)
+        minerSecretSeed?.fill(0)
+    }
+}
+
+/**
+ * Idempotent 7-step deploy runner (Blueprint §7.4, §10.2).
+ *
+ * * Steps: `TOKEN → SUBDOMAIN → BUNDLE → [MIGRATE] → UPLOAD → CONFIGURE → VERIFY`.
+ * * A [DeployRecord] is updated after every step; already-DONE steps are skipped, so
+ *   retrying/resuming after a crash continues from the first non-DONE step (INV-4).
+ * * Errors always map to `E-0701..E-0706` with a redacted message.
+ * * `MIGRATE` hard-gates on every row of `lec_storage_contract_check()` returning
+ *   `ok = true` (`E-0702`); `VERIFY` hard-gates on matching genesis/pvk pins (`E-0703`).
+ * * `MINER_SECRET_SEED` / `NODE_KEY` / `SUPABASE_SERVICE_ROLE_KEY` only travel through
+ *   `secrets-bulk` as `secret_text`; only hashes of the payout address are uploaded.
+ * * `ctx.close()` zeroizes tokens, seeds and the service_role key in `finally`.
+ */
+class DeployService(
+    private val cf: CloudflareApi,
+    private val sb: SupabaseApi,
+    private val bundle: OneTapBundle,
+    private val probeTransport: CloudHttpTransport,
+    private val random: SecureRandom = SecureRandom(),
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val sleep: (Long) -> Unit = { Thread.sleep(it) },
+    private val verifyPollAttempts: Int = 45,
+    private val verifyPollIntervalMs: Long = 2_000L,
+) {
+    fun runAll(
+        plan: DeployPlan,
+        ctx: DeployContext,
+        record: DeployRecord = DeployRecord.empty(plan, clock()),
+        onStep: (Int, StepState) -> Unit = { _, _ -> },
+        onRecordChanged: (DeployRecord) -> Unit = {},
+        shouldStop: () -> Boolean = { false },
+        wipeOnExit: Boolean = true,
+    ): DeployRecord {
+        var rec = record.copy(
+            planId = plan.id,
+            role = plan.role,
+            archive = plan.archive,
+            steps = plan.steps.mapIndexed { idx, step ->
+                val existing = record.steps.getOrNull(idx)
+                if (existing != null && existing.step == step) existing else StepRecord(step, StepState.PENDING)
+            },
+        )
+        try {
+            for (idx in plan.steps.indices) {
+                if (rec.steps[idx].state is StepState.DONE) {
+                    onStep(idx, rec.steps[idx].state)
+                    continue
+                }
+                if (shouldStop()) break
+                val step = plan.steps[idx]
+                rec = replaceStep(rec, idx, StepState.RUNNING, failed = null)
+                onStep(idx, StepState.RUNNING)
+                onRecordChanged(rec)
+                val state = runStep(step, ctx)
+                rec = replaceStep(rec, idx, state, failed = if (state is StepState.FAILED) step else null)
+                onStep(idx, state)
+                onRecordChanged(rec)
+                if (state is StepState.FAILED) {
+                    return rec.copy(completed = false)
+                }
+            }
+            val allDone = rec.steps.all { it.state is StepState.DONE }
+            rec = rec.copy(completed = allDone, failedStep = null, updatedAtMs = clock())
+            onRecordChanged(rec)
+            return rec
+        } finally {
+            if (wipeOnExit) {
+                try {
+                    ctx.close()
+                } catch (_: Exception) {
+                    // best-effort zeroization; never mask a deploy error
+                }
+            }
+        }
+    }
+
+    /** Runs a single step and maps any failure into a [StepState.FAILED]. */
+    fun runStep(step: DeployStep, ctx: DeployContext): StepState {
+        return try {
+            when (step) {
+                DeployStep.TOKEN -> stepToken(ctx)
+                DeployStep.SUBDOMAIN -> stepSubdomain(ctx)
+                DeployStep.BUNDLE -> stepBundle(ctx)
+                DeployStep.MIGRATE -> stepMigrate(ctx)
+                DeployStep.UPLOAD -> stepUpload(ctx)
+                DeployStep.CONFIGURE -> stepConfigure(ctx)
+                DeployStep.VERIFY -> stepVerify(ctx)
+            }
+        } catch (e: Exception) {
+            mapException(e)
+        }
+    }
+
+    fun mapException(e: Exception): StepState.FAILED = when (e) {
+        is CloudApiException -> StepState.FAILED(
+            e.code,
+            e.retryable,
+            CloudRedactor.redact(e.message ?: CloudErrorCodes.actionHint(e.code)),
+        )
+        is BundleIntegrityException -> StepState.FAILED(
+            CloudErrorCodes.E_0705,
+            false,
+            e.message ?: "one-tap bundle integrity failed",
+        )
+        is IllegalArgumentException -> StepState.FAILED(
+            CloudErrorCodes.E_0706,
+            false,
+            CloudRedactor.redact(e.message ?: "invalid input"),
+        )
+        else -> StepState.FAILED(
+            CloudErrorCodes.E_0706,
+            true,
+            CloudRedactor.redact(e.message ?: "unexpected deploy error"),
+        )
+    }
+
+    /** Builds the TOFU pins recorded when the deploy finishes. */
+    fun buildPins(ctx: DeployContext): DeployedPins = DeployedPins(
+        genesisHash = bundle.genesisHash,
+        pvkSha256 = bundle.pvkSha256,
+        circuitVersion = bundle.circuitVersion,
+        nodeId = ctx.minerId,
+        nodeUrl = ctx.nodeUrl,
+        minerUrl = ctx.minerUrl,
+        bundleSha256 = bundle.manifestSha256,
+        recordedAtMs = clock(),
+    )
+
+    // ---- steps ----------------------------------------------------------------------
+
+    private fun stepToken(ctx: DeployContext): StepState {
+        val verify = cf.verifyToken(ctx.cfToken)
+        var accountId = ctx.manualAccountId?.takeIf { it.isNotBlank() }
+            ?: ctx.accountId.takeIf { it.isNotBlank() }
+        var accountName = ctx.accountName
+        if (accountId == null) {
+            val accounts = try {
+                cf.listAccounts(ctx.cfToken)
+            } catch (e: CloudApiException) {
+                if (e.accountIdRequired) {
+                    return StepState.FAILED(
+                        CloudErrorCodes.E_0701,
+                        false,
+                        e.message ?: "Account Settings: Read missing — enter the Account ID manually",
+                    )
+                }
+                throw e
+            }
+            if (accounts.isEmpty()) {
+                return StepState.FAILED(
+                    CloudErrorCodes.E_0701,
+                    false,
+                    "no Cloudflare account is visible to this token",
+                )
+            }
+            accountId = accounts.first().id
+            accountName = accounts.first().name
+        }
+        val acct = cf.getAccount(ctx.cfToken, accountId)
+        ctx.accountId = acct.id
+        ctx.accountName = acct.name.ifBlank { accountName ?: "" }
+        return StepState.DONE("token ${verify.id.take(8)}… active · account ${ctx.accountId.take(8)}… verified")
+    }
+
+    private fun stepSubdomain(ctx: DeployContext): StepState {
+        val existing = cf.getSubdomain(ctx.cfToken, ctx.accountId)
+        val sub = if (!existing.isNullOrBlank()) existing else createSubdomainWithRetry(ctx)
+        if (!CloudflareApi.SUBDOMAIN_RE.matches(sub)) {
+            return StepState.FAILED(CloudErrorCodes.E_0706, false, "workers.dev subdomain is invalid")
+        }
+        ctx.subdomain = sub
+        ctx.nodeUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_NODE, sub)
+        ctx.minerUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_MINER, sub)
+        return StepState.DONE("$sub.workers.dev")
+    }
+
+    private fun createSubdomainWithRetry(ctx: DeployContext): String {
+        var last: CloudApiException? = null
+        for (attempt in 0 until 3) {
+            val candidate = "lec-" + randomHex(2)
+            try {
+                return cf.createSubdomain(ctx.cfToken, ctx.accountId, candidate)
+            } catch (e: CloudApiException) {
+                if (e.httpStatus == 400 || e.httpStatus == 409) {
+                    last = e
+                    continue
+                }
+                throw e
+            }
+        }
+        throw CloudApiException(
+            CloudErrorCodes.E_0706,
+            "could not create a unique workers.dev subdomain after 3 attempts" +
+                (last?.message?.let { " ($it)" } ?: ""),
+            httpStatus = last?.httpStatus ?: 0,
+            retryable = true,
+        )
+    }
+
+    private fun stepBundle(ctx: DeployContext): StepState {
+        bundle.verifyIntegrity() // re-hash before any upload → E-0705
+        ensureBundleDerived(ctx)?.let { return it }
+        return StepState.DONE("bundle ${bundle.version} verified (${bundle.manifestSha256.take(16)}…)")
+    }
+
+    /**
+     * Idempotently derives the non-persisted deploy material (32-byte node/miner seeds,
+     * payout hashes, miner id). Safe to call on resume: it only fills missing fields and
+     * re-validates the payout address; a seed is only ever generated before it is sent.
+     */
+    private fun ensureBundleDerived(ctx: DeployContext): StepState? {
+        if (ctx.role.hasNode) {
+            if (ctx.nodeSecretSeed == null) ctx.nodeSecretSeed = randomBytes(32)
+        }
+        if (ctx.role.hasMiner) {
+            val address = ctx.payoutAddress?.trim().orEmpty()
+            if (address.isEmpty()) {
+                return StepState.FAILED("E-0401", true, "a shielded zu… payout address is required for the miner")
+            }
+            when (val v = ShieldedAddressValidator.validate(address, ctx.network)) {
+                is ShieldedAddressValidator.Result.Invalid -> return StepState.FAILED(v.code, true, v.message)
+                is ShieldedAddressValidator.Result.Valid -> Unit
+            }
+            if (ctx.payoutAddrHash == null) {
+                ctx.payoutAddrHash = OneTapBundles.sha256Hex("LEC_BYOC_PAYOUT:$address".toByteArray(Charsets.UTF_8))
+            }
+            if (ctx.minerPk == null) {
+                ctx.minerPk = OneTapBundles.sha256Hex("LEC_BYOC_MINER_PK:$address".toByteArray(Charsets.UTF_8))
+            }
+            if (ctx.minerId == null) ctx.minerId = randomHex(8)
+            if (ctx.minerSecretSeed == null) ctx.minerSecretSeed = randomBytes(32)
+        }
+        return null
+    }
+
+    /** Resolves the workers.dev subdomain + script URLs when a resumed run has none yet. */
+    private fun ensureUrls(ctx: DeployContext): StepState? {
+        if (ctx.subdomain.isNullOrBlank()) {
+            val sub = try {
+                cf.getSubdomain(ctx.cfToken, ctx.accountId)
+            } catch (e: CloudApiException) {
+                if (e.code == CloudErrorCodes.E_0701 || e.code == CloudErrorCodes.E_0706) throw e else null
+            } ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "subdomain missing — re-run step 2 first")
+            if (!CloudflareApi.SUBDOMAIN_RE.matches(sub)) {
+                return StepState.FAILED(CloudErrorCodes.E_0706, true, "workers.dev subdomain is invalid")
+            }
+            ctx.subdomain = sub
+        }
+        val sub = ctx.subdomain!!
+        if (ctx.role.hasNode && ctx.nodeUrl == null) {
+            ctx.nodeUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_NODE, sub)
+        }
+        if (ctx.role.hasMiner && ctx.minerUrl == null) {
+            ctx.minerUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_MINER, sub)
+        }
+        return null
+    }
+
+    private fun stepMigrate(ctx: DeployContext): StepState {
+        if (ctx.archive != ArchiveChoice.SUPABASE) return StepState.DONE("not_applicable")
+        val sbToken = ctx.sbToken
+            ?: return StepState.FAILED(CloudErrorCodes.E_0701, false, "Supabase token missing for archive=Supabase")
+        val ref = ctx.supabaseProjectRef
+            ?: return StepState.FAILED(CloudErrorCodes.E_0701, false, "Supabase project ref missing")
+        val project = sb.getProject(sbToken, ref)
+        if (project.status != "ACTIVE_HEALTHY") {
+            return StepState.FAILED(
+                CloudErrorCodes.E_0702,
+                true,
+                "Supabase project $ref is ${project.status} (needs ACTIVE_HEALTHY)",
+            )
+        }
+        for (migration in bundle.migrations) {
+            for (statement in migration.statements) {
+                try {
+                    sb.runQuery(sbToken, ref, statement)
+                } catch (e: CloudApiException) {
+                    if (e.code == CloudErrorCodes.E_0702 && e.sqlAlreadyExists) continue
+                    throw e
+                }
+            }
+        }
+        sb.verifyStorageContract(sbToken, ref)
+        if (ctx.supabaseServiceRoleKey == null) {
+            ctx.supabaseServiceRoleKey = sb.fetchServiceRoleKey(sbToken, ref)
+        }
+        return StepState.DONE(CONTRACT_OK_DETAIL)
+    }
+
+    private fun stepUpload(ctx: DeployContext): StepState {
+        ensureUrls(ctx)?.let { return it }
+        ensureBundleDerived(ctx)?.let { return it }
+        val sub = ctx.subdomain
+            ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "subdomain missing — run step 2 first")
+        val nodeUrl = ctx.nodeUrl ?: CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_NODE, sub)
+        val minerUrl = ctx.minerUrl ?: CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_MINER, sub)
+        val details = ArrayList<String>()
+        if (ctx.role.hasNode) {
+            val extra = LinkedHashMap<String, String>()
+            if (ctx.archive == ArchiveChoice.SUPABASE) {
+                val ref = ctx.supabaseProjectRef
+                if (!ref.isNullOrBlank()) extra["SUPABASE_URL"] = "https://$ref.supabase.co"
+            }
+            val metadata = bundle.buildMetadata(
+                bundle.node,
+                nodeBindingValues(ctx, nodeUrl),
+                extraPlainText = extra,
+                alarmBoost = false,
+            )
+            cf.uploadWorker(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, metadata, bundle.node.moduleParts())
+            details.add("${CloudflareApi.SCRIPT_NODE} → $nodeUrl")
+        }
+        if (ctx.role.hasMiner) {
+            val metadata = bundle.buildMetadata(
+                bundle.miner,
+                minerBindingValues(ctx),
+                extraPlainText = emptyMap(),
+                alarmBoost = ctx.alarmBoost,
+            )
+            cf.uploadWorker(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_MINER, metadata, bundle.miner.moduleParts())
+            details.add("${CloudflareApi.SCRIPT_MINER} → $minerUrl")
+        }
+        if (details.isEmpty()) {
+            return StepState.FAILED(CloudErrorCodes.E_0706, false, "no deploy target selected")
+        }
+        return StepState.DONE(details.joinToString("; "))
+    }
+
+    private fun stepConfigure(ctx: DeployContext): StepState {
+        ensureBundleDerived(ctx)?.let { return it }
+        if (ctx.role.hasNode) {
+            val seed = ctx.nodeSecretSeed
+                ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "node key seed missing — re-run step 3")
+            val secrets = LinkedHashMap<String, String>()
+            secrets["NODE_KEY"] = Blake3.hex(seed)
+            ctx.supabaseServiceRoleKey?.let { secrets["SUPABASE_SERVICE_ROLE_KEY"] = String(it) }
+            cf.patchSecretsBulk(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, secrets)
+            secrets.clear()
+            cf.enableSubdomain(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, true)
+            cf.putSchedules(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, listOf(CloudMonitor.CRON_NODE))
+        }
+        if (ctx.role.hasMiner) {
+            val seed = ctx.minerSecretSeed
+                ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "miner secret seed missing — re-run step 3")
+            cf.patchSecretsBulk(
+                ctx.cfToken,
+                ctx.accountId,
+                CloudflareApi.SCRIPT_MINER,
+                mapOf("MINER_SECRET_SEED" to Blake3.hex(seed)),
+            )
+            cf.enableSubdomain(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_MINER, true)
+            val crons = if (ctx.alarmBoost) listOf(CloudMonitor.CRON_NODE) else listOf(CloudMonitor.CRON_MINER)
+            cf.putSchedules(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_MINER, crons)
+        }
+        return StepState.DONE("secrets via secret_text · subdomain enabled · schedules set")
+    }
+
+    private fun stepVerify(ctx: DeployContext): StepState {
+        ensureUrls(ctx)?.let { return it }
+        if (ctx.role.hasNode) {
+            val nodeUrl = ctx.nodeUrl
+                ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "node URL missing — run step 2 first")
+            var lastError: String? = null
+            var healthy = false
+            for (attempt in 0 until verifyPollAttempts) {
+                if (attempt > 0 && verifyPollIntervalMs > 0L) sleep(verifyPollIntervalMs)
+                try {
+                    val resp = probeGet(nodeUrl + "/health")
+                    if (resp.status == 200) {
+                        val json = CloudApiCodec.parseJsonOrNull(CloudApiCodec.utf8(resp.body)) as? JsonVal.Obj
+                        if (json == null) {
+                            lastError = "health returned malformed JSON"
+                        } else {
+                            val genesis = json.strOrNull("genesis_hash")
+                            val pvk = json.strOrNull("pvk_sha256")
+                            val cv = (json.fieldOrNull("circuit_version") as? JsonVal.Num)?.value?.toInt()
+                            val pinMismatch =
+                                (genesis != null && !genesis.equals(bundle.genesisHash, ignoreCase = true)) ||
+                                    (pvk != null && !pvk.equals(bundle.pvkSha256, ignoreCase = true)) ||
+                                    (cv != null && cv != bundle.circuitVersion)
+                            if (pinMismatch) {
+                                return StepState.FAILED(
+                                    CloudErrorCodes.E_0703,
+                                    false,
+                                    "health pins do not match the bundle — fail-closed",
+                                )
+                            }
+                            val ok = json.boolOrNull("ok") ?: false
+                            if (ok && genesis != null && pvk != null && cv == bundle.circuitVersion) {
+                                healthy = true
+                                break
+                            }
+                            lastError = "health not ready (missing pins or ok=false)"
+                        }
+                    } else {
+                        val body = CloudApiCodec.utf8(resp.body)
+                        if (body.contains("E-1109") || body.contains("PVK_PIN_MISMATCH", ignoreCase = true)) {
+                            return StepState.FAILED(
+                                CloudErrorCodes.E_0703,
+                                false,
+                                "worker rejected with pin mismatch (E-1109)",
+                            )
+                        }
+                        lastError = "health returned HTTP ${resp.status}"
+                    }
+                } catch (e: CloudApiException) {
+                    lastError = e.message
+                }
+            }
+            if (!healthy) {
+                return StepState.FAILED(
+                    CloudErrorCodes.E_0706,
+                    true,
+                    "health probe did not succeed: ${lastError ?: "timeout (workers.dev propagation)"}",
+                )
+            }
+            try {
+                val status = CloudMonitor(probeTransport, clock).fetchNodeStatus(nodeUrl)
+                if (status.genesisHash.isNotBlank() && !status.genesisHash.equals(bundle.genesisHash, ignoreCase = true)) {
+                    return StepState.FAILED(CloudErrorCodes.E_0703, false, "status genesis_hash does not match the bundle")
+                }
+                if (status.pvkSha256.isNotBlank() && !status.pvkSha256.equals(bundle.pvkSha256, ignoreCase = true)) {
+                    return StepState.FAILED(CloudErrorCodes.E_0703, false, "status pvk_sha256 does not match the bundle")
+                }
+                if (status.circuitVersion != 0 && status.circuitVersion != bundle.circuitVersion) {
+                    return StepState.FAILED(CloudErrorCodes.E_0703, false, "status circuit_version does not match the bundle")
+                }
+            } catch (e: CloudApiException) {
+                if (e.code == CloudErrorCodes.E_0703) throw e
+                // status may still be warming up; /health already passed the pin gate
+            }
+        }
+        if (ctx.role.hasMiner) {
+            val minerUrl = ctx.minerUrl
+                ?: return StepState.FAILED(CloudErrorCodes.E_0706, true, "miner URL missing — run step 2 first")
+            var lastError: String? = null
+            var minerOk = false
+            for (attempt in 0 until verifyPollAttempts) {
+                if (attempt > 0 && verifyPollIntervalMs > 0L) sleep(verifyPollIntervalMs)
+                try {
+                    val m = CloudMonitor(probeTransport, clock).fetchMinerStatus(minerUrl)
+                    val minerPinMismatch =
+                        (m.genesisHash.isNotBlank() && !m.genesisHash.equals(bundle.genesisHash, ignoreCase = true)) ||
+                            (m.pvkSha256.isNotBlank() && !m.pvkSha256.equals(bundle.pvkSha256, ignoreCase = true)) ||
+                            (m.circuitVersion != 0 && m.circuitVersion != bundle.circuitVersion)
+                    if (!m.pinsMatch || minerPinMismatch) {
+                        return StepState.FAILED(
+                            CloudErrorCodes.E_0703,
+                            false,
+                            "miner pins do not match the bundle — fail-closed",
+                        )
+                    }
+                    if (m.ok) {
+                        minerOk = true
+                        break
+                    }
+                    lastError = "miner status ok=false"
+                } catch (e: CloudApiException) {
+                    if (e.code == CloudErrorCodes.E_0703) throw e
+                    lastError = e.message
+                }
+            }
+            if (!minerOk) {
+                return StepState.FAILED(
+                    CloudErrorCodes.E_0706,
+                    true,
+                    "miner probe did not succeed: ${lastError ?: "timeout"}",
+                )
+            }
+        }
+        return StepState.DONE(
+            "pins verified · genesis ${bundle.genesisHash.take(12)}… · pvk ${bundle.pvkSha256.take(12)}…",
+        )
+    }
+
+    // ---- binding values -------------------------------------------------------------
+
+    private fun nodeBindingValues(ctx: DeployContext, nodeUrl: String): Map<String, String> {
+        val lease = if (ctx.role == CloudRole.BOTH && ctx.alarmBoost) "0.59" else "0.65"
+        val map = HashMap<String, String>()
+        map["CHAIN_ID"] = bundle.chainId
+        map["NETWORK_ID"] = bundle.networkId
+        map["GENESIS_HASH"] = bundle.genesisHash
+        map["PVK_SHA256"] = bundle.pvkSha256
+        map["EXPECTED_PVK_SHA256"] = bundle.pvkSha256
+        map["CIRCUIT_VERSION"] = bundle.circuitVersion.toString()
+        map["NODE_PUBLIC_URL"] = nodeUrl
+        map["LEC_STORAGE"] = ctx.archive.lecStorage
+        map["LEASE_CEILING_RATIO"] = lease
+        map["SOLO_BUDGET_ENABLED"] = "1"
+        map["PQ_CAPABILITY_REQUIRED"] = "1"
+        map["CHAIN_DO_NAME"] = bundle.chainId
+        map["PEERS_JSON"] = ctx.peersJson
+        map["PEERS_REGISTRY_URL"] = ctx.peersRegistryUrl ?: ""
+        return map
+    }
+
+    private fun minerBindingValues(ctx: DeployContext): Map<String, String> {
+        val map = HashMap<String, String>()
+        map["CHAIN_ID"] = bundle.chainId
+        map["NETWORK_ID"] = bundle.networkId
+        map["GENESIS_HASH"] = bundle.genesisHash
+        map["EXPECTED_PVK_SHA256"] = bundle.pvkSha256
+        map["CIRCUIT_VERSION"] = bundle.circuitVersion.toString()
+        map["PAYOUT_ADDR_HASH"] = ctx.payoutAddrHash ?: ""
+        map["MINER_PK"] = ctx.minerPk ?: ""
+        map["MINER_ID"] = ctx.minerId ?: ""
+        map["HASHES_PER_INVOCATION"] = CloudBudget.HASHES_PER_INVOCATION.toString()
+        map["CPU_GUARD_MS"] = CloudBudget.CPU_GUARD_MS.toString()
+        map["ALARM_BOOST"] = if (ctx.alarmBoost) "1" else "0"
+        map["PEERS_JSON"] = ctx.peersJson
+        map["PEERS_REGISTRY_URL"] = ctx.peersRegistryUrl ?: ""
+        return map
+    }
+
+    // ---- helpers --------------------------------------------------------------------
+
+    private fun probeGet(url: String): HttpResponse =
+        probeTransport.execute("GET", url, mapOf("Accept" to "application/json"), null, null)
+
+    private fun replaceStep(rec: DeployRecord, index: Int, state: StepState, failed: DeployStep?): DeployRecord {
+        val steps = rec.steps.toMutableList()
+        steps[index] = steps[index].copy(state = state)
+        return rec.copy(steps = steps, failedStep = failed, updatedAtMs = clock())
+    }
+
+    private fun randomBytes(n: Int): ByteArray {
+        val b = ByteArray(n)
+        random.nextBytes(b)
+        return b
+    }
+
+    private fun randomHex(nBytes: Int): String = Blake3.hex(randomBytes(nBytes))
+
+    companion object {
+        /** Exact detail of the MIGRATE step when the storage contract check passed (INV-7). */
+        const val CONTRACT_OK_DETAIL: String = "contract_ok"
+    }
+}

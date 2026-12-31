@@ -35,6 +35,9 @@ import {
   MAX_OUTBOX_BYTES_PENDING,
   MAX_OUTBOX_ROWS_PENDING,
   PEERS_MAX,
+  SOLO_MAX_CLIENTS,
+  SOLO_MIN_INTERVAL_S,
+  SOLO_REQ_CAP,
   SYNC_LEASE_SECONDS,
   LecError,
   type FinalityState,
@@ -42,11 +45,12 @@ import {
   type QuotaLedgerView,
   type QuotaResource,
   type TipResponse,
+  type WatchdogView,
 } from './types';
 import { sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
 import { cborDecode, cborEncode, type CborValue } from './cbor';
 import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
-import { LeaseManager, QUOTA_LEASE_DDL, utcDay } from './quota-lease';
+import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, utcDay } from './quota-lease';
 import {
   CLOUD_HEADER_BYTES,
   EMPTY_BLOCK_STARVATION_LIMIT,
@@ -118,6 +122,8 @@ export interface ChainDoEnv {
   STORAGE_ADAPTER?: StorageAdapter | null;
   /** Compact genesis Light-PoW target (u64 decimal string); default GENESIS_TARGET_U64 = 2^52. */
   LIGHT_POW_GENESIS_TARGET?: string;
+  /** Phase 7 Wave 2: lease ceiling ratio override (`0.59` for both+Alarm-Boost; default 0.65). */
+  LEASE_CEILING_RATIO?: string;
   /** Test-only clock override (production uses Date.now()). */
   NOW?: () => number;
 }
@@ -229,6 +235,7 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     halt_reason TEXT
   ) WITHOUT ROWID`,
   QUOTA_LEASE_DDL,
+  WATCHDOG_STATE_DDL,
   `CREATE TABLE IF NOT EXISTS usage_buckets (
     day_utc TEXT NOT NULL,
     bucket_key TEXT NOT NULL,
@@ -745,7 +752,8 @@ export class ChainDO {
     this.env = env;
     this.sql = ctx.storage.sql;
     this.adapter = resolveStorageAdapter(env);
-    this.leases = new LeaseManager(this.sql, () => this.nowSec());
+    const leaseRatio = parseLeaseCeilingRatio(env.LEASE_CEILING_RATIO);
+    this.leases = new LeaseManager(this.sql, () => this.nowSec(), { leaseCeilingRatio: leaseRatio });
     this.init();
     void ctx.blockConcurrencyWhile(async () => {
       this.init();
@@ -851,6 +859,7 @@ export class ChainDO {
     const ledger = this.getLedger(now);
     const sync = this.syncState();
     const peerCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
+    const watchdog = this.getWatchdog();
     return {
       ok: true,
       chain_id: m.chain_id,
@@ -871,10 +880,130 @@ export class ChainDO {
       has_archive_adapter: this.adapter !== null,
       load: ledger.state,
       quota: ledger,
+      solo: {
+        cap: SOLO_REQ_CAP,
+        reserved: ledger.solo_req_reserved ?? 0,
+        pct: Math.max(0, Math.min(100, Math.floor(((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP) * 100))),
+        max_clients: SOLO_MAX_CLIENTS,
+        min_interval_s: SOLO_MIN_INTERVAL_S,
+      },
+      watchdog,
+      lease_ceiling_ratio: this.leases.leaseCeilingRatio,
       sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
       peers: peerCount,
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
       ts: now,
+    };
+  }
+
+  // ─────────── Phase 7 Wave 2: L1 watchdog + combined /v1/work read view ───────────
+
+  getWatchdog(): WatchdogView | null {
+    try {
+      const row = queryOne<{
+        day_utc: string;
+        req_used: number;
+        do_req_used: number;
+        rows_read_used: number;
+        rows_written_used: number;
+        duration_used: number;
+        storage_used: number;
+        external_ratio: number;
+        state: string;
+        updated_at: number;
+      }>(
+        this.sql,
+        `SELECT day_utc, req_used, do_req_used, rows_read_used, rows_written_used, duration_used, storage_used,
+                external_ratio, state, updated_at FROM watchdog_state WHERE id = 1`,
+      );
+      if (!row) return null;
+      return {
+        day_utc: row.day_utc,
+        req_used: Number(row.req_used),
+        do_req_used: Number(row.do_req_used),
+        rows_read_used: Number(row.rows_read_used),
+        rows_written_used: Number(row.rows_written_used),
+        duration_used: Number(row.duration_used),
+        storage_used: Number(row.storage_used),
+        external_ratio: Number(row.external_ratio),
+        state: row.state,
+        updated_at: Number(row.updated_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  setWatchdog(
+    snapshot: {
+      day_utc: string;
+      req_used: number;
+      do_req_used: number;
+      rows_read_used: number;
+      rows_written_used: number;
+      duration_used: number;
+      storage_used: number;
+      external_ratio: number;
+      state: string;
+    },
+    nowSec?: number,
+  ): WatchdogView {
+    const now = nowSec ?? this.nowSec();
+    const ratio = Number.isFinite(snapshot.external_ratio) ? Math.min(1, Math.max(0, snapshot.external_ratio)) : 0;
+    this.sql.exec(
+      `INSERT INTO watchdog_state (id, day_utc, req_used, do_req_used, rows_read_used, rows_written_used, duration_used, storage_used, external_ratio, state, updated_at)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       ON CONFLICT(id) DO UPDATE SET day_utc = excluded.day_utc, req_used = excluded.req_used,
+         do_req_used = excluded.do_req_used, rows_read_used = excluded.rows_read_used,
+         rows_written_used = excluded.rows_written_used, duration_used = excluded.duration_used,
+         storage_used = excluded.storage_used, external_ratio = excluded.external_ratio,
+         state = excluded.state, updated_at = excluded.updated_at`,
+      snapshot.day_utc,
+      Math.max(0, Math.floor(snapshot.req_used)),
+      Math.max(0, Math.floor(snapshot.do_req_used)),
+      Math.max(0, Math.floor(snapshot.rows_read_used)),
+      Math.max(0, Math.floor(snapshot.rows_written_used)),
+      Math.max(0, snapshot.duration_used),
+      Math.max(0, Math.floor(snapshot.storage_used)),
+      ratio,
+      snapshot.state.slice(0, 32),
+      now,
+    );
+    this.leases.invalidateWatchdog();
+    this.dataWrites++;
+    const view = this.getWatchdog();
+    return (
+      view ?? {
+        day_utc: snapshot.day_utc,
+        req_used: snapshot.req_used,
+        do_req_used: snapshot.do_req_used,
+        rows_read_used: snapshot.rows_read_used,
+        rows_written_used: snapshot.rows_written_used,
+        duration_used: snapshot.duration_used,
+        storage_used: snapshot.storage_used,
+        external_ratio: ratio,
+        state: snapshot.state,
+        updated_at: now,
+      }
+    );
+  }
+
+  /**
+   * One-RPC read model for `GET /v1/work`: status/chain + tip + LWMA window in a
+   * single DO call (instead of two RPCs for `/v1/tip` + `/v1/pow`).
+   */
+  getWorkView(maxCount: number = LWMA1_N + 1) {
+    const m = this.readMeta();
+    const pw = this.getPowWindow(maxCount);
+    return {
+      ...pw,
+      pvk_sha256: m.pvk_sha256,
+      finalized_height: m.finalized_height,
+      finalized_epoch: m.finalized_epoch,
+      epoch: m.epoch,
+      fee_step: m.fee_step,
+      note_tree_size: m.note_tree_size,
+      nullifier_tree_size: m.nullifier_tree_size,
     };
   }
 
@@ -2793,6 +2922,45 @@ export class ChainDO {
       if (request.method === 'GET' && path === '/internal/pow-window') {
         const count = Number(url.searchParams.get('count') ?? LWMA1_N + 1);
         return jsonResponse(this.getPowWindow(Number.isFinite(count) ? count : LWMA1_N + 1));
+      }
+      if (request.method === 'GET' && path === '/internal/work') {
+        const count = Number(url.searchParams.get('count') ?? LWMA1_N + 1);
+        return jsonResponse(this.getWorkView(Number.isFinite(count) ? count : LWMA1_N + 1));
+      }
+      if (request.method === 'GET' && path === '/internal/watchdog') {
+        return jsonResponse({ ok: true, watchdog: this.getWatchdog() });
+      }
+      if (request.method === 'POST' && path === '/internal/watchdog') {
+        const body = (await request.json()) as {
+          day_utc?: string;
+          req_used?: number;
+          do_req_used?: number;
+          rows_read_used?: number;
+          rows_written_used?: number;
+          duration_used?: number;
+          storage_used?: number;
+          external_ratio?: number;
+          state?: string;
+          nowSec?: number;
+        };
+        if (typeof body.day_utc !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day_utc)) {
+          throw new LecError('E-1103', 'watchdog day_utc must be YYYY-MM-DD');
+        }
+        const view = this.setWatchdog(
+          {
+            day_utc: body.day_utc,
+            req_used: Number(body.req_used ?? 0),
+            do_req_used: Number(body.do_req_used ?? 0),
+            rows_read_used: Number(body.rows_read_used ?? 0),
+            rows_written_used: Number(body.rows_written_used ?? 0),
+            duration_used: Number(body.duration_used ?? 0),
+            storage_used: Number(body.storage_used ?? 0),
+            external_ratio: Number(body.external_ratio ?? 0),
+            state: typeof body.state === 'string' ? body.state : 'unknown',
+          },
+          body.nowSec,
+        );
+        return jsonResponse({ ok: true, watchdog: view, ledger: this.getLedger(body.nowSec) }, 200);
       }
       if (request.method === 'POST' && path === '/internal/block') {
         const body = (await request.json()) as {

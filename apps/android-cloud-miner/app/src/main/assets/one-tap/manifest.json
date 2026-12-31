@@ -1,0 +1,296 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "chain_id": "lec-cloud-1",
+  "network_id": "1",
+  "genesis_hash": "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64",
+  "pvk_sha256": "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6",
+  "circuit_version": 3,
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "webcrypto_ed25519_spec_verify",
+    "webcrypto_modern_algorithms",
+    "wasm_source_url_support"
+  ],
+  "node": {
+    "main_module": "worker.mjs",
+    "schedule": "*/15 * * * *",
+    "files": [
+      {
+        "name": "node/worker.mjs",
+        "part": "worker.mjs",
+        "content_type": "application/javascript+module",
+        "sha256": "abfa75f1e786c51ab96761c3e436d5f5c740259c5d03a31b8ea3f1e4fdbe3732",
+        "size": 288872
+      },
+      {
+        "name": "node/gate.wasm",
+        "part": "gate.wasm",
+        "content_type": "application/wasm",
+        "sha256": "b5c504cd62120fd42d65030269a8d30e75b8b1dd00ae836adf1313f4e5673a40",
+        "size": 380565
+      }
+    ],
+    "bindings": [
+      {
+        "type": "durable_object_namespace",
+        "name": "CHAIN_DO",
+        "class_name": "ChainDO"
+      },
+      {
+        "type": "plain_text",
+        "name": "CHAIN_ID",
+        "text": "lec-cloud-1"
+      },
+      {
+        "type": "plain_text",
+        "name": "NETWORK_ID",
+        "text": "1"
+      },
+      {
+        "type": "plain_text",
+        "name": "GENESIS_HASH",
+        "text": "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
+      },
+      {
+        "type": "plain_text",
+        "name": "CHAIN_DO_NAME",
+        "text": "lec-cloud-1"
+      },
+      {
+        "type": "plain_text",
+        "name": "CIRCUIT_VERSION",
+        "text": "3"
+      },
+      {
+        "type": "plain_text",
+        "name": "PQ_CAPABILITY_REQUIRED",
+        "text": "1"
+      },
+      {
+        "type": "plain_text",
+        "name": "LEC_STORAGE",
+        "text": "${LEC_STORAGE}"
+      },
+      {
+        "type": "plain_text",
+        "name": "PVK_SHA256",
+        "text": "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
+      },
+      {
+        "type": "plain_text",
+        "name": "EXPECTED_PVK_SHA256",
+        "text": "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
+      },
+      {
+        "type": "plain_text",
+        "name": "NODE_PUBLIC_URL",
+        "text": "${NODE_PUBLIC_URL}"
+      },
+      {
+        "type": "plain_text",
+        "name": "SOLO_BUDGET_ENABLED",
+        "text": "1"
+      },
+      {
+        "type": "plain_text",
+        "name": "LEASE_CEILING_RATIO",
+        "text": "${LEASE_CEILING_RATIO}"
+      },
+      {
+        "type": "plain_text",
+        "name": "PINNED_VK_2_B64",
+        "text": "+Rp3bgBD81AL92a9/wpSr/DZOhCOkXVAjilKOnX4461np7yuGaUSgDB6IOse8dX79UPiIgdfHuotB59fvrRAA0CW4dxZxnJYl9fSw0cqCtlh0qTNIwOEOqxunrUsFUUn0MoGHARBbIB+sDcRg+kPZDfIg0m+cx+VFRXZYTJKewgkFPZhA92hw8jXYcohwLB16Keye3jXKOjqNi/F6baVDhbr2iZl0QX4l5pjcsTzxmzsjxTyB+T+NGVNBOhTrvoBlCPcEQ6lI+fK8ZpmfQYxDrsa6SE93ZU2b6cJawAdRwcYAAAAAAAAAFUmjPX7O4mppzhLu2zhB40gYkHl+Mum8cUrq+KW6ziMyLnm6fjb/o330UsGkwc9qPxrAssRAknTXDH9mywgt6GYqxrdXcCzBcUA8PNhM2hqT7t/Fhqz/dvxQ6clst6/hAY17wAFNYrfhwDe81BguO8K5z3UKLqUsNs9iGe6b7slKAyZTpN5gEDEX4w7tvglOjgXFimGrQ4J3QRCAuxogq4wjb0kwADMEBHj1KpZgslEQE7x3Y3L6GM1nTpNaTiIpDgqGlmItAnO5Urdz3Agx9/EudDBr3VcENhvr9P3yo+MAgn0dJFqNmDxSUBIOPJZa+//832Cyu4b77GbKhqjLQEhTKo0vLxjqAS2/aR1hrWNHL/Q+a4SHexa7bOaeN73lJrUzk8NlcEeMo3KT65WUvLXWjaLerTk9a8sDf8dzLMF2lEAYZYZ05Y6/i+2tl2CbPTR15btNAWv7GFcMA1j6ZuZEBkfNmwI7gRyuSPUNjQBwyYoFsBgfDRaEopHBNRODpeklwWmP6iL0PB7C19S+GxaoLwMzWNpme2u8DBXc6YpiR88Q7WFY5PyFqjkSE5cwEcIIyRYrn6W9p6LtZ6sqgOZxXCuEl1G5wEETXa1FCfxbpLUfUitLqwBak4Q2k3CJYVF3+Y0rfB5cHCRk3IbU8u1WEKE65UH63dG3JHs7i4AyPjMi1SXtdBqpPckbrLfuziz5v70sfV0N3dKdH+flyBU/xNiaccyAbWO+wwolKdl4wkS1VhYkhCN31wS1zOHlXuELL1Nl4ipGcRTEcdBVA4JrlsxA0WRmuvI6KrSOTemwxJ8SXpSckyZHNt8sF9iEvHTGPCMLzQWgD9hS9HUgppaBDByQr/OTWcpA7QZfq08vksMhsErZvNhQEFn0+iHjVu7ZtN/OskRzxmgL/LJcnTTAfBk0/cnBwHR4HASaVCmCb8aklzl3JdLlvOITgH59a83UcNteDzoZWeWFjzrEgW6SkWNS4m2cPgD788CuX0sjinrE7V7fyWYcLjOG7LsBQ=="
+      },
+      {
+        "type": "plain_text",
+        "name": "PINNED_VK_2_SHA256",
+        "text": "90e088427365c83a1f02419eaed1302cc3b4b21c5300316944900faed6d9fb7d"
+      },
+      {
+        "type": "plain_text",
+        "name": "PINNED_VK_8_B64",
+        "text": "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"
+      },
+      {
+        "type": "plain_text",
+        "name": "PINNED_VK_8_SHA256",
+        "text": "45e8ae9dffe3fd8ff71c00a7839c65bda0dc92b9d47094408c4e150b0b067fd8"
+      },
+      {
+        "type": "plain_text",
+        "name": "PEERS_JSON",
+        "text": "${PEERS_JSON}"
+      },
+      {
+        "type": "plain_text",
+        "name": "PEERS_REGISTRY_URL",
+        "text": "${PEERS_REGISTRY_URL}"
+      }
+    ],
+    "migrations": {
+      "new_tag": "v1",
+      "new_sqlite_classes": [
+        "ChainDO"
+      ]
+    }
+  },
+  "miner": {
+    "main_module": "worker.mjs",
+    "schedule": "* * * * *",
+    "files": [
+      {
+        "name": "miner/worker.mjs",
+        "part": "worker.mjs",
+        "content_type": "application/javascript+module",
+        "sha256": "6ed6e4861ce032ede03d7a4b1ba8dd0e6e42ffed7fb6af9ffcf70dbd4130ec14",
+        "size": 83793
+      }
+    ],
+    "bindings": [
+      {
+        "type": "plain_text",
+        "name": "CHAIN_ID",
+        "text": "lec-cloud-1"
+      },
+      {
+        "type": "plain_text",
+        "name": "NETWORK_ID",
+        "text": "1"
+      },
+      {
+        "type": "plain_text",
+        "name": "GENESIS_HASH",
+        "text": "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
+      },
+      {
+        "type": "plain_text",
+        "name": "EXPECTED_PVK_SHA256",
+        "text": "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
+      },
+      {
+        "type": "plain_text",
+        "name": "CIRCUIT_VERSION",
+        "text": "3"
+      },
+      {
+        "type": "plain_text",
+        "name": "PAYOUT_ADDR_HASH",
+        "text": "${PAYOUT_ADDR_HASH}"
+      },
+      {
+        "type": "plain_text",
+        "name": "MINER_PK",
+        "text": "${MINER_PK}"
+      },
+      {
+        "type": "plain_text",
+        "name": "MINER_ID",
+        "text": "${MINER_ID}"
+      },
+      {
+        "type": "plain_text",
+        "name": "HASHES_PER_INVOCATION",
+        "text": "96"
+      },
+      {
+        "type": "plain_text",
+        "name": "CPU_GUARD_MS",
+        "text": "6"
+      },
+      {
+        "type": "plain_text",
+        "name": "ALARM_BOOST",
+        "text": "${ALARM_BOOST}"
+      },
+      {
+        "type": "plain_text",
+        "name": "PEERS_JSON",
+        "text": "${PEERS_JSON}"
+      },
+      {
+        "type": "plain_text",
+        "name": "PEERS_REGISTRY_URL",
+        "text": "${PEERS_REGISTRY_URL}"
+      }
+    ],
+    "migrations": null,
+    "alarm_boost": {
+      "schedule": "*/15 * * * *",
+      "migrations": {
+        "new_tag": "v1",
+        "new_sqlite_classes": [
+          "MinerDO"
+        ]
+      },
+      "extra_bindings": [
+        {
+          "type": "durable_object_namespace",
+          "name": "MINER_DO",
+          "class_name": "MinerDO"
+        }
+      ]
+    }
+  },
+  "migrations": [
+    {
+      "file": "001_archive_schema.sql",
+      "sha256": "52d6a6515c67699123e6b9ad71971f78f86865db5e9eed0ba2c32b84d1993990",
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS public.epochs (\n  epoch BIGINT PRIMARY KEY CHECK (epoch >= 0),\n  checkpoint_height BIGINT NOT NULL CHECK (checkpoint_height >= 0),\n  checkpoint_hash BYTEA NOT NULL CHECK (octet_length(checkpoint_hash) = 32),\n  prev_checkpoint_hash BYTEA CHECK (prev_checkpoint_hash IS NULL OR octet_length(prev_checkpoint_hash) = 32),\n  state_root BYTEA NOT NULL CHECK (octet_length(state_root) = 32),\n  sig_bundle JSONB NOT NULL,\n  circuit_version SMALLINT NOT NULL CHECK (circuit_version >= 0),\n  pvk_sha256 BYTEA NOT NULL CHECK (octet_length(pvk_sha256) = 32),\n  block_count INT NOT NULL DEFAULT 0 CHECK (block_count >= 0 AND block_count <= 60),\n  created_at TIMESTAMPTZ NOT NULL DEFAULT now()\n)",
+        "CREATE TABLE IF NOT EXISTS public.epoch_blocks (\n  epoch BIGINT NOT NULL REFERENCES public.epochs(epoch) ON DELETE RESTRICT,\n  height BIGINT NOT NULL CHECK (height >= 0),\n  hash BYTEA NOT NULL CHECK (octet_length(hash) = 32),\n  prev_hash BYTEA NOT NULL CHECK (octet_length(prev_hash) = 32),\n  epoch_offset INT NOT NULL CHECK (epoch_offset >= 0 AND epoch_offset < 60),\n  header BYTEA NOT NULL CHECK (octet_length(header) = 316),\n  body_blob BYTEA NOT NULL CHECK (octet_length(body_blob) > 0 AND octet_length(body_blob) <= 32768),\n  sha256 BYTEA NOT NULL CHECK (octet_length(sha256) = 32),\n  byte_len INT NOT NULL CHECK (byte_len > 0 AND byte_len = octet_length(body_blob)),\n  PRIMARY KEY (epoch, height),\n  UNIQUE (height),\n  UNIQUE (hash)\n)",
+        "CREATE TABLE IF NOT EXISTS public.nullifiers (\n  nf BYTEA PRIMARY KEY CHECK (octet_length(nf) = 32),\n  epoch BIGINT NOT NULL CHECK (epoch >= 0),\n  height BIGINT NOT NULL CHECK (height >= 0),\n  leaf_index BIGINT NOT NULL CHECK (leaf_index >= 0)\n)",
+        "CREATE INDEX IF NOT EXISTS nullifiers_epoch_idx ON public.nullifiers (epoch)",
+        "CREATE TABLE IF NOT EXISTS public.note_bundles (\n  epoch BIGINT PRIMARY KEY CHECK (epoch >= 0),\n  height_from BIGINT NOT NULL CHECK (height_from >= 0),\n  height_to BIGINT NOT NULL CHECK (height_to >= height_from),\n  bundle_sha256 BYTEA NOT NULL CHECK (octet_length(bundle_sha256) = 32),\n  byte_len INTEGER NOT NULL CHECK (byte_len > 0 AND byte_len <= 1048576),\n  payload BYTEA NOT NULL CHECK (octet_length(payload) = byte_len),\n  created_at TIMESTAMPTZ NOT NULL DEFAULT now()\n)",
+        "CREATE TABLE IF NOT EXISTS public.archive_receipts (\n  epoch BIGINT PRIMARY KEY CHECK (epoch >= 0),\n  sha256 BYTEA NOT NULL CHECK (octet_length(sha256) = 32),\n  prev_checkpoint_hash BYTEA CHECK (prev_checkpoint_hash IS NULL OR octet_length(prev_checkpoint_hash) = 32),\n  byte_len BIGINT NOT NULL CHECK (byte_len >= 0),\n  blocks_applied INT NOT NULL DEFAULT 0 CHECK (blocks_applied >= 0 AND blocks_applied <= 60),\n  nullifiers_applied INT NOT NULL DEFAULT 0 CHECK (nullifiers_applied >= 0),\n  tiles_applied INT NOT NULL DEFAULT 0 CHECK (tiles_applied >= 0 AND tiles_applied <= 256),\n  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()\n)",
+        "CREATE TABLE IF NOT EXISTS public.peer_cards (\n  node_id TEXT PRIMARY KEY CHECK (char_length(node_id) = 64),\n  operator_id TEXT NOT NULL,\n  url TEXT NOT NULL CHECK (url LIKE 'https://%'),\n  genesis_hash BYTEA NOT NULL CHECK (octet_length(genesis_hash) = 32),\n  chain_id TEXT NOT NULL,\n  storage_backend TEXT NOT NULL CHECK (storage_backend IN ('neon', 'supabase', 'do', 'purecf')),\n  capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,\n  height BIGINT NOT NULL CHECK (height >= 0),\n  finalized_height BIGINT NOT NULL CHECK (finalized_height >= 0 AND finalized_height <= height),\n  head_root BYTEA NOT NULL CHECK (octet_length(head_root) = 32),\n  checkpoint_hash BYTEA NOT NULL CHECK (octet_length(checkpoint_hash) = 32),\n  ts BIGINT NOT NULL,\n  valid_until BIGINT NOT NULL,\n  sig BYTEA NOT NULL CHECK (octet_length(sig) = 64),\n  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n  CHECK (valid_until > ts AND valid_until - ts <= 3600)\n)",
+        "CREATE TABLE IF NOT EXISTS public.tlog_tiles (\n  level INT NOT NULL CHECK (level >= 0),\n  idx BIGINT NOT NULL CHECK (idx >= 0),\n  partial INT NOT NULL DEFAULT 0 CHECK (partial >= 0),\n  data BYTEA NOT NULL CHECK (octet_length(data) <= 8192),\n  sha256 BYTEA NOT NULL CHECK (octet_length(sha256) = 32),\n  byte_len INT NOT NULL CHECK (byte_len = octet_length(data)),\n  PRIMARY KEY (level, idx, partial)\n)",
+        "CREATE TABLE IF NOT EXISTS public.sync_state (\n  id SMALLINT PRIMARY KEY CHECK (id = 1),\n  last_epoch BIGINT NOT NULL DEFAULT -1,\n  last_height BIGINT NOT NULL DEFAULT 0,\n  last_block_hash BYTEA NOT NULL CHECK (octet_length(last_block_hash) = 32),\n  pvk_sha256 BYTEA NOT NULL CHECK (octet_length(pvk_sha256) = 32),\n  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()\n)",
+        "INSERT INTO public.sync_state (id, last_epoch, last_height, last_block_hash, pvk_sha256)\nVALUES (1, -1, 0, pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'), pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'))\nON CONFLICT (id) DO NOTHING",
+        "CREATE TABLE IF NOT EXISTS public.pending_nullifiers (\n  nf BYTEA PRIMARY KEY CHECK (octet_length(nf) = 32),\n  tx_hash BYTEA NOT NULL CHECK (octet_length(tx_hash) = 32),\n  first_seen_h BIGINT NOT NULL CHECK (first_seen_h >= 0),\n  expires_at TIMESTAMPTZ NOT NULL\n)",
+        "CREATE INDEX IF NOT EXISTS idx_pending_nf_expires ON public.pending_nullifiers (expires_at)",
+        "DO $$\nBEGIN\n  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN\n    EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';\n    EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated';\n    EXECUTE 'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated';\n  END IF;\nEND\n$$",
+        "ALTER TABLE public.epochs             ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.epoch_blocks       ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.nullifiers         ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.note_bundles       ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.archive_receipts   ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.peer_cards         ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.tlog_tiles         ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.sync_state         ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.pending_nullifiers ENABLE ROW LEVEL SECURITY"
+      ]
+    },
+    {
+      "file": "002_rpc_lec_append_epoch.sql",
+      "sha256": "9fed743aaf274562bd5899bf826d149b8e08ac4e86f395353ed2d8bd02a950f3",
+      "statements": [
+        "CREATE OR REPLACE FUNCTION public.lec_append_epoch(\n  p_epoch         BIGINT,\n  p_height_from   BIGINT,\n  p_height_to     BIGINT,\n  p_bundle_sha256 BYTEA,\n  p_payload       BYTEA,\n  p_block_hash    BYTEA,\n  p_pvk_sha256    BYTEA\n)\nRETURNS TABLE(status TEXT, stored_sha256 BYTEA, stored_byte_len INTEGER)\nLANGUAGE plpgsql\nSECURITY DEFINER\nSET search_path = pg_catalog, public\nAS $$\nDECLARE\n  v_calc_sha BYTEA;\n  v_len      INTEGER;\n  v_old_sha  BYTEA;\n  v_old_len  INTEGER;\n  v_old_from BIGINT;\n  v_old_to   BIGINT;\n  v_pin      BYTEA;\n  v_zero_pin BYTEA := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');\nBEGIN\n  -- 1) Cheap argument validation FIRST (before any hashing).\n  IF p_epoch IS NULL OR p_epoch < 0 THEN\n    RAISE EXCEPTION 'LEC_BAD_EPOCH' USING ERRCODE = '22023';\n  END IF;\n  IF p_height_from IS NULL OR p_height_to IS NULL OR p_height_from < 0 OR p_height_to < p_height_from\n     OR (p_height_to - p_height_from) >= 60 THEN\n    RAISE EXCEPTION 'LEC_BAD_RANGE' USING ERRCODE = '22023';\n  END IF;\n  IF p_bundle_sha256 IS NULL OR pg_catalog.octet_length(p_bundle_sha256) <> 32\n     OR p_block_hash IS NULL OR pg_catalog.octet_length(p_block_hash) <> 32\n     OR p_pvk_sha256 IS NULL OR pg_catalog.octet_length(p_pvk_sha256) <> 32 THEN\n    RAISE EXCEPTION 'LEC_BAD_HASH_LEN' USING ERRCODE = '22023';\n  END IF;\n  IF p_payload IS NULL OR pg_catalog.octet_length(p_payload) = 0\n     OR pg_catalog.octet_length(p_payload) > 1048576 THEN\n    RAISE EXCEPTION 'LEC_PAYLOAD_TOO_LARGE' USING ERRCODE = '22023';\n  END IF;\n\n  v_len := pg_catalog.octet_length(p_payload);\n  v_calc_sha := pg_catalog.sha256(p_payload);\n  IF v_calc_sha IS DISTINCT FROM p_bundle_sha256 THEN\n    RAISE EXCEPTION 'PAYLOAD_SHA_MISMATCH' USING ERRCODE = '22023';\n  END IF;\n\n  -- 2) Single constant advisory lock for every append path (chunk = at most one epoch).\n  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('lec:append_epoch'));\n\n  -- 3) The sync_state singleton must exist before we promise anything.\n  SELECT ss.pvk_sha256 INTO v_pin FROM public.sync_state ss WHERE ss.id = 1 FOR UPDATE;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'SYNC_STATE_MISSING' USING ERRCODE = 'P0002';\n  END IF;\n  -- PVK pin is write-once: zero seed may be replaced once (deploy sets the real\n  -- pinned PVK hash here), afterwards any different digest raises PVK_PIN_MISMATCH.\n  IF v_pin IS DISTINCT FROM v_zero_pin AND v_pin IS DISTINCT FROM p_pvk_sha256 THEN\n    RAISE EXCEPTION 'PVK_PIN_MISMATCH' USING ERRCODE = '22023';\n  END IF;\n\n  -- 4) Attempt the insert; conflict does NOT mean success.\n  INSERT INTO public.note_bundles (epoch, height_from, height_to, bundle_sha256, byte_len, payload)\n  VALUES (p_epoch, p_height_from, p_height_to, p_bundle_sha256, v_len, p_payload)\n  ON CONFLICT (epoch) DO NOTHING;\n\n  -- 5) Mandatory read-back of the stored row (P0-03), including the height range.\n  SELECT nb.bundle_sha256, nb.byte_len, nb.height_from, nb.height_to\n    INTO v_old_sha, v_old_len, v_old_from, v_old_to\n  FROM public.note_bundles nb\n  WHERE nb.epoch = p_epoch;\n\n  IF v_old_sha IS DISTINCT FROM p_bundle_sha256\n     OR v_old_len IS DISTINCT FROM v_len\n     OR v_old_from IS DISTINCT FROM p_height_from\n     OR v_old_to IS DISTINCT FROM p_height_to THEN\n    RETURN QUERY SELECT 'ARCHIVE_CONFLICT'::TEXT, v_old_sha, v_old_len;\n    RETURN;\n  END IF;\n\n  -- 6) Monotonic sync_state advancement (strict > for last_block_hash; PVK pin only fills zero seed).\n  UPDATE public.sync_state\n     SET last_epoch = GREATEST(last_epoch, p_epoch),\n         last_height = GREATEST(last_height, p_height_to),\n         last_block_hash = CASE WHEN p_height_to > last_height THEN p_block_hash ELSE last_block_hash END,\n         pvk_sha256 = CASE WHEN pvk_sha256 = v_zero_pin THEN p_pvk_sha256 ELSE pvk_sha256 END,\n         updated_at = pg_catalog.now()\n   WHERE id = 1;\n\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'SYNC_STATE_MISSING' USING ERRCODE = 'P0002';\n  END IF;\n\n  RETURN QUERY SELECT 'OK'::TEXT, v_old_sha, v_old_len;\nEND;\n$$",
+        "INSERT INTO public.sync_state (id, last_epoch, last_height, last_block_hash, pvk_sha256)\nVALUES (1, -1, 0, pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'), pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'))\nON CONFLICT (id) DO NOTHING",
+        "REVOKE ALL ON FUNCTION public.lec_append_epoch(BIGINT,BIGINT,BIGINT,BYTEA,BYTEA,BYTEA,BYTEA) FROM PUBLIC, anon, authenticated",
+        "GRANT EXECUTE ON FUNCTION public.lec_append_epoch(BIGINT,BIGINT,BIGINT,BYTEA,BYTEA,BYTEA,BYTEA) TO service_role",
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        "REVOKE ALL ON TABLE public.sync_state, public.pending_nullifiers, public.note_bundles FROM PUBLIC, anon, authenticated",
+        "REVOKE ALL ON TABLE public.epochs, public.epoch_blocks, public.nullifiers, public.archive_receipts,\n  public.peer_cards, public.tlog_tiles FROM PUBLIC, anon, authenticated",
+        "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated",
+        "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated",
+        "GRANT USAGE ON SCHEMA public TO service_role",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role",
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role"
+      ]
+    },
+    {
+      "file": "003_storage_adapter_contract.sql",
+      "sha256": "93c35c5d473b87e897034b96fb35db2baf0ffe7741c25f4dff8d24d631499d15",
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS public.lec_schema_version (\n  id SMALLINT PRIMARY KEY CHECK (id = 1),\n  version INT NOT NULL CHECK (version >= 1),\n  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()\n)",
+        "INSERT INTO public.lec_schema_version (id, version) VALUES (1, 1)\nON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, applied_at = pg_catalog.now()",
+        "ALTER TABLE public.lec_schema_version ENABLE ROW LEVEL SECURITY",
+        "DO $$\nBEGIN\n  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN\n    EXECUTE 'REVOKE ALL ON TABLE public.lec_schema_version FROM PUBLIC, anon, authenticated';\n  END IF;\n  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'service_role') THEN\n    EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE public.lec_schema_version TO service_role';\n  END IF;\nEND\n$$",
+        "CREATE OR REPLACE FUNCTION public.lec_storage_contract_check()\nRETURNS TABLE(check_name TEXT, ok BOOLEAN, detail TEXT)\nLANGUAGE plpgsql\nSECURITY DEFINER\nSET search_path = pg_catalog, public\nAS $$\nDECLARE\n  v_fn_oid oid;\n  v_proconfig text[];\n  v_secdef boolean;\nBEGIN\n  RETURN QUERY\n    SELECT 'schema_version_1'::text,\n           EXISTS (SELECT 1 FROM public.lec_schema_version v WHERE v.id = 1 AND v.version = 1),\n           'version=1'::text;\n\n  RETURN QUERY\n    SELECT ('table_' || t.name)::text,\n           (pg_catalog.to_regclass('public.' || t.name) IS NOT NULL),\n           t.name::text\n    FROM (VALUES\n      ('epochs'), ('epoch_blocks'), ('nullifiers'), ('note_bundles'),\n      ('archive_receipts'), ('peer_cards'), ('tlog_tiles'),\n      ('sync_state'), ('pending_nullifiers'), ('lec_schema_version')\n    ) AS t(name);\n\n  SELECT p.oid, p.proconfig, p.prosecdef\n    INTO v_fn_oid, v_proconfig, v_secdef\n  FROM pg_catalog.pg_proc p\n  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace\n  WHERE n.nspname = 'public' AND p.proname = 'lec_append_epoch'\n  LIMIT 1;\n\n  RETURN QUERY SELECT 'rpc_exists'::text, v_fn_oid IS NOT NULL, coalesce(v_fn_oid::text, 'missing'::text);\n  RETURN QUERY SELECT 'rpc_security_definer'::text, coalesce(v_secdef, false), 'SECURITY DEFINER required'::text;\n  RETURN QUERY SELECT 'rpc_search_path_pinned'::text,\n                      coalesce(v_proconfig @> ARRAY['search_path=pg_catalog, public'], false),\n                      coalesce(pg_catalog.array_to_string(v_proconfig, ';'), ''::text);\n  RETURN QUERY SELECT 'rpc_anon_no_execute'::text,\n                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'anon')\n                           THEN (v_fn_oid IS NOT NULL AND NOT pg_catalog.has_function_privilege('anon', v_fn_oid, 'EXECUTE'))\n                           ELSE true END,\n                      'anon must not execute lec_append_epoch'::text;\n  RETURN QUERY SELECT 'rpc_authenticated_no_execute'::text,\n                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'authenticated')\n                           THEN (v_fn_oid IS NOT NULL AND NOT pg_catalog.has_function_privilege('authenticated', v_fn_oid, 'EXECUTE'))\n                           ELSE true END,\n                      'authenticated must not execute lec_append_epoch'::text;\n  RETURN QUERY SELECT 'rpc_service_role_execute'::text,\n                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = 'service_role')\n                           THEN (v_fn_oid IS NOT NULL AND pg_catalog.has_function_privilege('service_role', v_fn_oid, 'EXECUTE'))\n                           ELSE true END,\n                      'service_role must execute lec_append_epoch'::text;\n  RETURN QUERY SELECT 'rls_enabled_all'::text,\n                      NOT EXISTS (\n                        SELECT 1\n                        FROM pg_catalog.pg_class c\n                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                        WHERE n.nspname = 'public' AND c.relkind = 'r' AND NOT c.relrowsecurity\n                          AND c.relname IN (\n                            'epochs', 'epoch_blocks', 'nullifiers', 'note_bundles',\n                            'archive_receipts', 'peer_cards', 'tlog_tiles',\n                            'sync_state', 'pending_nullifiers', 'lec_schema_version'\n                          )\n                      ),\n                      'RLS enabled on every archive table'::text;\n  RETURN QUERY SELECT 'rls_no_policies'::text,\n                      NOT EXISTS (\n                        SELECT 1 FROM pg_catalog.pg_policies pol\n                        WHERE pol.schemaname = 'public'\n                          AND pol.tablename IN (\n                            'epochs', 'epoch_blocks', 'nullifiers', 'note_bundles',\n                            'archive_receipts', 'peer_cards', 'tlog_tiles',\n                            'sync_state', 'pending_nullifiers', 'lec_schema_version'\n                          )\n                      ),\n                      'deny-all: zero RLS policies'::text;\nEND;\n$$",
+        "REVOKE ALL ON FUNCTION public.lec_storage_contract_check() FROM PUBLIC",
+        "DO $$\nBEGIN\n  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'service_role') THEN\n    EXECUTE 'GRANT EXECUTE ON FUNCTION public.lec_storage_contract_check() TO service_role';\n  END IF;\nEND\n$$"
+      ]
+    }
+  ]
+}

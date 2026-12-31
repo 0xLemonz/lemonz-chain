@@ -30,12 +30,18 @@
 import {
   ACTION_V1_WIRE_LEN,
   ACTIVE_CIRCUIT_VERSION,
+  BLOCK_CLIENT_BURST,
+  BLOCK_CLIENT_REFILL_S,
   ERROR_HTTP_STATUS,
   MAX_ACTION_WEIGHT,
   MAX_BLOCK_BYTES,
   MAX_BUNDLES_PER_BLOCK,
   MAX_TX_BODY_BYTES,
   SENSITIVE_QUERY_PARAMS,
+  WORK_CACHE_TTL_SECONDS,
+  WORK_CLIENT_BURST,
+  WORK_CLIENT_REFILL_S,
+  WORK_ROWS_READ_COST,
   X_LEC_EXPOSE_HEADERS,
   LecError,
   type LoadState,
@@ -70,6 +76,7 @@ import {
 } from './quota-lease';
 import { validatePeerUrl } from './peer-card';
 import type { QuotaResource } from './types';
+import { fetchAccountUsage, persistWatchdog, type UsageSnapshot } from './usage-watchdog';
 
 // ───────────────────────────── Environment / bindings ─────────────────────────────
 
@@ -108,6 +115,12 @@ export interface WorkerEnv {
   LOGGER?: LoggerLike;
   PROOF_VERIFIER?: ProofVerifierFn | null;
   PQ_CAPABILITY_REQUIRED?: string;
+  /** Phase 7 Wave 2: optional L1 account usage watchdog (GraphQL, read-only token). */
+  CF_ANALYTICS_TOKEN?: string;
+  CF_ACCOUNT_ID?: string;
+  /** Phase 7 Wave 2: lease ceiling ratio override (`0.59` for both+boost; default 0.65). */
+  LEASE_CEILING_RATIO?: string;
+  FETCH?: (input: string, init?: RequestInit) => Promise<Response>;
   /** Bob #552: fail-closed PVK pin check at startup; any mismatch ⇒ 503 E-1109. */
   EXPECTED_PVK_SHA256?: string;
   /**
@@ -254,6 +267,73 @@ export function resetQuotaClient(env: WorkerEnv): void {
   quotaClients.delete(env);
 }
 
+// ───────────────────────────── Per-client token buckets (Phase 7 Wave 2) ─────────────────────────────
+
+interface BucketEntry {
+  tokens: number;
+  last: number;
+}
+
+/** Best-effort per-isolate token bucket (per-POP; global guarantee comes from the DO ledger). */
+export class TokenBucketSet {
+  private readonly map = new Map<string, BucketEntry>();
+  constructor(
+    private readonly burst: number,
+    private readonly refillSeconds: number,
+    private readonly maxEntries = 2048,
+  ) {}
+
+  take(key: string, nowSec: number): { ok: boolean; retryAfterSeconds: number } {
+    const e = this.map.get(key);
+    if (!e) {
+      if (this.map.size >= this.maxEntries) {
+        const oldest = this.map.keys().next().value;
+        if (oldest !== undefined) this.map.delete(oldest);
+      }
+      this.map.set(key, { tokens: this.burst - 1, last: nowSec });
+      return { ok: true, retryAfterSeconds: 0 };
+    }
+    const elapsed = Math.max(0, nowSec - e.last);
+    e.tokens = Math.min(this.burst, e.tokens + elapsed / this.refillSeconds);
+    e.last = nowSec;
+    if (e.tokens >= 1) {
+      e.tokens -= 1;
+      return { ok: true, retryAfterSeconds: 0 };
+    }
+    return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((1 - e.tokens) * this.refillSeconds)) };
+  }
+
+  size(): number {
+    return this.map.size;
+  }
+}
+
+interface EdgeBuckets {
+  work: TokenBucketSet;
+  block: TokenBucketSet;
+}
+
+const bucketSets = new WeakMap<object, EdgeBuckets>();
+
+function bucketsFor(env: WorkerEnv): EdgeBuckets {
+  let b = bucketSets.get(env);
+  if (!b) {
+    b = {
+      work: new TokenBucketSet(WORK_CLIENT_BURST, WORK_CLIENT_REFILL_S),
+      block: new TokenBucketSet(BLOCK_CLIENT_BURST, BLOCK_CLIENT_REFILL_S),
+    };
+    bucketSets.set(env, b);
+  }
+  return b;
+}
+
+/** Test helper: reset per-client token buckets for an env object. */
+export function resetBuckets(env: WorkerEnv): void {
+  bucketSets.delete(env);
+}
+
+const MINER_ID_RE = /^[0-9a-f]{16,32}$/;
+
 // ───────────────────────────── Groth16 verifier resolution (Wave 2) ─────────────────────────────
 
 export type ResolvedVerifier =
@@ -367,7 +447,7 @@ function buildHeaderContext(env: WorkerEnv, quota: EdgeQuotaClient, genesisHash:
   const load = quota.currentLoad();
   const quotaHeader = ledger
     ? quotaHeaderValue(ledger, now)
-    : `read=0;write=0;req=0;reset=${nextUtcMidnight(now)}`;
+    : `read=0;write=0;req=0;solo=0;reset=${nextUtcMidnight(now)}`;
   const loadHeader = loadHeaderValue(load);
   return {
     load,
@@ -624,7 +704,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
   let quota = quotaClientFor(env);
   let headerCtx: HeaderContext = {
     load: 'ok',
-    quotaHeader: `read=0;write=0;req=0;reset=${nextUtcMidnight(nowOf(env))}`,
+    quotaHeader: `read=0;write=0;req=0;solo=0;reset=${nextUtcMidnight(nowOf(env))}`,
     failoverUrl: null,
     nodeId: (env.NODE_ID ?? 'local-node').slice(0, 8),
     genesisHash: env.GENESIS_HASH ?? '00'.repeat(32),
@@ -781,6 +861,9 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         qc_phase: s.qc_phase,
         load: s.load,
         quota: s.quota,
+        solo: s.solo,
+        watchdog: s.watchdog,
+        lease_ceiling_ratio: s.lease_ceiling_ratio,
         sync: s.sync,
         peers: s.peers,
         storage_backend: s.storage_backend,
@@ -843,6 +926,98 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
 
+    // ---- GET /v1/work (alias /v1/miner/template) — Phase 7 Wave 2 solo work endpoint ----
+    if (method === 'GET' && (path === '/v1/work' || path === '/v1/miner/template')) {
+      const minerId = request.headers.get('x-lec-miner-id');
+      if (!minerId || !MINER_ID_RE.test(minerId)) {
+        throw new LecError('E-1103', 'X-LEC-Miner-Id header must match ^[0-9a-f]{16,32}$');
+      }
+      const now = nowOf(env);
+      // 1) Per-client token bucket (2 burst, 1 token / 50 s; per-POP best-effort).
+      const tok = bucketsFor(env).work.take(minerId, now);
+      if (!tok.ok) {
+        headerCtx = baseCtx();
+        const err = new LecError(
+          'E-1101',
+          'RATE_LIMITED: /v1/work token bucket empty (burst 2, refill 1 token / 50 s)',
+          { retryAfterSeconds: tok.retryAfterSeconds },
+        );
+        return finalize(errorResponse(err, headerCtx), headerCtx);
+      }
+      // 2) Solo ledger budget (6,500 req/day, quantum 500). Exhausting it returns
+      //    503 + X-LEC-Load: limit for this route only — the main breaker stays closed.
+      const solo = await quota.acquire('solo_requests');
+      if (!solo.ok) {
+        const ctx: HeaderContext = { ...baseCtx(), load: 'limit', failoverUrl: quota.failoverUrl };
+        const err = new LecError(
+          'E-1102',
+          'QUOTA_SHED: solo work budget exhausted for today (6,500 req/day); fail over to the next peer',
+          { retryAfterSeconds: solo.retryAfterSeconds },
+        );
+        return finalize(
+          jsonResponse(err.httpStatus, err.toBody(), ctx, {
+            'Cache-Control': 'no-store',
+            'Retry-After': String(Math.max(1, Math.ceil(solo.retryAfterSeconds))),
+          }),
+          ctx,
+        );
+      }
+      quota.consume('solo_requests', 1);
+      // 3) Edge cache: 2 s TTL body cache; cached body is re-wrapped with LIVE breaker headers.
+      const canonicalPath = '/v1/work';
+      headerCtx = baseCtx();
+      const hit = await cacheMatch(env, canonicalPath);
+      if (hit) return finalize(fromCache(hit, headerCtx, request), headerCtx);
+      // 4) Cache miss: one DO RPC (75-row LWMA window at most, consumed from the lease).
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) return finalize(breakerResponse(readLease, headerCtx), headerCtx);
+      quota.consumeUpTo('rows_read', WORK_ROWS_READ_COST);
+      const r = await doRpc(env, `/internal/work?count=${LWMA1_N + 1}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const wt = r.body as PowWindowBody & { pvk_sha256: string };
+      const expectedTarget = lwma1NextTarget(BigInt(wt.tip.tip_target), windowTimestamps(wt.window));
+      const payload = {
+        ok: true,
+        chain_id: wt.chain.chain_id,
+        network_id: wt.chain.network_id,
+        genesis_hash: wt.chain.genesis_hash,
+        pvk_sha256: wt.pvk_sha256,
+        circuit_version: wt.chain.circuit_version,
+        height: wt.tip.height,
+        next_height: wt.tip.height + 1,
+        hash: wt.tip.hash,
+        prev_hash: wt.tip.prev_hash,
+        timestamp: wt.tip.timestamp,
+        note_root: wt.tip.note_root,
+        nullifier_root: wt.tip.nullifier_root,
+        value_pools_root: wt.tip.value_pools_root,
+        turnstile_root: wt.tip.turnstile_root,
+        validator_set_root: wt.tip.validator_set_root,
+        note_tree_size: wt.tip.note_tree_size,
+        nullifier_tree_size: wt.tip.nullifier_tree_size,
+        fee_step: wt.tip.fee_step,
+        tip_target: wt.tip.tip_target,
+        expected_target: expectedTarget.toString(),
+        ts: now,
+      };
+      const body = JSON.stringify(payload);
+      headerCtx = buildHeaderContext(env, quota, wt.chain.genesis_hash || headerCtx.genesisHash);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': `public, max-age=${WORK_CACHE_TTL_SECONDS}`,
+        ETag: etagFor(body),
+      };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      const res = makeResponse(200, body, headers, headerCtx);
+      await cachePut(env, ctx, canonicalPath, res);
+      return finalize(res, headerCtx);
+    }
+
     // ---- GET /v1/pow ---- (LWMA window + expected next target for BYOC miners)
     if (method === 'GET' && path === '/v1/pow') {
       const readLease = await quota.acquire('rows_read');
@@ -884,6 +1059,21 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     // ---- POST /v1/block ---- (LEC-Light-PoW + LWMA + timestamp + P0-04 shape + Groth16)
     if (method === 'POST' && path === '/v1/block') {
+      // Solo-miner per-client token bucket (1 token / 30 s, burst 2) — only when the
+      // caller identifies itself as a solo miner; plain BYOC posters are unaffected.
+      const blockMinerId = request.headers.get('x-lec-miner-id');
+      if (blockMinerId && MINER_ID_RE.test(blockMinerId)) {
+        const btok = bucketsFor(env).block.take(blockMinerId, nowOf(env));
+        if (!btok.ok) {
+          headerCtx = baseCtx();
+          const err = new LecError(
+            'E-1101',
+            'RATE_LIMITED: /v1/block token bucket empty (burst 2, refill 1 token / 30 s)',
+            { retryAfterSeconds: btok.retryAfterSeconds },
+          );
+          return finalize(errorResponse(err, headerCtx), headerCtx);
+        }
+      }
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
@@ -1217,9 +1407,34 @@ function commonHeaderObject(ctx: HeaderContext): Record<string, string> {
 
 // ───────────────────────────── Worker entry ─────────────────────────────
 
+/**
+ * Layer-1 watchdog cron (`every-15-min cron`): query account usage (optional
+ * `CF_ANALYTICS_TOKEN`), persist the snapshot in ChainDO (`watchdog_state`), and
+ * return it. Failures fail-safe to `state: 'unknown'` /`external_ratio: 0`.
+ */
+export async function runWatchdogCron(env: WorkerEnv, nowSec?: number): Promise<UsageSnapshot> {
+  const now = nowSec ?? nowOf(env);
+  const snap = await fetchAccountUsage(env, now, env.FETCH);
+  try {
+    await persistWatchdog((p, init) => doRpc(env, p, init), snap);
+  } catch {
+    /* DO persistence failure never breaks the cron */
+  }
+  if (env.LOGGER) {
+    env.LOGGER.log(JSON.stringify({ event: 'watchdog_cron', state: snap.state, external_ratio: snap.external_ratio }));
+  }
+  return snap;
+}
+
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx?: WorkerContextLike): Promise<Response> {
     return handleRequest(request, env, ctx ?? {});
+  },
+  async scheduled(controller: unknown, env: WorkerEnv, ctx?: WorkerContextLike): Promise<void> {
+    void controller;
+    const p = runWatchdogCron(env);
+    if (ctx?.waitUntil) ctx.waitUntil(p);
+    else await p;
   },
 };
 

@@ -16,4 +16,7 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx?: WorkerContextLike): Promise<Response> {
     return worker.fetch(request, injectGateWasm(env, gateWasm as unknown as WebAssembly.Module), ctx ?? {});
   },
+  async scheduled(controller: unknown, env: WorkerEnv, ctx?: WorkerContextLike): Promise<void> {
+    return worker.scheduled(controller, injectGateWasm(env, gateWasm as unknown as WebAssembly.Module), ctx ?? {});
+  },
 };

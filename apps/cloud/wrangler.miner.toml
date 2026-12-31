@@ -1,0 +1,30 @@
+# Cloud-LEC Phase 7 Wave 2A — Cron-only Cloud Miner Worker reference config.
+# `I'm a miner` (default): ONE Worker, ZERO Durable Objects, cron `* * * * *`
+# (1,440 ticks/day × 96 hashes = 138,240 hashes/day). The Android one-tap
+# deployer builds the same binding set directly via the Cloudflare API; this
+# file is for local/dev and documentation only.
+#
+# Secrets (set with `wrangler secret put <NAME>` — never in vars):
+#   MINER_SECRET_SEED  (optional, 32-byte secret_text; derives nonceBase)
+# Vars: EXPECTED_GENESIS_HASH, EXPECTED_PVK_SHA256, CHAIN_ID, NETWORK_ID,
+#       CIRCUIT_VERSION, MINER_PAYOUT_ADDRESS, PEERS_JSON (≤5KB),
+#       PEERS_REGISTRY_URL (optional static registry on Pages).
+
+name = "lec-cloud-miner"
+main = "src/miner-entry.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+CHAIN_ID = "lec-cloud-1"
+NETWORK_ID = "1"
+CIRCUIT_VERSION = "3"
+MINER_PAYOUT_ADDRESS = "cloud-miner"
+PEERS_JSON = ""
+
+[triggers]
+crons = ["* * * * *"]

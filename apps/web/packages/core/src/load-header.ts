@@ -23,6 +23,8 @@ export interface LoadQuota {
   read: number;
   write: number;
   req: number;
+  /** Phase 7 Wave 2: solo-budget percentage (0..100, relative to the 6,500 req/day cap) */
+  solo?: number;
   /** unix seconds when the UTC-day quota resets */
   reset: number;
 }
@@ -78,14 +80,14 @@ export function isHttpsOrigin(value: string): boolean {
   }
 }
 
-/** Parse `read=<pct>;write=<pct>;req=<pct>;reset=<unix>` — returns null when malformed. */
+/** Parse `read=<pct>;write=<pct>;req=<pct>[;solo=<pct>];reset=<unix>` — returns null when malformed. */
 export function parseQuotaHeader(value: string | null | undefined): LoadQuota | null {
   if (typeof value !== 'string' || value.trim() === '') return null;
   const out: Partial<LoadQuota> = {};
   for (const part of value.split(';')) {
     const [k, v] = part.split('=').map((s) => s?.trim() ?? '');
     if (!k || v === undefined || v === '') continue;
-    if (k === 'read' || k === 'write' || k === 'req') {
+    if (k === 'read' || k === 'write' || k === 'req' || k === 'solo') {
       if (!/^\d{1,3}$/.test(v)) return null;
       const n = Number(v);
       if (!Number.isSafeInteger(n) || n < 0 || n > 100) return null;
@@ -100,13 +102,19 @@ export function parseQuotaHeader(value: string | null | undefined): LoadQuota | 
   if (out.read === undefined || out.write === undefined || out.req === undefined || out.reset === undefined) {
     return null;
   }
-  return { read: out.read, write: out.write, req: out.req, reset: out.reset };
+  return {
+    read: out.read,
+    write: out.write,
+    req: out.req,
+    ...(out.solo !== undefined ? { solo: out.solo } : {}),
+    reset: out.reset,
+  };
 }
 
 /** Derive a load level from quota percentages (ok < 65 · warn >= 65 · limit >= 85). */
 export function deriveLoadLevelFromQuota(quota: LoadQuota | null | undefined): LoadState | null {
   if (!quota) return null;
-  const max = Math.max(quota.read, quota.write, quota.req);
+  const max = Math.max(quota.read, quota.write, quota.req, quota.solo ?? 0);
   if (max >= LOAD_LIMIT_PCT) return 'limit';
   if (max >= LOAD_WARN_PCT) return 'warn';
   return 'ok';

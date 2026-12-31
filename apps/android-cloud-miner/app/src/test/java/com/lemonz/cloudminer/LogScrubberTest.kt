@@ -30,4 +30,32 @@ class LogScrubberTest {
         assertTrue(LogScrubber.scrub(msg).contains("lease_started"))
         assertTrue(LogScrubber.safeWarn("lease_started", "lease-1").startsWith("[WARN] lease_started"))
     }
+
+    @Test
+    fun scrubsBearerAndAuthorizationHeaders() {
+        val raw = "Authorization: Bearer cf_superSecret_value_1234567890"
+        val s = LogScrubber.scrub(raw)
+        assertFalse(s.contains("cf_superSecret_value_1234567890"))
+        assertTrue(s.contains("[REDACTED]"))
+        assertTrue(s.contains("Authorization"))
+    }
+
+    @Test
+    fun scrubsSupabaseAndCloudflareTokens() {
+        val raw = "pat=sbp_fc_ABCDEF1234567890 legacy=sbp_LEGACY1234567890 key=cf_ABCDEF123456"
+        val s = LogScrubber.scrub(raw)
+        assertFalse(s.contains("sbp_fc_ABCDEF1234567890"))
+        assertFalse(s.contains("sbp_LEGACY1234567890"))
+        assertFalse(s.contains("cf_ABCDEF123456"))
+    }
+
+    @Test
+    fun scrubsDeploySecretPairs() {
+        val raw = "NODE_KEY: deadbeefcafebabe MINER_SECRET_SEED=cafebabe123456 SUPABASE_SERVICE_ROLE_KEY=very-secret-role-key"
+        val s = LogScrubber.scrub(raw)
+        assertFalse(s.contains("deadbeefcafebabe"))
+        assertFalse(s.contains("cafebabe123456"))
+        assertFalse(s.contains("very-secret-role-key"))
+        assertTrue(s.contains("redacted"))
+    }
 }

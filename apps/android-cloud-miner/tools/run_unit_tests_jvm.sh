@@ -45,6 +45,18 @@ SRC=(
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/PoolModels.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/ShieldedAddressValidator.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/Transport.kt"
+  # Cloud-LEC Phase 7 (core/cloud)
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudModels.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/OnboardingStateMachine.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudApiTransport.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/MultipartWriter.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudflareApi.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/SupabaseApi.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/KeystoreSecretBox.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/TokenStore.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/OneTapBundles.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/DeployService.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudMonitor.kt"
 )
 STUBS=(
   "$ROOT/tools/jvm-harness/stubs/Context.kt"
@@ -68,6 +80,16 @@ TESTS=(
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/PoolApiClientTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/PoolModelsTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/ShieldedAddressValidatorTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudTestSupport.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/OnboardingStateMachineTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudApiTransportTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudflareApiTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/SupabaseApiTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/KeystoreSecretBoxTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/TokenStoreTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/OneTapBundlesTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/DeployServiceTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt"
 )
 
 echo "== kotlinc: compiling ${#SRC[@]} core sources + stubs + ${#TESTS[@]} test files =="
@@ -87,6 +109,15 @@ CLASSES=(
   com.lemonz.cloudminer.PoolApiClientTest
   com.lemonz.cloudminer.PoolModelsTest
   com.lemonz.cloudminer.ShieldedAddressValidatorTest
+  com.lemonz.cloudminer.OnboardingStateMachineTest
+  com.lemonz.cloudminer.CloudApiTransportTest
+  com.lemonz.cloudminer.CloudflareApiTest
+  com.lemonz.cloudminer.SupabaseApiTest
+  com.lemonz.cloudminer.KeystoreSecretBoxTest
+  com.lemonz.cloudminer.TokenStoreTest
+  com.lemonz.cloudminer.OneTapBundlesTest
+  com.lemonz.cloudminer.DeployServiceTest
+  com.lemonz.cloudminer.CloudMonitorTest
 )
 
 echo "== JUnit: running ${#CLASSES[@]} test classes =="

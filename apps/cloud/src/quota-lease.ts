@@ -31,6 +31,7 @@ import {
   LEDGER_WRITE_CEILING,
   LEASE_CAPS,
   LEASE_CEILING_RATIO,
+  LEASE_RATIO_BOTH_BOOST,
   LEASE_RENEW_RATIO,
   LEASE_TTL_SECONDS,
   LOAD_LIMIT_RATIO,
@@ -42,6 +43,8 @@ import {
   ROWS_READ_LIMIT,
   ROWS_WRITTEN_LIMIT,
   ROWS_WRITTEN_LEASE_CAP,
+  SOLO_REQ_CAP,
+  leaseCapsForRatio,
   type LoadState,
   type QuotaLedgerView,
   type QuotaResource,
@@ -53,6 +56,7 @@ export const QUOTA_LEASE_DDL = `CREATE TABLE IF NOT EXISTS quota_lease (
   req_reserved INTEGER NOT NULL DEFAULT 0,
   read_reserved INTEGER NOT NULL DEFAULT 0,
   write_reserved INTEGER NOT NULL DEFAULT 0,
+  solo_req_reserved INTEGER NOT NULL DEFAULT 0,
   alarm_write_used INTEGER NOT NULL DEFAULT 0,
   ledger_writes INTEGER NOT NULL DEFAULT 0,
   active_leases INTEGER NOT NULL DEFAULT 0,
@@ -60,10 +64,26 @@ export const QUOTA_LEASE_DDL = `CREATE TABLE IF NOT EXISTS quota_lease (
   updated_at INTEGER NOT NULL
 ) WITHOUT ROWID`;
 
-const RESOURCE_COLUMN: Record<QuotaResource, 'req_reserved' | 'read_reserved' | 'write_reserved'> = {
+/** Phase 7 Wave 2: L1 watchdog snapshot row (one row per DO, keyed `id = 1`). */
+export const WATCHDOG_STATE_DDL = `CREATE TABLE IF NOT EXISTS watchdog_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  day_utc TEXT NOT NULL DEFAULT '',
+  req_used INTEGER NOT NULL DEFAULT 0,
+  do_req_used INTEGER NOT NULL DEFAULT 0,
+  rows_read_used INTEGER NOT NULL DEFAULT 0,
+  rows_written_used INTEGER NOT NULL DEFAULT 0,
+  duration_used REAL NOT NULL DEFAULT 0,
+  storage_used INTEGER NOT NULL DEFAULT 0,
+  external_ratio REAL NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'unknown',
+  updated_at INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID`;
+
+const RESOURCE_COLUMN: Record<QuotaResource, 'req_reserved' | 'read_reserved' | 'write_reserved' | 'solo_req_reserved'> = {
   requests: 'req_reserved',
   rows_read: 'read_reserved',
   rows_written: 'write_reserved',
+  solo_requests: 'solo_req_reserved',
 };
 
 interface QuotaRow {
@@ -71,6 +91,7 @@ interface QuotaRow {
   req_reserved: number;
   read_reserved: number;
   write_reserved: number;
+  solo_req_reserved: number;
   alarm_write_used: number;
   ledger_writes: number;
   active_leases: number;
@@ -79,7 +100,7 @@ interface QuotaRow {
 }
 
 const LEDGER_COLUMNS =
-  'day_utc, req_reserved, read_reserved, write_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at';
+  'day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at';
 
 // ───────────────────────────── Time helpers ─────────────────────────────
 
@@ -120,46 +141,68 @@ export interface QuotaRatios {
   read: number;
   write: number;
   req: number;
+  solo: number;
   max: number;
 }
 
 /** Fractions (0..1+) of each daily limit consumed. */
-export function quotaRatios(ledger: Pick<QuotaLedgerView, 'req_reserved' | 'read_reserved' | 'write_reserved' | 'alarm_write_used' | 'ledger_writes'>): QuotaRatios {
+export function quotaRatios(
+  ledger: Pick<QuotaLedgerView, 'req_reserved' | 'read_reserved' | 'write_reserved' | 'alarm_write_used' | 'ledger_writes'> & {
+    solo_req_reserved?: number;
+  },
+): QuotaRatios {
   const read = ledger.read_reserved / ROWS_READ_LIMIT;
   const write = (ledger.write_reserved + ledger.alarm_write_used + ledger.ledger_writes) / ROWS_WRITTEN_LIMIT;
   const req = ledger.req_reserved / REQUESTS_LIMIT;
-  return { read, write, req, max: Math.max(read, write, req) };
+  const solo = (ledger.solo_req_reserved ?? 0) / REQUESTS_LIMIT;
+  return { read, write, req, solo, max: Math.max(read, write, req, solo) };
 }
 
-export function computeLoadState(ledger: Pick<QuotaLedgerView, 'req_reserved' | 'read_reserved' | 'write_reserved' | 'alarm_write_used' | 'ledger_writes'>): LoadState {
-  const m = quotaRatios(ledger).max;
+/**
+ * Effective load state. Phase 7 Wave 2: the L1 account-wide `external_ratio` is
+ * merged with the ledger ratios (`effective = max(ledger, external)`), so the
+ * hard 85% limit / 95% paused circuit breakers also guard total account usage
+ * (other Workers products / external traffic), not only our own ledger.
+ */
+export function computeLoadState(
+  ledger: Pick<QuotaLedgerView, 'req_reserved' | 'read_reserved' | 'write_reserved' | 'alarm_write_used' | 'ledger_writes'> & {
+    solo_req_reserved?: number;
+  },
+  externalRatio = 0,
+): LoadState {
+  const ext = Number.isFinite(externalRatio) ? Math.max(0, externalRatio) : 0;
+  const m = Math.max(quotaRatios(ledger).max, ext);
   if (m >= LOAD_PAUSED_RATIO) return 'paused';
   if (m >= LOAD_LIMIT_RATIO) return 'limit';
   if (m >= LOAD_WARN_RATIO) return 'warn';
   return 'ok';
 }
 
-function toLedgerView(row: QuotaRow): QuotaLedgerView {
+function toLedgerView(row: QuotaRow, externalRatio = 0, watchdogState?: string): QuotaLedgerView {
   const view: QuotaLedgerView = {
     day_utc: row.day_utc,
     req_reserved: Number(row.req_reserved),
     read_reserved: Number(row.read_reserved),
     write_reserved: Number(row.write_reserved),
+    solo_req_reserved: Number(row.solo_req_reserved ?? 0),
     alarm_write_used: Number(row.alarm_write_used),
     ledger_writes: Number(row.ledger_writes),
     active_leases: Number(row.active_leases),
     state: 'ok',
     updated_at: Number(row.updated_at),
+    external_ratio: externalRatio,
+    ...(watchdogState !== undefined ? { watchdog_state: watchdogState } : {}),
   };
-  view.state = computeLoadState(view);
+  view.state = computeLoadState(view, externalRatio);
   return view;
 }
 
-/** `X-LEC-Quota: read=<pct>;write=<pct>;req=<pct>;reset=<unix>` */
+/** `X-LEC-Quota: read=<pct>;write=<pct>;req=<pct>;solo=<pct>;reset=<unix>` */
 export function quotaHeaderValue(ledger: QuotaLedgerView, nowSec: number): string {
   const r = quotaRatios(ledger);
   const pct = (x: number) => Math.min(999, Math.floor(x * 100));
-  return `read=${pct(r.read)};write=${pct(r.write)};req=${pct(r.req)};reset=${nextUtcMidnight(nowSec)}`;
+  const soloPct = Math.max(0, Math.min(100, Math.floor(((ledger.solo_req_reserved ?? 0) / SOLO_REQ_CAP) * 100)));
+  return `read=${pct(r.read)};write=${pct(r.write)};req=${pct(r.req)};solo=${soloPct};reset=${nextUtcMidnight(nowSec)}`;
 }
 
 // ───────────────────────────── In-isolate lease object ─────────────────────────────
@@ -224,10 +267,63 @@ export interface GrantResult {
 }
 
 export class LeaseManager {
+  /** Effective lease caps for this manager (ratio 0.65 default; 0.59 for both+boost). */
+  private readonly caps: Record<QuotaResource, number>;
+  private soloColumnVerified = false;
+  private watchdogCache: { day: string; ratio: number; state: string } | null = null;
+  readonly leaseCeilingRatio: number;
+
   constructor(
     private readonly sql: SqlStorageLike,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
-  ) {}
+    opts: { leaseCeilingRatio?: number } = {},
+  ) {
+    const ratio = opts.leaseCeilingRatio ?? LEASE_CEILING_RATIO;
+    this.leaseCeilingRatio = ratio;
+    this.caps = ratio === LEASE_CEILING_RATIO ? LEASE_CAPS : leaseCapsForRatio(ratio);
+  }
+
+  /** Guarded migration for DOs created before Phase 7 Wave 2 (adds `solo_req_reserved`). */
+  private ensureSoloColumn(): void {
+    if (this.soloColumnVerified) return;
+    try {
+      const cols = this.sql.exec<{ name: string }>(`PRAGMA table_info(quota_lease)`).toArray();
+      if (cols.length > 0 && !cols.some((c) => c.name === 'solo_req_reserved')) {
+        this.sql.exec(`ALTER TABLE quota_lease ADD COLUMN solo_req_reserved INTEGER NOT NULL DEFAULT 0`);
+      }
+      this.soloColumnVerified = true;
+    } catch {
+      // Table does not exist yet (CREATE will include the column) — retry on next call.
+      this.soloColumnVerified = true;
+    }
+  }
+
+  /** L1 watchdog external ratio for the day (cached; 1 read per day unless invalidated). */
+  private externalRatioFor(day: string): { ratio: number; state: string } {
+    if (this.watchdogCache && this.watchdogCache.day === day) return this.watchdogCache;
+    let ratio = 0;
+    let state = 'unknown';
+    try {
+      const row = queryOne<{ day_utc: string; external_ratio: number; state: string }>(
+        this.sql,
+        `SELECT day_utc, external_ratio, state FROM watchdog_state WHERE id = 1`,
+      );
+      if (row && row.day_utc === day) {
+        ratio = Number.isFinite(Number(row.external_ratio)) ? Math.max(0, Number(row.external_ratio)) : 0;
+        state = String(row.state ?? 'unknown');
+      }
+    } catch {
+      ratio = 0;
+      state = 'unknown';
+    }
+    this.watchdogCache = { day, ratio, state };
+    return this.watchdogCache;
+  }
+
+  /** Drop the cached watchdog ratio (after a watchdog persist). */
+  invalidateWatchdog(): void {
+    this.watchdogCache = null;
+  }
 
   private readRow(dayUtc: string): QuotaLedgerView | null {
     const row = queryOne<QuotaRow>(
@@ -235,11 +331,14 @@ export class LeaseManager {
       `SELECT ${LEDGER_COLUMNS} FROM quota_lease WHERE day_utc = ?1`,
       dayUtc,
     );
-    return row ? toLedgerView(row) : null;
+    if (!row) return null;
+    const wd = this.externalRatioFor(dayUtc);
+    return toLedgerView(row, wd.ratio, wd.state);
   }
 
   /** Create today's row if missing and drop older days (<= 2 row writes once per day). */
   ensureDay(nowSec?: number): QuotaLedgerView {
+    this.ensureSoloColumn();
     const t = nowSec ?? this.now();
     const day = utcDay(t);
     // Monotonic `day_utc` (Jack #583 P1): a request whose clock lags behind the current
@@ -249,10 +348,13 @@ export class LeaseManager {
       this.sql,
       `SELECT ${LEDGER_COLUMNS} FROM quota_lease ORDER BY day_utc DESC LIMIT 1`,
     );
-    if (latest && latest.day_utc >= day) return toLedgerView(latest);
+    if (latest && latest.day_utc >= day) {
+      const wd = this.externalRatioFor(latest.day_utc);
+      return toLedgerView(latest, wd.ratio, wd.state);
+    }
     this.sql.exec(
-      `INSERT INTO quota_lease (day_utc, req_reserved, read_reserved, write_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at)
-       VALUES (?1, 0, 0, 0, 0, 0, 0, 'ok', ?2)
+      `INSERT INTO quota_lease (day_utc, req_reserved, read_reserved, write_reserved, solo_req_reserved, alarm_write_used, ledger_writes, active_leases, state, updated_at)
+       VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 'ok', ?2)
        ON CONFLICT(day_utc) DO NOTHING`,
       day,
       t,
@@ -285,7 +387,7 @@ export class LeaseManager {
     if (!(resource in RESOURCE_COLUMN)) {
       throw new RangeError(`unknown quota resource ${String(resource)}`);
     }
-    const cap = LEASE_CAPS[resource];
+    const cap = this.caps[resource];
     if (!Number.isSafeInteger(quantum) || quantum <= 0 || quantum > cap) {
       const ledger = this.readRow(day)!;
       return { granted: false, reason: 'INVALID_QUANTUM', quantum, ledger };
@@ -293,7 +395,13 @@ export class LeaseManager {
     const col = RESOURCE_COLUMN[resource];
     const current = this.readRow(day)!;
     const currentReserved =
-      resource === 'requests' ? current.req_reserved : resource === 'rows_read' ? current.read_reserved : current.write_reserved;
+      resource === 'requests'
+        ? current.req_reserved
+        : resource === 'rows_read'
+          ? current.read_reserved
+          : resource === 'rows_written'
+            ? current.write_reserved
+            : (current.solo_req_reserved ?? 0);
     const granted = Math.min(quantum, cap - currentReserved);
     if (granted <= 0) {
       let reason: GrantDenyReason = 'CAP_REACHED';
@@ -304,9 +412,21 @@ export class LeaseManager {
     const reqDelta = resource === 'requests' ? '?1' : '0';
     const readDelta = resource === 'rows_read' ? '?1' : '0';
     const writeDelta = resource === 'rows_written' ? '?1' : '0';
+    const soloDelta = resource === 'solo_requests' ? '?1' : '0';
     const maxExpr = `MAX((req_reserved + ${reqDelta}) * 1.0 / ${REQUESTS_LIMIT},
                     (read_reserved + ${readDelta}) * 1.0 / ${ROWS_READ_LIMIT},
-                    (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) * 1.0 / ${ROWS_WRITTEN_LIMIT})`;
+                    (write_reserved + ${writeDelta} + alarm_write_used + ledger_writes + 1) * 1.0 / ${ROWS_WRITTEN_LIMIT},
+                    (solo_req_reserved + ${soloDelta}) * 1.0 / ${REQUESTS_LIMIT})`;
+
+    // Phase 7 Wave 2: the guarded UPDATE also refuses to grant when the L1 watchdog's
+    // account-wide external ratio has opened the breaker (>=85% limit, >=95% paused).
+    const wd = this.externalRatioFor(day);
+    const extBlocked = wd.ratio >= LOAD_LIMIT_RATIO;
+    if (extBlocked) {
+      const ledger = this.readRow(day)!;
+      return { granted: false, reason: 'STATE_BLOCKED', quantum, ledger };
+    }
+    const extLiteral = Number(wd.ratio).toFixed(6);
 
     const row = queryOne<QuotaRow>(
       this.sql,
@@ -316,9 +436,9 @@ export class LeaseManager {
          active_leases = active_leases + 1,
          updated_at = ?2,
          state = CASE
-           WHEN ${maxExpr} >= ${LOAD_PAUSED_RATIO} THEN 'paused'
-           WHEN ${maxExpr} >= ${LOAD_LIMIT_RATIO} THEN 'limit'
-           WHEN ${maxExpr} >= ${LOAD_WARN_RATIO} THEN 'warn'
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_PAUSED_RATIO} THEN 'paused'
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_LIMIT_RATIO} THEN 'limit'
+           WHEN MAX(${maxExpr}, ${extLiteral}) >= ${LOAD_WARN_RATIO} THEN 'warn'
            ELSE 'ok'
          END
        WHERE day_utc = ?3
@@ -334,7 +454,7 @@ export class LeaseManager {
     );
 
     if (row) {
-      const ledger = toLedgerView(row);
+      const ledger = toLedgerView(row, wd.ratio, wd.state);
       const lease = new QuotaLease(resource, day, granted, t, t + LEASE_TTL_SECONDS);
       return { granted: true, quantum: granted, lease, ledger };
     }
@@ -376,7 +496,10 @@ export class LeaseManager {
       t,
       day,
     );
-    if (row) return { ok: true, ledger: toLedgerView(row) };
+    if (row) {
+      const wd = this.externalRatioFor(day);
+      return { ok: true, ledger: toLedgerView(row, wd.ratio, wd.state) };
+    }
     return { ok: false, ledger: this.readRow(day)! };
   }
 }
@@ -418,6 +541,9 @@ export class EdgeQuotaClient {
   private ledger: QuotaLedgerView | null = null;
   private deniedUntil = 0;
   private deniedLoad: LoadState | null = null;
+  /** Solo-budget denial is isolated: exhausting `solo_requests` never opens the main breaker. */
+  private soloDeniedUntil = 0;
+  private soloDeniedLoad: LoadState | null = null;
   private readonly grantFn: GrantRpc;
   private readonly now: () => number;
   private readonly jitter: () => number;
@@ -442,7 +568,7 @@ export class EdgeQuotaClient {
     const now = this.now();
     if (now < this.deniedUntil && this.deniedLoad) return this.deniedLoad;
     const fresh = this.freshLedger(now);
-    if (fresh) return computeLoadState(fresh);
+    if (fresh) return computeLoadState(fresh, fresh.external_ratio ?? 0);
     return 'ok';
   }
 
@@ -480,7 +606,18 @@ export class EdgeQuotaClient {
   }
 
   private async acquireInner(resource: QuotaResource, now: number, day: string): Promise<AcquireResult> {
-    if (now < this.deniedUntil && this.deniedLoad) {
+    const isSolo = resource === 'solo_requests';
+    if (isSolo && now < this.soloDeniedUntil && this.soloDeniedLoad) {
+      // Solo cap is exhausted locally — never touches the main circuit breaker or the DO.
+      return {
+        ok: false,
+        load: this.soloDeniedLoad,
+        ledger: this.ledger,
+        retryAfterSeconds: Math.max(1, this.soloDeniedUntil - now),
+        reason: 'SOLO_CAP_REACHED',
+      };
+    }
+    if (!isSolo && now < this.deniedUntil && this.deniedLoad) {
       return {
         ok: false,
         load: this.deniedLoad,
@@ -490,7 +627,7 @@ export class EdgeQuotaClient {
       };
     }
     if (this.ledger && this.ledger.day_utc === day) {
-      const state = computeLoadState(this.ledger);
+      const state = computeLoadState(this.ledger, this.ledger.external_ratio ?? 0);
       if (state === 'limit' || state === 'shed' || state === 'paused') {
         // Breaker is open — do NOT call the DO.
         return { ok: false, load: state, ledger: this.ledger, retryAfterSeconds: this.retryAfter(now), reason: 'STATE_BLOCKED' };
@@ -509,12 +646,17 @@ export class EdgeQuotaClient {
     if (outcome.granted) {
       const lease = new QuotaLease(resource, day, outcome.quantum ?? QUANTA[resource], now, now + LEASE_TTL_SECONDS);
       this.leases.set(resource, lease);
-      this.deniedUntil = 0;
-      this.deniedLoad = null;
+      if (isSolo) {
+        this.soloDeniedUntil = 0;
+        this.soloDeniedLoad = null;
+      } else {
+        this.deniedUntil = 0;
+        this.deniedLoad = null;
+      }
       return { ok: true, load: this.currentLoad(), ledger: this.ledger, retryAfterSeconds: 0, lease };
     }
 
-    const ledgerLoad = this.ledger ? computeLoadState(this.ledger) : null;
+    const ledgerLoad = this.ledger ? computeLoadState(this.ledger, this.ledger.external_ratio ?? 0) : null;
     const load: LoadState =
       outcome.reason === 'LEDGER_UNAVAILABLE'
         ? 'limit'
@@ -522,6 +664,11 @@ export class EdgeQuotaClient {
           ? ledgerLoad
           : 'limit';
     const retryAfter = this.retryAfter(now);
+    if (isSolo) {
+      this.soloDeniedLoad = load;
+      this.soloDeniedUntil = now + retryAfter;
+      return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? 'CAP_REACHED' };
+    }
     this.deniedLoad = load;
     this.deniedUntil = now + retryAfter;
     return { ok: false, load, ledger: this.ledger, retryAfterSeconds: retryAfter, reason: outcome.reason ?? 'CAP_REACHED' };
@@ -533,6 +680,15 @@ export class EdgeQuotaClient {
     if (!lease) return false;
     if (lease.isExpired(this.now())) return false;
     return lease.consume(units);
+  }
+
+  /** Consume up to `units` from the lease, returning how many were actually consumed. */
+  consumeUpTo(resource: QuotaResource, units: number): number {
+    const lease = this.leases.get(resource);
+    if (!lease || lease.isExpired(this.now())) return 0;
+    const n = Math.max(0, Math.min(units, lease.remaining));
+    if (n > 0 && !lease.consume(n)) return 0;
+    return n;
   }
 
   /** Local refund after a guarded operation aborts before doing the work. */
@@ -556,9 +712,22 @@ export function quotaFailureCode(load: LoadState): 'E-1102' | 'E-1107' {
   return load === 'paused' ? 'E-1107' : 'E-1102';
 }
 
+/**
+ * Parse `LEASE_CEILING_RATIO` from env. Default 0.65; `0.59` is the
+ * `both + Alarm-Boost` ceiling (blueprint §6.7). Anything outside [0.59, 0.65]
+ * fails safe down to 0.59 (never above 0.65 ⇒ never above the 77% lock).
+ */
+export function parseLeaseCeilingRatio(raw: string | undefined | null): number {
+  if (raw === undefined || raw === null || raw === '') return LEASE_CEILING_RATIO;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || n > LEASE_CEILING_RATIO) return LEASE_RATIO_BOTH_BOOST;
+  if (n < LEASE_RATIO_BOTH_BOOST) return LEASE_RATIO_BOTH_BOOST;
+  return n;
+}
+
 /** Ceiling proof helper: maximum rows_written the node can ever consume per UTC day. */
-export function maxDailyRowsWritten(): number {
-  return ROWS_WRITTEN_LEASE_CAP + RING_FENCE_ALARM + LEDGER_WRITE_CEILING;
+export function maxDailyRowsWritten(ratio: number = LEASE_CEILING_RATIO): number {  const writeCap = ratio === LEASE_CEILING_RATIO ? ROWS_WRITTEN_LEASE_CAP : Math.floor(ROWS_WRITTEN_LIMIT * ratio);
+  return writeCap + RING_FENCE_ALARM + LEDGER_WRITE_CEILING;
 }
 
 export function assertCeilingLocks(): void {
@@ -569,14 +738,33 @@ export function assertCeilingLocks(): void {
     throw new Error('load thresholds drifted from #554/#555 lock (ok<65 · warn>=65 · limit>=85 · paused>=95)');
   }
   if (LEASE_CEILING_RATIO !== 0.65) throw new Error('LEASE_CEILING_RATIO must be 0.65');
+  if (LEASE_RATIO_BOTH_BOOST !== 0.59) throw new Error('LEASE_RATIO_BOTH_BOOST must be 0.59');
   if (maxDailyRowsWritten() !== 76_950) throw new Error('rows_written ceiling composition drifted');
   if (maxDailyRowsWritten() >= 0.77 * ROWS_WRITTEN_LIMIT) throw new Error('ceiling must stay <= 77%');
+  // both + Alarm-Boost: 59% lease (59,000) + ring fence (11,520) + ledger (430) + boost writes (5,856) = 76,806 ≤ 77%.
+  if (maxDailyRowsWritten(LEASE_RATIO_BOTH_BOOST) !== 70_950) throw new Error('both+boost rows_written ceiling drifted');
+  if (maxDailyRowsWritten(LEASE_RATIO_BOTH_BOOST) + 5_856 !== 76_806) throw new Error('both+boost ceiling composition drifted');
+  if (maxDailyRowsWritten(LEASE_RATIO_BOTH_BOOST) + 5_856 >= 0.77 * ROWS_WRITTEN_LIMIT) {
+    throw new Error('both+boost ceiling must stay <= 77%');
+  }
   if (DAILY_LIMITS.rows_read !== 5_000_000) throw new Error('rows_read lock drifted');
   if (LEASE_CAPS.rows_written !== 65_000 || LEASE_CAPS.requests !== 65_000 || LEASE_CAPS.rows_read !== 3_250_000) {
     throw new Error('lease caps drifted');
   }
+  if (LEASE_CAPS.solo_requests !== 6_500) throw new Error('solo lease cap drifted');
   if (RING_FENCE_ALARM !== 11_520) throw new Error('ring fence drifted');
-  if (QUANTA.requests !== 2500 || QUANTA.rows_read !== 10000 || QUANTA.rows_written !== 1000) {
+  if (QUANTA.requests !== 2500 || QUANTA.rows_read !== 10000 || QUANTA.rows_written !== 1000 || QUANTA.solo_requests !== 500) {
     throw new Error('lease quanta drifted');
   }
+  const caps59 = leaseCapsForRatio(LEASE_RATIO_BOTH_BOOST);
+  if (caps59.requests !== 59_000 || caps59.rows_written !== 59_000 || caps59.rows_read !== 2_950_000) {
+    throw new Error('both+boost lease caps drifted');
+  }
+  let threw = false;
+  try {
+    leaseCapsForRatio(0.66);
+  } catch {
+    threw = true;
+  }
+  if (!threw) throw new Error('leaseCapsForRatio must reject ratios above 0.65');
 }

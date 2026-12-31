@@ -68,7 +68,7 @@ function postSubmit(body: Uint8Array, headers: Record<string, string> = {}): Req
 
 function assertCommonHeaders(res: Response): void {
   expect(res.headers.get('x-lec-load')).toMatch(/^(ok|warn|limit|shed)$/);
-  expect(res.headers.get('x-lec-quota')).toMatch(/^read=\d+;write=\d+;req=\d+;reset=\d+$/);
+  expect(res.headers.get('x-lec-quota')).toMatch(/^read=\d+;write=\d+;req=\d+;solo=\d+;reset=\d+$/);
   expect(res.headers.get('x-lec-genesis')).toMatch(/^[0-9a-f]{64}$/);
   expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
   expect(res.headers.get('x-content-type-options')).toBe('nosniff');

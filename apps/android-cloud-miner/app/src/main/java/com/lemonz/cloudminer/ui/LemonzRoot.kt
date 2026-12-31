@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Security
@@ -41,6 +42,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.lemonz.cloudminer.feature.cloud.CloudFlow
+import com.lemonz.cloudminer.feature.cloud.CloudViewModel
 import com.lemonz.cloudminer.feature.dashboard.DashboardScreen
 import com.lemonz.cloudminer.feature.dashboard.MinerViewModel
 import com.lemonz.cloudminer.feature.leases.LeasesScreen
@@ -55,10 +59,11 @@ private val TABS = listOf(
     Tab("Leases", Icons.Filled.CloudQueue),
     Tab("Payouts", Icons.Filled.AccountBalanceWallet),
     Tab("Security", Icons.Filled.Security),
+    Tab("Cloud", Icons.Filled.CloudUpload),
 )
 
 @Composable
-fun LemonzRoot(vm: MinerViewModel) {
+fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
     val state by vm.ui.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     // Privacy lock: backgrounding (ON_STOP) hides the session behind a uniform veil until
@@ -133,7 +138,7 @@ fun LemonzRoot(vm: MinerViewModel) {
                         onCancelAddressChange = { vm.cancelAddressChange() },
                         onRefresh = { vm.refreshNow() },
                     )
-                    else -> {
+                    else -> if (tab == 3) {
                         val pins = remember(state.configSequence, state.transportBlockedCode) { vm.pinCheck() }
                         val cooldown = remember(state.configSequence) { vm.pinCooldown() }
                         val ohttp = remember { vm.ohttpAvailable() }
@@ -145,6 +150,8 @@ fun LemonzRoot(vm: MinerViewModel) {
                             ohttpAvailable = ohttp,
                             onRefreshPins = { vm.refreshPins() },
                         )
+                    } else {
+                        CloudFlow(cloudVm)
                     }
                 }
             }

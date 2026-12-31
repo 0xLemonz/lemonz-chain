@@ -382,7 +382,34 @@ export function recordNctSubtree(
 }
 
 /** Record one appended NCT leaf (`nct_leaves` row). */
-export type NctLeafSource = 'mint' | 'shielded_tx' | 'shield';
+/**
+ * Phase 14C — extended leaf provenance. Legacy (`mint`, `shielded_tx`, `shield`) plus
+ * MASP v3 (`masp_tx` = LECS3 outputs, `mint_v3` = LECM3 faucet / LECMA1 mint outputs,
+ * `swap_lp` = future batch-AMM outputs, `coinbase_shielded` = reserved future subsidy).
+ */
+export type NctLeafSource =
+  | 'mint'
+  | 'shielded_tx'
+  | 'shield'
+  | 'masp_tx'
+  | 'mint_v3'
+  | 'swap_lp'
+  | 'coinbase_shielded';
+
+/** Canonical `nct_leaves.source` CHECK value list (mirrors the atomic migration DDL). */
+export const NCT_LEAF_SOURCES: readonly NctLeafSource[] = [
+  'mint',
+  'shielded_tx',
+  'shield',
+  'masp_tx',
+  'mint_v3',
+  'swap_lp',
+  'coinbase_shielded',
+] as const;
+
+export function isNctLeafSource(v: unknown): v is NctLeafSource {
+  return typeof v === 'string' && (NCT_LEAF_SOURCES as readonly string[]).includes(v);
+}
 
 export function recordNctLeaf(
   sql: SqlStorageLike,
@@ -393,7 +420,7 @@ export function recordNctLeaf(
   }
   if (leaf.cm.length !== 32) throw new RangeError('recordNctLeaf: cm must be 32 bytes');
   if (leaf.txid.length !== 32) throw new RangeError('recordNctLeaf: txid must be 32 bytes');
-  if (leaf.source !== 'mint' && leaf.source !== 'shielded_tx' && leaf.source !== 'shield') {
+  if (!isNctLeafSource(leaf.source)) {
     throw new RangeError('recordNctLeaf: bad source');
   }
   sql.exec(
@@ -427,21 +454,27 @@ export function listNctLeaves(sql: SqlStorageLike, from: number, limit: number):
     leaf_index: Number(r.leaf_index),
     cm_hex: toHex(toBytes(r.cm)),
     height: Number(r.height),
-    source: r.source === 'mint' ? 'mint' : r.source === 'shield' ? 'shield' : 'shielded_tx',
+    source: isNctLeafSource(r.source) ? r.source : 'shielded_tx',
     txid_hex: toHex(toBytes(r.txid)),
   }));
 }
 
-/** Phase 9 Wave 2A — leaf provenance counters (`mint` / `shielded_tx` / `shield`). */
-export function countNctLeavesBySource(sql: SqlStorageLike): Record<NctLeafSource, number> {
-  const out: Record<NctLeafSource, number> = { mint: 0, shielded_tx: 0, shield: 0 };
+/**
+ * Phase 9 Wave 2A — leaf provenance counters. The three legacy keys (`mint`,
+ * `shielded_tx`, `shield`) are always present (including zero); MASP v3 keys appear only
+ * when non-zero so legacy views keep their exact shape.
+ */
+export function countNctLeavesBySource(
+  sql: SqlStorageLike,
+): { mint: number; shielded_tx: number; shield: number } & Partial<Record<NctLeafSource, number>> {
+  const out = { mint: 0, shielded_tx: 0, shield: 0 } as { mint: number; shielded_tx: number; shield: number } & Partial<
+    Record<NctLeafSource, number>
+  >;
   for (const r of queryAll<{ source: string; c: number }>(
     sql,
     `SELECT source, COUNT(*) AS c FROM nct_leaves GROUP BY source`,
   )) {
-    if (r.source === 'mint' || r.source === 'shielded_tx' || r.source === 'shield') {
-      out[r.source] = Number(r.c);
-    }
+    if (isNctLeafSource(r.source) && Number(r.c) > 0) out[r.source] = Number(r.c);
   }
   return out;
 }

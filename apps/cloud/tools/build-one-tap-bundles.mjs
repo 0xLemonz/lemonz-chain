@@ -66,7 +66,11 @@ function wasmExternalPlugin() {
     name: 'lec-wasm-external',
     setup(b) {
       b.onResolve({ filter: /\.wasm$/ }, (args) => ({
-        path: args.path.endsWith('lec_groth16_gate_v2.wasm') ? './gate_v2.wasm' : './gate.wasm',
+        path: args.path.endsWith('lec_groth16_gate_v3.wasm')
+          ? './gate_v3.wasm'
+          : args.path.endsWith('lec_groth16_gate_v2.wasm')
+            ? './gate_v2.wasm'
+            : './gate.wasm',
         external: true,
       }));
     },
@@ -126,7 +130,7 @@ function workerDescriptor(kind, files) {
       ...base,
       name: 'lec-node',
       main: 'node/worker.mjs',
-      modules: ['node/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm'],
+      modules: ['node/worker.mjs', 'node/gate.wasm', 'node/gate_v2.wasm', 'node/gate_v3.wasm'],
       durable_objects: [{ binding: 'CHAIN_DO', class_name: 'ChainDO', sqlite: true }],
       crons: ['*/15 * * * *'],
       vars_required: [
@@ -138,7 +142,7 @@ function workerDescriptor(kind, files) {
         'LEC_STORAGE',
         'NODE_ID',
       ],
-      vars_optional: ['LEASE_CEILING_RATIO', 'CF_ACCOUNT_ID', 'FAILOVER_URL', 'PVK_SHA256', 'EXPECTED_PVK_SHA256', 'NODE_PUBLIC_URL', 'NODE_OPERATOR_ID', 'NODE_CAPABILITIES', 'NODE_SOLO_ENABLED', 'PEERS_CACHE_TTL_SECONDS'],
+      vars_optional: ['LEASE_CEILING_RATIO', 'CF_ACCOUNT_ID', 'FAILOVER_URL', 'PVK_SHA256', 'EXPECTED_PVK_SHA256', 'NODE_PUBLIC_URL', 'NODE_OPERATOR_ID', 'NODE_CAPABILITIES', 'NODE_SOLO_ENABLED', 'PEERS_CACHE_TTL_SECONDS', 'SHIELDED_ONLY_HEIGHT', 'TESTNET_FAUCET_ENABLED'],
       secrets_required: [],
       secrets_optional: ['NODE_KEY', 'NODE_SIGNING_KEY', 'CF_ANALYTICS_TOKEN', 'DATABASE_URL', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'],
     };
@@ -165,6 +169,7 @@ async function buildInto(outDir) {
   await bundleJs('src/entry.ts', path.join(outDir, 'node', 'worker.mjs'));
   copyFileSync(path.join(ROOT, 'wasm', 'lec_groth16_gate.wasm'), path.join(outDir, 'node', 'gate.wasm'));
   copyFileSync(path.join(ROOT, 'wasm', 'lec_groth16_gate_v2.wasm'), path.join(outDir, 'node', 'gate_v2.wasm'));
+  copyFileSync(path.join(ROOT, 'wasm', 'lec_groth16_gate_v3.wasm'), path.join(outDir, 'node', 'gate_v3.wasm'));
   await bundleJs('src/miner-entry.ts', path.join(outDir, 'miner', 'worker.mjs'));
 
   const relFiles = listFilesRel(outDir);

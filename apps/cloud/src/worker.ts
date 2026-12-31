@@ -156,6 +156,35 @@ import {
 } from './shielded-v2';
 import { EMPTY_ROOT_BN254_HEX } from './poseidon-bn254';
 import {
+  LECMA1_MEDIA_TYPE,
+  LECMA1_MAX_BYTES,
+  LECMA1_OP_CREATE_ASSET,
+  LECM3_MAGIC,
+  LECM3_MEDIA_TYPE,
+  LECM3_MEDIA_TYPE_ALIAS,
+  LECM3_MAX_BUNDLE_BYTES,
+  LECS3_MEDIA_TYPE,
+  LECS3_MAX_BUNDLE_BYTES,
+  MAX_MASP_PROOFS_PER_BLOCK,
+  SHIELDED_FAUCET_DRIP_LEM as MASP_V3_FAUCET_DRIP_LEM,
+  ShieldedV3Verifier,
+  computeVoucherDigestV3,
+  hasLecma1Magic,
+  hasLecm3Magic,
+  hasLecs3Magic,
+  parseLecma1,
+  parseLecm3,
+  parseLecs3,
+  shieldedV3GateError,
+  signVoucherMessageV3,
+  verifyLecm3VoucherSignature,
+  verifyLecma1Signature,
+  voucherSignMessageV3,
+  type ParsedLecma1,
+  type ParsedLecm3,
+  type ParsedLecs3,
+} from './shielded-v3';
+import {
   MAX_SHIELDED_FAUCET_BODY_BYTES,
   SHIELDED_FAUCET_DRIP_LEM,
   SHIELDED_LEAVES_DEFAULT_LIMIT,
@@ -220,6 +249,26 @@ export const SUBMIT_ALLOWED_CONTENT_TYPES = [
   'application/lecs2',
   'application/lecunshield2',
   // Phase 10 Wave 2A — token factory (`LECTK1`) and AMM (`LECAMM1`) public txs.
+  'application/lectk1',
+  'application/lecamm1',
+  'application/lecb1',
+  'application/lec-action-bundle',
+  'application/octet-stream',
+  // Phase 14C — MASP v3 media types (strict media ↔ magic, 413 before body/magic).
+  'application/lecs3',
+  'application/lecm3',
+  'application/lecmint3',
+  'application/lecma1',
+] as const;
+
+/** Phase 14C — legacy media types that answer `410 E-1116` at/after `SHIELDED_ONLY_HEIGHT`. */
+export const LEGACY_SUBMIT_MEDIA_TYPES = [
+  'application/lecs1',
+  'application/lect1',
+  'application/lecshield1',
+  'application/lecs2',
+  'application/lecunshield2',
+  'application/lecunshield1',
   'application/lectk1',
   'application/lecamm1',
   'application/lecb1',
@@ -314,6 +363,8 @@ export interface WorkerEnv {
   GATE_WASM_MODULE?: WebAssembly.Module | null;
   /** Phase 9B Wave 2B — compiled `lec_groth16_gate_v2.wasm` (zero imports, v2 VK pins). */
   GATE_V2_WASM_MODULE?: WebAssembly.Module | null;
+  /** Phase 14C — compiled `lec_groth16_gate_v3.wasm` (zero imports, MASP v3 VK pins). */
+  GATE_V3_WASM_MODULE?: WebAssembly.Module | null;
   PINNED_VERIFIER_KEYS?: PinnedCircuitKey[] | null;
   PINNED_VK_2_B64?: string;
   PINNED_VK_2_SHA256?: string;
@@ -517,6 +568,42 @@ async function doRpc(
   return { status: res.status, body };
 }
 
+/**
+ * Phase 14C — `410 E-1116 SHIELDED_ONLY_CHAIN` gate for the legacy public endpoints.
+ * The ChainDO is authoritative: `/internal/cutover` reports `next_block_cutover`
+ * (`tip_height + 1 >= SHIELDED_ONLY_HEIGHT`) and the edge maps it to `410 GONE`.
+ * Short-TTL per-isolate cache (5 s) so a flood of legacy POSTs never hits the DO.
+ */
+const cutoverCache = new Map<string, { atMs: number; next: boolean; height: number }>();
+const CUTOVER_CACHE_TTL_MS = 5000;
+
+export function resetCutoverCacheForTest(): void {
+  cutoverCache.clear();
+}
+
+async function assertLegacyEndpointOpen(env: WorkerEnv, what: string): Promise<void> {
+  const key = isolateKeyOf(env);
+  const nowMs = Date.now();
+  let c = cutoverCache.get(key);
+  if (!c || nowMs - c.atMs > CUTOVER_CACHE_TTL_MS) {
+    const r = await doRpc(env, '/internal/cutover');
+    if (r.status !== 200) throw mapDoError(r);
+    const body = (r.body ?? {}) as { shielded_only_height?: number; next_block_cutover?: boolean };
+    c = {
+      atMs: nowMs,
+      next: body.next_block_cutover === true,
+      height: body.shielded_only_height ?? 0,
+    };
+    cutoverCache.set(key, c);
+  }
+  if (c.next) {
+    throw new LecError(
+      'E-1116',
+      `SHIELDED_ONLY_CHAIN: ${what} is permanently closed at/after SHIELDED_ONLY_HEIGHT ${c.height} — use the private MASP v3 endpoints`,
+    );
+  }
+}
+
 function quotaClientFor(env: WorkerEnv): EdgeQuotaClient {
   const key = isolateKeyOf(env);
   currentQuotaEnvs.set(key, env);
@@ -566,6 +653,8 @@ export function resetAllIsolateState(): void {
   verifierCache.clear();
   shieldedVerifierCache.clear();
   shieldedV2VerifierCache.clear();
+  shieldedV3VerifierCache.clear();
+  cutoverCache.clear();
   selfRegistryCache = null;
   resetSigningKeyCache();
 }
@@ -652,6 +741,8 @@ export type ResolvedVerifier =
 let isolateGateWasm: WebAssembly.Module | null = null;
 /** Phase 9B Wave 2B — isolate-level `lec_groth16_gate_v2.wasm` module (v2 gate). */
 let isolateGateV2Wasm: WebAssembly.Module | null = null;
+/** Phase 14C — isolate-level `lec_groth16_gate_v3.wasm` module (MASP v3 gate). */
+let isolateGateV3Wasm: WebAssembly.Module | null = null;
 /**
  * Suçuk #636 / Jack #637 (P0): workerd hands every invocation a fresh `env` proxy, so
  * the old `WeakMap<object, …>` keyed by `env` missed on every request and rebuilt the
@@ -709,10 +800,17 @@ export function injectGateV2Wasm<T extends object>(env: T, mod: WebAssembly.Modu
   return env;
 }
 
+/** Phase 14C — production entry registers the MASP v3 gate wasm module once per isolate. */
+export function injectGateV3Wasm<T extends object>(env: T, mod: WebAssembly.Module): T {
+  isolateGateV3Wasm = mod;
+  return env;
+}
+
 /** Test helper: clear the isolate-level injected wasm module. */
 export function clearInjectedGateWasmForTest(): void {
   isolateGateWasm = null;
   isolateGateV2Wasm = null;
+  isolateGateV3Wasm = null;
 }
 
 function keysFromEnvVars(env: WorkerEnv): PinnedCircuitKey[] | null {
@@ -882,6 +980,51 @@ export function resolveShieldedV2Verifier(env: WorkerEnv): Promise<ResolvedShiel
       if (oldest !== undefined) shieldedV2VerifierCache.delete(oldest);
     }
     shieldedV2VerifierCache.set(key, cached);
+  }
+  return cached;
+}
+
+// ───────────────────────────── Shielded v3 (`LECS3`/`LECM3`) verifier resolution (Phase 14C) ─────────────────────────────
+
+export type ResolvedShieldedV3Verifier =
+  | { kind: 'wasm'; verifier: ShieldedV3Verifier }
+  | { kind: 'failed'; message: string }
+  | { kind: 'none' };
+
+/**
+ * Module-level (per isolate — **NEVER `WeakMap(env)`**: workerd hands every invocation a
+ * fresh `env` proxy) cache of the MASP v3 gate-v3 verifier, keyed by a stable string.
+ */
+const shieldedV3VerifierCache = new Map<string, Promise<ResolvedShieldedV3Verifier>>();
+
+function shieldedV3VerifierCacheKey(env: WorkerEnv): string | null {
+  const mod = env.GATE_V3_WASM_MODULE ?? isolateGateV3Wasm ?? null;
+  if (!mod) return null;
+  return `${isolateKeyOf(env)}|mod=${wasmModuleId(mod)}|shielded-v3`;
+}
+
+/** Resolve the dedicated `lec_groth16_gate_v3.wasm` verifier (embedded pinned vk2_v3 / vk_mint_v3). */
+export function resolveShieldedV3Verifier(env: WorkerEnv): Promise<ResolvedShieldedV3Verifier> {
+  const mod = env.GATE_V3_WASM_MODULE ?? isolateGateV3Wasm ?? null;
+  if (!mod) return Promise.resolve({ kind: 'none' });
+  const key = shieldedV3VerifierCacheKey(env)!;
+  let cached = shieldedV3VerifierCache.get(key);
+  if (!cached) {
+    cached = (async (): Promise<ResolvedShieldedV3Verifier> => {
+      try {
+        const verifier = await ShieldedV3Verifier.create(mod);
+        return { kind: 'wasm', verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'shielded_v3_verifier_unavailable', message }));
+        return { kind: 'failed', message };
+      }
+    })();
+    if (shieldedV3VerifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = shieldedV3VerifierCache.keys().next().value;
+      if (oldest !== undefined) shieldedV3VerifierCache.delete(oldest);
+    }
+    shieldedV3VerifierCache.set(key, cached);
   }
   return cached;
 }
@@ -1394,6 +1537,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/turnstile' ||
           path === '/v1/fee-schedule' ||
           path === '/v1/shielded/params' ||
+          path === '/v1/shielded/v3/params' ||
           path === '/v1/shielded/status' ||
           path === '/v1/shielded/leaves' ||
           path === '/v1/public/account' ||
@@ -1409,7 +1553,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
           /^\/v1\/headers\/\d+$/.test(path) ||
           path === '/v1/faucet/balance')) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/faucet/shielded' || path === '/v1/tokens/icon' || path === '/v1/checkpoint' || path === '/v1/sync'));
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet' || path === '/v1/faucet/voucher' || path === '/v1/faucet/shielded' || path === '/v1/tokens/icon' || path === '/v1/checkpoint' || path === '/v1/sync'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -1424,7 +1568,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     // Testnet-only faucet gate: fail-closed (404, zero quota leases) unless the node
     // explicitly opted in with TESTNET_FAUCET_ENABLED=1 on a testnet CHAIN_ID.
-    if ((path === '/v1/faucet' || path === '/v1/faucet/balance' || path === '/v1/faucet/shielded') && !isFaucetEnabled(env)) {
+    if ((path === '/v1/faucet' || path === '/v1/faucet/balance' || path === '/v1/faucet/shielded' || path === '/v1/faucet/voucher') && !isFaucetEnabled(env)) {
       const err = new LecError('E-0404', FAUCET_DISABLED_MESSAGE);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
@@ -1491,6 +1635,17 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
     quota.consume('requests', 1);
 
     headerCtx = baseCtx();
+
+    // Phase 14C — Shielded-Only `410 E-1116` gate for the legacy public user endpoints.
+    // The DO is authoritative (`/internal/cutover`): at/after `SHIELDED_ONLY_HEIGHT` every
+    // legacy route answers `410 GONE` with `E-1116 SHIELDED_ONLY_CHAIN`.
+    const legacyGatedGet =
+      (path === '/v1/public/account' || path === '/v1/faucet/balance') && method === 'GET';
+    const legacyGatedPost =
+      (path === '/v1/faucet' || path === '/v1/faucet/shielded') && method === 'POST';
+    if (legacyGatedGet || legacyGatedPost) {
+      await assertLegacyEndpointOpen(env, `${method} ${path}`);
+    }
 
     // 5) Routes.
     // ---- /v1/tip ----
@@ -1617,6 +1772,19 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
+    // ---- GET /v1/shielded/v3/params — Phase 14C pinned MASP v3 params + cutover state ----
+    if (method === 'GET' && path === '/v1/shielded/v3/params') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, '/internal/shielded/v3/params');
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
     // ---- GET /v1/shielded/status — live shielded chain + mempool status (Phase 8B Wave 3) ----
     if (method === 'GET' && path === '/v1/shielded/status') {
       const readLease = await quota.acquire('rows_read');
@@ -1660,6 +1828,71 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+    // ---- POST /v1/faucet/voucher — Phase 14C MASP v3 faucet voucher (D-12) ----
+    // Client-blind: returns `{nonce, value_lem, expiry_height, faucet_pk, voucher_sig}`
+    // which the wallet proves into a `LECM3` bundle. Zero request logging beyond the
+    // standard method/path/status line.
+    if (method === 'POST' && path === '/v1/faucet/voucher') {
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > 256) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: voucher body ${declared} exceeds 256 B`);
+        }
+      }
+      await readBodyCapped(request, 256);
+      let seed: Uint8Array | null = null;
+      try {
+        seed = resolveFaucetSeed(env);
+      } catch (err) {
+        throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!seed) {
+        throw new LecError('E-1103', 'FAUCET_OPERATOR_KEY_UNCONFIGURED: faucet signing key is not configured');
+      }
+      const stateRes = await doRpc(env, '/internal/finality-state');
+      if (stateRes.status !== 200) throw mapDoError(stateRes);
+      const chainState = stateRes.body as { genesis_hash?: string };
+      if (!chainState.genesis_hash || !/^[0-9a-f]{64}$/i.test(chainState.genesis_hash)) {
+        throw new LecError('E-1102', 'GENESIS_UNAVAILABLE: chain genesis hash unavailable for the faucet voucher');
+      }
+      const cutRes = await doRpc(env, '/internal/cutover');
+      if (cutRes.status !== 200) throw mapDoError(cutRes);
+      const cut = cutRes.body as { tip_height?: number };
+      const tipHeight = typeof cut.tip_height === 'number' ? cut.tip_height : 0;
+      const rand = new Uint8Array(8);
+      crypto.getRandomValues(rand);
+      let nonce = 0n;
+      for (let i = 7; i >= 0; i--) nonce = (nonce << 8n) | BigInt(rand[i]!);
+      nonce &= (1n << 63n) - 1n;
+      if (nonce === 0n) nonce = 1n;
+      const valueLem = MASP_V3_FAUCET_DRIP_LEM;
+      const expiryHeight = BigInt(tipHeight + 720);
+      const genesis = fromHex(chainState.genesis_hash.toLowerCase());
+      const voucherDigest = computeVoucherDigestV3(genesis, nonce, valueLem, expiryHeight);
+      const signMsg = voucherSignMessageV3(voucherDigest);
+      const voucherSig = await signVoucherMessageV3(seed, signMsg);
+      const { publicKeyHex } = await getCachedSigningKey(seed);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        jsonResponse(
+          200,
+          {
+            ok: true,
+            nonce: nonce.toString(),
+            value_lem: valueLem.toString(),
+            expiry_height: expiryHeight.toString(),
+            faucet_pk: publicKeyHex,
+            voucher_sig: toHex(voucherSig),
+            voucher_digest: toHex(voucherDigest),
+            voucher_sign_message: toHex(signMsg),
+          },
+          headerCtx,
+          { 'Cache-Control': 'no-store' },
+        ),
+        headerCtx,
+      );
     }
     // ---- POST /v1/faucet/shielded — Client-Blind Mint (Phase 8B Wave 7C-3) ----
     // Only `{"cm_hex":"<64 hex>"}` crosses the wire: the client computes the note
@@ -2161,6 +2394,11 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // binary wire types are accepted; JSON / text / form / missing ⇒ 415 before any
       // body read or DO call (the Pages proxies already enforced this; the edge did not).
       const submitCt = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      // Phase 14C — legacy media are permanently closed at/after `SHIELDED_ONLY_HEIGHT`
+      // (`410 E-1116 SHIELDED_ONLY_CHAIN`); check BEFORE reading any body bytes.
+      if ((LEGACY_SUBMIT_MEDIA_TYPES as readonly string[]).includes(submitCt)) {
+        await assertLegacyEndpointOpen(env, `POST /v1/submit (${submitCt})`);
+      }
       // Phase 9 Wave 2A (D-11/D-16) — Unshield (`z→t`) is fail-closed (501) until the
       // `ShieldedActionCircuit v2` recipient-binding circuit ships. Never a fake path.
       if (submitCt === LECUNSHIELD1_MEDIA_TYPE) {
@@ -2189,7 +2427,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
               ? LECTK1_SUBMIT_MAX_BYTES
               : submitCt === LECAMM1_MEDIA_TYPE
                 ? LECAMM1_SUBMIT_MAX_BYTES
-                : MAX_TX_BODY_BYTES;
+                : submitCt === LECS3_MEDIA_TYPE
+                  ? LECS3_MAX_BUNDLE_BYTES
+                  : submitCt === LECM3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE_ALIAS
+                    ? LECM3_MAX_BUNDLE_BYTES
+                    : submitCt === LECMA1_MEDIA_TYPE
+                      ? LECMA1_MAX_BYTES
+                      : MAX_TX_BODY_BYTES;
       const declared = request.headers.get('content-length');
       if (declared !== null) {
         const n = Number(declared);
@@ -2198,6 +2442,113 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         }
       }
       const buf = await readBodyCapped(request, bodyCap);
+      // Phase 14C — MASP v3 (`LECS3` / `LECM3` / `LECMA1`): strict media ↔ magic gate,
+      // cheap DO pre-check → signatures → **gate-v3 wasm** → DO pending reservation.
+      const isV3Media =
+        submitCt === LECS3_MEDIA_TYPE ||
+        submitCt === LECM3_MEDIA_TYPE ||
+        submitCt === LECM3_MEDIA_TYPE_ALIAS ||
+        submitCt === LECMA1_MEDIA_TYPE;
+      if (isV3Media || hasLecs3Magic(buf) || hasLecm3Magic(buf) || hasLecma1Magic(buf)) {
+        if (submitCt === LECS3_MEDIA_TYPE) {
+          if (!hasLecs3Magic(buf)) {
+            throw new LecError('E-1103', `MEDIA_MAGIC_MISMATCH: ${LECS3_MEDIA_TYPE} requires magic LECS3`);
+          }
+        } else if (submitCt === LECM3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE_ALIAS) {
+          if (!hasLecm3Magic(buf)) {
+            throw new LecError('E-1103', `MEDIA_MAGIC_MISMATCH: ${submitCt} requires magic LECM3`);
+          }
+        } else if (submitCt === LECMA1_MEDIA_TYPE) {
+          if (!hasLecma1Magic(buf)) {
+            throw new LecError('E-1103', `MEDIA_MAGIC_MISMATCH: ${LECMA1_MEDIA_TYPE} requires magic LECMA1`);
+          }
+        } else {
+          throw new LecError(
+            'E-1103',
+            `MEDIA_MAGIC_MISMATCH: MASP v3 item requires Content-Type ${LECS3_MEDIA_TYPE}, ${LECM3_MEDIA_TYPE} or ${LECMA1_MEDIA_TYPE}, got ${submitCt}`,
+          );
+        }
+        let lecs3: ParsedLecs3 | null = null;
+        let lecm3: ParsedLecm3 | null = null;
+        let lecma1: ParsedLecma1 | null = null;
+        if (hasLecs3Magic(buf)) lecs3 = parseLecs3(buf);
+        else if (hasLecm3Magic(buf)) lecm3 = parseLecm3(buf);
+        else lecma1 = parseLecma1(buf);
+        // 1) cheap DO pre-check BEFORE any gate work (anchors, nullifiers, cm, deadline,
+        //    voucher nonce, asset registry/cap, V3_NOT_ACTIVE).
+        const pre3 = await doRpc(env, '/internal/masp/precheck', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf) },
+        });
+        if (pre3.status !== 200) throw mapDoError(pre3);
+        const pre3Body = (pre3.body ?? {}) as { signer_pk_hex?: string | null; txid?: string; duplicate?: boolean };
+        // 2) signatures BEFORE the gate (Ed25519 only; cheap). Duplicate submissions
+        //    short-circuit quietly (idempotent-quiet, no gate work).
+        let sigVerified = false;
+        if (pre3Body.duplicate !== true) {
+        if (lecma1) {
+          if (lecma1.op === LECMA1_OP_CREATE_ASSET) {
+            const creatorPk = (lecma1.body as { creatorOtPk: Uint8Array }).creatorOtPk;
+            const sig = await verifyLecma1Signature(lecma1, creatorPk);
+            if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: LECMA1 ${sig.reason ?? 'signature invalid'}`);
+            sigVerified = true;
+          } else {
+            if (!pre3Body.signer_pk_hex) {
+              throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority is renounced or unknown', { httpStatus: 403 });
+            }
+            const sig = await verifyLecma1Signature(lecma1, fromHex(pre3Body.signer_pk_hex));
+            if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: LECMA1 ${sig.reason ?? 'signature invalid'}`);
+            sigVerified = true;
+          }
+        }
+        const chainGenesisHex = (env.GENESIS_HASH ?? headerCtx.genesisHash).toLowerCase();
+        if (lecm3) {
+          let opPk: string | null = null;
+          try {
+            opPk = await resolveFaucetOperatorPubkey(env);
+          } catch (err) {
+            if (err instanceof LecError) throw err;
+            throw new LecError('E-1103', `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (!opPk) {
+            throw new LecError('E-1103', 'FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot verify a LECM3 voucher without the pinned faucet operator pubkey');
+          }
+          const vs = await verifyLecm3VoucherSignature(lecm3, {
+            genesisHash: fromHex(chainGenesisHex),
+            operatorPubkeyHex: opPk,
+          });
+          if (!vs.ok) throw new LecError('E-1103', `PROOF_INVALID: LECM3 ${vs.reason ?? 'voucher signature invalid'}`);
+        }
+        // 3) real gate-v3 wasm verification (pinned vk2_v3 / vk_mint_v3).
+        let gate3: { ok: boolean; code: number; tag: string } = { ok: true, code: 0, tag: 'no_proof' };
+        const feeBundle = lecma1 && lecma1.op === LECMA1_OP_CREATE_ASSET ? parseLecs3((lecma1.body as { feeBundle: Uint8Array }).feeBundle) : null;
+        if (lecs3 || lecm3 || feeBundle) {
+          const srv3 = await resolveShieldedV3Verifier(env);
+          if (srv3.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+          if (srv3.kind === 'none') {
+            throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured');
+          }
+          if (lecs3) gate3 = srv3.verifier.verifyLecs3(lecs3);
+          else if (lecm3) gate3 = srv3.verifier.verifyLecm3(lecm3, fromHex(chainGenesisHex));
+          else if (feeBundle) gate3 = srv3.verifier.verifyLecs3(feeBundle);
+          if (!gate3.ok) throw shieldedV3GateError(gate3);
+        }
+        }
+        // 4) enqueue in ChainDO (pending reservations + idempotent txid).
+        const writeLease3 = await quota.acquire('rows_written');
+        if (!writeLease3.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease3, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r3 = await doRpc(env, '/internal/submit-masp', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, sig_verified: sigVerified, nowSec: nowOf(env) },
+        });
+        if (r3.status !== 202 && r3.status !== 200) throw mapDoError(r3);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r3.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
       // Phase 9B Wave 2B (D-10) — circuit-v2 `LECS2`: `application/lecunshield2` ⇔ exit
       // only (`unshield_amount_lem > 0`, action_kind 0x01); `application/lecs2` ⇔ z→z
       // only (`unshield_amount_lem == 0`, action_kind 0x00). `application/lecunshield1`
@@ -2761,6 +3112,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (parsedMints.length > 0 && !isFaucetEnabled(env)) {
         throw new LecError('E-1103', 'FAUCET_DISABLED: shielded mint in block but the testnet faucet is disabled');
       }
+      // Phase 14C — `LECBLK5` MASP v3 items: proof budget ≤ 2 and strict parse before DO.
+      const maspRaw = block.maspItems ?? [];
+      if (maspRaw.length > MAX_MASP_PROOFS_PER_BLOCK) {
+        throw new LecError(
+          'E-1115',
+          `BLOCK_CPU_BUDGET: block carries ${maspRaw.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+        );
+      }
       if (block.header.height > BigInt(Number.MAX_SAFE_INTEGER) || block.header.timestamp > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new LecError('E-1110', 'POW_INVALID: header height/timestamp outside the safe integer range');
       }
@@ -2791,7 +3150,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         nowSec: nowOf(env),
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShieldedAll.length + parsedMints.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShieldedAll.length + parsedMints.length + maspRaw.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -2856,6 +3215,34 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume('rows_written', 4);
+      // Phase 14C — every MASP v3 item in a `LECBLK5` block is re-verified at the edge
+      // through the real `lec_groth16_gate_v3.wasm` (pinned vk2_v3 / vk_mint_v3); a miner's
+      // word is never trusted.
+      if (maspRaw.length > 0) {
+        let srv3: Awaited<ReturnType<typeof resolveShieldedV3Verifier>> | null = null;
+        for (let i = 0; i < maspRaw.length; i++) {
+          const item = maspRaw[i]!;
+          if (hasLecma1Magic(item)) {
+            const lm = parseLecma1(item);
+            if (lm.op !== LECMA1_OP_CREATE_ASSET) continue; // RENOUNCE/TRANSFER carry no proof
+            if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
+            if (srv3.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+            if (srv3.kind === 'none') throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured');
+            const feeBundle = parseLecs3((lm.body as { feeBundle: Uint8Array }).feeBundle);
+            const g = srv3.verifier.verifyLecs3(feeBundle);
+            if (!g.ok) throw shieldedV3GateError(g);
+            continue;
+          }
+          if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
+          if (srv3.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+          if (srv3.kind === 'none') throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured');
+          let g: { ok: boolean; code: number; tag: string };
+          if (hasLecs3Magic(item)) g = srv3.verifier.verifyLecs3(parseLecs3(item));
+          else if (hasLecm3Magic(item)) g = srv3.verifier.verifyLecm3(parseLecm3(item), fromHex(win.chain.genesis_hash));
+          else throw new LecError('E-1103', `BLOCK_WIRE: MASP v3 item ${i} has an unknown magic`);
+          if (!g.ok) throw shieldedV3GateError(g);
+        }
+      }
       // Phase 8B Wave 7C-3 — verify every `LECSM1` shielded-mint Ed25519 signature
       // against the pinned faucet operator key before the block reaches the DO (the
       // DO `/internal/block` handler re-verifies as defense in depth).
@@ -2888,7 +3275,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       // Phase 8B Wave 4 — canonical body commitment over the complete wire body
       // (bundles + public txs + shielded bundles + shielded mints); the DO re-computes
       // it and rejects any mismatch fail-closed (`BODY_ROOT_MISMATCH`).
-      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw, shieldedMintsRaw);
+      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw, shieldedMintsRaw, maspRaw);
       const r = await doRpc(env, '/internal/block', {
         method: 'POST',
         body: {
@@ -2904,6 +3291,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
             shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
             shielded_mints: shieldedMintsRaw.map((m) => ({ bytes_hex: toHex(m) })),
+            masp_items: maspRaw.map((m) => ({ bytes_hex: toHex(m), proof_verified: true, sig_verified: false })),
             body_root: blockBodyRoot,
             qc: null,
             transition: null,

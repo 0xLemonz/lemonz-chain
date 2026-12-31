@@ -57,6 +57,8 @@ export const BUNDLE_2_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_2 * ACTION
 /** `206 + 8 * 1529 + 4096 = 16,534` */
 export const BUNDLE_8_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_8 * ACTION_V1_WIRE + BUNDLE_8_MAX_MEMO;
 export const MAX_TX_BODY_BYTES = 32768;
+/** Phase 14C — max MASP proofs per block (measured 3.89 ms p50 verify each ⇒ 2 × 3.89 ms stays under the 10 ms Free-tier CPU budget). */
+export const MAX_MASP_PROOFS_PER_BLOCK = 2;
 export const MAX_BLOCK_BYTES = 65536;
 export const HEADER_BYTES = 316;
 export const MAX_PUBLIC_INPUTS_2 = 23;
@@ -180,6 +182,13 @@ export const LECBLK3_MAGIC = 'LECBLK3';
  * `LECBLK1`/`LECBLK2`/`LECBLK3` stay byte-identical for every block without mints.
  */
 export const LECBLK4_MAGIC = 'LECBLK4';
+/**
+ * Phase 14C — fifth-generation block wire magic: `"LECBLK5"(7) | header(316) |
+ * masp_count(u8 ∈ [1,2]) | (u32le len | masp item)* | u32le total_len`. Carries
+ * MASP v3 items (`LECS3` / `LECM3` / `LECMA1`); emitted only when a block carries at
+ * least one v3 item, `LECBLK1..4` stay byte-identical for legacy blocks.
+ */
+export const LECBLK5_MAGIC = 'LECBLK5';
 export const PUBLIC_UTXO_ROOT_DOMAIN = 'LEC_PUBLIC_UTXO_ROOT_V1\0';
 /** Binary domain tag for the LECT1 signing digest (NUL-terminated, never JSON). */
 export const LECT1_SIGHASH_DOMAIN = 'LECT1_SIGN_V1\0';
@@ -419,7 +428,18 @@ export type LecErrorCode =
   | 'E-1112'
   | 'E-1113'
   | 'E-1114'
-  | 'E-1115';
+  | 'E-1115'
+  // Phase 14C — MASP v3 / Shielded-Only taxonomy (blueprint §6.5).
+  | 'E-1116'
+  | 'E-1117'
+  | 'E-1118'
+  | 'E-1119'
+  | 'E-1120'
+  | 'E-1121'
+  | 'E-1122'
+  | 'E-1123'
+  | 'E-1124'
+  | 'E-1125';
 
 export const ERROR_HTTP_STATUS: Record<LecErrorCode, number> = {
   'E-0404': 404,
@@ -438,6 +458,16 @@ export const ERROR_HTTP_STATUS: Record<LecErrorCode, number> = {
   'E-1113': 500,
   'E-1114': 503,
   'E-1115': 409,
+  'E-1116': 410,
+  'E-1117': 409,
+  'E-1118': 409,
+  'E-1119': 409,
+  'E-1120': 429,
+  'E-1121': 400,
+  'E-1122': 403,
+  'E-1123': 410,
+  'E-1124': 400,
+  'E-1125': 409,
 };
 
 export const ERROR_NAME: Record<LecErrorCode, string> = {
@@ -457,6 +487,16 @@ export const ERROR_NAME: Record<LecErrorCode, string> = {
   'E-1113': 'ARCHIVE_CONFLICT',
   'E-1114': 'VERIFIER_UNAVAILABLE',
   'E-1115': 'TURNSTILE_VIOLATION',
+  'E-1116': 'SHIELDED_ONLY_CHAIN',
+  'E-1117': 'BATCH_FULL',
+  'E-1118': 'BATCH_NOT_READY',
+  'E-1119': 'BATCH_EXPIRED',
+  'E-1120': 'ASSET_CAP_REACHED',
+  'E-1121': 'ASSET_ID_INVALID',
+  'E-1122': 'MINT_NOT_AUTHORIZED',
+  'E-1123': 'LEGACY_SOURCE_FORBIDDEN',
+  'E-1124': 'V3_NOT_ACTIVE',
+  'E-1125': 'TURNSTILE_UNDERFLOW',
 };
 
 export interface ApiErrorBody {

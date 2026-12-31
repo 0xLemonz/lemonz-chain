@@ -40,6 +40,7 @@ import {
   LIVE_VALIDATORS,
   MAX_BUNDLES_PER_BLOCK,
   MAX_EPOCH_BLOCKS,
+  MAX_MASP_PROOFS_PER_BLOCK,
   MAX_SUPPLY_LEM,
   MAX_NOTE_BUNDLE_BYTES,
   MAX_OUTBOX_BYTES_PENDING,
@@ -239,6 +240,39 @@ import {
   verifyShieldedMintRecord,
   type ParsedShieldedMintRecord,
 } from './shielded-mint';
+import {
+  ACTION_KIND_BURN,
+  FEE_BURN_LEM,
+  LECMA1_OP_CREATE_ASSET,
+  LECMA1_OP_MINT,
+  LECMA1_OP_RENOUNCE_MINT,
+  LECMA1_OP_TRANSFER_OWNER,
+  LECS3_K2_BYTES,
+  MAX_MASP_ASSETS,
+  SHIELDED_FAUCET_DRIP_LEM as MASP_V3_FAUCET_DRIP_LEM,
+  VK2_V3_SHA256,
+  VK_MINT_V3_SHA256,
+  checkLecm3FaucetPolicy,
+  checkLecs3FeeBurnPolicy,
+  checkLecs3StandalonePolicy,
+  classifyLecs3,
+  computeLecm3Txid,
+  computeLecs3Txid,
+  hasLecma1Magic,
+  hasLecm3Magic,
+  hasLecs3Magic,
+  isLecm3Expired,
+  parseLecma1,
+  parseLecm3,
+  parseLecs3,
+  shieldedV3ParamsStatic,
+  validateLecma1Create,
+  type Lecma1CreateValidation,
+  type ParsedLecma1,
+  type ParsedLecma1Create,
+  type ParsedLecm3,
+  type ParsedLecs3,
+} from './shielded-v3';
 
 // ───────────────────────────── ChainDO structural types ─────────────────────────────
 
@@ -349,9 +383,127 @@ export interface ChainDoEnv {
   BOOTSTRAP_VALIDATOR_MASTER_SEED?: string;
   /** Test-only clock override (production uses Date.now()). */
   NOW?: () => number;
+  /** Phase 14C — Shielded-Only cutover height (`0` = unset; immutable once written to chain_meta). */
+  SHIELDED_ONLY_HEIGHT?: string;
+  /** Phase 14C — block-level MASP v3 proof budget (default `2` from `MAX_MASP_PROOFS_PER_BLOCK`). */
+  MASP_BLOCK_VERIFY_BUDGET_MS?: string;
 }
 
 // ───────────────────────────── Schema (§5.1) ─────────────────────────────
+
+// ───────────────────────────── Phase 14C — MASP v3 schema (additive, Shielded-Only) ─────────────────────────────
+
+/**
+ * MASP v3 (`Shielded-Only`) tables (blueprint §6.1, brief item 3).
+ *
+ * `masp_assets` deliberately has **zero `creator_pkh` / `tut…` columns**: the only
+ * creator-linked value is the one-time `creator_ot_pk` (never a wallet account).
+ * The LEC row is NOT stored in `masp_value_pools` (single source of truth: legacy
+ * sums + `masp_mints` − `masp_burns`).
+ */
+export const MASP_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS masp_value_pools (
+    asset_id_hex TEXT PRIMARY KEY CHECK(length(asset_id_hex) = 64),
+    asset_tag_hex TEXT NOT NULL UNIQUE CHECK(length(asset_tag_hex) = 64),
+    kind TEXT NOT NULL CHECK(kind IN ('token','lp')),
+    shielded_supply INTEGER NOT NULL CHECK(shielded_supply >= 0),
+    max_supply INTEGER NOT NULL CHECK(max_supply >= 0),
+    total_shielded_in INTEGER NOT NULL DEFAULT 0 CHECK(total_shielded_in >= 0),
+    total_unshielded_out INTEGER NOT NULL DEFAULT 0 CHECK(total_unshielded_out >= 0),
+    updated_height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pool_undo (
+    height INTEGER NOT NULL,
+    asset_id_hex TEXT NOT NULL,
+    created_in_block INTEGER NOT NULL DEFAULT 0 CHECK(created_in_block IN (0,1)),
+    prev_shielded_supply INTEGER,
+    prev_total_shielded_in INTEGER,
+    prev_total_unshielded_out INTEGER,
+    prev_updated_height INTEGER,
+    PRIMARY KEY(height, asset_id_hex)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pool_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    height INTEGER NOT NULL,
+    txid_hex TEXT NOT NULL,
+    asset_id_hex TEXT NOT NULL,
+    delta INTEGER NOT NULL,
+    kind TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_pool_flows_asset ON masp_pool_flows(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_assets (
+    asset_id_hex TEXT PRIMARY KEY CHECK(length(asset_id_hex) = 64),
+    asset_tag_hex TEXT NOT NULL UNIQUE CHECK(length(asset_tag_hex) = 64),
+    name TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    symbol_lc TEXT NOT NULL UNIQUE,
+    decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 9),
+    max_supply_u64 INTEGER NOT NULL CHECK(max_supply_u64 > 0),
+    initial_supply_u64 INTEGER NOT NULL DEFAULT 0,
+    total_supply_u64 INTEGER NOT NULL DEFAULT 0 CHECK(total_supply_u64 >= 0),
+    minted_total_u64 INTEGER NOT NULL DEFAULT 0,
+    burned_total_u64 INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    icon_mime TEXT NOT NULL DEFAULT '',
+    icon_sha256 TEXT,
+    mint_authority_pk TEXT,
+    metadata_mutable INTEGER NOT NULL DEFAULT 0 CHECK(metadata_mutable IN (0,1)),
+    creator_ot_pk TEXT NOT NULL CHECK(length(creator_ot_pk) = 64),
+    creation_salt TEXT NOT NULL CHECK(length(creation_salt) = 64),
+    metadata_hash TEXT NOT NULL CHECK(length(metadata_hash) = 64),
+    created_height INTEGER NOT NULL,
+    create_digest TEXT NOT NULL CHECK(length(create_digest) = 64),
+    txid TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_voucher_nonces (
+    nonce TEXT PRIMARY KEY,
+    txid_hex TEXT NOT NULL,
+    height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_mints (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    asset_id_hex TEXT NOT NULL CHECK(length(asset_id_hex) = 64),
+    amount_lem INTEGER NOT NULL CHECK(amount_lem > 0),
+    kind TEXT NOT NULL CHECK(kind IN ('faucet','create','mint','coinbase')),
+    nonce TEXT,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_mints_asset ON masp_mints(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_burns (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    asset_id_hex TEXT NOT NULL CHECK(length(asset_id_hex) = 64),
+    amount_lem INTEGER NOT NULL CHECK(amount_lem > 0),
+    kind TEXT NOT NULL CHECK(kind IN ('burn','fee')),
+    create_txid_hex TEXT,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_burns_asset ON masp_burns(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_txs (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    kind TEXT NOT NULL,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 4096),
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_txs_height ON masp_txs(height)`,
+  `CREATE TABLE IF NOT EXISTS masp_pending (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    kind TEXT NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 4096),
+    received_at INTEGER NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1))
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pending_cm (
+    cm BLOB PRIMARY KEY CHECK(length(cm) = 32),
+    ref TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+];
 
 export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS chain_meta (
@@ -643,6 +795,8 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
   // ── Phase 10 Wave 2A — LECTK1 token factory + LECAMM1 AMM tables (additive) ──
   ...TOKEN_SCHEMA_STATEMENTS,
   ...AMM_SCHEMA_STATEMENTS,
+  // ── Phase 14C — MASP v3 (Shielded-Only) tables ──
+  ...MASP_SCHEMA_STATEMENTS,
 ];
 
 // ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
@@ -708,6 +862,8 @@ export interface ChainMeta {
   amm_lec_reserve_lem?: string;
   /** Phase 10 Wave 2A (decimal string): Σ burned token creation fees (`asset_fees`). */
   total_burned_lem?: string;
+  /** Phase 14C — `SHIELDED_ONLY_HEIGHT` (`0` = cutover not scheduled; immutable once set > 0). */
+  shielded_only_height?: number;
 }
 
 function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
@@ -760,6 +916,7 @@ function metaToCborObject(m: ChainMeta): { [k: string]: CborValue } {
     value_pools_v3: m.value_pools_v3 === true,
     amm_lec_reserve_lem: m.amm_lec_reserve_lem ?? '0',
     total_burned_lem: m.total_burned_lem ?? '0',
+    shielded_only_height: m.shielded_only_height ?? 0,
   };
 }
 
@@ -790,6 +947,10 @@ function cborBool(o: Record<string, CborValue>, k: string): boolean {
 function cborBoolOpt(o: Record<string, CborValue>, k: string, dflt: boolean): boolean {
   const v = o[k];
   return typeof v === 'boolean' ? v : dflt;
+}
+function cborNumOpt(o: Record<string, CborValue>, k: string, dflt: number): number {
+  const v = o[k];
+  return typeof v === 'number' && Number.isSafeInteger(v) ? v : dflt;
 }
 
 export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
@@ -856,6 +1017,7 @@ export function decodeChainMeta(bytes: Uint8Array): ChainMeta {
     value_pools_v3: cborBoolOpt(o, 'value_pools_v3', false),
     amm_lec_reserve_lem: cborStrOpt(o, 'amm_lec_reserve_lem', '0'),
     total_burned_lem: cborStrOpt(o, 'total_burned_lem', '0'),
+    shielded_only_height: cborNumOpt(o, 'shielded_only_height', 0),
   };
 }
 
@@ -1166,6 +1328,34 @@ export interface BlockShieldedMintInput {
   sigVerified: boolean;
 }
 
+/** Phase 14C — one MASP v3 block item (`LECS3` 420 B / `LECM3` 388 B / `LECMA1` ≤ 4,096 B). */
+export interface BlockMaspItemInput {
+  bytes: Uint8Array;
+  /** Attested by the edge `ShieldedV3Verifier` (real gate-v3 wasm) before the DO is called. */
+  proofVerified: boolean;
+  /** `LECMA1` ops 3/4 need an Ed25519 attestation by the current mint authority. */
+  sigVerified?: boolean;
+}
+
+/** Parsed MASP v3 item (used by `precheckMaspItem` / `applyMaspItems`). */
+export type ParsedMaspItem =
+  | {
+      kind: 'lecs3';
+      txidHex: string;
+      txidBytes: Uint8Array;
+      lecs3: ParsedLecs3;
+      actionKind: 'transfer' | 'burn';
+    }
+  | { kind: 'lecm3'; txidHex: string; txidBytes: Uint8Array; lecm3: ParsedLecm3 }
+  | {
+      kind: 'lecma1';
+      txidHex: string;
+      txidBytes: Uint8Array;
+      lecma1: ParsedLecma1;
+      feeBundle?: ParsedLecs3;
+      create?: Lecma1CreateValidation;
+    };
+
 export interface BlockCandidateInput {
   height: number;
   hash: string;
@@ -1183,6 +1373,8 @@ export interface BlockCandidateInput {
   shieldedBundles?: BlockShieldedBundleInput[];
   /** Phase 8B Wave 7C-3: `LECSM1` shielded-faucet mint records carried by a `LECBLK4` block. */
   shieldedMints?: BlockShieldedMintInput[];
+  /** Phase 14C — MASP v3 items (`LECS3` / `LECM3` / `LECMA1`) carried by a `LECBLK5` block (≤ 2 proofs). */
+  maspItems?: BlockMaspItemInput[];
   /**
    * Phase 8B Wave 4: canonical `body_root` over `(bundles, public_txs, shielded_bundles)`.
    * Verified against the parsed body when supplied (the `/internal/block` handler always
@@ -1413,6 +1605,10 @@ export class ChainDO {
     // Phase 9 Wave 2A (D-7) — legacy `nct_leaves` CHECK only allowed ('mint','shielded_tx');
     // rebuild it in place to accept 'shield' + guarantee UNIQUE(cm), preserving every row.
     this.migrateNctLeavesForShield();
+    // Phase 14C (D-16) — atomic `nct_leaves` CHECK rebuild extending the leaf source
+    // vocabulary to MASP v3 ('masp_tx' / 'mint_v3' / 'swap_lp' / 'coinbase_shielded') while
+    // preserving every live row (`leaf_index 0..2` + the 30 LEC v1 note root).
+    this.migrateNctLeavesForMasp();
     // Phase 8B Wave 4 — additive block body-commitment columns on pre-existing DO
     // databases (live `lec-edge` chain): `CREATE TABLE IF NOT EXISTS` never alters an
     // existing table, so add the columns in place when missing.
@@ -1430,6 +1626,44 @@ export class ChainDO {
     if (!existing) {
       const meta = defaultGenesisMeta(this.env, this.nowSec());
       this.writeMeta(meta);
+    }
+    // Phase 14C — `SHIELDED_ONLY_HEIGHT` cutover (blueprint §6.3): read once from env,
+    // immutable afterwards; `H > finalized_height` is required and enforced fail-closed.
+    this.applyShieldedOnlyHeightFromEnv();
+  }
+
+  /** Parse `SHIELDED_ONLY_HEIGHT` (`undefined` / `''` / `'0'` ⇒ disabled). */
+  private parseShieldedOnlyHeightEnv(): number | null {
+    const raw = this.env.SHIELDED_ONLY_HEIGHT;
+    if (raw === undefined || raw.trim() === '' || raw.trim() === '0') return null;
+    if (!/^\d{1,10}$/.test(raw.trim())) {
+      throw new LecError('E-1103', `SHIELDED_ONLY_HEIGHT_INVALID: must be a non-negative integer, got ${JSON.stringify(raw)}`);
+    }
+    const h = Number(raw.trim());
+    if (!Number.isSafeInteger(h) || h <= 0) {
+      throw new LecError('E-1103', `SHIELDED_ONLY_HEIGHT_INVALID: must be a positive integer, got ${raw}`);
+    }
+    return h;
+  }
+
+  private applyShieldedOnlyHeightFromEnv(): void {
+    const envH = this.parseShieldedOnlyHeightEnv();
+    if (envH === null) return;
+    const meta = this.readMeta();
+    const current = meta.shielded_only_height ?? 0;
+    if (current === 0) {
+      if (envH <= meta.finalized_height) {
+        throw new LecError(
+          'E-1103',
+          `CUTOVER_HEIGHT_NOT_FINAL: SHIELDED_ONLY_HEIGHT ${envH} must exceed finalized_height ${meta.finalized_height}`,
+        );
+      }
+      this.writeMeta({ ...meta, shielded_only_height: envH });
+    } else if (current !== envH) {
+      throw new LecError(
+        'E-1103',
+        `SHIELDED_ONLY_HEIGHT_IMMUTABLE: chain_meta.shielded_only_height=${current} conflicts with env ${envH}`,
+      );
     }
   }
 
@@ -1469,6 +1703,68 @@ export class ChainDO {
       this.sql.exec(`ALTER TABLE nct_leaves_v2 RENAME TO nct_leaves`);
       this.sql.exec(`CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`);
       this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+    });
+  }
+
+  /**
+   * Phase 14C (D-16 / `#782`) — atomic `nct_leaves` CHECK migration to the full MASP v3
+   * source vocabulary. Idempotent (no-op once the DDL already contains `'masp_tx'`).
+   * Rebuilds inside one `transactionSync`: `CREATE new → INSERT SELECT → DROP → RENAME →
+   * recreate indexes (incl. UNIQUE(cm))`, then asserts every pre-migration row
+   * (`leaf_index`, `cm`, `height`, `source`, `txid`) survived bit-for-bit.
+   */
+  private migrateNctLeavesForMasp(): void {
+    const row = queryOne<{ sql: string | null }>(
+      this.sql,
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nct_leaves'`,
+    );
+    if (!row) return;
+    const ddl = String(row.sql ?? '');
+    if (ddl.includes("'masp_tx'")) {
+      this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+      return;
+    }
+    const snapshot = (): string => {
+      const rows = queryAll<{ leaf_index: number; cm: unknown; height: number; source: string; txid: unknown }>(
+        this.sql,
+        `SELECT leaf_index, cm, height, source, txid FROM nct_leaves ORDER BY leaf_index ASC`,
+      );
+      return rows
+        .map(
+          (r) =>
+            `${Number(r.leaf_index)}:${toHex(toBytes(r.cm))}:${Number(r.height)}:${String(r.source)}:${toHex(toBytes(r.txid))}`,
+        )
+        .join('|');
+    };
+    this.ctx.storage.transactionSync(() => {
+      const before = snapshot();
+      const beforeRoot = queryOne<{ note_root: string }>(this.sql, `SELECT note_root FROM nct_frontier WHERE id = 1`);
+      void beforeRoot;
+      this.sql.exec(
+        `CREATE TABLE IF NOT EXISTS nct_leaves_masp (
+          leaf_index INTEGER PRIMARY KEY,
+          cm BLOB NOT NULL CHECK(length(cm) = 32),
+          height INTEGER NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield','masp_tx','mint_v3','swap_lp','coinbase_shielded')),
+          txid BLOB NOT NULL CHECK(length(txid) = 32)
+        ) WITHOUT ROWID`,
+      );
+      this.sql.exec(
+        `INSERT INTO nct_leaves_masp (leaf_index, cm, height, source, txid)
+         SELECT leaf_index, cm, height, source, txid FROM nct_leaves`,
+      );
+      this.sql.exec(`DROP TABLE nct_leaves`);
+      this.sql.exec(`ALTER TABLE nct_leaves_masp RENAME TO nct_leaves`);
+      this.sql.exec(`CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`);
+      this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+      const after = snapshot();
+      if (after !== before) {
+        throw new Error('nct_leaves migration corrupted rows (pre/post snapshot mismatch)');
+      }
+      const rootAfter = queryOne<{ note_root: string }>(this.sql, `SELECT note_root FROM nct_frontier WHERE id = 1`);
+      if ((beforeRoot?.note_root ?? null) !== (rootAfter?.note_root ?? null)) {
+        throw new Error('nct_leaves migration changed nct_frontier.note_root');
+      }
     });
   }
 
@@ -1681,6 +1977,932 @@ export class ChainDO {
     return this.shieldedFaucetMintedLem() + this.shieldedInLem() - this.unshieldedOutLem();
   }
 
+  // ─────────── Phase 14C — MASP v3 accounting, cutover & Shielded-Only views ───────────
+
+  /** `SHIELDED_ONLY_HEIGHT` stored in `chain_meta` (`0` = cutover not scheduled). */
+  shieldedOnlyHeight(): number {
+    return this.readMeta().shielded_only_height ?? 0;
+  }
+
+  /** True when `nextHeight` is at/after the cutover (`H > 0`). */
+  isShieldedOnlyNextHeight(nextHeight: number): boolean {
+    const h = this.shieldedOnlyHeight();
+    return h > 0 && nextHeight >= h;
+  }
+
+  /** True once the canonical tip has reached `H`. */
+  isShieldedOnlyActive(): boolean {
+    const m = this.readMeta();
+    const h = m.shielded_only_height ?? 0;
+    return h > 0 && m.tip_height >= h;
+  }
+
+  /** True when MASP v3 items may be admitted at `height` (`H` unset ⇒ v3 enabled for dev/tests; `H > 0` ⇒ only `>= H`). */
+  isMaspV3ActiveAt(height: number): boolean {
+    const h = this.shieldedOnlyHeight();
+    return h === 0 ? true : height >= h;
+  }
+
+  /** Cheap cutover snapshot for the edge `410 E-1116` gate (`/internal/cutover`). */
+  getCutoverView() {
+    const m = this.readMeta();
+    const h = m.shielded_only_height ?? 0;
+    return {
+      tip_height: m.tip_height,
+      finalized_height: m.finalized_height,
+      shielded_only_height: h,
+      shielded_only_active: h > 0 && m.tip_height >= h,
+      next_block_cutover: h > 0 && m.tip_height + 1 >= h,
+      masp_v3_active: this.isMaspV3ActiveAt(m.tip_height + 1),
+    };
+  }
+
+  /** Σ LEC minted through MASP v3 (`LECM3` faucet vouchers + `LECMA1` create-mint). */
+  maspMintLem(): bigint {
+    const row = queryOne<{ t: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(amount_lem), 0) AS t FROM masp_mints WHERE asset_id_hex = ?1`,
+      '00'.repeat(32),
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+
+  /** Σ LEC burned through MASP v3 (`LECS3 BURN` + `LECMA1` 5 LEC fee burn). */
+  maspBurnLem(): bigint {
+    const row = queryOne<{ t: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(amount_lem), 0) AS t FROM masp_burns WHERE asset_id_hex = ?1`,
+      '00'.repeat(32),
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+
+  /** Honest LEC pool supply: legacy v1/v2 pool + MASP v3 mints − MASP v3 burns (transfers conserve). */
+  maspLecPoolLem(): bigint {
+    return this.shieldedPoolSupplyLem() + this.maspMintLem() - this.maspBurnLem();
+  }
+
+  /**
+   * Mahdi's locked `Q-8` decision (`#11021` / `#11026`): once Shielded-Only is active, every
+   * remaining historical public UTXO is **permanently burned / unspendable** (zero sweep
+   * into the shielded pool). Before activation this is `0`.
+   */
+  burnedPublicSupplyLem(): bigint {
+    return this.isShieldedOnlyActive() ? this.publicUtxoSupplyLem() : 0n;
+  }
+
+  /** Active (spendable) public supply: `0` once Shielded-Only is active. */
+  activePublicSupplyLem(): bigint {
+    return this.isShieldedOnlyActive() ? 0n : this.publicUtxoSupplyLem();
+  }
+
+  maspAssetCount(): number {
+    return Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM masp_assets`)?.c ?? 0);
+  }
+
+  maspAssetRow(assetIdHex: string): {
+    asset_id_hex: string;
+    asset_tag_hex: string;
+    name: string;
+    symbol: string;
+    decimals: number;
+    max_supply_u64: number;
+    initial_supply_u64: number;
+    total_supply_u64: number;
+    minted_total_u64: number;
+    burned_total_u64: number;
+    icon_sha256: string | null;
+    icon_mime: string;
+    mint_authority_pk: string | null;
+    metadata_mutable: number;
+    creator_ot_pk: string;
+    creation_salt: string;
+    metadata_hash: string;
+    created_height: number;
+    create_digest: string;
+    txid: string;
+  } | null {
+    const r = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT asset_id_hex, asset_tag_hex, name, symbol, decimals, max_supply_u64, initial_supply_u64,
+              total_supply_u64, minted_total_u64, burned_total_u64, icon_sha256, icon_mime, mint_authority_pk,
+              metadata_mutable, creator_ot_pk, creation_salt, metadata_hash, created_height, create_digest, txid
+         FROM masp_assets WHERE asset_id_hex = ?1`,
+      assetIdHex.toLowerCase(),
+    );
+    if (!r) return null;
+    return {
+      asset_id_hex: String(r.asset_id_hex),
+      asset_tag_hex: String(r.asset_tag_hex),
+      name: String(r.name),
+      symbol: String(r.symbol),
+      decimals: Number(r.decimals),
+      max_supply_u64: Number(r.max_supply_u64),
+      initial_supply_u64: Number(r.initial_supply_u64),
+      total_supply_u64: Number(r.total_supply_u64),
+      minted_total_u64: Number(r.minted_total_u64),
+      burned_total_u64: Number(r.burned_total_u64),
+      icon_sha256: r.icon_sha256 === null || r.icon_sha256 === undefined ? null : String(r.icon_sha256),
+      icon_mime: String(r.icon_mime),
+      mint_authority_pk: r.mint_authority_pk === null || r.mint_authority_pk === undefined ? null : String(r.mint_authority_pk),
+      metadata_mutable: Number(r.metadata_mutable),
+      creator_ot_pk: String(r.creator_ot_pk),
+      creation_salt: String(r.creation_salt),
+      metadata_hash: String(r.metadata_hash),
+      created_height: Number(r.created_height),
+      create_digest: String(r.create_digest),
+      txid: String(r.txid),
+    };
+  }
+
+  maspPoolRow(assetIdHex: string): {
+    asset_id_hex: string;
+    asset_tag_hex: string;
+    kind: string;
+    shielded_supply: number;
+    max_supply: number;
+    total_shielded_in: number;
+    total_unshielded_out: number;
+    updated_height: number;
+  } | null {
+    const r = queryOne<Record<string, unknown>>(
+      this.sql,
+      `SELECT asset_id_hex, asset_tag_hex, kind, shielded_supply, max_supply, total_shielded_in, total_unshielded_out, updated_height
+         FROM masp_value_pools WHERE asset_id_hex = ?1`,
+      assetIdHex.toLowerCase(),
+    );
+    if (!r) return null;
+    return {
+      asset_id_hex: String(r.asset_id_hex),
+      asset_tag_hex: String(r.asset_tag_hex),
+      kind: String(r.kind),
+      shielded_supply: Number(r.shielded_supply),
+      max_supply: Number(r.max_supply),
+      total_shielded_in: Number(r.total_shielded_in),
+      total_unshielded_out: Number(r.total_unshielded_out),
+      updated_height: Number(r.updated_height),
+    };
+  }
+
+  /** Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending). */
+  private purgeExpiredMaspPending(now: number): void {
+    this.sql.exec(`DELETE FROM masp_pending_cm WHERE expires_at <= ?1`, now);
+    this.sql.exec(
+      `DELETE FROM masp_pending WHERE verified = 0 AND received_at < ?1`,
+      now - 3600,
+    );
+  }
+
+  /**
+   * Validate one MASP v3 item against chain state (cheap pre-gate checks: anchors,
+   * nullifiers, commitments, deadline, asset registry, voucher nonce, asset cap).
+   */
+  private parseMaspItem(bytes: Uint8Array, opts: { atHeight: number; now: number }): ParsedMaspItem {
+    const meta = this.readMeta();
+    if (hasLecs3Magic(bytes)) {
+      const lecs3 = parseLecs3(bytes);
+      const c = classifyLecs3(lecs3);
+      if (c.kind === 'fee_burn_shape') {
+        throw new LecError(
+          'E-1103',
+          'FEE_BURN_REQUIRES_CREATE: a 5 LEC FEE_BURN is only valid inside an atomic LECMA1 CREATE_ASSET',
+        );
+      }
+      for (const a of lecs3.actions) {
+        const anchorHex = toHex(a.anchor);
+        if (!isValidAnchor(this.sql, anchorHex)) {
+          throw new LecError(
+            'E-1105',
+            `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+            { httpStatus: 422 },
+          );
+        }
+      }
+      if (lecs3.deadlineHeight !== 0n && BigInt(opts.atHeight) > lecs3.deadlineHeight) {
+        throw new LecError(
+          'E-1103',
+          `DEADLINE_EXPIRED: LECS3 deadline_height ${lecs3.deadlineHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 },
+        );
+      }
+      if (c.kind === 'burn') {
+        if (lecs3.assetIdFr === 0n) {
+          const lecPool = this.maspLecPoolLem();
+          if (lecs3.poolOut > lecPool) {
+            throw new LecError(
+              'E-1125',
+              `TURNSTILE_UNDERFLOW: LEC burn ${lecs3.poolOut.toString()} exceeds LEC pool ${lecPool.toString()}`,
+              { httpStatus: 409 },
+            );
+          }
+        } else {
+          const assetIdHex = toHex(lecs3.assetId);
+          const asset = this.maspAssetRow(assetIdHex);
+          if (!asset) {
+            throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}… is not a registered MASP asset`);
+          }
+          const pool = this.maspPoolRow(assetIdHex);
+          const supply = pool ? BigInt(pool.shielded_supply) : 0n;
+          if (lecs3.poolOut > supply) {
+            throw new LecError(
+              'E-1125',
+              `TURNSTILE_UNDERFLOW: burn ${lecs3.poolOut.toString()} exceeds token pool supply ${supply.toString()}`,
+              { httpStatus: 409 },
+            );
+          }
+        }
+      }
+      const txidBytes = computeLecs3Txid(bytes);
+      const txidHex = toHex(txidBytes);
+      this.assertMaspSpendFresh(lecs3.spendNullifiers, lecs3.outputCms, txidHex, opts.now);
+      return { kind: 'lecs3', txidHex, txidBytes, lecs3, actionKind: c.kind };
+    }
+    if (hasLecm3Magic(bytes)) {
+      const lecm3 = parseLecm3(bytes);
+      checkLecm3FaucetPolicy(lecm3, fromHex(meta.genesis_hash));
+      if (isLecm3Expired(lecm3, opts.atHeight)) {
+        throw new LecError(
+          'E-1103',
+          `DEADLINE_EXPIRED: LECM3 expiry_height ${lecm3.expiryHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 },
+        );
+      }
+      const nonceKey = lecm3.nonce.toString();
+      if (queryOne<{ nonce: string }>(this.sql, `SELECT nonce FROM masp_voucher_nonces WHERE nonce = ?1`, nonceKey)) {
+        throw new LecError('E-1104', `DUPLICATE_MINT: faucet voucher nonce ${nonceKey} was already used`, { httpStatus: 409 });
+      }
+      const txidBytes = computeLecm3Txid(bytes);
+      const txidHex = toHex(txidBytes);
+      this.assertMaspSpendFresh([], [...lecm3.cmOut], txidHex, opts.now);
+      return { kind: 'lecm3', txidHex, txidBytes, lecm3 };
+    }
+    if (hasLecma1Magic(bytes)) {
+      const lecma1 = parseLecma1(bytes);
+      if (toHex(lecma1.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+        throw new LecError('E-1103', 'GENESIS_MISMATCH: LECMA1 genesis_hash does not match this chain');
+      }
+      if (toHex(lecma1.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+        throw new LecError('E-1103', 'CHAIN_ID_MISMATCH: LECMA1 chain_id_hash does not match this chain');
+      }
+      if (lecma1.networkId !== 0x54) {
+        throw new LecError('E-1103', `LECMA1_WIRE: network_id ${lecma1.networkId} != 0x54`);
+      }
+      if (lecma1.expiryHeight !== 0n && BigInt(opts.atHeight) > lecma1.expiryHeight) {
+        throw new LecError(
+          'E-1103',
+          `DEADLINE_EXPIRED: LECMA1 expiry_height ${lecma1.expiryHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 },
+        );
+      }
+      const txidBytes = lecma1.txid;
+      const txidHex = toHex(txidBytes);
+      if (lecma1.op === LECMA1_OP_MINT) {
+        throw new LecError(
+          'E-1114',
+          'MINT_BUNDLE_VERIFIER_UNAVAILABLE: embedded MintNoteCircuit verification is not exposed by lec_groth16_gate_v3.wasm (Phase 14B) — MINT is fail-closed',
+          { httpStatus: 501 },
+        );
+      }
+      if (lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        const body = lecma1.body as ParsedLecma1Create;
+        const val = validateLecma1Create(lecma1);
+        if (body.hasMint) {
+          throw new LecError(
+            'E-1114',
+            'MINT_BUNDLE_VERIFIER_UNAVAILABLE: embedded MintNoteCircuit verification is not exposed by lec_groth16_gate_v3.wasm (Phase 14B) — create-with-initial-supply is fail-closed',
+            { httpStatus: 501 },
+          );
+        }
+        if (this.maspAssetCount() >= MAX_MASP_ASSETS) {
+          throw new LecError('E-1120', `ASSET_CAP_REACHED: MAX_MASP_ASSETS = ${MAX_MASP_ASSETS}`, { httpStatus: 429 });
+        }
+        if (this.maspAssetRow(val.assetIdHex) || this.maspPoolRow(val.assetIdHex)) {
+          throw new LecError('E-1121', `ASSET_ID_INVALID: asset_id ${val.assetIdHex.slice(0, 16)}… already exists`);
+        }
+        if (
+          queryOne<{ asset_id_hex: string }>(
+            this.sql,
+            `SELECT asset_id_hex FROM masp_assets WHERE symbol_lc = ?1`,
+            val.symbol.toLowerCase(),
+          )
+        ) {
+          throw new LecError('E-1103', `SYMBOL_TAKEN: symbol ${val.symbol} is already registered`);
+        }
+        if (body.iconMime !== 0) {
+          const ic = queryOne<{ sha256: unknown }>(
+            this.sql,
+            `SELECT sha256 FROM asset_icons WHERE sha256 = ?1`,
+            toBlob(fromHex(val.iconSha256Hex)),
+          );
+          if (!ic) {
+            throw new LecError(
+              'E-1103',
+              `ICON_NOT_UPLOADED: icon_sha256 ${val.iconSha256Hex.slice(0, 16)}… has not been uploaded via POST /v1/masp/icon`,
+            );
+          }
+        }
+        const feeBundle = parseLecs3(body.feeBundle);
+        checkLecs3FeeBurnPolicy(feeBundle, {
+          createDigest: val.createDigest,
+          createdAssetId: val.assetId,
+          iconSha256: body.iconSha256,
+        });
+        for (const a of feeBundle.actions) {
+          const anchorHex = toHex(a.anchor);
+          if (!isValidAnchor(this.sql, anchorHex)) {
+            throw new LecError(
+              'E-1105',
+              `BAD_ANCHOR: fee bundle anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+              { httpStatus: 422 },
+            );
+          }
+        }
+        if (feeBundle.deadlineHeight !== 0n && BigInt(opts.atHeight) > feeBundle.deadlineHeight) {
+          throw new LecError(
+            'E-1103',
+            `DEADLINE_EXPIRED: fee bundle deadline_height ${feeBundle.deadlineHeight.toString()} < height ${opts.atHeight}`,
+            { httpStatus: 400 },
+          );
+        }
+        if (FEE_BURN_LEM > this.maspLecPoolLem()) {
+          throw new LecError(
+            'E-1125',
+            `TURNSTILE_UNDERFLOW: 5 LEC fee burn exceeds LEC pool ${this.maspLecPoolLem().toString()}`,
+            { httpStatus: 409 },
+          );
+        }
+        this.assertMaspSpendFresh(feeBundle.spendNullifiers, feeBundle.outputCms, txidHex, opts.now);
+        return { kind: 'lecma1', txidHex, txidBytes, lecma1, feeBundle, create: val };
+      }
+      // RENOUNCE_MINT / TRANSFER_OWNER
+      const assetIdHex = toHex((lecma1.body as { assetId: Uint8Array }).assetId);
+      const asset = this.maspAssetRow(assetIdHex);
+      if (!asset) {
+        throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}… is not a registered MASP asset`);
+      }
+      if (asset.mint_authority_pk === null) {
+        throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+      }
+      return { kind: 'lecma1', txidHex, txidBytes, lecma1 };
+    }
+    throw new LecError('E-1103', 'MASP_V3_WIRE: unknown magic (expected LECS3, LECM3 or LECMA1)');
+  }
+
+  /** Nullifier + commitment freshness for a MASP v3 item (pre-gate, fail-closed). */
+  private assertMaspSpendFresh(
+    nullifiers: readonly Uint8Array[],
+    cms: readonly Uint8Array[],
+    txidHex: string,
+    now: number,
+  ): void {
+    const seenNf = new Set<string>();
+    for (const nf of nullifiers) {
+      const hex = toHex(nf);
+      if (seenNf.has(hex)) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside one MASP v3 item', { httpStatus: 409 });
+      }
+      seenNf.add(hex);
+      if (queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf))) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain', { httpStatus: 409 });
+      }
+      const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+        this.sql,
+        `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+        toBlob(nf),
+      );
+      if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+        throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending transaction', {
+          httpStatus: 409,
+        });
+      }
+    }
+    const seenCm = new Set<string>();
+    for (const cm of cms) {
+      const hex = toHex(cm);
+      if (seenCm.has(hex)) {
+        throw new LecError('E-1104', 'DUPLICATE_CM: commitment repeats inside one MASP v3 item', { httpStatus: 409 });
+      }
+      seenCm.add(hex);
+      if (nctLeafExists(this.sql, cm)) {
+        throw new LecError('E-1104', `DUPLICATE_CM: commitment ${hex.slice(0, 16)}… is already an NCT leaf`, { httpStatus: 409 });
+      }
+      const reserved = queryOne<{ ref: string; expires_at: number }>(
+        this.sql,
+        `SELECT ref, expires_at FROM masp_pending_cm WHERE cm = ?1`,
+        toBlob(cm),
+      );
+      if (reserved && Number(reserved.expires_at) > now && String(reserved.ref) !== `masp:${txidHex}`) {
+        throw new LecError('E-1104', `DUPLICATE_CM: commitment ${hex.slice(0, 16)}… is reserved by pending MASP flow`, {
+          httpStatus: 409,
+        });
+      }
+    }
+  }
+
+  /** Cheap txid of any MASP v3 item from its magic (structural parse for LECMA1). */
+  private maspTxidHexOf(bytes: Uint8Array): string | null {
+    if (hasLecs3Magic(bytes)) return toHex(computeLecs3Txid(bytes));
+    if (hasLecm3Magic(bytes)) return toHex(computeLecm3Txid(bytes));
+    if (hasLecma1Magic(bytes)) {
+      try {
+        return toHex(parseLecma1(bytes).txid);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Phase 14C — edge pre-check RPC for a MASP v3 item (`POST /internal/masp/precheck`):
+   * cheap state-only validation BEFORE any Groth16 gate work. Returns the signer pubkey
+   * the edge must verify the `LECMA1` Ed25519 signature against (`creator_ot_pk` for
+   * CREATE_ASSET, current `mint_authority_pk` for RENOUNCE/TRANSFER). Already-mined or
+   * pending items short-circuit as `duplicate: true` (idempotent-quiet resubmission).
+   */
+  precheckMaspItem(bytes: Uint8Array): {
+    ok: true;
+    tip_height: number;
+    txid: string;
+    kind: 'lecs3' | 'lecm3' | 'lecma1' | 'unknown';
+    action_kind: string;
+    signer_pk_hex: string | null;
+    duplicate?: true;
+  } {
+    const meta = this.readMeta();
+    const now = this.nowSec();
+    const nextHeight = meta.tip_height + 1;
+    if (!this.isMaspV3ActiveAt(nextHeight)) {
+      throw new LecError(
+        'E-1124',
+        `V3_NOT_ACTIVE: MASP v3 items activate at SHIELDED_ONLY_HEIGHT ${meta.shielded_only_height} (next height ${nextHeight})`,
+      );
+    }
+    const txidFast = this.maspTxidHexOf(bytes);
+    if (txidFast !== null) {
+      const dupMined = queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, txidFast) !== null;
+      const dupPending = queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, txidFast) !== null;
+      if (dupMined || dupPending) {
+        const kind = hasLecs3Magic(bytes) ? 'lecs3' : hasLecm3Magic(bytes) ? 'lecm3' : hasLecma1Magic(bytes) ? 'lecma1' : 'unknown';
+        return {
+          ok: true,
+          tip_height: meta.tip_height,
+          txid: txidFast,
+          kind,
+          action_kind: 'duplicate',
+          signer_pk_hex: null,
+          duplicate: true,
+        };
+      }
+    }
+    const item = this.parseMaspItem(bytes, { atHeight: nextHeight, now });
+    let signerPkHex: string | null = null;
+    let actionKind: string = item.kind;
+    if (item.kind === 'lecs3') actionKind = item.actionKind;
+    if (item.kind === 'lecma1') {
+      actionKind = item.lecma1.opName;
+      if (item.lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        signerPkHex = toHex((item.lecma1.body as ParsedLecma1Create).creatorOtPk);
+      } else {
+        const assetIdHex = toHex((item.lecma1.body as { assetId: Uint8Array }).assetId);
+        signerPkHex = this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+      }
+    }
+    return {
+      ok: true,
+      tip_height: meta.tip_height,
+      txid: item.txidHex,
+      kind: item.kind,
+      action_kind: actionKind,
+      signer_pk_hex: signerPkHex,
+    };
+  }
+
+  /**
+   * Phase 14C — enqueue one proof-verified MASP v3 item (`POST /internal/submit-masp`).
+   * Mirrors `submitShieldedV2Bundle`: cheap policy + pending reservations (`masp_pending`,
+   * `masp_pending_cm`, `pending_shielded_nullifiers`), idempotent on duplicate txid.
+   */
+  submitMaspItem(
+    bytes: Uint8Array,
+    opts: { nowSec?: number; verified?: boolean; sigVerified?: boolean } = {},
+  ): {
+    ok: true;
+    txid: string;
+    state: 'accepted';
+    kind: 'lecs3' | 'lecm3' | 'lecma1';
+    masp: true;
+    duplicate?: true;
+    tx_kind: string;
+  } {
+    if (opts.verified !== true) {
+      throw new LecError('E-1103', 'PROOF_NOT_VERIFIED: MASP v3 item requires edge gate-v3 verification');
+    }
+    const now = opts.nowSec ?? this.nowSec();
+    return this.ctx.storage.transactionSync(() => {
+      this.purgeExpiredMaspPending(now);
+      const meta = this.readMeta();
+      const nextHeight = meta.tip_height + 1;
+      if (!this.isMaspV3ActiveAt(nextHeight)) {
+        throw new LecError(
+          'E-1124',
+          `V3_NOT_ACTIVE: MASP v3 items activate at SHIELDED_ONLY_HEIGHT ${meta.shielded_only_height} (next height ${nextHeight})`,
+        );
+      }
+      // Idempotent-quiet resubmission: an already-mined or already-pending txid wins
+      // before any policy check (nullifiers may be spent / asset rows created).
+      const txidFast = this.maspTxidHexOf(bytes);
+      if (txidFast !== null) {
+        const dupMined = queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, txidFast);
+        const dupPending = queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, txidFast);
+        if (dupMined || dupPending) {
+          const kind = hasLecs3Magic(bytes) ? 'lecs3' : hasLecm3Magic(bytes) ? 'lecm3' : 'lecma1';
+          return { ok: true as const, txid: txidFast, state: 'accepted' as const, kind, masp: true as const, duplicate: true as const, tx_kind: 'duplicate' };
+        }
+      }
+      const item = this.parseMaspItem(bytes, { atHeight: nextHeight, now });
+      let txKind: string = item.kind;
+      if (item.kind === 'lecs3') txKind = item.actionKind;
+      if (item.kind === 'lecma1') txKind = item.lecma1.opName;
+      const needsSig =
+        item.kind === 'lecma1' &&
+        (item.lecma1.op === LECMA1_OP_CREATE_ASSET ||
+          item.lecma1.op === LECMA1_OP_RENOUNCE_MINT ||
+          item.lecma1.op === LECMA1_OP_TRANSFER_OWNER);
+      if (needsSig && opts.sigVerified !== true) {
+        throw new LecError('E-1103', 'SIG_NOT_VERIFIED: LECMA1 requires edge Ed25519 verification');
+      }
+      const duplicate =
+        queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, item.txidHex) !== null ||
+        queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, item.txidHex) !== null;
+      if (duplicate) {
+        return { ok: true as const, txid: item.txidHex, state: 'accepted' as const, kind: item.kind, masp: true as const, duplicate: true as const, tx_kind: txKind };
+      }
+      const pendingCount = Number(
+        queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0,
+      );
+      if (pendingCount >= 256) {
+        throw new LecError('E-1107', 'NODE_PAUSED: MASP v3 mempool full (256 pending items)');
+      }
+      this.sql.exec(
+        `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+        item.txidHex,
+        item.kind,
+        toBlob(bytes),
+        now,
+      );
+      const nullifiers: Uint8Array[] =
+        item.kind === 'lecs3'
+          ? item.lecs3.spendNullifiers
+          : item.kind === 'lecma1' && item.feeBundle
+            ? item.feeBundle.spendNullifiers
+            : [];
+      const cms: Uint8Array[] =
+        item.kind === 'lecs3'
+          ? item.lecs3.outputCms
+          : item.kind === 'lecm3'
+            ? [...item.lecm3.cmOut]
+            : item.kind === 'lecma1' && item.feeBundle
+              ? item.feeBundle.outputCms
+              : [];
+      for (const cm of cms) {
+        this.sql.exec(
+          `INSERT INTO masp_pending_cm (cm, ref, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(cm) DO UPDATE SET ref = excluded.ref, expires_at = excluded.expires_at`,
+          toBlob(cm),
+          `masp:${item.txidHex}`,
+          now + 3600,
+        );
+      }
+      for (const nf of nullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(item.txidBytes),
+          now + 3600,
+        );
+      }
+      this.dataWrites += 1 + cms.length + nullifiers.length;
+      return { ok: true as const, txid: item.txidHex, state: 'accepted' as const, kind: item.kind, masp: true as const, tx_kind: txKind };
+    });
+  }
+
+  /**
+   * Phase 14C — apply parsed MASP v3 items inside the block's single `transactionSync`:
+   * nullifiers (`shielded_nullifiers`), LECM3 faucet voucher nonces + `masp_mints`, LECMA1
+   * CREATE_ASSET (asset registry row, `masp_value_pools` row, 5 LEC fee burn, undo rows),
+   * `LECS3 BURN` token accounting, `RENOUNCE_MINT`/`TRANSFER_OWNER`, `masp_txs` archive.
+   * Leaf appends (NCT + `nct_leaves`) happen in `admitBlock` in canonical wire order.
+   */
+  private applyMaspItems(
+    parsedMasp: readonly ParsedMaspItem[],
+    ctx: {
+      height: number;
+      now: number;
+      blockHashBytes: Uint8Array;
+      nextNfIndex: { v: number };
+      removedPendingCms: Set<string>;
+    },
+  ): { nfCount: number } {
+    const LEC_HEX = '00'.repeat(32);
+    let nfCount = 0;
+    const insertNf = (nf: Uint8Array, txidHex: string): void => {
+      this.sql.exec(
+        `INSERT INTO shielded_nullifiers (nf, height, block_hash, leaf_index) VALUES (?1, ?2, ?3, ?4)`,
+        toBlob(nf),
+        ctx.height,
+        toBlob(ctx.blockHashBytes),
+        ctx.nextNfIndex.v++,
+      );
+      nfCount += 1;
+      const holder = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM pending_shielded_nullifiers WHERE nf = ?1`,
+        toBlob(nf),
+      );
+      if (holder) {
+        const holderHex = toHex(toBytes(holder.txid));
+        if (holderHex !== txidHex) {
+          this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, holderHex);
+          this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, toBlob(toBytes(holder.txid)));
+        }
+      }
+      this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+    };
+    const poolFlow = (txidHex: string, assetIdHex: string, delta: bigint, kind: string): void => {
+      this.sql.exec(
+        `INSERT INTO masp_pool_flows (height, txid_hex, asset_id_hex, delta, kind) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        ctx.height,
+        txidHex,
+        assetIdHex,
+        Number(delta),
+        kind,
+      );
+    };
+    const snapshotPoolUndo = (assetIdHex: string, createdInBlock: boolean): void => {
+      const cur = this.maspPoolRow(assetIdHex);
+      this.sql.exec(
+        `INSERT INTO masp_pool_undo (height, asset_id_hex, created_in_block, prev_shielded_supply, prev_total_shielded_in, prev_total_unshielded_out, prev_updated_height)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(height, asset_id_hex) DO NOTHING`,
+        ctx.height,
+        assetIdHex,
+        createdInBlock ? 1 : 0,
+        cur ? cur.shielded_supply : null,
+        cur ? cur.total_shielded_in : null,
+        cur ? cur.total_unshielded_out : null,
+        cur ? cur.updated_height : null,
+      );
+    };
+    const dropPending = (txidHex: string, cms: readonly Uint8Array[]): void => {
+      this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, txidHex);
+      for (const cm of cms) {
+        ctx.removedPendingCms.add(toHex(cm));
+        this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1 AND ref = ?2`, toBlob(cm), `masp:${txidHex}`);
+      }
+    };
+
+    for (const m of parsedMasp) {
+      if (m.kind === 'lecs3') {
+        const sb = m.lecs3;
+        for (const nf of sb.spendNullifiers) insertNf(nf, m.txidHex);
+        if (sb.poolOut > 0n) {
+          const assetIdHex = toHex(sb.assetId);
+          if (assetIdHex === LEC_HEX) {
+            this.sql.exec(
+              `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'burn', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              LEC_HEX,
+              Number(sb.poolOut),
+              ctx.now,
+            );
+            poolFlow(m.txidHex, LEC_HEX, -sb.poolOut, 'burn');
+          } else {
+            snapshotPoolUndo(assetIdHex, false);
+            const pool = this.maspPoolRow(assetIdHex);
+            const supply = pool ? BigInt(pool.shielded_supply) : 0n;
+            if (sb.poolOut > supply) {
+              throw new LecError('E-1125', `TURNSTILE_UNDERFLOW: burn ${sb.poolOut.toString()} exceeds token pool supply ${supply.toString()}`, { httpStatus: 409 });
+            }
+            this.sql.exec(
+              `UPDATE masp_value_pools SET shielded_supply = shielded_supply - ?1, total_unshielded_out = total_unshielded_out + ?1, updated_height = ?2
+               WHERE asset_id_hex = ?3`,
+              Number(sb.poolOut),
+              ctx.height,
+              assetIdHex,
+            );
+            this.sql.exec(
+              `UPDATE masp_assets SET total_supply_u64 = total_supply_u64 - ?1, burned_total_u64 = burned_total_u64 + ?1 WHERE asset_id_hex = ?2`,
+              Number(sb.poolOut),
+              assetIdHex,
+            );
+            this.sql.exec(
+              `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'burn', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              assetIdHex,
+              Number(sb.poolOut),
+              ctx.now,
+            );
+            poolFlow(m.txidHex, assetIdHex, -sb.poolOut, 'burn');
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+          m.txidHex,
+          m.actionKind,
+          ctx.height,
+          toBlob(sb.raw),
+          ctx.now,
+        );
+        dropPending(m.txidHex, sb.outputCms);
+      } else if (m.kind === 'lecm3') {
+        const lm = m.lecm3;
+        const nonceKey = lm.nonce.toString();
+        this.sql.exec(
+          `INSERT INTO masp_voucher_nonces (nonce, txid_hex, height) VALUES (?1, ?2, ?3)`,
+          nonceKey,
+          m.txidHex,
+          ctx.height,
+        );
+        this.sql.exec(
+          `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, 'faucet', ?6, ?7)`,
+          m.txidHex,
+          ctx.height,
+          toBlob(ctx.blockHashBytes),
+          LEC_HEX,
+          Number(lm.poolIn),
+          nonceKey,
+          ctx.now,
+        );
+        poolFlow(m.txidHex, LEC_HEX, lm.poolIn, 'faucet_mint');
+        this.sql.exec(
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'faucet_mint', ?2, ?3, ?4)`,
+          m.txidHex,
+          ctx.height,
+          toBlob(lm.raw),
+          ctx.now,
+        );
+        dropPending(m.txidHex, lm.cmOut);
+      } else {
+        const lm = m.lecma1;
+        if (lm.op === LECMA1_OP_CREATE_ASSET) {
+          const body = lm.body as ParsedLecma1Create;
+          const val = m.create!;
+          const fb = m.feeBundle!;
+          for (const nf of fb.spendNullifiers) insertNf(nf, m.txidHex);
+          // 1) 5 LEC fee burn (native LEC, atomic with the create).
+          this.sql.exec(
+            `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'fee', ?1, ?6)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(ctx.blockHashBytes),
+            LEC_HEX,
+            Number(FEE_BURN_LEM),
+            ctx.now,
+          );
+          poolFlow(m.txidHex, LEC_HEX, -FEE_BURN_LEM, 'create_fee');
+          // 2) asset registry + value pool rows.
+          this.sql.exec(
+            `INSERT INTO masp_assets (asset_id_hex, asset_tag_hex, name, symbol, symbol_lc, decimals, max_supply_u64,
+               initial_supply_u64, total_supply_u64, minted_total_u64, burned_total_u64, description, icon_mime, icon_sha256,
+               mint_authority_pk, metadata_mutable, creator_ot_pk, creation_salt, metadata_hash, created_height, create_digest, txid, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+            val.assetIdHex,
+            val.assetTagHex,
+            val.name,
+            val.symbol,
+            val.symbol.toLowerCase(),
+            body.decimals,
+            Number(body.maxSupply),
+            val.description,
+            body.iconMime === 1 ? 'image/png' : body.iconMime === 2 ? 'image/webp' : '',
+            body.iconMime === 0 ? null : val.iconSha256Hex,
+            toHex(body.creatorOtPk),
+            body.flags & 1,
+            toHex(body.creatorOtPk),
+            toHex(body.creationSalt),
+            val.metadataHashHex,
+            ctx.height,
+            toHex(val.createDigest),
+            m.txidHex,
+            ctx.now,
+          );
+          this.sql.exec(
+            `INSERT INTO masp_value_pools (asset_id_hex, asset_tag_hex, kind, shielded_supply, max_supply, total_shielded_in, total_unshielded_out, updated_height)
+             VALUES (?1, ?2, 'token', 0, ?3, 0, 0, ?4)`,
+            val.assetIdHex,
+            val.assetTagHex,
+            Number(body.maxSupply),
+            ctx.height,
+          );
+          snapshotPoolUndo(val.assetIdHex, true);
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'create', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now,
+          );
+          dropPending(m.txidHex, fb.outputCms);
+        } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
+          const assetIdHex = toHex((lm.body as { assetId: Uint8Array }).assetId);
+          this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'renounce_mint', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now,
+          );
+          dropPending(m.txidHex, []);
+        } else if (lm.op === LECMA1_OP_TRANSFER_OWNER) {
+          const b = lm.body as { assetId: Uint8Array; newOwnerPk: Uint8Array };
+          this.sql.exec(
+            `UPDATE masp_assets SET mint_authority_pk = ?1 WHERE asset_id_hex = ?2`,
+            toHex(b.newOwnerPk),
+            toHex(b.assetId),
+          );
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'transfer_owner', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now,
+          );
+          dropPending(m.txidHex, []);
+        }
+      }
+    }
+    return { nfCount };
+  }
+
+  /**
+   * Phase 14C — reorg unwind of every MASP v3 table above `forkHeight` (descending restore
+   * from `masp_pool_undo`, delete created assets, mint/burn/nonce/tx rows). Called inside
+   * the `syncBranch` unwind transaction AFTER `rollbackShieldedState` (nullifiers/leaves).
+   */
+  rollbackMaspState(forkHeight: number): void {
+    const undos = queryAll<{
+      height: number;
+      asset_id_hex: string;
+      created_in_block: number;
+      prev_shielded_supply: number | null;
+      prev_total_shielded_in: number | null;
+      prev_total_unshielded_out: number | null;
+      prev_updated_height: number | null;
+    }>(
+      this.sql,
+      `SELECT height, asset_id_hex, created_in_block, prev_shielded_supply, prev_total_shielded_in, prev_total_unshielded_out, prev_updated_height
+         FROM masp_pool_undo WHERE height > ?1 ORDER BY height DESC, asset_id_hex ASC`,
+      forkHeight,
+    );
+    for (const u of undos) {
+      if (Number(u.created_in_block) === 1) {
+        this.sql.exec(`DELETE FROM masp_value_pools WHERE asset_id_hex = ?1`, u.asset_id_hex);
+        this.sql.exec(`DELETE FROM masp_assets WHERE asset_id_hex = ?1`, u.asset_id_hex);
+      } else if (u.prev_shielded_supply !== null) {
+        this.sql.exec(
+          `UPDATE masp_value_pools SET shielded_supply = ?1, total_shielded_in = ?2, total_unshielded_out = ?3, updated_height = ?4 WHERE asset_id_hex = ?5`,
+          Number(u.prev_shielded_supply),
+          Number(u.prev_total_shielded_in ?? 0),
+          Number(u.prev_total_unshielded_out ?? 0),
+          Number(u.prev_updated_height ?? forkHeight),
+          u.asset_id_hex,
+        );
+      }
+    }
+    // Anything created at > fork whose undo row is missing is still removed fail-closed.
+    this.sql.exec(`DELETE FROM masp_assets WHERE created_height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_value_pools WHERE asset_id_hex NOT IN (SELECT asset_id_hex FROM masp_assets)`);
+    this.sql.exec(`DELETE FROM masp_pool_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_pool_flows WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_burns WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_mints WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_voucher_nonces WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_txs WHERE height > ?1`, forkHeight);
+  }
+
+  /** Purge the legacy mempool the first time a block at/after `SHIELDED_ONLY_HEIGHT` is admitted. */
+  private purgeLegacyMempoolForShieldedOnly(): void {
+    this.sql.exec(`DELETE FROM pending_public_txs`);
+    this.sql.exec(`DELETE FROM pending_public_inputs`);
+    this.sql.exec(`DELETE FROM shielded_mints_pending`);
+    this.sql.exec(`DELETE FROM shielded_pending`);
+    this.sql.exec(`DELETE FROM pending_cm`);
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers`);
+    this.sql.exec(`DELETE FROM pending_txs`);
+    this.sql.exec(`DELETE FROM pending_nullifiers`);
+  }
+
   /**
    * Phase 9 Wave 2A (D-15 / Jack #740) — `value_pools_root` V2 composite commitment:
    * `SHA-256("LEC_VALUE_POOLS_V2\0" || utxo_set_root[32] || u64le(transparent) ||
@@ -1712,10 +2934,10 @@ export class ChainDO {
     return BigInt(Number(row?.t ?? 0));
   }
 
-  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`) + Phase 9B v2 unshield exit fees. */
+  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`) + Phase 9B v2 unshield exit fees + MASP v3 burns. */
   totalBurnedLem(): bigint {
     const row = queryOne<{ t: number | null }>(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
-    return BigInt(Number(row?.t ?? 0)) + this.unshieldFeesBurnedLem();
+    return BigInt(Number(row?.t ?? 0)) + this.unshieldFeesBurnedLem() + this.maspBurnLem();
   }
 
   /** Phase 10 Wave 2A (D-13) — V3 `value_pools_root` (active from the first token/AMM block). */
@@ -1766,10 +2988,12 @@ export class ChainDO {
     const shieldedFaucetMinted = this.shieldedFaucetMintedLem();
     const shieldIn = this.shieldedInLem();
     const unshieldOut = this.unshieldedOutLem();
-    const pool = shieldedFaucetMinted + shieldIn - unshieldOut;
+    const maspMint = this.maspMintLem();
+    const maspBurn = this.maspBurnLem();
+    const pool = shieldedFaucetMinted + shieldIn - unshieldOut + maspMint - maspBurn;
     const ammLecReserve = this.ammLecReserveLem();
     const totalBurned = this.totalBurnedLem();
-    const trackedIssuance = faucetMinted + shieldedFaucetMinted;
+    const trackedIssuance = faucetMinted + shieldedFaucetMinted + maspMint;
     const publicPlusShielded = publicSupply + pool + ammLecReserve + totalBurned;
     const violation = pool < 0n;
     const ok = !violation && publicPlusShielded === trackedIssuance;
@@ -3960,6 +5184,23 @@ export class ChainDO {
       unshield_pending_count: this.unshieldPendingCount(),
       unshield_fee_burned_lem: this.unshieldFeesBurnedLem().toString(),
       total_burned_lem: ts.total_burned_lem.toString(),
+      // Phase 14C — MASP v3 / Shielded-Only cutover (honest accounting).
+      masp_v3_enabled: true as const,
+      vk2_v3_sha256: VK2_V3_SHA256,
+      vk_mint_v3_sha256: VK_MINT_V3_SHA256,
+      shielded_only_height: m.shielded_only_height ?? 0,
+      shielded_only_active: this.isShieldedOnlyActive(),
+      burned_public_supply_lem: this.burnedPublicSupplyLem().toString(),
+      active_public_supply_lem: this.activePublicSupplyLem().toString(),
+      masp_lec_pool_lem: this.maspLecPoolLem().toString(),
+      masp_asset_count: this.maspAssetCount(),
+      masp_pending_count: count(`masp_pending WHERE verified = 1`),
+      masp_tx_count: count('masp_txs'),
+      masp_leaf_count:
+        (leafBySource.masp_tx ?? 0) +
+        (leafBySource.mint_v3 ?? 0) +
+        (leafBySource.swap_lp ?? 0) +
+        (leafBySource.coinbase_shielded ?? 0),
       ts: now,
     };
   }
@@ -4692,19 +5933,44 @@ export class ChainDO {
         parsedMints.push(rec);
       }
     }
+    // Phase 14C — MASP v3 block items (`LECBLK5`): proof attestation, ≤ 2 proofs budget,
+    // cheap state checks (anchors / nullifiers / commitments / asset registry) BEFORE
+    // any state write. `H` set ⇒ v3 active only from `H` (`E-1124` before).
+    const maspInputs = candidate.maspItems ?? [];
+    if (maspInputs.length > 0 && !this.isMaspV3ActiveAt(candidate.height)) {
+      throw new LecError(
+        'E-1124',
+        `V3_NOT_ACTIVE: block ${candidate.height} carries MASP v3 items before SHIELDED_ONLY_HEIGHT ${this.shieldedOnlyHeight()}`,
+      );
+    }
+    if (maspInputs.length > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        'E-1115',
+        `BLOCK_CPU_BUDGET: block carries ${maspInputs.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+      );
+    }
+    const parsedMasp: ParsedMaspItem[] = [];
+    for (let i = 0; i < maspInputs.length; i++) {
+      const mi = maspInputs[i]!;
+      if (!mi.proofVerified) {
+        throw new LecError('E-1103', `PROOF_NOT_VERIFIED: MASP v3 item ${i} has no edge gate-v3 attestation`);
+      }
+      parsedMasp.push(this.parseMaspItem(mi.bytes, { atHeight: candidate.height, now }));
+    }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
     }
     // Phase 8B Wave 4 — canonical block body commitment: always computed over the
     // complete body in wire order (legacy bundles, LECT1 public txs, LECS1 shielded
-    // bundles, LECSM1 shielded mints). When the caller supplies `bodyRoot` (the
-    // `/internal/block` handler and `syncBranch` always do) it must equal the
-    // computed digest, fail-closed.
+    // bundles, LECSM1 shielded mints, MASP v3 items). When the caller supplies
+    // `bodyRoot` (the `/internal/block` handler and `syncBranch` always do) it must
+    // equal the computed digest, fail-closed.
     const computedBodyRoot = computeBodyRootHex(
       candidate.bundles.map((b) => b.bytes),
       (candidate.publicTxs ?? []).map((p) => p.bytes),
       (candidate.shieldedBundles ?? []).map((s) => s.bytes),
       (candidate.shieldedMints ?? []).map((m) => m.bytes),
+      (candidate.maspItems ?? []).map((m) => m.bytes),
     );
     if (candidate.bodyRoot !== undefined) {
       if (typeof candidate.bodyRoot !== 'string' || !/^[0-9a-f]{64}$/i.test(candidate.bodyRoot)) {
@@ -4822,6 +6088,23 @@ export class ChainDO {
       }
     }
     // 2) Chain linkage + timestamp rules.
+    // Phase 14C — Shielded-Only cutover (`SHIELDED_ONLY_HEIGHT`): blocks at/after `H`
+    // carry MASP v3 items only; any legacy section is invalid (`E-1123`, 410).
+    if (this.isShieldedOnlyNextHeight(candidate.height)) {
+      if (
+        parsed.length > 0 ||
+        parsedPublic.length > 0 ||
+        shieldedItems.length > 0 ||
+        parsedMints.length > 0 ||
+        parsedShieldTxs.length > 0
+      ) {
+        throw new LecError(
+          'E-1123',
+          `LEGACY_SOURCE_FORBIDDEN: block ${candidate.height} >= SHIELDED_ONLY_HEIGHT ${this.shieldedOnlyHeight()} carries legacy sections`,
+          { httpStatus: 410 },
+        );
+      }
+    }
     if (candidate.height !== meta.tip_height + 1) {
       throw new LecError('E-1105', `BAD_PARENT: height ${candidate.height} != tip+1 (${meta.tip_height + 1})`);
     }
@@ -5055,6 +6338,45 @@ export class ChainDO {
       }
     }
 
+    // 4e) Phase 14C — in-block duplicate nullifier / commitment across all MASP v3 items
+    //     (and against the block's legacy leaves).
+    if (parsedMasp.length > 0) {
+      const nfSeen = new Set<string>();
+      const cmSeen = new Set<string>();
+      for (const it of shieldedItems) for (const a of it.sb.actions) cmSeen.add(toHex(a.cmOut));
+      for (const rec of parsedMints) cmSeen.add(rec.cmHex);
+      for (const st of parsedShieldTxs) cmSeen.add(toHex(st.tx.cmOut!));
+      for (const m of parsedMasp) {
+        const nfs =
+          m.kind === 'lecs3'
+            ? m.lecs3.spendNullifiers
+            : m.kind === 'lecma1' && m.feeBundle
+              ? m.feeBundle.spendNullifiers
+              : [];
+        for (const nf of nfs) {
+          const h = toHex(nf);
+          if (nfSeen.has(h)) {
+            throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier across MASP v3 items in one block', { httpStatus: 409 });
+          }
+          nfSeen.add(h);
+        }
+        const cms =
+          m.kind === 'lecs3'
+            ? m.lecs3.outputCms
+            : m.kind === 'lecm3'
+              ? [...m.lecm3.cmOut]
+              : m.kind === 'lecma1' && m.feeBundle
+                ? m.feeBundle.outputCms
+                : [];
+        for (const cm of cms) {
+          const h = toHex(cm);
+          if (cmSeen.has(h)) {
+            throw new LecError('E-1104', `DUPLICATE_CM: commitment ${h.slice(0, 16)}… repeats inside one block`, { httpStatus: 409 });
+          }
+          cmSeen.add(h);
+        }
+      }
+    }
     // 5) Apply atomically.
     return this.ctx.storage.transactionSync(() => {
       const prevCumWork = BigInt(meta.cumulative_work || '0');
@@ -5377,6 +6699,11 @@ export class ChainDO {
         `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
         now,
       );
+      // Phase 14C — first block at `SHIELDED_ONLY_HEIGHT`: purge the legacy mempool
+      // (no legacy tx can ever be included again).
+      if (this.isShieldedOnlyNextHeight(candidate.height) && candidate.height === this.shieldedOnlyHeight()) {
+        this.purgeLegacyMempoolForShieldedOnly();
+      }
 
       // Nullifiers + mempool cleanup.
       let leafIndex = nextMeta.nullifier_tree_size;
@@ -5422,6 +6749,25 @@ export class ChainDO {
       for (const it of shieldedItems) for (const a of it.sb.actions) leavesToAppend.push(a.cmOutFr);
       for (const rec of parsedMints) leavesToAppend.push(rec.cmFr);
       for (const st of parsedShieldTxs) leavesToAppend.push(le32ToFrCanonical(st.tx.cmOut!)!);
+      // Phase 14C — MASP v3 leaves in wire order: LECS3 outputs (`masp_tx`), LECM3 mint
+      // outputs (`mint_v3`), LECMA1 fee-bundle change outputs (`masp_tx`).
+      const maspLeafRecords: Array<{ cm: Uint8Array; cmFr: bigint; source: NctLeafSource; txid: Uint8Array }> = [];
+      for (const m of parsedMasp) {
+        if (m.kind === 'lecs3') {
+          for (const a of m.lecs3.actions) {
+            maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: 'masp_tx', txid: m.txidBytes });
+          }
+        } else if (m.kind === 'lecm3') {
+          for (let i = 0; i < 2; i++) {
+            maspLeafRecords.push({ cm: m.lecm3.cmOut[i]!, cmFr: m.lecm3.cmOutFr[i]!, source: 'mint_v3', txid: m.txidBytes });
+          }
+        } else if (m.kind === 'lecma1' && m.feeBundle) {
+          for (const a of m.feeBundle.actions) {
+            maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: 'masp_tx', txid: m.txidBytes });
+          }
+        }
+      }
+      for (const r of maspLeafRecords) leavesToAppend.push(r.cmFr);
       // Cross-flow pending reservations held for any leaf admitted in this block are
       // evicted (and the admitted reservations dropped) inside the same transaction.
       {
@@ -5429,6 +6775,7 @@ export class ChainDO {
         for (const it of shieldedItems) for (const a of it.sb.actions) admittedCms.add(toHex(a.cmOut));
         for (const rec of parsedMints) admittedCms.add(rec.cmHex);
         for (const st of parsedShieldTxs) admittedCms.add(toHex(st.tx.cmOut!));
+        for (const r of maspLeafRecords) admittedCms.add(toHex(r.cm));
         this.evictPendingCmConflicts(admittedCms);
       }
       if (leavesToAppend.length > 0) {
@@ -5471,6 +6818,16 @@ export class ChainDO {
             height: candidate.height,
             source: 'shield',
             txid: st.txid,
+          });
+        }
+        // Phase 14C — MASP v3 leaf provenance rows (`masp_tx` / `mint_v3`).
+        for (const r of maspLeafRecords) {
+          recordNctLeaf(this.sql, {
+            leafIndex: leafPos++,
+            cm: r.cm,
+            height: candidate.height,
+            source: r.source,
+            txid: r.txid,
           });
         }
         const addedNfBytes: Uint8Array[] = [];
@@ -5617,6 +6974,24 @@ export class ChainDO {
           mintIdx += 1;
         }
         recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
+      }
+      // Phase 14C — apply MASP v3 state (nullifiers, LECM3 faucet vouchers, LECMA1
+      // create/mint/burn accounting, undo journals, `masp_txs`) in the SAME transaction.
+      if (parsedMasp.length > 0) {
+        const nfRef = { v: leafIndex };
+        const removedCms = new Set<string>();
+        this.applyMaspItems(parsedMasp, {
+          height: candidate.height,
+          now,
+          blockHashBytes,
+          nextNfIndex: nfRef,
+          removedPendingCms: removedCms,
+        });
+        leafIndex = nfRef.v;
+        for (const r of maspLeafRecords) {
+          this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1`, toBlob(r.cm));
+        }
+        this.dataWrites += 4 + parsedMasp.length * 3;
       }
       // Phase 9B Wave 2B (D-13, Jack #755) — explicit reverse journal for public UTXOs:
       // written for every block that creates/spends transparent outpoints (LECT1 txs +
@@ -6290,6 +7665,15 @@ export class ChainDO {
         }
       }
       // Canonical body commitment over the complete branch body (wire order).
+      // Phase 14C — MASP v3 branch blocks (`LECBLK5`) are not simulated in the peer-branch
+      // dry-run in this wave: fail closed instead of silently dropping items.
+      const rawMaspIn = (item as { masp_items?: unknown }).masp_items;
+      if (rawMaspIn !== undefined && (!Array.isArray(rawMaspIn) || rawMaspIn.length > 0)) {
+        throw new LecError(
+          'E-1103',
+          `SYNC_BRANCH: branch block ${i + 1} carries MASP v3 items (LECBLK5) — peer-branch sync for v3 items is not enabled in Phase 14C; use POST /v1/block`,
+        );
+      }
       const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes, mintBytes);
       if (item.body_root !== undefined) {
         if (typeof item.body_root !== 'string' || !/^[0-9a-f]{64}$/i.test(item.body_root)) {
@@ -7733,6 +9117,10 @@ export class ChainDO {
       // no longer exists (orphaned by this reorg); surviving + requeued rows stay.
       this.purgeExpiredPendingCm(now);
       rollbackShieldedState(this.sql, forkHeight);
+      // Phase 14C — roll back every MASP v3 table above the fork (pool undo restore /
+      // created-asset delete / mint·burn·nonce·tx rows). Runs after the shielded rollback
+      // (nullifiers + leaves) inside the same unwind transaction.
+      this.rollbackMaspState(forkHeight);
       // Recompute the real public supply fields on the unwound state.
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
@@ -8847,6 +10235,26 @@ export class ChainDO {
           shielded_mint_label: SHIELDED_MINT_LABEL,
         });
       }
+      // Phase 14C — `GET /v1/shielded/v3/params`: pinned MASP v3 params + cutover state.
+      if (request.method === 'GET' && path === '/internal/shielded/v3/params') {
+        const m = this.readMeta();
+        const h = m.shielded_only_height ?? 0;
+        return jsonResponse({
+          ...shieldedV3ParamsStatic(),
+          ok: true,
+          tip_height: m.tip_height,
+          finalized_height: m.finalized_height,
+          shielded_only_height: h,
+          shielded_only_active: h > 0 && m.tip_height >= h,
+          masp_v3_active: this.isMaspV3ActiveAt(m.tip_height + 1),
+          masp_asset_count: this.maspAssetCount(),
+          masp_asset_cap: MAX_MASP_ASSETS,
+        });
+      }
+      // Phase 14C — cheap cutover snapshot for the edge `410 E-1116` gate.
+      if (request.method === 'GET' && path === '/internal/cutover') {
+        return jsonResponse(this.getCutoverView());
+      }
       if (request.method === 'GET' && path === '/internal/shielded/leaves') {
         const fromRaw = Number(url.searchParams.get('from') ?? '0');
         const limitRaw = Number(url.searchParams.get('limit') ?? String(SHIELDED_LEAVES_DEFAULT_LIMIT));
@@ -8924,6 +10332,33 @@ export class ChainDO {
         }
         const res = this.precheckShieldedV2Bundle(fromHex(body.bytes_hex));
         return jsonResponse(res, 200);
+      }
+      // Phase 14C — cheap MASP v3 pre-check (anchors, nullifiers, commitments, deadline,
+      // asset registry, cap, voucher nonce) BEFORE any gate-v3 work.
+      if (request.method === 'POST' && path === '/internal/masp/precheck') {
+        const body = (await request.json()) as { bytes_hex?: string };
+        if (typeof body.bytes_hex !== 'string') {
+          throw new LecError('E-1103', 'bytes_hex required');
+        }
+        const res = this.precheckMaspItem(fromHex(body.bytes_hex));
+        return jsonResponse(res, 200);
+      }
+      if (request.method === 'POST' && path === '/internal/submit-masp') {
+        const body = (await request.json()) as {
+          bytes_hex?: string;
+          verified?: boolean;
+          sig_verified?: boolean;
+          nowSec?: number;
+        };
+        if (typeof body.bytes_hex !== 'string') {
+          throw new LecError('E-1103', 'bytes_hex required');
+        }
+        const res = this.submitMaspItem(fromHex(body.bytes_hex), {
+          verified: body.verified === true,
+          sigVerified: body.sig_verified === true,
+          nowSec: body.nowSec,
+        });
+        return jsonResponse(res, 202);
       }
       if (request.method === 'POST' && path === '/internal/submit') {
         const body = (await request.json()) as {
@@ -9031,6 +10466,8 @@ export class ChainDO {
             shielded_bundles?: Array<{ bytes_hex: string }>;
             /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records (`LECBLK4`). */
             shielded_mints?: Array<{ bytes_hex: string }>;
+            /** Phase 14C — MASP v3 items (`LECS3` / `LECM3` / `LECMA1`) of a `LECBLK5` block. */
+            masp_items?: Array<{ bytes_hex: string; proof_verified?: boolean; sig_verified?: boolean }>;
             /** Phase 8B Wave 4: canonical body_root over the complete body (required). */
             body_root?: string;
             qc?: QuorumCertificate | null;
@@ -9212,6 +10649,40 @@ export class ChainDO {
             publicTxs,
             shieldedBundles,
             shieldedMints,
+            maspItems: (() => {
+              const raw = c.masp_items ?? [];
+              if (!Array.isArray(raw) || raw.length > MAX_MASP_PROOFS_PER_BLOCK) {
+                throw new LecError(
+                  'E-1115',
+                  `BLOCK_CPU_BUDGET: block carries ${Array.isArray(raw) ? raw.length : 'invalid'} MASP v3 items > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+                );
+              }
+              return raw.map((mi, idx): BlockMaspItemInput => {
+                if (typeof mi?.bytes_hex !== 'string') {
+                  throw new LecError('E-1103', `MASP_V3_INVALID: masp_items[${idx}].bytes_hex required`);
+                }
+                const rawItem = fromHex(mi.bytes_hex);
+                const expectedTxid = hasLecs3Magic(rawItem)
+                  ? toHex(computeLecs3Txid(rawItem))
+                  : hasLecm3Magic(rawItem)
+                    ? toHex(computeLecm3Txid(rawItem))
+                    : hasLecma1Magic(rawItem)
+                      ? toHex(parseLecma1(rawItem).txid)
+                      : null;
+                const localVerified =
+                  expectedTxid !== null &&
+                  (queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1 AND verified = 1`, expectedTxid) !== null ||
+                    queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, expectedTxid) !== null);
+                const proofVerified = mi.proof_verified === true || localVerified;
+                if (!proofVerified) {
+                  throw new LecError(
+                    'E-1103',
+                    `MASP_V3_NOT_VERIFIED: block masp item ${idx} never passed the edge gate-v3 wasm (not in masp_pending)`,
+                  );
+                }
+                return { bytes: rawItem, proofVerified: true, sigVerified: mi.sig_verified === true || localVerified };
+              });
+            })(),
             bodyRoot: c.body_root,
             faucetOperatorPubkey,
             qc: c.qc ?? null,
@@ -9647,6 +11118,7 @@ export function defaultGenesisMeta(env: ChainDoEnv, nowSec: number): ChainMeta {
     quota_day: utcDay(nowSec),
     public_utxo_supply_lem: '0',
     faucet_minted_lem: '0',
+    shielded_only_height: 0,
   };
 }
 

@@ -39,10 +39,12 @@ import {
   LECBLK2_MAGIC,
   LECBLK3_MAGIC,
   LECBLK4_MAGIC,
+  LECBLK5_MAGIC,
   LECT1_MAX_TX_BYTES,
   LecError,
   MAX_BLOCK_BYTES,
   MAX_BUNDLES_PER_BLOCK,
+  MAX_MASP_PROOFS_PER_BLOCK,
   MAX_TX_BODY_BYTES,
   PUBLIC_BLOCK_MAX_TXS,
 } from './types';
@@ -62,6 +64,15 @@ import {
   SHIELDED_MINT_RECORD_BYTES,
   parseShieldedMintRecord,
 } from './shielded-mint';
+import {
+  LECMA1_MAX_BYTES,
+  hasLecma1Magic,
+  hasLecm3Magic,
+  hasLecs3Magic,
+  parseLecma1,
+  parseLecm3,
+  parseLecs3,
+} from './shielded-v3';
 
 // ───────────────────────────── Locked constants ─────────────────────────────
 
@@ -534,6 +545,11 @@ export const BODY_ROOT_DOMAIN = 'LEC_BODY_ROOT_V1';
  * `LEC_BODY_ROOT_V1` so every historical `body_root` / `block_id` is unchanged.
  */
 export const BODY_ROOT_DOMAIN_V2 = 'LEC_BODY_ROOT_V2';
+/**
+ * Phase 14C — body-root domain used ONLY when a block carries MASP v3 items
+ * (`LECBLK5`). `LECBLK1..4` blocks keep `LEC_BODY_ROOT_V1/V2` byte-identical.
+ */
+export const BODY_ROOT_DOMAIN_V3 = 'LEC_BODY_ROOT_V3';
 export const BLOCK_ID_DOMAIN = 'LEC_BLOCK_ID_V1';
 
 function u32le(n: number): Uint8Array {
@@ -549,9 +565,12 @@ export function computeBodyRoot(
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
   shieldedMints: readonly Uint8Array[] = [],
+  maspItems: readonly Uint8Array[] = [],
 ): Uint8Array {
+  const hasMasp = maspItems.length > 0;
   const hasMints = shieldedMints.length > 0;
-  const h = new Blake3Hasher().update(utf8Encode(hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN));
+  const domain = hasMasp ? BODY_ROOT_DOMAIN_V3 : hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN;
+  const h = new Blake3Hasher().update(utf8Encode(domain));
   const writeSection = (items: readonly Uint8Array[]): void => {
     h.update(u32le(items.length));
     for (const item of items) {
@@ -563,7 +582,13 @@ export function computeBodyRoot(
   writeSection(bundles);
   writeSection(publicTxs);
   writeSection(shieldedBundles);
-  if (hasMints) writeSection(shieldedMints);
+  if (hasMasp) {
+    // LECBLK5 domain: all five sections always written (empty counts included).
+    writeSection(shieldedMints);
+    writeSection(maspItems);
+  } else if (hasMints) {
+    writeSection(shieldedMints);
+  }
   return h.finalize(32);
 }
 
@@ -573,8 +598,9 @@ export function computeBodyRootHex(
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
   shieldedMints: readonly Uint8Array[] = [],
+  maspItems: readonly Uint8Array[] = [],
 ): string {
-  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints));
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints, maspItems));
 }
 
 /** `body_root` of a block with no bundles, no public txs and no shielded bundles. */
@@ -690,10 +716,14 @@ export interface ParsedBlockWire {
   shieldedBundles: Uint8Array[];
   /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records (empty unless `LECBLK4`). */
   shieldedMints: Uint8Array[];
+  /** Phase 14C — MASP v3 items (`LECS3` / `LECM3` / `LECMA1`; non-empty only for `LECBLK5`). */
+  maspItems: Uint8Array[];
+  /** Number of Groth16 proof-bearing MASP items in the block (≤ `MAX_MASP_PROOFS_PER_BLOCK = 2`). */
+  maspProofCount: number;
   /** `Σ actionWeight` of the shielded bundles (0 when none; always ≤ 8). */
   shieldedWeight: number;
-  /** 1 = `LECBLK1`, 2 = `LECBLK2`, 3 = `LECBLK3` (public + shielded), 4 = `LECBLK4` (+ mints). */
-  wireVersion: 1 | 2 | 3 | 4;
+  /** 1 = `LECBLK1`, 2 = `LECBLK2`, 3 = `LECBLK3` (public + shielded), 4 = `LECBLK4` (+ mints), 5 = `LECBLK5` (MASP v3). */
+  wireVersion: 1 | 2 | 3 | 4 | 5;
   totalBytes: number;
 }
 
@@ -701,6 +731,7 @@ const MAGIC_BYTES = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V4 = Array.from(LECBLK4_MAGIC, (c) => c.charCodeAt(0));
+const MAGIC_BYTES_V5 = Array.from(LECBLK5_MAGIC, (c) => c.charCodeAt(0));
 
 function magicMatches(bytes: Uint8Array, magic: readonly number[]): boolean {
   for (let i = 0; i < magic.length; i++) {
@@ -741,8 +772,10 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   if (bytes.length < CLOUD_BLOCK_MIN_BYTES) {
     throw new LecError('E-1103', `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
   }
-  let wireVersion: 1 | 2 | 3 | 4;
-  if (magicMatches(bytes, MAGIC_BYTES_V4)) {
+  let wireVersion: 1 | 2 | 3 | 4 | 5;
+  if (magicMatches(bytes, MAGIC_BYTES_V5)) {
+    wireVersion = 5;
+  } else if (magicMatches(bytes, MAGIC_BYTES_V4)) {
     wireVersion = 4;
   } else if (magicMatches(bytes, MAGIC_BYTES_V3)) {
     wireVersion = 3;
@@ -751,12 +784,12 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   } else if (magicMatches(bytes, MAGIC_BYTES)) {
     wireVersion = 1;
   } else {
-    throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2, LECBLK3 or LECBLK4');
+    throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2, LECBLK3, LECBLK4 or LECBLK5');
   }
   const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
   const header = decodeLightPowHeader(headerBytes);
   const countOff = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
-  const bundleCount = bytes[countOff]!;
+  const bundleCount = wireVersion === 5 ? 0 : bytes[countOff]!;
   if (bundleCount > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
       'E-1112',
@@ -768,6 +801,57 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   const declared = dv.getUint32(trailerOff, true);
   if (declared !== bytes.length) {
     throw new LecError('E-1103', `BLOCK_WIRE: block_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  // Phase 14C — `LECBLK5`: header(316) | masp_count u8 ∈ [1, 2] | (u32le len | masp item)* | u32le total_len.
+  // No legacy sections: `LECBLK5` carries MASP v3 items only (pre-H legacy blocks keep LECBLK1..4).
+  if (wireVersion === 5) {
+    let c = countOff;
+    if (c + 1 > trailerOff) throw new LecError('E-1103', 'BLOCK_WIRE: missing masp_count in LECBLK5 body');
+    const maspCount = bytes[c++]!;
+    if (maspCount === 0) {
+      throw new LecError('E-1103', 'BLOCK_WIRE: non-canonical LECBLK5 with zero masp items (encode empty blocks as LECBLK1)');
+    }
+    if (maspCount > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        'E-1115',
+        `BLOCK_CPU_BUDGET: block carries ${maspCount} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+      );
+    }
+    const maspItems: Uint8Array[] = [];
+    for (let i = 0; i < maspCount; i++) {
+      if (c + 4 > trailerOff) throw new LecError('E-1103', `BLOCK_WIRE: truncated masp item length at index ${i}`);
+      const len = dv.getUint32(c, true);
+      c += 4;
+      if (len > LECMA1_MAX_BYTES) {
+        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: masp item ${i} is ${len} B > ${LECMA1_MAX_BYTES} B`);
+      }
+      if (len === 0 || c + len > trailerOff) {
+        throw new LecError('E-1103', `BLOCK_WIRE: masp item ${i} length ${len} overruns the block body`);
+      }
+      const item = bytes.slice(c, c + len);
+      c += len;
+      if (hasLecs3Magic(item)) parseLecs3(item);
+      else if (hasLecm3Magic(item)) parseLecm3(item);
+      else if (hasLecma1Magic(item)) parseLecma1(item);
+      else throw new LecError('E-1103', `BLOCK_WIRE: masp item ${i} has an unknown magic`);
+      maspItems.push(item);
+    }
+    if (c !== trailerOff) {
+      throw new LecError('E-1103', `BLOCK_WIRE: ${trailerOff - c} trailing byte(s) before the LECBLK5 trailer`);
+    }
+    return {
+      header,
+      headerBytes,
+      bundles: [],
+      publicTxs: [],
+      shieldedBundles: [],
+      shieldedMints: [],
+      maspItems,
+      maspProofCount: maspCount,
+      shieldedWeight: 0,
+      wireVersion: 5,
+      totalBytes: bytes.length,
+    };
   }
   let cursor = countOff + 1;
   const bundles: Uint8Array[] = [];
@@ -924,6 +1008,8 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
     publicTxs,
     shieldedBundles,
     shieldedMints,
+    maspItems: [],
+    maspProofCount: 0,
     shieldedWeight,
     wireVersion,
     totalBytes: bytes.length,
@@ -943,7 +1029,48 @@ export function encodeBlockWire(
   publicTxs: readonly Uint8Array[] = [],
   shieldedBundles: readonly Uint8Array[] = [],
   shieldedMints: readonly Uint8Array[] = [],
+  maspItems: readonly Uint8Array[] = [],
 ): Uint8Array {
+  if (maspItems.length > 0) {
+    if (bundles.length > 0 || publicTxs.length > 0 || shieldedBundles.length > 0 || shieldedMints.length > 0) {
+      throw new LecError('E-1103', 'BLOCK_WIRE: LECBLK5 carries MASP v3 items only (no legacy sections)');
+    }
+    if (maspItems.length > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        'E-1115',
+        `BLOCK_CPU_BUDGET: block carries ${maspItems.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+      );
+    }
+    for (const it of maspItems) {
+      if (it.length > LECMA1_MAX_BYTES) {
+        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: masp item is ${it.length} B > ${LECMA1_MAX_BYTES} B`);
+      }
+      if (hasLecs3Magic(it)) parseLecs3(it);
+      else if (hasLecm3Magic(it)) parseLecm3(it);
+      else if (hasLecma1Magic(it)) parseLecma1(it);
+      else throw new LecError('E-1103', 'BLOCK_WIRE: masp item has an unknown magic');
+    }
+    const headerBytes5 = encodeLightPowHeader(header);
+    let total5 = CLOUD_BLOCK_MIN_BYTES;
+    for (const it of maspItems) total5 += 4 + it.length;
+    if (total5 > MAX_BLOCK_BYTES) {
+      throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: block is ${total5} B > ${MAX_BLOCK_BYTES} B`);
+    }
+    const out5 = new Uint8Array(total5);
+    out5.set(MAGIC_BYTES_V5, 0);
+    out5.set(headerBytes5, CLOUD_BLOCK_MAGIC_BYTES);
+    let o5 = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
+    out5[o5++] = maspItems.length;
+    const dv5 = new DataView(out5.buffer);
+    for (const it of maspItems) {
+      dv5.setUint32(o5, it.length, true);
+      o5 += 4;
+      out5.set(it, o5);
+      o5 += it.length;
+    }
+    dv5.setUint32(o5, total5, true);
+    return out5;
+  }
   if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
       'E-1112',

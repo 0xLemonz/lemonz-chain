@@ -13,7 +13,7 @@
 name = "lec-cloud-miner"
 main = "src/miner-entry.ts"
 compatibility_date = "2026-12-01"
-compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms"]
+compatibility_flags = ["webcrypto_ed25519_spec_verify", "webcrypto_modern_algorithms", "fetch_redirect_error", "global_fetch_strictly_public"]
 workers_dev = true
 
 [observability]

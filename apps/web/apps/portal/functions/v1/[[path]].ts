@@ -1,13 +1,22 @@
 /**
- * Same-origin READ-ONLY proxy for the live public Lemonz Chain testnet (`lec-edge`).
+ * Same-origin proxy for the live public Lemonz Chain testnet (`lec-edge`).
  *
  * Cloudflare Pages route: `/v1/*` → `${LEC_LIVE_INDEXER_BASE}/v1/*`
  *
  * Why this exists:
  * - The portal's strict CSP keeps `connect-src 'self'`; no third-party origin is added
  *   to the browser policy and there are no CORS preflights.
- * - GET only, on a fixed allowlist of read routes (no faucet, no POST, no tx lookup).
+ * - Read routes: GET only, on a fixed allowlist (no faucet, no tx lookup).
  *   Every other method ⇒ 405 `Allow: GET`; every other path ⇒ 404.
+ * - The ONLY write route is `POST /v1/block` (browser WebWorker miner submission):
+ *     · same-origin CSRF proof (`Origin` === request origin or `Sec-Fetch-Site: same-origin`,
+ *       conflicting markers rejected),
+ *     · `Content-Type: application/lec-block` (the canonical LECBLK1 binary wire accepted by
+ *       lec-edge; JSON and any other type ⇒ 415),
+ *     · an ACTUAL streamed byte cap of 65,536 B (`MAX_BLOCK_BYTES` in apps/cloud; Content-Length
+ *       is never trusted), plus a cheap `LECBLK1` magic/shape gate ⇒ 413 / 400,
+ *     · required, validated `X-LEC-Miner-Id` (`^[0-9a-f]{16,32}$`) forwarded upstream.
+ *   Every other POST (faucet, tip, work, …) stays 405 `Allow: GET`.
  * - Credentials/cookies are never forwarded, secrets are rejected in query parameter
  *   names, traversal is rejected, upstream redirects fail closed (3xx ⇒ 502), network
  *   failures become a truthful 502 JSON error, and every response is `cache-control:
@@ -22,6 +31,16 @@ export const LIVE_PROXY_HEADERS = {
   'referrer-policy': 'no-referrer',
   'cross-origin-resource-policy': 'same-origin',
 } as const;
+
+/** Actual streamed byte cap for `POST /v1/block` — mirrors `MAX_BLOCK_BYTES` (lec-edge). */
+export const MAX_BLOCK_PROXY_BODY_BYTES = 65_536;
+
+/** Canonical block wire content type (LECBLK1 binary); JSON is NOT accepted. */
+export const BLOCK_PROXY_CONTENT_TYPE = 'application/lec-block';
+
+/** Minimum `LECBLK1` wire: magic(7) | header(316) | bundle_count(1) | total_len(u32 LE). */
+export const MIN_BLOCK_WIRE_BYTES = 7 + 316 + 1 + 4;
+const BLOCK_MAGIC = 'LECBLK1';
 
 const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-load',
@@ -168,17 +187,194 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
   return { path: url.pathname, search: url.search };
 }
 
+/** Read a request body with a hard ACTUAL byte cap (Content-Length is never trusted). */
+async function readBodyCapped(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const body = (request as unknown as { body?: ReadableStream<Uint8Array> | null }).body;
+  if (!body || typeof body.getReader !== 'function') {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    return buf.length > maxBytes ? null : buf;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* best-effort cancel */
+          }
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+/** Same-origin CSRF proof: at least one positive marker, and no conflicting one. */
+function hasSameOriginProof(request: Request, url: URL): boolean {
+  const origin = request.headers.get('origin');
+  const site = (request.headers.get('sec-fetch-site') ?? '').toLowerCase();
+  if (origin !== null && origin !== url.origin) return false;
+  if (site !== '' && site !== 'same-origin') return false;
+  return origin === url.origin || site === 'same-origin';
+}
+
+/** Value-validated upstream response headers + no-store proxy defaults. */
+function buildUpstreamHeaders(upstream: Response): Headers {
+  const headers = new Headers(LIVE_PROXY_HEADERS);
+  const upstreamType = upstream.headers.get('content-type');
+  headers.set(
+    'content-type',
+    upstreamType && /json/i.test(upstreamType) ? 'application/json; charset=utf-8' : upstreamType ?? 'application/json; charset=utf-8',
+  );
+  for (const name of FORWARDED_UPSTREAM_HEADERS) {
+    const value = upstream.headers.get(name);
+    if (value && isSafeUpstreamHeaderValue(name, value)) headers.set(name, value);
+  }
+  return headers;
+}
+
+/** Single upstream fetch: manual redirects (3xx ⇒ 502), timeout, no-store, validated headers. */
+async function fetchUpstream(
+  target: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const upstream = await fetchImpl(target, { ...init, redirect: 'manual', signal: controller.signal });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return jsonError(502, 'E-0404', 'live indexer redirected; refusing to follow');
+    }
+    const body = await upstream.arrayBuffer();
+    return new Response(body, { status: upstream.status, headers: buildUpstreamHeaders(upstream) });
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'network error';
+    return jsonError(502, 'E-0404', `live indexer unreachable: ${reason}`);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * `POST /v1/block` — the portal's only write route (browser WebWorker miner).
+ * Gate order: query/CSRF → content-type → miner id → size cap (declared + actual) →
+ * cheap LECBLK1 shape gate → forward the exact wire bytes upstream.
+ */
+async function handleBlockPost(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  if (url.search !== '') {
+    return jsonError(400, 'E-0903', 'query string is not allowed on /v1/block');
+  }
+  if (!hasSameOriginProof(request, url)) {
+    return jsonError(403, 'E-0404', 'cross-site POST rejected: same-origin only');
+  }
+  const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (ct !== BLOCK_PROXY_CONTENT_TYPE) {
+    return jsonError(415, 'E-0903', `content-type must be ${BLOCK_PROXY_CONTENT_TYPE}`);
+  }
+  const rawMinerId = request.headers.get('x-lec-miner-id');
+  if (rawMinerId === null) {
+    return jsonError(400, 'E-0903', 'X-LEC-Miner-Id header is required on POST /v1/block');
+  }
+  const trimmedMinerId = rawMinerId.trim();
+  if (!MINER_ID_RE.test(trimmedMinerId)) {
+    return jsonError(400, 'E-0903', 'invalid X-LEC-Miner-Id header (expected 16-32 hex chars)');
+  }
+  const minerId = trimmedMinerId.toLowerCase();
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_BLOCK_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `block body exceeds ${MAX_BLOCK_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_BLOCK_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `block body exceeds ${MAX_BLOCK_PROXY_BODY_BYTES} B`);
+  }
+  if (bytes.length < MIN_BLOCK_WIRE_BYTES) {
+    return jsonError(400, 'E-1103', `block wire truncated (${bytes.length} B < ${MIN_BLOCK_WIRE_BYTES} B)`);
+  }
+  for (let i = 0; i < BLOCK_MAGIC.length; i++) {
+    if (bytes[i] !== BLOCK_MAGIC.charCodeAt(i)) {
+      return jsonError(400, 'E-1103', 'block wire invalid magic, expected LECBLK1');
+    }
+  }
+  const target = `${upstreamBase}${url.pathname}`;
+  return fetchUpstream(
+    target,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': BLOCK_PROXY_CONTENT_TYPE,
+        'X-LEC-Miner-Id': minerId,
+      },
+      body: bytes as unknown as BodyInit,
+    },
+    fetchImpl,
+    timeoutMs,
+  );
+}
+
 /** Pure-ish request handler (fetch injectable for unit tests and live verification). */
 export async function handleProxy(request: Request, opts: ProxyOptions = {}): Promise<Response> {
-  if (request.method.toUpperCase() !== 'GET') {
-    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (read-only portal)', { allow: 'GET' });
-  }
-
   let url: URL;
   try {
     url = new URL(request.url);
   } catch {
     return jsonError(400, 'E-0903', 'invalid request URL');
+  }
+  const method = request.method.toUpperCase();
+  const upstreamBase = (opts.upstreamBase ?? LIVE_INDEXER_BASE).replace(/\/+$/, '');
+  const fetchImpl = opts.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+
+  if (method === 'POST') {
+    if (url.pathname !== '/v1/block') {
+      return jsonError(405, 'E-0903', 'POST is only allowed on /v1/block', { allow: 'GET' });
+    }
+    const validatedPost = validatePathAndQuery(url);
+    if (validatedPost instanceof Response) return validatedPost;
+    return handleBlockPost(request, url, upstreamBase, fetchImpl, timeoutMs);
+  }
+  if (method !== 'GET') {
+    return jsonError(405, 'E-0903', 'GET only on live indexer proxy (except POST /v1/block)', {
+      allow: url.pathname === '/v1/block' ? 'POST' : 'GET',
+    });
   }
 
   const validated = validatePathAndQuery(url);
@@ -201,46 +397,11 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     }
   }
 
-  const upstreamBase = (opts.upstreamBase ?? LIVE_INDEXER_BASE).replace(/\/+$/, '');
   const target = `${upstreamBase}${validated.path}${validated.search}`;
-  const fetchImpl = opts.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
-
   const upstreamHeaders: Record<string, string> = { Accept: 'application/json' };
   if (minerId) upstreamHeaders['X-LEC-Miner-Id'] = minerId;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
-  let upstream: Response;
-  try {
-    upstream = await fetchImpl(target, {
-      method: 'GET',
-      headers: upstreamHeaders,
-      redirect: 'manual',
-      signal: controller.signal,
-    });
-  } catch (e) {
-    const reason = e instanceof Error ? e.message : 'network error';
-    return jsonError(502, 'E-0404', `live indexer unreachable: ${reason}`);
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  if (upstream.status >= 300 && upstream.status < 400) {
-    return jsonError(502, 'E-0404', 'live indexer redirected; refusing to follow');
-  }
-
-  const body = await upstream.arrayBuffer();
-  const headers = new Headers(LIVE_PROXY_HEADERS);
-  const upstreamType = upstream.headers.get('content-type');
-  headers.set(
-    'content-type',
-    upstreamType && /json/i.test(upstreamType) ? 'application/json; charset=utf-8' : upstreamType ?? 'application/json; charset=utf-8',
-  );
-  for (const name of FORWARDED_UPSTREAM_HEADERS) {
-    const value = upstream.headers.get(name);
-    if (value && isSafeUpstreamHeaderValue(name, value)) headers.set(name, value);
-  }
-  return new Response(body, { status: upstream.status, headers });
+  return fetchUpstream(target, { method: 'GET', headers: upstreamHeaders }, fetchImpl, timeoutMs);
 }
 
 /** Cloudflare Pages Functions entry point for `/v1/*`. */

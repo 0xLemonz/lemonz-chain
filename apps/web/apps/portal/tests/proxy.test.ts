@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BLOCK_PROXY_CONTENT_TYPE,
   LIVE_INDEXER_BASE,
+  MAX_BLOCK_PROXY_BODY_BYTES,
+  MIN_BLOCK_WIRE_BYTES,
   handleProxy,
   isAllowedGetPath,
   isSafeUpstreamHeaderValue,
@@ -54,7 +57,7 @@ describe('portal live /v1 proxy — read-only GET allowlist', () => {
     expect(isAllowedGetPath('/v1/nope')).toBe(false);
   });
 
-  it('portal proxy is strictly GET-only: POST /v1/faucet, POST /v1/tip and any other method ⇒ 405 Allow: GET', async () => {
+  it('portal proxy is GET-only except POST /v1/block: POST /v1/faucet, POST /v1/tip, POST /v1/work and other methods ⇒ 405 Allow: GET', async () => {
     let called = false;
     const fetchImpl = (async () => {
       called = true;
@@ -63,6 +66,7 @@ describe('portal live /v1 proxy — read-only GET allowlist', () => {
     for (const [method, path] of [
       ['POST', '/v1/faucet'],
       ['POST', '/v1/tip'],
+      ['POST', '/v1/work'],
       ['PUT', '/v1/status'],
       ['DELETE', '/v1/tip'],
     ] as const) {
@@ -220,6 +224,209 @@ describe('P0-1 — GET /v1/work proxy with validated X-LEC-Miner-Id', () => {
     const res = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/work`), { fetchImpl: noId });
     expect(res.status).toBe(200);
     expect(workHeaders).toEqual({ Accept: 'application/json' });
+  });
+});
+
+describe('P0 — POST /v1/block proxy (browser WebWorker miner block submission)', () => {
+  const MINER_ID = '0123456789abcdef';
+
+  /** Minimal valid LECBLK1 empty-block wire: magic(7) | header(316) | count(1)=0 | total_len(u32 LE). */
+  const makeWire = (length = MIN_BLOCK_WIRE_BYTES): Uint8Array => {
+    const out = new Uint8Array(length);
+    'LECBLK1'.split('').forEach((ch, i) => (out[i] = ch.charCodeAt(0)));
+    if (length >= MIN_BLOCK_WIRE_BYTES) new DataView(out.buffer).setUint32(length - 4, length, true);
+    return out;
+  };
+
+  const blockHeaders = (extra: Record<string, string> = {}): Record<string, string> => ({
+    origin: PORTAL_ORIGIN,
+    'content-type': BLOCK_PROXY_CONTENT_TYPE,
+    'X-LEC-Miner-Id': MINER_ID,
+    ...extra,
+  });
+
+  const blockRequest = (init: { headers?: Record<string, string>; body?: BodyInit | null; url?: string } = {}) =>
+    makeRequest(`${init.url ?? PORTAL_ORIGIN}/v1/block`, {
+      method: 'POST',
+      headers: init.headers ?? blockHeaders(),
+      body: init.body ?? (makeWire() as unknown as BodyInit),
+    });
+
+  it('forwards POST /v1/block with same-origin, application/lec-block, validated miner id, and no-store diagnostics', async () => {
+    expect(MAX_BLOCK_PROXY_BODY_BYTES).toBe(65_536);
+    expect(BLOCK_PROXY_CONTENT_TYPE).toBe('application/lec-block');
+    const wire = makeWire();
+    let seenUrl = '';
+    let seenInit: RequestInit | undefined;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenUrl = String(input);
+      seenInit = init;
+      return jsonUpstream({ ok: true, status: 'accepted', hash: 'ab'.repeat(32) }, 202, {
+        'x-lec-load': 'ok',
+        'x-lec-quota': 'read=1;write=1;req=1;solo=1;reset=1798761600',
+        'retry-after': '3',
+      });
+    }) as typeof fetch;
+    const res = await handleProxy(
+      blockRequest({ headers: blockHeaders({ 'X-LEC-Miner-Id': MINER_ID.toUpperCase() }), body: wire as unknown as BodyInit }),
+      { fetchImpl },
+    );
+    expect(res.status).toBe(202);
+    expect(seenUrl).toBe(`${LIVE_INDEXER_BASE}/v1/block`);
+    expect(seenInit?.method).toBe('POST');
+    expect(seenInit?.redirect).toBe('manual');
+    const sentHeaders = seenInit?.headers as Record<string, string>;
+    expect(sentHeaders['Content-Type']).toBe('application/lec-block');
+    expect(sentHeaders['X-LEC-Miner-Id']).toBe(MINER_ID);
+    expect(sentHeaders.Accept).toBe('application/json');
+    expect(Array.from(seenInit?.body as Uint8Array)).toEqual(Array.from(wire));
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('x-lec-load')).toBe('ok');
+    expect(res.headers.get('x-lec-quota')).toContain('solo=1');
+    expect(res.headers.get('retry-after')).toBe('3');
+    const body = (await res.json()) as { ok: boolean; status: string };
+    expect(body).toMatchObject({ ok: true, status: 'accepted' });
+  });
+
+  it('accepts Sec-Fetch-Site: same-origin as CSRF proof and forwards a 429 Retry-After', async () => {
+    const fetchImpl = (async () =>
+      jsonUpstream(
+        { ok: false, error: { lec_code: 'E-1101', message: 'RATE_LIMITED: /v1/block token bucket empty' } },
+        429,
+        { 'retry-after': '30', 'x-lec-load': 'limit' },
+      )) as typeof fetch;
+    const res = await handleProxy(
+      blockRequest({
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          'content-type': BLOCK_PROXY_CONTENT_TYPE,
+          'x-lec-miner-id': MINER_ID,
+        },
+      }),
+      { fetchImpl },
+    );
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('30');
+    expect(res.headers.get('x-lec-load')).toBe('limit');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const body = (await res.json()) as { error: { lec_code: string } };
+    expect(body.error.lec_code).toBe('E-1101');
+  });
+
+  it('rejects cross-origin / unmarked / conflicting POST (CSRF) with 403 before any upstream call', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    const cases: Array<Record<string, string>> = [
+      { origin: 'https://evil.example', 'content-type': BLOCK_PROXY_CONTENT_TYPE, 'X-LEC-Miner-Id': MINER_ID },
+      { 'sec-fetch-site': 'cross-site', 'content-type': BLOCK_PROXY_CONTENT_TYPE, 'X-LEC-Miner-Id': MINER_ID },
+      { 'content-type': BLOCK_PROXY_CONTENT_TYPE, 'X-LEC-Miner-Id': MINER_ID },
+      { origin: PORTAL_ORIGIN, 'sec-fetch-site': 'cross-site', 'content-type': BLOCK_PROXY_CONTENT_TYPE, 'X-LEC-Miner-Id': MINER_ID },
+      { origin: 'https://evil.example', 'sec-fetch-site': 'same-origin', 'content-type': BLOCK_PROXY_CONTENT_TYPE, 'X-LEC-Miner-Id': MINER_ID },
+    ];
+    for (const headers of cases) {
+      const res = await handleProxy(blockRequest({ headers }), { fetchImpl });
+      expect(res.status, JSON.stringify(headers)).toBe(403);
+      expect(((await res.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-0404');
+    }
+    expect(called).toBe(false);
+  });
+
+  it('requires Content-Type: application/lec-block (rejects JSON / text / missing) ⇒ 415', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    for (const ct of ['application/json', 'text/plain', 'application/octet-stream', '']) {
+      const headers: Record<string, string> = { origin: PORTAL_ORIGIN, 'X-LEC-Miner-Id': MINER_ID };
+      if (ct) headers['content-type'] = ct;
+      const res = await handleProxy(blockRequest({ headers }), { fetchImpl });
+      expect(res.status, ct).toBe(415);
+    }
+    expect(called).toBe(false);
+  });
+
+  it('requires a valid X-LEC-Miner-Id on POST /v1/block (missing / malformed ⇒ 400) and rejects query strings', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    const missing = await handleProxy(
+      blockRequest({ headers: { origin: PORTAL_ORIGIN, 'content-type': BLOCK_PROXY_CONTENT_TYPE } }),
+      { fetchImpl },
+    );
+    expect(missing.status).toBe(400);
+    for (const bad of ['short', 'zzzzzzzzzzzzzzzz', '0123456789abcde', '0123456789abcdef0123456789abcdef0', '0123456789abcde-']) {
+      const res = await handleProxy(
+        blockRequest({ headers: blockHeaders({ 'X-LEC-Miner-Id': bad }) }),
+        { fetchImpl },
+      );
+      expect(res.status, bad).toBe(400);
+    }
+    const query = await handleProxy(blockRequest({ url: `${PORTAL_ORIGIN}/v1/block?x=1` }), { fetchImpl });
+    expect(query.status).toBe(400);
+    expect(called).toBe(false);
+  });
+
+  it('enforces the ACTUAL streamed 65,536 B cap (no content-length trust) ⇒ 413 E-1106', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    const big = new Uint8Array(MAX_BLOCK_PROXY_BODY_BYTES + 1);
+    big.set(makeWire().subarray(0, 7));
+    // No content-length header: streamed body must still be capped.
+    const streamed = await handleProxy(blockRequest({ body: big as unknown as BodyInit }), { fetchImpl });
+    expect(streamed.status).toBe(413);
+    expect(((await streamed.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1106');
+
+    // A forged small content-length cannot bypass the actual cap either.
+    const forged = await handleProxy(
+      blockRequest({ headers: blockHeaders({ 'content-length': String(MIN_BLOCK_WIRE_BYTES) }), body: big as unknown as BodyInit }),
+      { fetchImpl },
+    );
+    expect(forged.status).toBe(413);
+
+    // A declared oversized content-length is rejected before reading.
+    const declared = await handleProxy(
+      blockRequest({ headers: blockHeaders({ 'content-length': String(MAX_BLOCK_PROXY_BODY_BYTES + 1) }) }),
+      { fetchImpl },
+    );
+    expect(declared.status).toBe(413);
+    expect(called).toBe(false);
+  });
+
+  it('rejects a non-LECBLK1 / truncated block wire with 400 E-1103 before any upstream call', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    const truncated = await handleProxy(blockRequest({ body: makeWire(100) as unknown as BodyInit }), { fetchImpl });
+    expect(truncated.status).toBe(400);
+    expect(((await truncated.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1103');
+    const badMagic = makeWire();
+    badMagic[0] = 0x58;
+    const wrong = await handleProxy(blockRequest({ body: badMagic as unknown as BodyInit }), { fetchImpl });
+    expect(wrong.status).toBe(400);
+    expect(called).toBe(false);
+  });
+
+  it('maps upstream redirects and network failures on POST /v1/block to truthful 502 JSON without following', async () => {
+    const redirectImpl = (async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } })) as typeof fetch;
+    const redirected = await handleProxy(blockRequest(), { fetchImpl: redirectImpl });
+    expect(redirected.status).toBe(502);
+    const failing = (async () => {
+      throw new Error('dns down');
+    }) as typeof fetch;
+    const down = await handleProxy(blockRequest(), { fetchImpl: failing });
+    expect(down.status).toBe(502);
+    expect(((await down.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-0404');
   });
 });
 

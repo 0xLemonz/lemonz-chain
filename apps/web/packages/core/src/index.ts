@@ -17,5 +17,6 @@ export * from './privacy-sheet';
 export * from './explorer';
 export * from './wasm';
 export * from './vault-client';
+export * from './vault-store';
 export * from './wallet-state';
 export * from './components';

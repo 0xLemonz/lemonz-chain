@@ -160,3 +160,81 @@ describe('portal live /v1 proxy — read-only GET allowlist', () => {
     }
   });
 });
+
+describe('P0-1 — GET /v1/work proxy with validated X-LEC-Miner-Id', () => {
+  it('forwards /v1/work GET, the miner id header, and X-LEC-Load/Quota/Retry-After with no-store', async () => {
+    expect(isAllowedGetPath('/v1/work')).toBe(true);
+    let seenUrl = '';
+    let seenInit: RequestInit | undefined;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenUrl = String(input);
+      seenInit = init;
+      return jsonUpstream({ ok: true, next_height: 1 }, 200, {
+        'x-lec-load': 'ok',
+        'x-lec-quota': 'read=0;write=0;req=1;solo=1;reset=1798761600',
+        'retry-after': '7',
+      });
+    }) as typeof fetch;
+    const res = await handleProxy(
+      makeRequest(`${PORTAL_ORIGIN}/v1/work`, { headers: { 'X-LEC-Miner-Id': '0123456789abcdef' } }),
+      { fetchImpl },
+    );
+    expect(res.status).toBe(200);
+    expect(seenUrl).toBe(`${LIVE_INDEXER_BASE}/v1/work`);
+    expect(seenInit?.method).toBe('GET');
+    expect(seenInit?.headers).toMatchObject({ Accept: 'application/json', 'X-LEC-Miner-Id': '0123456789abcdef' });
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('x-lec-load')).toBe('ok');
+    expect(res.headers.get('x-lec-quota')).toContain('solo=1');
+    expect(res.headers.get('retry-after')).toBe('7');
+  });
+
+  it('rejects an invalid X-LEC-Miner-Id fail-closed (400) and never forwards the header on other routes', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({ ok: true });
+    }) as typeof fetch;
+    for (const bad of ['short', 'zzzzzzzzzzzzzzzz', '0123456789abcde', '0123456789abcdef0123456789abcdef0', '0123456789abcde-']) {
+      const res = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/work`, { headers: { 'X-LEC-Miner-Id': bad } }), { fetchImpl });
+      expect(res.status, bad).toBe(400);
+    }
+    expect(called).toBe(false);
+
+    let otherHeaders: HeadersInit | undefined;
+    const spy = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      otherHeaders = init?.headers;
+      return jsonUpstream({ ok: true });
+    }) as typeof fetch;
+    const tip = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/tip`, { headers: { 'X-LEC-Miner-Id': '0123456789abcdef' } }), {
+      fetchImpl: spy,
+    });
+    expect(tip.status).toBe(200);
+    expect(otherHeaders).not.toHaveProperty('X-LEC-Miner-Id');
+    // Without the header, /v1/work still proxies cleanly.
+    let workHeaders: Record<string, string> | undefined;
+    const noId = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      workHeaders = init?.headers as Record<string, string>;
+      return jsonUpstream({ ok: true });
+    }) as typeof fetch;
+    const res = await handleProxy(makeRequest(`${PORTAL_ORIGIN}/v1/work`), { fetchImpl: noId });
+    expect(res.status).toBe(200);
+    expect(workHeaders).toEqual({ Accept: 'application/json' });
+  });
+});
+
+describe('P0-2 — /downloads/* never serves the 200 SPA HTML fallback', () => {
+  it('returns an honest 404 JSON pointing at GitHub Releases', async () => {
+    const { onRequest, downloadsNotFound, RELEASES_URL } = await import('../functions/downloads/[[path]]');
+    for (const res of [downloadsNotFound(), await onRequest({ request: makeRequest(`${PORTAL_ORIGIN}/downloads/lemonz-cloud-miner-v0.1.0-arm64.apk`) })]) {
+      expect(res.status).toBe(404);
+      expect(res.headers.get('content-type')).toContain('application/json');
+      expect(res.headers.get('content-type')).not.toContain('text/html');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      const body = (await res.json()) as { ok: boolean; error: { message: string; releases: string } };
+      expect(body.ok).toBe(false);
+      expect(body.error.releases).toBe(RELEASES_URL);
+      expect(body.error.message).toContain('No release binaries');
+    }
+  });
+});

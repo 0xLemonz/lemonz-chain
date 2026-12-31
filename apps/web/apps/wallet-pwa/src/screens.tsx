@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   AddressDiff,
   Banner,
@@ -58,6 +59,7 @@ export function OnboardingScreen({
   lang,
   state,
   onStart,
+  onRestore,
   onDeferBackup,
   onGoToBackup,
   onPhraseSaved,
@@ -66,11 +68,15 @@ export function OnboardingScreen({
   lang: Lang;
   state: OnboardingState;
   onStart: () => void;
+  /** Restore an existing wallet from a 24-word BIP-39 phrase (normalized + validated by WASM). */
+  onRestore?: (phrase: string) => void;
   onDeferBackup: () => void;
   onGoToBackup: () => void;
   onPhraseSaved: () => void;
   onReset: () => void;
 }) {
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restorePhrase, setRestorePhrase] = useState('');
   if (state.step === 'welcome' || state.step === 'creating') {
     return (
       <SectionCard
@@ -88,15 +94,63 @@ export function OnboardingScreen({
           <li>• {lang === 'fa' ? 'کلید مشاهده هرگز قابل لغو نیست — قبل از اشتراک هشدار می‌بینی.' : 'Viewing access can never be revoked — you are warned before sharing.'}</li>
         </ul>
         {state.errorCode ? <ErrorCard code={state.errorCode} lang={lang} className="mb-3" /> : null}
-        <Button onClick={onStart} disabled={state.step === 'creating'} data-testid="create-wallet" className="w-full sm:w-auto">
-          {state.step === 'creating'
-            ? lang === 'fa'
-              ? 'در حال ساخت…'
-              : 'Creating…'
-            : lang === 'fa'
-              ? 'ساخت کیف‌پول (یک لمس)'
-              : 'Create wallet (1 tap)'}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={onStart} disabled={state.step === 'creating'} data-testid="create-wallet" className="w-full sm:w-auto">
+            {state.step === 'creating'
+              ? lang === 'fa'
+                ? 'در حال ساخت…'
+                : 'Creating…'
+              : lang === 'fa'
+                ? 'ساخت کیف‌پول (یک لمس)'
+                : 'Create wallet (1 tap)'}
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => setRestoreOpen((v) => !v)}
+            disabled={state.step === 'creating'}
+            data-testid="restore-wallet"
+            className="w-full sm:w-auto"
+          >
+            {lang === 'fa' ? 'بازیابی از ۲۴ کلمه' : 'Restore from 24 words'}
+          </Button>
+        </div>
+        {restoreOpen ? (
+          <div className="mt-3 rounded-card border border-borderSubtle bg-surface2/60 p-3" data-testid="restore-panel">
+            <Field
+              label={lang === 'fa' ? 'عبارت بازیابی ۲۴ کلمه‌ای (BIP-39)' : '24-word BIP-39 recovery phrase'}
+              hint={
+                lang === 'fa'
+                  ? 'هر ۲۴ کلمه را با فاصله بچسبان؛ همه‌چیز محلی می‌ماند و هرگز ارسال نمی‌شود.'
+                  : 'Paste all 24 words separated by spaces; everything stays local and is never sent.'
+              }
+            >
+              <textarea
+                className={cx(inputClass, 'min-h-[96px] py-2 font-mono text-xs')}
+                dir="ltr"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                placeholder="word1 word2 … word24"
+                value={restorePhrase}
+                onChange={(e) => setRestorePhrase(e.target.value)}
+                data-testid="restore-phrase-input"
+              />
+            </Field>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                onClick={() => onRestore?.(restorePhrase)}
+                disabled={restorePhrase.trim().length === 0}
+                data-testid="restore-confirm"
+              >
+                {lang === 'fa' ? 'بازیابی کیف‌پول' : 'Restore wallet'}
+              </Button>
+              <Button variant="ghost" onClick={() => setRestorePhrase('')} data-testid="restore-clear">
+                {lang === 'fa' ? 'پاک‌کردن' : 'Clear'}
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </SectionCard>
     );
   }
@@ -150,6 +204,7 @@ export function BalanceCard({
   lang,
   tone = 'default',
   testId,
+  idle = false,
 }: {
   label: string;
   hint: string;
@@ -157,6 +212,8 @@ export function BalanceCard({
   lang: Lang;
   tone?: 'default' | 'accent';
   testId: string;
+  /** P1-2: before the first Sync there is no error — show a neutral idle state, never red E-0404. */
+  idle?: boolean;
 }) {
   return (
     <div
@@ -168,9 +225,20 @@ export function BalanceCard({
     >
       <div className="text-[11px] font-semibold uppercase tracking-wide text-fg3">{label}</div>
       <div className="mt-1">
-        <ObservedValue observed={observed} lang={lang} />
+        {idle ? (
+          <span data-testid="observed-idle" className="inline-flex items-baseline gap-1.5 text-fg3">
+            <bdi dir="ltr" className="font-mono text-xl tabular-nums">
+              —
+            </bdi>
+            <span className="rounded-chip border border-borderSubtle bg-surface1 px-1.5 py-0.5 font-mono text-[10px] text-fg3">
+              {lang === 'fa' ? 'همگام‌نشده' : 'Not synced yet'}
+            </span>
+          </span>
+        ) : (
+          <ObservedValue observed={observed} lang={lang} />
+        )}
       </div>
-      <p className="mt-1 text-[11px] leading-4 text-fg3">{hint}</p>
+      <p className="mt-1 text-[11px] leading-4 text-fg3">{idle ? (lang === 'fa' ? 'برای بارگذاری موجودی «همگام‌سازی» را بزن.' : 'Press Sync now to load this balance.') : hint}</p>
     </div>
   );
 }
@@ -193,7 +261,7 @@ export function HomeScreen({
   balance: BalanceView;
   progress: WalletProgressLike | null;
   grafting: GraftingInfo;
-  /** Wave 5: true before the first sync ⇒ clean idle grafting card, never a 0/0 error. */
+  /** Wave 5/6: true before the first sync (no progress, no height, no error) ⇒ neutral idle state. */
   kickingIdle?: boolean;
   trustState: TrustState;
   syncing: boolean;
@@ -206,7 +274,13 @@ export function HomeScreen({
   const blocked = trustState === 'blocked';
   return (
     <div className="space-y-4" data-testid="home-screen">
-      {balance.scanComplete ? null : (
+      {kickingIdle ? (
+        <Banner tone="info">
+          {lang === 'fa'
+            ? 'هنوز همگام‌سازی نشده — «همگام‌سازی» را بزن تا موجودی محرمانه بارگذاری شود؛ هیچ عددی صفر نمایش داده نمی‌شود.'
+            : 'Not synced yet — press Sync now to load your shielded balance; nothing is shown as zero.'}
+        </Banner>
+      ) : balance.scanComplete ? null : (
         <Banner tone="warn">
           {lang === 'fa'
             ? 'هنوز اسکن کامل نشده — مقادیر نامعلوم به‌صورت «—» با کد خطا نمایش داده می‌شوند، نه صفر.'
@@ -225,6 +299,7 @@ export function HomeScreen({
               : 'FINALIZED_QC + finality lag + valid anchor (Spend-before-Sync)'
           }
           observed={balance.spendable}
+          idle={kickingIdle}
         />
         <BalanceCard
           testId="balance-pending"
@@ -232,6 +307,7 @@ export function HomeScreen({
           label={lang === 'fa' ? 'در انتظار' : 'Pending'}
           hint={lang === 'fa' ? 'POW_UNFINALIZED یا در انتظار QC' : 'POW_UNFINALIZED or awaiting QC'}
           observed={balance.pending}
+          idle={kickingIdle}
         />
         <BalanceCard
           testId="balance-incomplete"
@@ -239,6 +315,7 @@ export function HomeScreen({
           label={lang === 'fa' ? 'ناقص' : 'Incomplete'}
           hint={lang === 'fa' ? 'فقط پیشوند رمزنگاری موجود بود (E-0403)' : 'Ciphertext prefix only (E-0403)'}
           observed={balance.incomplete}
+          idle={kickingIdle}
         />
         <BalanceCard
           testId="balance-restricted"
@@ -246,6 +323,7 @@ export function HomeScreen({
           label={lang === 'fa' ? 'محدود' : 'Restricted'}
           hint={lang === 'fa' ? 'یادداشت‌های غیرقابل‌خرج فعلاً' : 'Notes not currently spendable'}
           observed={balance.restricted}
+          idle={kickingIdle}
         />
       </div>
 
@@ -470,6 +548,7 @@ export function SendScreen({
   sendResult,
   transportState,
   onClearResult,
+  noSpendableNotes = false,
 }: {
   lang: Lang;
   address: string;
@@ -490,6 +569,8 @@ export function SendScreen({
   sendResult: { txid: string; feeLem: string; changeLem: string; proofBytes: number } | null;
   transportState: TrustState;
   onClearResult: () => void;
+  /** P2: scanned balance has zero notes — tell the user clearly instead of a cryptic failure. */
+  noSpendableNotes?: boolean;
 }) {
   const dest = evaluation.destination;
   return (
@@ -499,6 +580,17 @@ export function SendScreen({
         subtitle={lang === 'fa' ? 'آدرس مقصد، مبلغ و memo — همه محلی اعتبارسنجی می‌شوند' : 'Destination, amount and memo — validated locally'}
         actions={<TrustBadge state={transportState} lang={lang} />}
       >
+        {noSpendableNotes ? (
+          <div className="mb-3">
+            <Banner tone="info">
+              <span data-testid="send-no-notes">
+                {lang === 'fa'
+                  ? 'هنوز یادداشت محرمانهٔ قابل‌خرجی ندارید — همگام‌سازی کنید یا از فاست تست‌نت LEC بگیرید.'
+                  : 'No spendable shielded notes yet — sync or get testnet LEC first.'}
+              </span>
+            </Banner>
+          </div>
+        ) : null}
         <Field
           label={lang === 'fa' ? 'آدرس مقصد (zu… محرمانه یا tu… شفاف)' : 'Destination address (shielded zu… or transparent tu…)'}
           hint={lang === 'fa' ? 'آدرس را کامل و کوچک‌حرفی کپی کن' : 'Paste the full lowercase address'}
@@ -697,6 +789,7 @@ export function VaultScreen({
   onCloseViewKeyDialog,
   onConfirmViewKey,
   viewKeyRevealed,
+  persisted = false,
 }: {
   lang: Lang;
   info: VaultInfo;
@@ -726,6 +819,8 @@ export function VaultScreen({
   onCloseViewKeyDialog: () => void;
   onConfirmViewKey: () => void;
   viewKeyRevealed: boolean;
+  /** Wave 6: encrypted vault record is saved in IndexedDB (unlock after reload). */
+  persisted?: boolean;
 }) {
   return (
     <div className="space-y-4" data-testid="vault-screen">
@@ -775,6 +870,13 @@ export function VaultScreen({
             {lang === 'fa' ? 'سیاست چندعاملی برقرار است.' : 'Multi-factor policy satisfied.'}
           </Banner>
         )}
+        {persisted ? (
+          <p className="mt-2 text-[11px] leading-5 text-fg3" data-testid="vault-persisted">
+            {lang === 'fa'
+              ? 'قفل رمزنگاری‌شده روی این دستگاه ذخیره شد — پس از رفرش با گذرواژه باز می‌شود.'
+              : 'Encrypted vault saved on this device — after a reload, unlock with your passphrase.'}
+          </p>
+        ) : null}
         {vaultErrorCode ? <ErrorCard code={vaultErrorCode} lang={lang} className="mt-3" /> : null}
       </SectionCard>
 
@@ -799,6 +901,11 @@ export function VaultScreen({
               <Field label={lang === 'fa' ? 'عبارت بازیابی (۲۴ کلمه)' : 'Recovery phrase (24 words)'}>
                 <textarea
                   className={cx(inputClass, 'min-h-[88px] py-2 font-mono text-xs')}
+                  dir="ltr"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   value={recovery}
                   onChange={(e) => onRecovery(e.target.value)}
                   data-testid="unlock-recovery-input"
@@ -810,7 +917,7 @@ export function VaultScreen({
             </div>
           </div>
           <div className="mt-3 border-t border-borderSubtle pt-3">
-            <Button onClick={onUnlockPrf} disabled={!prfSupported} data-testid="unlock-prf">
+            <Button onClick={onUnlockPrf} data-testid="unlock-prf">
               {prfSupported
                 ? lang === 'fa'
                   ? 'باز کردن با WebAuthn PRF (اثر انگشت/چهره)'
@@ -865,7 +972,7 @@ export function VaultScreen({
             </div>
           </div>
           <div className="mt-3 border-t border-borderSubtle pt-3">
-            <Button variant="secondary" onClick={onEnablePrf} disabled={!prfSupported} data-testid="enable-prf">
+            <Button variant="secondary" onClick={onEnablePrf} data-testid="enable-prf">
               {prfSupported
                 ? lang === 'fa'
                   ? 'افزودن WebAuthn PRF (محدود به این credential)'
@@ -1281,3 +1388,92 @@ export function FaucetCard({
   );
 }
 
+
+
+// ---------------------------------------------------------------------------------------------
+// Wave 6 — Unlock wallet (encrypted IndexedDB vault exists after reload)
+// ---------------------------------------------------------------------------------------------
+
+export function UnlockWalletScreen({
+  lang,
+  password,
+  onPassword,
+  onUnlock,
+  busy = false,
+  errorCode,
+  onResetConfirmed,
+}: {
+  lang: Lang;
+  password: string;
+  onPassword: (v: string) => void;
+  onUnlock: (passphrase: string) => void;
+  busy?: boolean;
+  errorCode: string | null;
+  /** Explicit user confirmation required before the stored record is deleted. */
+  onResetConfirmed: () => void;
+}) {
+  const fa = lang === 'fa';
+  const [confirmReset, setConfirmReset] = useState(false);
+  return (
+    <SectionCard
+      title={fa ? 'باز کردن قفل کیف‌پول' : 'Unlock wallet'}
+      subtitle={
+        fa
+          ? 'یک قفل رمزنگاری‌شده روی این دستگاه ذخیره شده — با گذرواژه بازش کن'
+          : 'An encrypted vault is saved on this device — unlock it with your passphrase'
+      }
+      testId="unlock-wallet"
+    >
+      <p className="mb-3 text-xs leading-5 text-fg2">
+        {fa
+          ? 'هیچ عبارتی در مرورگر به‌صورت خام ذخیره نشده؛ فقط رکورد رمزنگاری‌شده (AES-GCM + PBKDF2) در IndexedDB است. گذرواژهٔ اشتباه فقط خطای محلی می‌دهد و چیزی را پاک نمی‌کند.'
+          : 'No phrase is stored in plaintext — only an encrypted record (AES-GCM + PBKDF2) in IndexedDB. A wrong passphrase is a local error only and never deletes the record.'}
+      </p>
+      <Field label={fa ? 'گذرواژه' : 'Passphrase'}>
+        <input
+          type="password"
+          className={inputClass}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          value={password}
+          onChange={(e) => onPassword(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') onUnlock(password);
+          }}
+          data-testid="unlock-wallet-password"
+        />
+      </Field>
+      {errorCode ? <ErrorCard code={errorCode} lang={lang} className="mt-3" /> : null}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={() => onUnlock(password)} disabled={busy || password.length === 0} data-testid="unlock-wallet-button">
+          {busy ? (fa ? 'در حال باز کردن…' : 'Unlocking…') : fa ? 'باز کردن قفل' : 'Unlock wallet'}
+        </Button>
+      </div>
+      <div className="mt-4 border-t border-borderSubtle pt-3">
+        {!confirmReset ? (
+          <Button variant="ghost" onClick={() => setConfirmReset(true)} data-testid="reset-wallet-button">
+            {fa ? 'بازنشانی / ساخت کیف‌پول جدید' : 'Reset / Create new wallet'}
+          </Button>
+        ) : (
+          <div className="rounded-card border border-danger/50 bg-danger/5 p-3 text-xs leading-5 text-fg2" data-testid="reset-wallet-confirm-panel">
+            <p className="font-semibold text-fg">
+              {fa
+                ? 'این کار قفل ذخیره‌شده روی این دستگاه را برای همیشه حذف می‌کند. بدون عبارت بازیابی، کیف‌پول قابل بازیابی نیست.'
+                : 'This permanently deletes the encrypted vault saved on this device. Without the recovery phrase the wallet cannot be restored.'}
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button variant="danger" onClick={onResetConfirmed} data-testid="reset-wallet-confirm">
+                {fa ? 'حذف و شروع دوباره' : 'Delete & start new'}
+              </Button>
+              <Button variant="ghost" onClick={() => setConfirmReset(false)} data-testid="reset-wallet-cancel">
+                {fa ? 'انصراف' : 'Cancel'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </SectionCard>
+  );
+}

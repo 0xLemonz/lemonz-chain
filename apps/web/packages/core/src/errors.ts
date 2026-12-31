@@ -157,8 +157,8 @@ const E: ErrorDescriptor[] = [
     retryable: true,
     en: 'No protected route is available — fail-closed transport stopped the request.',
     fa: 'مسیر محافظت‌شده در دسترس نیست — انتقال Fail-Closed درخواست را متوقف کرد.',
-    actionEn: 'Enable Tor or OHTTP; the wallet never falls back to clearnet.',
-    actionFa: 'Tor یا OHTTP را روشن کن؛ کیف‌پول هرگز به clearnet برنمی‌گردد.',
+    actionEn: 'Enable Tor or OHTTP; the app never falls back to clearnet.',
+    actionFa: 'Tor یا OHTTP را روشن کن؛ برنامه هرگز به clearnet برنمی‌گردد.',
   },
   {
     code: 'E-0510',
@@ -240,6 +240,15 @@ const E: ErrorDescriptor[] = [
     fa: 'آدرس پرداخت باید zu… محرمانه و هم‌شبکه باشد.',
     actionEn: 'Paste the recipient’s shielded zu… address (tu… is rejected).',
     actionFa: 'آدرس محرمانهٔ zu… گیرنده را وارد کن (tu… پذیرفته نیست).',
+  },
+  {
+    code: 'E-0904',
+    category: 'input',
+    retryable: false,
+    en: 'Recovery phrase is invalid — it must be 24 valid BIP-39 words with a valid checksum.',
+    fa: 'عبارت بازیابی نامعتبر است — باید ۲۴ کلمهٔ معتبر BIP-39 با چک‌سام درست باشد.',
+    actionEn: 'Check word count, order and spelling; paste the 24 words separated by spaces.',
+    actionFa: 'تعداد، ترتیب و املا را بررسی کن؛ ۲۴ کلمه را با فاصله بچسبان.',
   },
   {
     code: 'E-0611',

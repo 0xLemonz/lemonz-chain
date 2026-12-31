@@ -377,7 +377,28 @@ export function LocalDecodePanel({
       {result ? (
         <div className="mt-3" data-testid="decode-result">
           {!result.ok ? (
-            <ErrorCard code={result.errorCode ?? 'E-0611'} lang={lang} />
+            <ErrorCard
+              code={result.errorCode ?? 'E-0611'}
+              lang={lang}
+              title={
+                result.kind === 'memo'
+                  ? lang === 'fa'
+                    ? 'ورودی memo معتبر نیست — hex با طول زوج (بایت‌های کامل) وارد کن.'
+                    : 'Invalid memo input — paste an even-length hex string of complete bytes.'
+                  : lang === 'fa'
+                    ? 'ورودی JSON معتبر نیست — تراکنش فشرده قابل تجزیه نبود.'
+                    : 'Invalid JSON input — the compact-tx JSON could not be parsed.'
+              }
+              action={
+                result.kind === 'memo'
+                  ? lang === 'fa'
+                    ? 'مثال: 68656c6c6f (بدون فاصله یا 0x).'
+                    : 'Example: 68656c6c6f (no spaces, no 0x prefix).'
+                  : lang === 'fa'
+                    ? 'شیء JSON تراکنش فشرده را از بلاک فشرده اینجا بچسبان (نقل‌قول‌ها و آکولادها را بررسی کن).'
+                    : 'Paste the compact-tx JSON object from a compact block (double-check quotes and braces).'
+              }
+            />
           ) : result.kind === 'memo' ? (
             <div className="rounded-card border border-borderSubtle bg-canvas p-3">
               <div className="text-[11px] text-fg3">
@@ -595,5 +616,157 @@ export function DisclosureVerifyPanel({
         </div>
       ) : null}
     </SectionCard>
+  );
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// P1-5 — honest /dex and /mempool views (never a blank page)
+// ---------------------------------------------------------------------------------------------
+
+export function ExplorerDexCard({ lang, portalUrl }: { lang?: Lang; portalUrl: string }) {
+  const fa = lang === 'fa';
+  return (
+    <SectionCard
+      title={fa ? 'مبدل محرمانه در پورتال است' : 'Shielded Swap lives in the Portal'}
+      subtitle={
+        fa
+          ? 'این اکسپلورر مبدل (DEX) نیست — جریان intent مبدل در پورتال رسمی میزبانی می‌شود'
+          : 'This explorer does not run a DEX — the intent-based swap flow is hosted in the official Portal'
+      }
+      testId="dex-redirect"
+    >
+      <Banner tone="info" className="mb-3">
+        {fa
+          ? 'Lemonz Shielded Swap با مراحل commit → reveal → settle در پورتال اجرا می‌شود؛ اکسپلورر فقط زنجیره و داده‌های عمومی را نشان می‌دهد.'
+          : 'The Lemonz Shielded Swap (commit → reveal → settle intents) runs in the Portal; the explorer only shows public chain data.'}
+      </Banner>
+      <p className="text-xs leading-5 text-fg2">
+        {fa
+          ? 'برای باز کردن مبدل محرمانه، دکمهٔ زیر را بزن.'
+          : 'Use the link below to open the Shielded Swap in the Portal.'}
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <a
+          href={`${portalUrl}/dex`}
+          className="press-scale inline-flex min-h-[44px] items-center rounded-field bg-accent px-4 text-sm font-semibold text-onAccent hover:bg-accentHover"
+          data-testid="open-portal-dex"
+        >
+          {fa ? 'باز کردن مبدل محرمانه در پورتال ←' : 'Open Shielded Swap in Portal →'}
+        </a>
+      </div>
+    </SectionCard>
+  );
+}
+
+export function ExplorerMempoolCard({ lang, onHome }: { lang?: Lang; onHome: () => void }) {
+  const fa = lang === 'fa';
+  return (
+    <SectionCard
+      title={fa ? 'mempool خصوصی و محلی است' : 'Mempool is private / local'}
+      subtitle={
+        fa
+          ? 'هیچ لیست عمومی mempool روی clearnet منتشر نمی‌شود — برای حریم خصوصی'
+          : 'No clearnet mempool list is exposed — for privacy'
+      }
+      testId="mempool-info"
+    >
+      <Banner tone="info" className="mb-3">
+        {fa
+          ? 'تراکنش‌های در انتظار در بسته‌های رمزنگاری‌شده (EncryptedMempool) می‌مانند تا در زمان batch آشکار شوند؛ اکسپلورر عمداً mempool عمومی نشان نمی‌دهد و /v1/tx/{txid} را صدا نمی‌زند.'
+          : 'Pending intents stay inside encrypted batches (EncryptedMempool) until the batch reveal; the explorer deliberately exposes no public mempool and never calls /v1/tx/{txid}.'}
+      </Banner>
+      <p className="text-xs leading-5 text-fg2">
+        {fa
+          ? 'برای دیدن بلاک‌ها، استخرهای ارزش و وضعیت نود به صفحهٔ اصلی برگرد.'
+          : 'Return to the explorer home for blocks, value pools and node status.'}
+      </p>
+      <div className="mt-3">
+        <Button variant="secondary" onClick={onHome} data-testid="mempool-back-home">
+          {fa ? 'بازگشت به خانهٔ اکسپلورر' : 'Back to Explorer home'}
+        </Button>
+      </div>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// P1-6 — block detail card (header-fetch 404 stays scoped to this card)
+// ---------------------------------------------------------------------------------------------
+
+export interface BlockDetailBlock {
+  height: number;
+  hash: string;
+  prev_hash: string;
+  note_root?: string;
+  note_tree_size?: number;
+  txs: unknown[];
+}
+
+export function BlockDetailCard({
+  height,
+  block,
+  lang = 'en',
+  errorCode,
+  onFetchHeader,
+}: {
+  height: number;
+  block: BlockDetailBlock | null;
+  lang?: Lang;
+  errorCode: string | null;
+  onFetchHeader: () => void;
+}) {
+  const fa = lang === 'fa';
+  return (
+    <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="block-detail">
+      <div className="text-sm font-semibold text-fg">{fa ? `بلاک #${height}` : `Block #${height}`}</div>
+      {block ? (
+        <div className="mt-2 space-y-1">
+          <div>
+            hash <bdi dir="ltr" className="font-mono">{block.hash}</bdi>
+          </div>
+          <div>
+            prev <bdi dir="ltr" className="font-mono">{block.prev_hash}</bdi>
+          </div>
+          <div>
+            note_root <bdi dir="ltr" className="font-mono">{block.note_root ?? '—'}</bdi>
+          </div>
+          <div>
+            note_tree_size{' '}
+            <bdi dir="ltr" className="font-mono tabular-nums">{block.note_tree_size ?? '—'}</bdi> · txs{' '}
+            <bdi dir="ltr" className="font-mono tabular-nums">{block.txs.length}</bdi>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-1 text-fg3">
+          {fa ? 'این بلاک در صفحهٔ فعلی فشرده نیست.' : 'This block is not in the current compact page.'}{' '}
+          <button type="button" className="text-accent underline" onClick={onFetchHeader} data-testid="block-fetch-header">
+            {fa ? 'خواندن هدر بلاک' : 'Fetch header'}
+          </button>
+        </p>
+      )}
+      {errorCode ? (
+        <div className="mt-3" data-testid="block-detail-error">
+          <ErrorCard
+            code={errorCode}
+            lang={lang}
+            title={
+              errorCode === 'E-0404'
+                ? fa
+                  ? `بلاک #${height} روی زنجیره پیدا نشد.`
+                  : `Block #${height} not found on chain.`
+                : undefined
+            }
+            action={
+              errorCode === 'E-0404'
+                ? fa
+                  ? 'ارتفاع را بررسی کن یا تا رسیدن ایندکسر به این ارتفاع صبر کن؛ هیچ داده‌ای ساخته نشد.'
+                  : 'Check the height or wait for the indexer to reach it; nothing was invented.'
+                : undefined
+            }
+          />
+        </div>
+      ) : null}
+    </section>
   );
 }

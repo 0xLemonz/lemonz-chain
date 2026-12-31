@@ -7,9 +7,12 @@ import {
   type ValuePools,
 } from '@lec/core';
 import {
+  BlockDetailCard,
   BlockFeed,
   DisclosureVerifyPanel,
   EpochFeeScheduleCard,
+  ExplorerDexCard,
+  ExplorerMempoolCard,
   LocalDecodePanel,
   ValuePoolsCard,
   type DecodeResult,
@@ -235,6 +238,13 @@ describe('LocalDecodePanel (WASM-local decode, no txid in URL)', () => {
       <LocalDecodePanel kind="compact-tx" onKind={noop} input="x" onInput={noop} onDecode={noop} result={{ kind: 'compact-tx', ok: false, errorCode: 'E-0611' }} />,
     );
     expect(err).toContain('data-code="E-0611"');
+    // P2: E-0611 in Local decode must explain invalid JSON, not "Arithmetic overflow".
+    expect(err).toContain('Invalid JSON input');
+    expect(err).not.toContain('Arithmetic overflow');
+    const badMemo = renderToStaticMarkup(
+      <LocalDecodePanel kind="memo" onKind={noop} input="zz" onInput={noop} onDecode={noop} result={{ kind: 'memo', ok: false, errorCode: 'E-0611' }} />,
+    );
+    expect(badMemo).toContain('Invalid memo input');
   });
 });
 
@@ -269,5 +279,46 @@ describe('DisclosureVerifyPanel (ZIP-311, viewing-key permanence warning)', () =
       <DisclosureVerifyPanel input="zz" onInput={noop} onVerify={noop} fingerprint={null} errorCode="E-0302" />,
     );
     expect(bad).toContain('data-code="E-0302"');
+  });
+});
+
+
+describe('P1-5 — /dex and /mempool are honest, never blank', () => {
+  it('render the DEX portal redirect and private-mempool explanation', () => {
+    expect(parseExplorerRoute('/dex')).toEqual({ name: 'dex' });
+    expect(parseExplorerRoute('/mempool')).toEqual({ name: 'mempool' });
+    const dex = renderToStaticMarkup(<ExplorerDexCard portalUrl="https://lemonz-portal-quu.pages.dev" />);
+    expect(dex).toContain('data-testid="dex-redirect"');
+    expect(dex).toContain('href="https://lemonz-portal-quu.pages.dev/dex"');
+    expect(dex).toContain('data-testid="open-portal-dex"');
+    const mempool = renderToStaticMarkup(<ExplorerMempoolCard onHome={noop} />);
+    expect(mempool).toContain('data-testid="mempool-info"');
+    expect(mempool).toContain('EncryptedMempool');
+    expect(mempool).toContain('data-testid="mempool-back-home"');
+  });
+});
+
+describe('P1-6 — block detail header-fetch errors stay scoped to the card', () => {
+  it('shows "Block #N not found on chain" inside the block card when the header fetch 404s', () => {
+    const html = renderToStaticMarkup(
+      <BlockDetailCard height={999999} block={null} lang="en" errorCode="E-0404" onFetchHeader={noop} />,
+    );
+    expect(html).toContain('data-testid="block-detail"');
+    expect(html).toContain('data-testid="block-detail-error"');
+    expect(html).toContain('Block #999999 not found on chain.');
+    expect(html).toContain('data-testid="block-fetch-header"');
+    // No global outage banner wording inside the card.
+    expect(html).not.toContain('The Live Testnet endpoint failed');
+    const block = renderToStaticMarkup(
+      <BlockDetailCard
+        height={2}
+        block={{ height: 2, hash: 'ab'.repeat(32), prev_hash: 'cd'.repeat(32), note_root: 'ef'.repeat(32), note_tree_size: 3, txs: [] }}
+        lang="en"
+        errorCode={null}
+        onFetchHeader={noop}
+      />,
+    );
+    expect(block).toContain('ab'.repeat(32));
+    expect(block).not.toContain('data-testid="block-detail-error"');
   });
 });

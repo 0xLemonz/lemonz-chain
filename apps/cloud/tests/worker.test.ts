@@ -51,7 +51,7 @@ function post(path: string, body: Uint8Array | string, headers: Record<string, s
   return new Request(`${ORIGIN}${path}`, { method: 'POST', body: body as BodyInit, headers });
 }
 
-function assertCommonHeaders(res: Response, nodeFirst8 = 'abc12345'): void {
+function assertCommonHeaders(res: Response, nodeFirst8 = 'abc12345', cors = false): void {
   expect(res.headers.get('x-lec-load')).toMatch(/^(ok|warn|limit|shed)$/);
   expect(res.headers.get('x-lec-quota')).toMatch(/^read=\d+;write=\d+;req=\d+;solo=\d+;reset=\d+$/);
   expect(res.headers.get('x-lec-node')).toBe(nodeFirst8);
@@ -59,13 +59,14 @@ function assertCommonHeaders(res: Response, nodeFirst8 = 'abc12345'): void {
   expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
   expect(res.headers.get('x-content-type-options')).toBe('nosniff');
   expect(res.headers.get('referrer-policy')).toBe('no-referrer');
-  expect(res.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+  // P1-4: only the public read-only GET allowlist (/health, /v1/tip, /v1/status,
+  // /v1/peers) carries ACAO: *; everything else stays same-origin with no ACAO.
+  expect(res.headers.get('cross-origin-resource-policy')).toBe(cors ? 'cross-origin' : 'same-origin');
   const expose = res.headers.get('access-control-expose-headers') ?? '';
   for (const name of ['X-LEC-Load', 'X-LEC-Quota', 'X-LEC-Failover', 'Retry-After', 'ETag', 'X-LEC-Genesis']) {
     expect(expose).toContain(name);
   }
-  // Zero CORS: Access-Control-Allow-Origin is never sent.
-  expect(res.headers.get('access-control-allow-origin')).toBeNull();
+  expect(res.headers.get('access-control-allow-origin')).toBe(cors ? '*' : null);
 }
 
 async function signPeerCard(overrides: Record<string, unknown> = {}): Promise<Record<string, unknown> & { sig: string }> {
@@ -95,11 +96,11 @@ async function signPeerCard(overrides: Record<string, unknown> = {}): Promise<Re
 }
 
 describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers', () => {
-  it('GET /health returns dynamic health with fail-closed headers, noindex, zero CORS', async () => {
+  it('GET /health returns dynamic health with fail-closed headers, noindex and ACAO * (public read-only)', async () => {
     const { env, logs, meta } = await makeWorker();
     const res = await handleRequest(get('/health'), env);
     expect(res.status).toBe(200);
-    assertCommonHeaders(res);
+    assertCommonHeaders(res, 'abc12345', true);
     expect(res.headers.get('cache-control')).toContain('max-age=30');
     expect(res.headers.get('etag')).toMatch(/^"[0-9a-f]{64}"$/);
     const body = (await res.json()) as Record<string, unknown>;
@@ -123,7 +124,7 @@ describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers
     const { env } = await makeWorker();
     const res = await handleRequest(get('/v1/tip'), env);
     expect(res.status).toBe(200);
-    assertCommonHeaders(res);
+    assertCommonHeaders(res, 'abc12345', true);
     const tip = (await res.json()) as Record<string, unknown>;
     for (const field of [
       'snapshot',
@@ -155,7 +156,7 @@ describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers
     expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
     const res304 = await handleRequest(get('/v1/tip', { 'If-None-Match': etag }), env);
     expect(res304.status).toBe(304);
-    assertCommonHeaders(res304);
+    assertCommonHeaders(res304, 'abc12345', true);
     expect(await res304.text()).toBe('');
   });
 
@@ -163,7 +164,7 @@ describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers
     const { env } = await makeWorker();
     const res = await handleRequest(get('/v1/status'), env);
     expect(res.status).toBe(200);
-    assertCommonHeaders(res);
+    assertCommonHeaders(res, 'abc12345', true);
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, chain_id: 'lec-cloud-1', height: 0, qc_phase: 'bootstrap_5_7' });
     expect(body.quota).toMatchObject({ day_utc: '2027-01-15' satisfies string });
@@ -175,7 +176,7 @@ describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers
     for (const q of ['viewkey=secret', 'seed=abandon abandon', 'mnemonic=foo', 'view_key=xyz', 'password=hunter2']) {
       const res = await handleRequest(get(`/v1/tip?${q}`), env);
       expect(res.status).toBe(400);
-      assertCommonHeaders(res);
+      assertCommonHeaders(res, 'abc12345', true);
       const body = (await res.json()) as { ok: boolean; error: { lec_code: string; message: string } };
       expect(body.ok).toBe(false);
       expect(body.error.lec_code).toBe('E-1103');
@@ -192,18 +193,55 @@ describe('Worker router — /health, /v1/tip, /v1/status and fail-closed headers
     }
   });
 
-  it('CORS policy: same-origin only, OPTIONS rejected, cross-origin 403, never ACAO', async () => {
+  it('CORS policy: OPTIONS rejected; public read-only GETs allow cross-origin with ACAO *; other routes stay same-origin 403 with zero ACAO', async () => {
     const { env } = await makeWorker();
     const pre = await handleRequest(new Request(`${ORIGIN}/health`, { method: 'OPTIONS' }), env);
     expect(pre.status).toBe(405);
     expect(pre.headers.get('access-control-allow-origin')).toBeNull();
-    const cross = await handleRequest(get('/health', { Origin: 'https://evil.example' }), env);
+    // P1-4: public read-only GET allowlist is readable cross-origin (ACAO: *).
+    for (const p of ['/health', '/v1/tip', '/v1/status', '/v1/peers']) {
+      const crossRead = await handleRequest(get(p, { Origin: 'https://lemonz-explorer-6zt.pages.dev' }), env);
+      expect(crossRead.status, p).toBe(200);
+      expect(crossRead.headers.get('access-control-allow-origin'), p).toBe('*');
+      expect(crossRead.headers.get('cross-origin-resource-policy'), p).toBe('cross-origin');
+    }
+    // Non-allowlisted GETs still reject foreign Origins 403 with zero ACAO.
+    const cross = await handleRequest(get('/v1/pow', { Origin: 'https://evil.example' }), env);
     expect(cross.status).toBe(403);
     expect(cross.headers.get('access-control-allow-origin')).toBeNull();
     assertCommonHeaders(cross);
+    // A credential-bearing request never gets the CORS allowlist response.
+    const withCreds = await handleRequest(get('/v1/status', { Origin: 'https://evil.example', Authorization: 'Bearer x' }), env);
+    expect(withCreds.status).toBe(403);
+    expect(withCreds.headers.get('access-control-allow-origin')).toBeNull();
+    // Same-origin requests still carry the public read-only ACAO header.
     const same = await handleRequest(get('/health', { Origin: ORIGIN }), env);
     expect(same.status).toBe(200);
+    expect(same.headers.get('access-control-allow-origin')).toBe('*');
+  });
+
+  it('P1-4: POST /v1/faucet never carries Access-Control-Allow-Origin (cross-origin write rejected 403)', async () => {
+    const { env } = await makeWorker({ TESTNET_FAUCET_ENABLED: '1' });
+    const cross = await handleRequest(
+      new Request(`${ORIGIN}/v1/faucet`, {
+        method: 'POST',
+        headers: { Origin: 'https://lemonz-wallet-3kz.pages.dev', 'content-type': 'application/json' },
+        body: JSON.stringify({ address: 'zut1invalid' }),
+      }),
+      env,
+    );
+    expect(cross.status).toBe(403);
+    expect(cross.headers.get('access-control-allow-origin')).toBeNull();
+    const same = await handleRequest(
+      new Request(`${ORIGIN}/v1/faucet`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ address: 'zut1invalid' }),
+      }),
+      env,
+    );
     expect(same.headers.get('access-control-allow-origin')).toBeNull();
+    expect(same.status).not.toBe(403);
   });
 
   it('unknown route ⇒ 404 E-0404 with common headers', async () => {
@@ -463,7 +501,7 @@ describe('GET /v1/archive/receipt/:epoch & GET /v1/peers', () => {
     await expect(doObj.storePeerCard(bad, NOW)).rejects.toThrow();
     const res = await handleRequest(get('/v1/peers'), env);
     expect(res.status).toBe(200);
-    assertCommonHeaders(res);
+    assertCommonHeaders(res, 'abc12345', true);
     const body = (await res.json()) as { cards: Array<{ node_id: string }> };
     expect(body.cards).toHaveLength(1);
     expect(body.cards[0]!.node_id).toBe(card.node_id);
@@ -520,7 +558,7 @@ describe('Circuit breaker at the Worker edge + fail-closed startup checks (#550/
     const { env, logs } = await makeWorker({ EXPECTED_PVK_SHA256: 'ff'.repeat(32) });
     const health = await handleRequest(get('/health'), env);
     expect(health.status).toBe(422); // E-1109 fail-closed; never 200
-    assertCommonHeaders(health);
+    assertCommonHeaders(health, 'abc12345', true);
     const body = (await health.json()) as { error: { lec_code: string; message: string } };
     expect(body.error.lec_code).toBe('E-1109');
     expect(body.error.message).toContain('PVK_PIN_MISMATCH');
@@ -779,13 +817,13 @@ describe('Phase 7 Wave 3 — breaker-open diagnostics & Retry-After bounds (Bob 
     const doCallsAfterBreaker = namespace.calls.length;
     const health = await handleRequest(get('/health'), { ...env });
     expect(health.status).toBe(200);
-    assertCommonHeaders(health);
+    assertCommonHeaders(health, 'abc12345', true);
     const hb = (await health.json()) as Record<string, unknown>;
     expect(hb).toMatchObject({ ok: true, quota_state: 'warn' });
 
     const status = await handleRequest(get('/v1/status'), { ...env });
     expect(status.status).toBe(200);
-    assertCommonHeaders(status);
+    assertCommonHeaders(status, 'abc12345', true);
     const sb = (await status.json()) as Record<string, unknown>;
     expect(sb).toMatchObject({ ok: true, degraded: true, quota_state: 'limit', load: 'limit', height: null });
     expect((sb.quota as { state: string }).state).toBe('warn');

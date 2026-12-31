@@ -220,6 +220,32 @@ export function detectPrfSupport(env: PrfEnv = {}): PrfSupport {
   return { supported: true, reason: 'ok' };
 }
 
+/**
+ * Wave 6 / P2: honest PRF capability probe before calling `navigator.credentials`.
+ * Browsers without the PRF extension used to fail only after a silent ~2.5 s wait;
+ * this checks `PublicKeyCredential.getClientCapabilities()` (when available) and
+ * answers immediately so the Vault can show E-0703 without waiting.
+ */
+export async function probePrfSupport(): Promise<PrfSupport> {
+  const base = detectPrfSupport();
+  if (!base.supported) return base;
+  try {
+    const PKC = (globalThis as unknown as { PublicKeyCredential?: { getClientCapabilities?: () => Promise<Record<string, boolean>> } }).PublicKeyCredential;
+    if (PKC && typeof PKC.getClientCapabilities === 'function') {
+      const caps = await Promise.race([
+        PKC.getClientCapabilities(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+      ]);
+      if (caps && typeof caps === 'object' && 'prf' in caps) {
+        return caps.prf === true ? { supported: true, reason: 'ok' } : { supported: false, reason: 'no-prf-extension' };
+      }
+    }
+  } catch {
+    /* fall through to the base check */
+  }
+  return base;
+}
+
 /** Curve helper: derive the PRF salt for a vault slot (domain-separated, 32 bytes). */
 export function prfSalt(vaultIdHex: string): Uint8Array {
   const enc = new TextEncoder();

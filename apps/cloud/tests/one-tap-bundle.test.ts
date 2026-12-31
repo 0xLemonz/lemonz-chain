@@ -111,8 +111,13 @@ describe('One-Tap bundles — deterministic, SHA-256 manifest-checked artifacts'
       for (const bundle of [nodeBundle, minerBundle]) {
         expect(bundle).not.toMatch(/cf_[A-Za-z0-9]{20,}/);
         expect(bundle).not.toMatch(/sbp_[A-Za-z0-9]{20,}/);
-        expect(bundle).not.toContain('Access-Control-Allow-Origin');
+        // Wave 6 / P1-4: the node bundle grants ACAO: * ONLY to the public read-only
+        // GET allowlist; it never grants credentialed CORS and the miner has no CORS.
+        expect(bundle).not.toContain('Access-Control-Allow-Credentials');
       }
+      expect(nodeBundle).toContain('PUBLIC_CORS_GET_PATHS');
+      expect(nodeBundle).toContain('Access-Control-Allow-Origin');
+      expect(minerBundle).not.toContain('Access-Control-Allow-Origin');
       // gate.wasm is a byte-identical copy of the pinned wasm artifact.
       expect(readFileSync(path.join(dirA, 'node/gate.wasm')).equals(readFileSync(path.join(ROOT, 'wasm/lec_groth16_gate.wasm')))).toBe(true);
 

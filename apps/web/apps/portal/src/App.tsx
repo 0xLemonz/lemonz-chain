@@ -139,6 +139,8 @@ export default function App() {
         genesis: telemetry.genesis,
       }
     : null;
+  // P2: when the route is blocked (E-0501) never show a green/sidebar "load: ok" contradiction.
+  const liveDiagnostics: LoadBadgeInfo | null = trustState === 'blocked' ? null : diagnostics;
 
   const refreshStatus = useCallback(async () => {
     if (transport.trustState === 'blocked') {
@@ -190,6 +192,14 @@ export default function App() {
     const path = next === 'dex' ? '/dex' : '/';
     try {
       window.history.pushState(null, '', path);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const scrollToTop = () => {
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       /* ignore */
     }
@@ -293,7 +303,17 @@ export default function App() {
       : null;
 
   const homeNav: UiNavItem[] = [
-    { key: 'home', label: lang === 'fa' ? 'خانه' : 'Home', href: '/', active: route === 'home', icon: 'home', onSelect: () => navigate('home') },
+    {
+      key: 'home',
+      label: lang === 'fa' ? 'خانه' : 'Home',
+      href: '/',
+      active: route === 'home',
+      icon: 'home',
+      onSelect: () => {
+        navigate('home');
+        scrollToTop();
+      },
+    },
     {
       key: 'downloads',
       label: lang === 'fa' ? 'دانلودها' : 'Downloads',
@@ -382,7 +402,7 @@ export default function App() {
                         ? 'BYOC'
                         : 'Live'}
           </StatusPill>
-          <LoadBadge info={diagnostics} lang={lang} compact testId="sidebar-load-badge" />
+          <LoadBadge info={liveDiagnostics} lang={lang} compact testId="sidebar-load-badge" />
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3">
@@ -422,9 +442,12 @@ export default function App() {
       <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
         <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'X-LEC-* (تشخیص)' : 'X-LEC-* diagnostics'}</div>
         <div className="font-mono tabular-nums">
-          load: {diagnostics?.level ?? '—'}
-          {diagnostics?.quota ? ` · read ${diagnostics.quota.read}% · write ${diagnostics.quota.write}% · req ${diagnostics.quota.req}%` : ''}
+          load: {liveDiagnostics?.level ?? '—'}
+          {liveDiagnostics?.quota ? ` · read ${liveDiagnostics.quota.read}% · write ${liveDiagnostics.quota.write}% · req ${liveDiagnostics.quota.req}%` : ''}
         </div>
+        {trustState === 'blocked' ? (
+          <div className="text-warning">{lang === 'fa' ? 'مسیر مسدود — تشخیص بار در دسترس نیست' : 'Route blocked — load diagnostics unavailable'}</div>
+        ) : null}
         {diagnostics?.nodeId ? <div>node: {diagnostics.nodeId}</div> : null}
         {diagnostics?.failoverUrl ? <div className="break-all">failover: {diagnostics.failoverUrl}</div> : null}
       </div>
@@ -442,7 +465,7 @@ export default function App() {
       contextPanel={toc}
       contextTitle={lang === 'fa' ? 'فهرست و تشخیص' : 'Contents & diagnostics'}
       appSwitcher={appSwitcher}
-      topbarExtra={<LoadBadge info={diagnostics} lang={lang} compact testId="topbar-load-badge" />}
+      topbarExtra={<LoadBadge info={liveDiagnostics} lang={lang} compact testId="topbar-load-badge" />}
       headerRight={
         <>
           <TrustBadge state={trustState} compact lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
@@ -555,7 +578,7 @@ export default function App() {
               status={status}
               errorCode={statusError}
               onRetry={() => void refreshStatus()}
-              diagnostics={diagnostics}
+              diagnostics={liveDiagnostics}
               cloudStatus={cloudStatus}
             />
           </div>

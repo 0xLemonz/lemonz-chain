@@ -48,8 +48,13 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/fee-schedule',
   '/v1/compact',
   '/v1/peers',
+  // P0-1: browser WebWorker miner work template (GET, read-only; miner id hex).
+  '/v1/work',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [/^\/v1\/headers\/\d+$/, /^\/v1\/bundles\/\d+$/];
+
+/** Validated miner identifier forwarded on GET /v1/work (`^[0-9a-f]{16,32}$`). */
+export const MINER_ID_RE = /^[0-9a-f]{16,32}$/i;
 
 /** True when `pathname` is on the portal's read-only GET allowlist. */
 export function isAllowedGetPath(pathname: string): boolean {
@@ -182,9 +187,26 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
     return jsonError(404, 'E-0404', `route ${url.pathname} is not proxied`);
   }
 
+  // P0-1: /v1/work accepts a validated `X-LEC-Miner-Id` header (never forwarded on
+  // any other route). Anything else present is rejected fail-closed (400).
+  let minerId: string | null = null;
+  if (validated.path === '/v1/work') {
+    const rawMinerId = request.headers.get('x-lec-miner-id');
+    if (rawMinerId !== null) {
+      const trimmed = rawMinerId.trim();
+      if (!MINER_ID_RE.test(trimmed)) {
+        return jsonError(400, 'E-0903', 'invalid X-LEC-Miner-Id header (expected 16-32 hex chars)');
+      }
+      minerId = trimmed.toLowerCase();
+    }
+  }
+
   const upstreamBase = (opts.upstreamBase ?? LIVE_INDEXER_BASE).replace(/\/+$/, '');
   const target = `${upstreamBase}${validated.path}${validated.search}`;
   const fetchImpl = opts.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+
+  const upstreamHeaders: Record<string, string> = { Accept: 'application/json' };
+  if (minerId) upstreamHeaders['X-LEC-Miner-Id'] = minerId;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
@@ -192,7 +214,7 @@ export async function handleProxy(request: Request, opts: ProxyOptions = {}): Pr
   try {
     upstream = await fetchImpl(target, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: upstreamHeaders,
       redirect: 'manual',
       signal: controller.signal,
     });

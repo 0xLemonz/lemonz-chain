@@ -612,7 +612,7 @@ export function PeersPanel({
 
 export type BundleFetchResult =
   | { ok: true; bundle: CloudBundleResponse; inspection: BundleInspection }
-  | { ok: false; code: string };
+  | { ok: false; code: string; notFound?: boolean };
 
 export function inspectBundle(bundle: CloudBundleResponse): BundleInspectorResultOk {
   return { ok: true, bundle, inspection: inspectBundleHex(bundle.data_hex) };
@@ -674,18 +674,33 @@ export function BundleInspector({
       </div>
 
       {result && !result.ok ? (
-        <div className="mt-3" data-testid="bundle-error">
-          <ErrorCard code={result.code} lang={lang} />
-          <p className="mt-1 text-[11px] text-fg3">
-            {result.code === 'E-0404'
-              ? lang === 'fa'
-                ? 'باندلی برای این ارتفاع موجود نیست (یا endpoint در این ایندکسر ارائه نمی‌شود).'
-                : 'No bundle stored for this height (or the endpoint is not served by this indexer).'
-              : lang === 'fa'
+        result.notFound ? (
+          <div
+            data-testid="bundle-none"
+            className="mt-3 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-fg">
+                {lang === 'fa' ? 'در این ارتفاع باندل آرشیوی وجود ندارد' : 'No archive bundle at this height'}
+              </span>
+              <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">E-0404</span>
+            </div>
+            <p className="mt-1">
+              {lang === 'fa'
+                ? 'بلاک‌های فقط-coinbase (مانند ارتفاع ۰) و ارتفاع‌های بیرون از پنجرهٔ آرشیو باندلی ندارند — این خطا نیست و هیچ داده‌ای ساخته نشد.'
+                : 'Coinbase-only blocks (such as height 0) and heights outside the archive window carry no bundle — this is not an outage and nothing was invented.'}
+            </p>
+          </div>
+        ) : (
+          <div className="mt-3" data-testid="bundle-error">
+            <ErrorCard code={result.code} lang={lang} />
+            <p className="mt-1 text-[11px] text-fg3">
+              {lang === 'fa'
                 ? 'خواندن باندل ناموفق بود — هیچ داده‌ای ساخته نشد.'
                 : 'Bundle fetch failed — nothing was invented.'}
-          </p>
-        </div>
+            </p>
+          </div>
+        )
       ) : null}
 
       {result && result.ok && bundle && insp ? (

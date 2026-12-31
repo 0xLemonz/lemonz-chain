@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Banner,
   Button,
@@ -30,7 +31,8 @@ import {
   type DexPhase,
   type DexState,
 } from './dex';
-import { MinerPanel } from './miner/MinerPanel';
+import { MINER_OFFLINE_SNAPSHOT, MinerPanel } from './miner/MinerPanel';
+import type { MinerSnapshot } from './miner/MinerController';
 
 export const WALLET_URL = 'https://lemonz-wallet-3kz.pages.dev';
 export const EXPLORER_URL = 'https://lemonz-explorer-6zt.pages.dev';
@@ -187,24 +189,49 @@ export const DOWNLOADS: DownloadArtifact[] = [
   },
 ];
 
+export const REPO_URL = 'https://github.com/0xLemonz/lemonz-chain';
+export const REPO_RELEASES_URL = 'https://github.com/0xLemonz/lemonz-chain/releases';
+
 export function DownloadsSection({ lang }: { lang: Lang }) {
   return (
     <SectionCard
       title={lang === 'fa' ? 'دانلودها' : 'Downloads'}
       subtitle={
         lang === 'fa'
-          ? 'باینری‌های منتشرشده با مانیفست امضاشدهٔ Ed25519 و اثبات ساخت Sigstore/SLSA'
-          : 'Published binaries ship with an Ed25519-signed manifest and Sigstore/SLSA build provenance'
+          ? 'هنوز هیچ باینری منتشرشده‌ای روی GitHub Releases وجود ندارد — از سورس بساز یا Releases را دنبال کن'
+          : 'No release binaries have been published yet — build from source or watch GitHub Releases'
       }
       testId="downloads-section"
     >
+      <div
+        data-testid="downloads-not-published"
+        className="mb-4 rounded-card border border-warning/40 bg-warning/5 p-3 text-xs leading-5 text-fg2"
+      >
+        <div className="mb-1 font-semibold text-fg">
+          {lang === 'fa' ? 'هنوز منتشر نشده — به‌زودی' : 'Not published yet — pending release'}
+        </div>
+        <p>
+          {lang === 'fa'
+            ? 'هیچ فایل نصبی (tar.gz / zip / apk) تا امروز منتشر نشده است؛ لینک‌های قدیمی /downloads/* حذف شدند و دیگر HTML صفحهٔ اصلی را برنمی‌گردانند. تا زمان انتشار رسمی، از سورس بساز یا صفحهٔ GitHub Releases را ببین.'
+            : 'No installer files (tar.gz / zip / apk) have been published yet; the old /downloads/* links were removed and no longer return the SPA HTML. Until the official release, build from source or check GitHub Releases.'}
+        </p>
+        <a
+          href={REPO_RELEASES_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-2 inline-flex min-h-[36px] items-center rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg hover:border-accent"
+          data-testid="downloads-releases-link"
+        >
+          {lang === 'fa' ? 'صفحهٔ GitHub Releases ←' : 'GitHub Releases →'}
+        </a>
+      </div>
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {DOWNLOADS.map((d) => (
           <div key={d.platform} className="flex flex-col rounded-card border border-borderSubtle bg-surface2/60 p-3" data-testid={`download-${d.platform}`}>
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-fg">{d.title}</h3>
               <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">
-                v0.1.0 testnet
+                v0.1.0 testnet · pending
               </span>
             </div>
             <div className="mt-1.5 flex flex-wrap gap-1">
@@ -226,11 +253,14 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
             </details>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <a
-                href={`/downloads/${d.filename}`}
-                className="inline-flex min-h-[44px] items-center rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg hover:border-accent"
+                href={REPO_RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-disabled="true"
+                className="inline-flex min-h-[44px] items-center rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg2 hover:border-accent"
                 data-testid={`download-link-${d.platform}`}
               >
-                {lang === 'fa' ? 'دریافت بستهٔ منتشرشده' : 'Download release bundle'}
+                {lang === 'fa' ? 'دریافت از GitHub Releases (هنوز منتشر نشده)' : 'Get from GitHub Releases (not published yet)'}
               </a>
             </div>
           </div>
@@ -726,7 +756,23 @@ export function PortalStatusCard({
       }
     >
       {status === 'error' && errorCode ? (
-        <ErrorCard code={errorCode} lang={lang} onRetry={onRetry} />
+        <ErrorCard
+          code={errorCode}
+          lang={lang}
+          onRetry={onRetry}
+          {...(errorCode === 'E-0501'
+            ? {
+                title:
+                  lang === 'fa'
+                    ? 'مسیر محافظت‌شده‌ای در دسترس نیست — انتقال Fail-Closed درخواست را متوقف کرد.'
+                    : 'No protected route is available — fail-closed transport stopped the request.',
+                action:
+                  lang === 'fa'
+                    ? 'در بخش «مسیر» Tor یا OHTTP یا نود BYOC/محلی را انتخاب کن؛ پورتال هرگز به clearnet برنمی‌گردد.'
+                    : 'Pick Tor, OHTTP or a BYOC/local node in Route settings; the portal never falls back to clearnet.',
+              }
+            : {})}
+        />
       ) : tip ? (
         <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
           <div>
@@ -1071,6 +1117,19 @@ export function MinerControlCard({
   const node = nodeUrl && nodeUrl.startsWith('https://') ? nodeUrl : 'https://<your-node>';
   const addr = addressHint && addressHint.startsWith('z') ? addressHint : 'zu1…';
   const cmd = `node apps/cloud/tools/byoc-miner.mjs --node ${node} --address ${addr} --mode low --max-blocks 1`;
+  // P0-1: the mode chip reflects the REAL browser-miner state, not a static "off".
+  const [snap, setSnap] = useState<MinerSnapshot>(MINER_OFFLINE_SNAPSHOT);
+  const modeKey = snap.state === 'mining' ? snap.preset : snap.state;
+  const chipTone =
+    snap.state === 'mining'
+      ? 'border-accent/50 bg-accent/10 text-accent'
+      : snap.state.startsWith('paused_')
+        ? 'border-warning/50 bg-warning/10 text-warning'
+        : snap.state === 'error'
+          ? 'border-danger/50 bg-danger/10 text-danger'
+          : snap.state === 'arming'
+            ? 'border-info/50 bg-info/10 text-info'
+            : 'border-borderSubtle bg-surface2 text-fg3';
   return (
     <SectionCard
       title={lang === 'fa' ? 'کنترل ماینر BYOC' : 'BYOC miner control'}
@@ -1082,11 +1141,12 @@ export function MinerControlCard({
       testId="miner-control-card"
       actions={
         <span
-          data-testid="miner-mode-off"
-          className="inline-flex items-center gap-1.5 rounded-pill border border-borderSubtle bg-surface2 px-2 py-0.5 font-mono text-[11px] font-semibold text-fg3"
+          data-testid={`miner-mode-${modeKey}`}
+          data-state={snap.state}
+          className={`inline-flex items-center gap-1.5 rounded-pill border px-2 py-0.5 font-mono text-[11px] font-semibold ${chipTone}`}
         >
-          <span aria-hidden="true" className="inline-block h-1.5 w-1.5 rounded-full bg-fgDisabled" />
-          mode: off
+          <span aria-hidden="true" className="inline-block h-1.5 w-1.5 rounded-full bg-current" />
+          mode: {modeKey}
         </span>
       }
     >
@@ -1095,10 +1155,10 @@ export function MinerControlCard({
           ? 'ماینر CLI جدا (Node) با نود https و پین genesis_hash + pvk_sha256 — یا ماینر اختیاری مرورگر در پایین (پیش‌فرض خاموش، فقط همان دامنه).'
           : 'A separate Node CLI (with an https node and pinned genesis_hash + pvk_sha256) — or the optional browser miner below (default Off, same-origin only).'}
       </p>
-      <div className="mt-2 flex items-center gap-2">
-        <CopyHash value={cmd} lang={lang} testId="miner-cli" buttonTestId="miner-cli-copy" />
+      <div className="mt-2 flex min-w-0 items-center gap-2">
+        <CopyHash value={cmd} lang={lang} testId="miner-cli" buttonTestId="miner-cli-copy" className="min-w-0 flex-1" />
       </div>
-      <MinerPanel lang={lang} />
+      <MinerPanel lang={lang} onSnapshot={setSnap} />
     </SectionCard>
   );
 }

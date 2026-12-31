@@ -22,7 +22,9 @@
  *   X-LEC-Failover (only in limit/shed, https-validated) · X-LEC-Node · X-LEC-Genesis
  *   Access-Control-Expose-Headers (Agent #551) · X-Robots-Tag: noindex, nofollow
  *   X-Content-Type-Options: nosniff · Referrer-Policy: no-referrer
- *   Cross-Origin-Resource-Policy: same-origin · NO Access-Control-Allow-Origin.
+ *   Cross-Origin-Resource-Policy: same-origin · Access-Control-Allow-Origin: * ONLY on the
+ *   credential-free public read-only GET allowlist (/health, /v1/tip, /v1/status, /v1/peers);
+ *   every write / faucet / tx / work route stays same-origin with zero ACAO (Wave 6 / P1-4).
  *
  * Sensitive query params (`viewkey`, `seed`, …) are rejected fail-closed with
  * 400 and never logged. Logs only contain method, pathname, status, duration.
@@ -852,6 +854,18 @@ function fromCache(hit: Response, ctx: HeaderContext, request: Request): Respons
 
 // ───────────────────────────── Sensitive query params / CORS ─────────────────────────────
 
+/**
+ * Public read-only GET endpoints that browser dapps (Explorer / Portal / Wallet BYOC
+ * verify) may read cross-origin. They carry no credentials, cookies or secrets and are
+ * safe to expose with `Access-Control-Allow-Origin: *`. Write routes, faucet, tx/
+ * bundle reads and miner work stay same-origin only.
+ */
+export const PUBLIC_CORS_GET_PATHS: readonly string[] = ['/health', '/v1/tip', '/v1/status', '/v1/peers'];
+
+export function isPublicCorsGet(method: string, path: string): boolean {
+  return method.toUpperCase() === 'GET' && PUBLIC_CORS_GET_PATHS.includes(path);
+}
+
 function findSensitiveQueryParam(url: URL): string | null {
   const sensitive = new Set<string>(SENSITIVE_QUERY_PARAMS);
   for (const key of url.searchParams.keys()) {
@@ -988,12 +1002,28 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
     genesisHash: env.GENESIS_HASH ?? '00'.repeat(32),
   };
 
+  let corsReadable = false;
   const finalize = (res: Response, ctx: HeaderContext): Response => {
+    // P1-4: public read-only GET endpoints carry ACAO: * (never credentials/cookies);
+    // every other route stays same-origin with zero Access-Control-Allow-Origin.
+    if (corsReadable) {
+      try {
+        res.headers.set('Access-Control-Allow-Origin', '*');
+        res.headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
+      } catch {
+        /* immutable headers on a synthetic response — ignore */
+      }
+    }
     response = res;
     return res;
   };
 
   try {
+    // CORS capability for this request: only credential-free GETs on the public
+    // read-only allowlist (/health, /v1/tip, /v1/status, /v1/peers).
+    const hasCredentials = Boolean(request.headers.get('authorization') || request.headers.get('cookie'));
+    corsReadable = isPublicCorsGet(method, path) && !hasCredentials;
+
     // 1) Sensitive query params: reject fail-closed before any work.
     const sensitive = findSensitiveQueryParam(url);
     if (sensitive !== null) {
@@ -1004,14 +1034,16 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(errorResponse(err, headerCtx), headerCtx);
     }
 
-    // 2) CORS: same-origin only, zero Access-Control-Allow-Origin.
+    // 2) CORS: same-origin by default. Cross-origin reads are allowed ONLY for the
+    //    credential-free public read-only GET allowlist (answered with ACAO: *);
+    //    every write / faucet / tx / work route still rejects foreign Origins 403.
     if (method === 'OPTIONS') {
       const err = new LecError('E-0404', 'CORS preflight not supported (same-origin only)');
       const res = jsonResponse(405, err.toBody(), headerCtx, { Allow: 'GET, POST' });
       return finalize(res, headerCtx);
     }
     const origin = request.headers.get('origin');
-    if (origin && origin !== url.origin) {
+    if (origin && origin !== url.origin && !corsReadable) {
       const err = new LecError('E-1103', 'cross-origin request rejected (same-origin only)');
       return finalize(jsonResponse(403, err.toBody(), headerCtx), headerCtx);
     }

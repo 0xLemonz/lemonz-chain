@@ -19,6 +19,10 @@ export interface NavItem {
   icon?: IconName;
   badge?: string;
   description?: string;
+  /** Locked/unavailable item (e.g. before a wallet exists): not clickable, no aria-current. */
+  disabled?: boolean;
+  /** Tooltip/hint explaining why the item is unavailable. */
+  title?: string;
   /** When provided the item renders as a <button> and calls this instead of following href. */
   onSelect?: () => void;
 }
@@ -140,7 +144,11 @@ export function SidebarNav({
       {items.map((item) => {
         const cls = cx(
           'relative flex min-h-[44px] w-full items-center gap-2.5 rounded-field px-3 text-start text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
-          item.active ? 'bg-surface2 text-fg' : 'text-fg2 hover:bg-surface2/70 hover:text-fg',
+          item.disabled
+            ? 'cursor-not-allowed text-fg3/60 opacity-60'
+            : item.active
+              ? 'bg-surface2 text-fg'
+              : 'text-fg2 hover:bg-surface2/70 hover:text-fg',
         );
         const inner = (
           <>
@@ -165,9 +173,13 @@ export function SidebarNav({
               type="button"
               data-testid="sidebar-nav-item"
               data-key={item.key}
-              aria-current={item.active ? 'page' : undefined}
+              disabled={item.disabled}
+              aria-disabled={item.disabled ? 'true' : undefined}
+              title={item.title}
+              aria-current={item.active && !item.disabled ? 'page' : undefined}
               onClick={(e) => {
                 e.preventDefault();
+                if (item.disabled) return;
                 item.onSelect?.();
                 onNavigate?.(item, e);
               }}
@@ -183,8 +195,14 @@ export function SidebarNav({
             href={item.href}
             data-testid="sidebar-nav-item"
             data-key={item.key}
-            aria-current={item.active ? 'page' : undefined}
+            aria-disabled={item.disabled ? 'true' : undefined}
+            title={item.title}
+            aria-current={item.active && !item.disabled ? 'page' : undefined}
             onClick={(e) => {
+              if (item.disabled) {
+                e.preventDefault();
+                return;
+              }
               if (onNavigate) {
                 e.preventDefault();
                 onNavigate(item, e);
@@ -480,9 +498,12 @@ export function AppShell({
                     type="button"
                     data-testid="bottom-nav-item"
                     data-key={item.key}
-                    aria-current={item.active ? 'page' : undefined}
+                    disabled={item.disabled}
+                    aria-disabled={item.disabled ? 'true' : undefined}
+                    title={item.title}
+                    aria-current={item.active && !item.disabled ? 'page' : undefined}
                     onClick={handleNavClick(item)}
-                    className={cls}
+                    className={cx(cls, item.disabled ? 'pointer-events-none opacity-50' : '')}
                   >
                     {inner}
                   </button>
@@ -494,9 +515,11 @@ export function AppShell({
                   href={item.href}
                   data-testid="bottom-nav-item"
                   data-key={item.key}
-                  aria-current={item.active ? 'page' : undefined}
+                  aria-disabled={item.disabled ? 'true' : undefined}
+                  title={item.title}
+                  aria-current={item.active && !item.disabled ? 'page' : undefined}
                   onClick={handleNavClick(item)}
-                  className={cls}
+                  className={cx(cls, item.disabled ? 'pointer-events-none opacity-50' : '')}
                 >
                   {inner}
                 </a>

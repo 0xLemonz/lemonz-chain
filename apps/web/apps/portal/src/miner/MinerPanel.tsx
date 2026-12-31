@@ -79,18 +79,22 @@ export interface MinerPanelProps {
   controllerDeps?: Partial<MinerControllerDeps>;
   /** Test/demo: start from a given snapshot (SSR always renders Off). */
   initialSnapshot?: MinerSnapshot;
+  /** P0-1: notify the outer card so its mode chip reflects the real miner state. */
+  onSnapshot?: (snapshot: MinerSnapshot) => void;
 }
 
 /**
  * Sleek Discord-styled "ZK Eclipse" browser miner panel (blueprint §9).
  * Default **Off**; only a click on Low/Balanced starts a same-origin Web Worker.
  */
-export function MinerPanel({ lang, controllerDeps, initialSnapshot }: MinerPanelProps) {
+export function MinerPanel({ lang, controllerDeps, initialSnapshot, onSnapshot }: MinerPanelProps) {
   const fa = lang === 'fa';
   const [snap, setSnap] = useState<MinerSnapshot>(initialSnapshot ?? MINER_OFFLINE_SNAPSHOT);
   const controllerRef = useRef<MinerController | null>(null);
   const depsRef = useRef(controllerDeps);
   depsRef.current = controllerDeps;
+  const onSnapshotRef = useRef(onSnapshot);
+  onSnapshotRef.current = onSnapshot;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -101,6 +105,7 @@ export function MinerPanel({ lang, controllerDeps, initialSnapshot }: MinerPanel
         onUpdate: (s) => {
           setSnap(s);
           depsRef.current?.onUpdate?.(s);
+          onSnapshotRef.current?.(s);
         },
       });
     } catch {
@@ -145,7 +150,7 @@ export function MinerPanel({ lang, controllerDeps, initialSnapshot }: MinerPanel
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span
               aria-hidden="true"
               className={cx(
@@ -159,7 +164,7 @@ export function MinerPanel({ lang, controllerDeps, initialSnapshot }: MinerPanel
             <span
               data-testid="miner-state-chip"
               className={cx(
-                'rounded-pill border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide',
+                'max-w-full whitespace-normal break-words rounded-pill border px-2 py-0.5 text-start font-mono text-[10px] font-semibold uppercase tracking-wide',
                 mining
                   ? 'border-accent/40 bg-accent/10 text-accent'
                   : paused
@@ -215,22 +220,22 @@ export function MinerPanel({ lang, controllerDeps, initialSnapshot }: MinerPanel
       />
 
       <div className="mt-3 grid grid-cols-1 gap-2 xs:grid-cols-3">
-        <div className="rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
+        <div className="min-w-0 rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
           <div className="text-[10px] uppercase tracking-wide text-fg3">{fa ? 'وضعیت' : 'Status'}</div>
-          <div className="font-mono text-xs font-semibold text-fg" data-testid="miner-status">
+          <div className="min-w-0 whitespace-normal break-words font-mono text-xs font-semibold leading-tight text-fg" data-testid="miner-status">
             {stateLabel}
             {mining ? ` · ${formatHashrate(snap.hashrate)}` : ''}
           </div>
         </div>
-        <div className="rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
+        <div className="min-w-0 rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
           <div className="text-[10px] uppercase tracking-wide text-fg3">{fa ? 'هش‌ها' : 'Hashes'}</div>
-          <div className="font-mono text-xs font-semibold text-fg" data-testid="miner-hashes">
+          <div className="min-w-0 break-words font-mono text-xs font-semibold leading-tight text-fg" data-testid="miner-hashes">
             {snap.hashes.toLocaleString('en-US')}
           </div>
         </div>
-        <div className="rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
+        <div className="min-w-0 rounded-field border border-borderSubtle bg-surface1 px-2.5 py-1.5">
           <div className="text-[10px] uppercase tracking-wide text-fg3">{fa ? 'بلاک‌ها' : 'Blocks'}</div>
-          <div className="font-mono text-xs font-semibold text-fg" data-testid="miner-blocks">
+          <div className="min-w-0 break-words font-mono text-xs font-semibold leading-tight text-fg" data-testid="miner-blocks">
             {snap.blocksAccepted.toLocaleString('en-US')}
           </div>
         </div>

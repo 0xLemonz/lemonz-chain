@@ -52,9 +52,12 @@ import {
   type NavItem as UiNavItem,
 } from '@lec/ui';
 import {
+  BlockDetailCard,
   BlockFeed,
   DisclosureVerifyPanel,
   EpochFeeScheduleCard,
+  ExplorerDexCard,
+  ExplorerMempoolCard,
   LocalDecodePanel,
   ValuePoolsCard,
   type DecodeKind,
@@ -131,6 +134,8 @@ export default function App() {
   const [bundleHeight, setBundleHeight] = useState('');
   const [bundleResult, setBundleResult] = useState<BundleFetchResult | null>(null);
   const [bundleLoading, setBundleLoading] = useState(false);
+  // P1-6: header-fetch 404s stay scoped to the block detail card (never the global banner).
+  const [blockDetailError, setBlockDetailError] = useState<string | null>(null);
 
   const [decodeKind, setDecodeKind] = useState<DecodeKind>('compact-tx');
   const [decodeInput, setDecodeInput] = useState('');
@@ -151,6 +156,10 @@ export default function App() {
       .then(() => setWasmReady(true))
       .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    setBlockDetailError(null);
+  }, [route.name, route.name === 'block' ? route.height : undefined]);
 
   const ohttpClient: OhttpClient | null = useMemo(() => {
     if (!wasmReady) return null;
@@ -182,6 +191,8 @@ export default function App() {
         nodeId: telemetry.nodeId,
       }
     : null;
+  // P2: a blocked route (E-0501) must never show a green "load: ok" contradiction.
+  const liveLoadInfo: LoadBadgeInfo | null = trustState === 'blocked' ? null : loadInfo;
 
   const navigate = useCallback((next: ExplorerRoute) => {
     setRoute(next);
@@ -414,9 +425,46 @@ export default function App() {
       const bundle: CloudBundleResponse = await client.bundle(h);
       setBundleResult(inspectBundle(bundle));
     } catch (e) {
-      setBundleResult({ ok: false, code: codeOf(e, 'E-0404') });
+      const code = codeOf(e, 'E-0404');
+      const status = (e as { status?: number })?.status;
+      // P2: coinbase-only height 0 and 404 heights carry no archive bundle — show calm info.
+      setBundleResult({ ok: false, code, ...(status === 404 || h === 0 ? { notFound: true } : {}) });
     }
     setBundleLoading(false);
+  };
+
+  const handleFetchBlockHeader = (height: number) => {
+    setBlockDetailError(null);
+    void (async () => {
+      try {
+        const h = await new IndexerClient(transport).header(height);
+        setPage((p) =>
+          p
+            ? {
+                ...p,
+                blocks: [
+                  ...p.blocks,
+                  {
+                    height: h.height,
+                    hash: h.hash,
+                    prev_hash: h.prev_hash ?? '',
+                    timestamp: h.timestamp,
+                    note_tree_size: h.note_tree_size,
+                    note_root: h.note_root,
+                    nullifier_tree_size: h.nullifier_tree_size,
+                    nullifier_root: h.nullifier_root,
+                    finality: h.finality_state ?? 'UNKNOWN',
+                    txs: [],
+                  },
+                ],
+              }
+            : p,
+        );
+      } catch (e) {
+        // Scoped to the block detail card only — never the global Fail-Closed banner.
+        setBlockDetailError(codeOf(e, 'E-0404'));
+      }
+    })();
   };
 
   const handleApplyRoute = () => {
@@ -467,6 +515,10 @@ export default function App() {
         return lang === 'fa' ? 'دور و کارمزد' : 'Epoch & fees';
       case 'verify':
         return lang === 'fa' ? 'تأیید افشا' : 'Verify disclosure';
+      case 'dex':
+        return lang === 'fa' ? 'مبدل محرمانه (پورتال)' : 'Shielded Swap (Portal)';
+      case 'mempool':
+        return lang === 'fa' ? 'mempool خصوصی' : 'Private mempool';
       default:
         return '';
     }
@@ -508,7 +560,7 @@ export default function App() {
                       ? 'Tor'
                       : 'BYOC'}
           </StatusPill>
-          <LoadBadge info={loadInfo} lang={lang} compact testId="explorer-load-badge" />
+          <LoadBadge info={liveLoadInfo} lang={lang} compact testId="explorer-load-badge" />
         </div>
         {telemetry?.nodeId ? (
           <div className="mt-2 text-[11px] text-fg3">
@@ -544,7 +596,7 @@ export default function App() {
       <div className="rounded-card border border-borderSubtle bg-surface1 p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-fg">{lang === 'fa' ? 'وضعیت شبکه' : 'Network status'}</span>
-          <LoadBadge info={loadInfo} lang={lang} compact testId="context-load-badge" />
+          <LoadBadge info={liveLoadInfo} lang={lang} compact testId="context-load-badge" />
         </div>
         <dl className="space-y-1.5 text-[11px]">
           <div className="flex items-center justify-between gap-2">
@@ -615,7 +667,7 @@ export default function App() {
       contextPanel={contextPanel}
       contextTitle={lang === 'fa' ? 'زمینه' : 'Context'}
       appSwitcher={appSwitcher}
-      topbarExtra={<LoadBadge info={loadInfo} lang={lang} compact testId="topbar-load-badge" />}
+      topbarExtra={<LoadBadge info={liveLoadInfo} lang={lang} compact testId="topbar-load-badge" />}
       headerRight={
         <>
           <TrustBadge state={trustState} compact lang={lang} onRetry={() => { transport.retry(); setTrustTick((t) => t + 1); }} />
@@ -758,7 +810,36 @@ export default function App() {
               </>
             ) : null}
           </div>
-          {settingsError ? <ErrorCard code={settingsError} lang={lang} className="mt-3" /> : null}
+          {settingsError ? (
+            <ErrorCard
+              code={settingsError}
+              lang={lang}
+              className="mt-3"
+              {...(settingsError === 'E-0106'
+                ? {
+                    title:
+                      lang === 'fa'
+                        ? 'آدرس نود BYOC معتبر نیست.'
+                        : 'Invalid BYOC node URL.',
+                    action:
+                      lang === 'fa'
+                        ? 'یک مبدأ https:// وارد کن (http://127.0.0.1 فقط در حالت محلی) — هیچ مسیری تغییر نکرد.'
+                        : 'Use an https:// origin (loopback http://127.0.0.1 only in local dev) — no route was changed.',
+                  }
+                : settingsError === 'E-0501'
+                  ? {
+                      title:
+                        lang === 'fa'
+                          ? 'مسیر محافظت‌شده‌ای در دسترس نیست — انتقال Fail-Closed درخواست را متوقف کرد.'
+                          : 'No protected route is available — fail-closed transport stopped the request.',
+                      action:
+                        lang === 'fa'
+                          ? 'آدرس http:// ناامن رد شد؛ اکسپلورر هرگز به clearnet برنمی‌گردد. از https:// یا loopback 127.0.0.1 استفاده کن.'
+                          : 'Insecure http:// URL rejected — the explorer never falls back to clearnet. Use https://, or loopback 127.0.0.1 in local dev.',
+                    }
+                  : {})}
+            />
+          ) : null}
           <div className="mt-3 flex items-center gap-2">
             <Button onClick={handleApplyRoute} data-testid="explorer-apply">
               {lang === 'fa' ? 'اعمال' : 'Apply route'}
@@ -837,7 +918,7 @@ export default function App() {
             errorCode={feedError}
             lastUpdatedAt={lastUpdatedAt}
             etag={telemetry?.etag ?? null}
-            load={loadInfo}
+            load={liveLoadInfo}
             lang={lang}
             onRetry={() => void fetchAll()}
           />
@@ -845,7 +926,7 @@ export default function App() {
             status={nodeStatus}
             health={nodeHealth}
             errorCode={nodeError}
-            load={loadInfo}
+            load={liveLoadInfo}
             lang={lang}
             onRetry={() => void fetchAll()}
           />
@@ -868,79 +949,15 @@ export default function App() {
             onRetry={() => void fetchAll()}
           />
           {route.name === 'block' && route.height !== undefined ? (
-            <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="block-detail">
-              <div className="text-sm font-semibold text-fg">
-                {lang === 'fa' ? `بلاک #${route.height}` : `Block #${route.height}`}
-              </div>
-              {page?.blocks.find((b) => b.height === route.height) ? (
-                <div className="mt-2 space-y-1">
-                  {(() => {
-                    const b = page.blocks.find((x) => x.height === route.height)!;
-                    return (
-                      <>
-                        <div>
-                          hash <bdi dir="ltr" className="font-mono">{b.hash}</bdi>
-                        </div>
-                        <div>
-                          prev <bdi dir="ltr" className="font-mono">{b.prev_hash}</bdi>
-                        </div>
-                        <div>
-                          note_root <bdi dir="ltr" className="font-mono">{b.note_root ?? '—'}</bdi>
-                        </div>
-                        <div>
-                          note_tree_size{' '}
-                          <bdi dir="ltr" className="font-mono tabular-nums">{b.note_tree_size ?? '—'}</bdi> · txs{' '}
-                          <bdi dir="ltr" className="font-mono tabular-nums">{b.txs.length}</bdi>
-                        </div>
-                      </>
-                    );
-                  })()}
-                </div>
-              ) : (
-                <p className="mt-1 text-fg3">
-                  {lang === 'fa' ? 'این بلاک در صفحهٔ فعلی فشرده نیست.' : 'This block is not in the current compact page.'}{' '}
-                  <button
-                    type="button"
-                    className="text-accent underline"
-                    onClick={() => {
-                      void (async () => {
-                        try {
-                          const h = await new IndexerClient(transport).header(route.height!);
-                          setPage((p) =>
-                            p
-                              ? {
-                                  ...p,
-                                  blocks: [
-                                    ...p.blocks,
-                                    {
-                                      height: h.height,
-                                      hash: h.hash,
-                                      prev_hash: h.prev_hash ?? '',
-                                      timestamp: h.timestamp,
-                                      note_tree_size: h.note_tree_size,
-                                      note_root: h.note_root,
-                                      nullifier_tree_size: h.nullifier_tree_size,
-                                      nullifier_root: h.nullifier_root,
-                                      finality: h.finality_state ?? 'UNKNOWN',
-                                      txs: [],
-                                    },
-                                  ],
-                                }
-                              : p,
-                          );
-                        } catch {
-                          setFeedError('E-0404');
-                        }
-                      })();
-                    }}
-                  >
-                    {lang === 'fa' ? 'خواندن هدر بلاک' : 'Fetch header'}
-                  </button>
-                </p>
-              )}
-            </section>
+            <BlockDetailCard
+              height={route.height}
+              block={page?.blocks.find((b) => b.height === route.height) ?? null}
+              lang={lang}
+              errorCode={blockDetailError}
+              onFetchHeader={() => handleFetchBlockHeader(route.height!)}
+            />
           ) : null}
-          <PowPanel pow={pow} errorCode={powError} load={loadInfo} lang={lang} onRetry={() => void fetchAll()} />
+          <PowPanel pow={pow} errorCode={powError} load={liveLoadInfo} lang={lang} onRetry={() => void fetchAll()} />
           <PeersPanel
             peers={peers}
             pins={{
@@ -985,7 +1002,7 @@ export default function App() {
             lang={lang}
             onRetry={() => void fetchAll()}
           />
-          <PowPanel pow={pow} errorCode={powError} load={loadInfo} lang={lang} onRetry={() => void fetchAll()} />
+          <PowPanel pow={pow} errorCode={powError} load={liveLoadInfo} lang={lang} onRetry={() => void fetchAll()} />
         </div>
       ) : null}
 
@@ -999,6 +1016,10 @@ export default function App() {
           lang={lang}
         />
       ) : null}
+
+      {route.name === 'dex' ? <ExplorerDexCard lang={lang} portalUrl={PORTAL_URL} /> : null}
+
+      {route.name === 'mempool' ? <ExplorerMempoolCard lang={lang} onHome={() => navigate({ name: 'home' })} /> : null}
 
       {gated ? (
         <div className="mt-4">

@@ -408,7 +408,10 @@ describe('wallet vault (WebAuthn PRF / password / recovery, viewing-key warning)
     expect(html).toContain('data-testid="generate-recovery"');
     expect(html).toContain('data-testid="vault-lock"');
     expect(html).toContain('PRF not supported (E-0703)');
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="enable-prf"/);
+    // Wave 6 P2: the PRF button stays clickable so the Vault can answer E-0703 immediately
+    // (probePrfSupport) instead of failing silently after a wait.
+    expect(html).toMatch(/<button[^>]*data-testid="enable-prf"/);
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="enable-prf"/);
   });
   it('shows unlock factors when locked and policy satisfied', () => {
     const html = renderVault(complete, { prfSupported: true });
@@ -419,7 +422,8 @@ describe('wallet vault (WebAuthn PRF / password / recovery, viewing-key warning)
     expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="unlock-prf"/);
     expect(html).toContain('webauthn-prf ✓');
     const noPrf = renderVault(complete, { prfSupported: false });
-    expect(noPrf).toMatch(/<button[^>]*disabled=""[^>]*data-testid="unlock-prf"/);
+    expect(noPrf).toMatch(/<button[^>]*data-testid="unlock-prf"/);
+    expect(noPrf).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="unlock-prf"/);
   });
   it('reveals recovery phrase only after explicit action, and gates viewing-key export', () => {
     const hidden = renderVault(incomplete, { newRecoveryPhrase: 'alpha beta gamma', backupRevealed: false });

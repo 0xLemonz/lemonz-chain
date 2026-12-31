@@ -299,6 +299,17 @@ describe('BundleInspector (/v1/bundles/:height) — LECB1 receipt + Redacted (Sh
     expect(html).toContain('not attested by /v1/bundles');
   });
 
+  it('P2: shows calm info (no red ErrorCard) when a height carries no archive bundle', () => {
+    const html = renderToStaticMarkup(
+      <BundleInspector heightInput="0" onHeightInput={noop} onFetch={noop} result={{ ok: false, code: 'E-0404', notFound: true }} lang="en" />,
+    );
+    expect(html).toContain('data-testid="bundle-none"');
+    expect(html).toContain('No archive bundle at this height');
+    expect(html).not.toContain('data-testid="bundle-error"');
+    expect(html).not.toContain('ErrorCard');
+    expect(html).not.toContain('Sync/indexer unavailable');
+  });
+
   it('shows the real error code on failure and disables fetch without a height', () => {
     const html = renderToStaticMarkup(
       <BundleInspector heightInput="999" onHeightInput={noop} onFetch={noop} result={{ ok: false, code: 'E-0404' }} lang="en" />,

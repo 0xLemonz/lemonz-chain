@@ -154,6 +154,42 @@ export function parseProgress(raw: string): WalletProgressLike | null {
   }
 }
 
+/**
+ * Human note for the Spend-before-Sync anchor area (Wave 6 / P1-3).
+ *
+ * After a successful sync on a chain whose finalized height is still 0 there is no
+ * anchor yet — telling the user to "sync before spending" would be misleading.
+ */
+export interface AnchorNoteInput {
+  ok: boolean;
+  anchorHeight?: number;
+  remainingSeconds?: number;
+  scanComplete: boolean;
+  finalizedHeight: number | null;
+  lastHeight: number | null;
+  lang: Lang;
+}
+
+export function anchorStatusNote(input: AnchorNoteInput): string {
+  const fa = input.lang === 'fa';
+  if (input.ok) {
+    const h = input.anchorHeight !== undefined ? String(input.anchorHeight) : '—';
+    const s = input.remainingSeconds !== undefined ? String(input.remainingSeconds) : '—';
+    return fa
+      ? `لنگر Spend-before-Sync: بلاک ${h} · ${s} ثانیه اعتبار`
+      : `Spend-before-Sync anchor: block ${h} · valid for ${s} s`;
+  }
+  const scanned = input.lastHeight !== null ? String(input.lastHeight) : '—';
+  if (input.scanComplete && input.finalizedHeight === 0) {
+    return fa
+      ? `تا بلاک ${scanned} همگام شد — در انتظار نهایی‌شدن (ارتفاع نهایی‌شده ۰)؛ هنوز لنگر در دسترس نیست.`
+      : `Synced to block ${scanned} — waiting for finality (finalized height 0); no anchor available yet.`;
+  }
+  return fa
+    ? 'لنگر معتبر در دسترس نیست (E-0604) — پیش از خرج‌کردن همگام‌سازی کن.'
+    : 'No valid anchor (E-0604) — sync before spending.';
+}
+
 /** Labels used by the wallet/explorer (kept tiny; UI uses Lang). */
 export function peerLabel(kind: 'shielded-zu' | 'transparent-tu', lang: Lang): string {
   if (lang === 'fa') return kind === 'shielded-zu' ? 'محرمانه (zu…)' : 'شفاف (tu…)';

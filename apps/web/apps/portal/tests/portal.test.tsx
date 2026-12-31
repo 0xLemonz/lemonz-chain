@@ -139,6 +139,11 @@ describe('Portal sections', () => {
     expect(html).toContain('Ed25519');
     expect(html).toContain('Sigstore/SLSA');
     expect(html).toContain('no hashing/PoW solver');
+    // P0-2: no fake /downloads/*.apk links (which used to return 200 SPA HTML); honest pending card.
+    expect(html).toContain('data-testid="downloads-not-published"');
+    expect(html).toContain('https://github.com/0xLemonz/lemonz-chain/releases');
+    expect(html).not.toContain('href="/downloads/');
+    expect(html).toContain('not published yet');
   });
   it('parameters table lists consensus constants', () => {
     const html = renderToStaticMarkup(<ParametersSection lang="en" />);

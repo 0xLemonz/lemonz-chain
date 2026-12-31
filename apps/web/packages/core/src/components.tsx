@@ -703,22 +703,30 @@ export function ErrorCard({
   lang = 'en',
   onRetry,
   className,
+  title,
+  action,
 }: {
   code: string;
   lang?: Lang;
   onRetry?: () => void;
   className?: string;
+  /** Optional context-specific message overriding the generic taxonomy copy. */
+  title?: string;
+  /** Optional context-specific action text overriding the generic taxonomy copy. */
+  action?: string;
 }) {
   const d = describeError(code, lang);
+  const titleText = title ?? (lang === 'fa' ? d.fa : d.en);
+  const actionText = action ?? (lang === 'fa' ? d.actionFa : d.actionEn);
   return (
     <div data-testid="error-card" data-code={code} className={cx('rounded-card border border-danger/50 bg-danger/5 p-3', className)}>
       <div className="flex items-center gap-2">
         <span className="rounded-chip bg-danger/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-danger">
           {code}
         </span>
-        <span className="text-sm font-semibold text-fg">{lang === 'fa' ? d.fa : d.en}</span>
+        <span className="text-sm font-semibold text-fg">{titleText}</span>
       </div>
-      <p className="mt-1 text-xs text-fg2">{lang === 'fa' ? d.actionFa : d.actionEn}</p>
+      <p className="mt-1 text-xs text-fg2">{actionText}</p>
       {d.retryable && onRetry ? (
         <Button variant="secondary" className="mt-2" onClick={onRetry}>
           {lang === 'fa' ? 'تلاش دوباره' : 'Retry'}

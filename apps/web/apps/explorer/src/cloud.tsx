@@ -29,6 +29,7 @@ import {
   Field,
   SectionCard,
   cx,
+  formatLem,
   inputClass,
 } from '@lec/core';
 import {
@@ -73,6 +74,25 @@ function Mono({ children }: { children: ReactNode }) {
       {children}
     </bdi>
   );
+}
+
+/** Format a `lem` count (`string | number`) as a LEC decimal string; null when missing/malformed. */
+function lecFromLem(v: string | number | null | undefined): string | null {
+  if (v === null || v === undefined) return null;
+  try {
+    const b =
+      typeof v === 'number'
+        ? Number.isFinite(v) && Number.isInteger(v) && v >= 0
+          ? BigInt(v)
+          : null
+        : /^\d+$/.test(v)
+          ? BigInt(v)
+          : null;
+    if (b === null) return null;
+    return formatLem(b);
+  } catch {
+    return null;
+  }
 }
 
 export function isPinMismatch(status: CloudStatusResponse | null, health: CloudHealthResponse | null): boolean {
@@ -201,6 +221,34 @@ export function NodeStatusCard({
             </div>
           ) : null}
 
+          {typeof status?.finality_model === 'string' && status.finality_model ? (
+            <div
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-field border border-warning/50 bg-warning/10 px-2.5 py-1.5 text-[11px] text-fg2"
+              data-testid="node-finality-model"
+            >
+              <span className="rounded-chip bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">finality_model</span>
+              <bdi dir="ltr" className="font-mono text-fg">
+                {sanitizeLabel(status.finality_model, 96)}
+              </bdi>
+              {typeof status.finality_quorum === 'string' && status.finality_quorum ? (
+                <span>
+                  quorum{' '}
+                  <bdi dir="ltr" className="font-mono">
+                    {sanitizeLabel(status.finality_quorum, 16)}
+                  </bdi>
+                </span>
+              ) : null}
+              {typeof status.validator_count === 'number' ? (
+                <span>
+                  validators{' '}
+                  <bdi dir="ltr" className="font-mono">
+                    {status.validator_count}
+                  </bdi>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
             <StatTile testId="node-height" label="height" value={typeof status?.height === 'number' ? <Mono>{status.height}</Mono> : dash} />
             <StatTile
@@ -234,6 +282,46 @@ export function NodeStatusCard({
                   : dash
               }
             />
+          </div>
+
+          <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="node-public-pool">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
+                Public — not private
+              </span>
+              <span className="text-[11px] text-fg3">
+                {lang === 'fa' ? 'مقادیر واقعی روی زنجیره برای مسیر LECT1 شفاف' : 'real on-chain sums for the transparent LECT1 path'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <StatTile
+                testId="node-public-supply"
+                label="public_utxo_supply_lem"
+                value={
+                  lecFromLem(status?.public_utxo_supply_lem) !== null ? (
+                    <Mono>{lecFromLem(status?.public_utxo_supply_lem)} LEC</Mono>
+                  ) : (
+                    dash
+                  )
+                }
+              />
+              <StatTile
+                testId="node-faucet-minted"
+                label="faucet_minted_lem"
+                value={
+                  lecFromLem(status?.faucet_minted_lem) !== null ? (
+                    <Mono>{lecFromLem(status?.faucet_minted_lem)} LEC</Mono>
+                  ) : (
+                    dash
+                  )
+                }
+              />
+              <StatTile
+                testId="node-public-tx-count"
+                label="public_tx_count"
+                value={typeof status?.public_tx_count === 'number' ? <Mono>{status.public_tx_count}</Mono> : dash}
+              />
+            </div>
           </div>
 
           <div className="mt-3 grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">

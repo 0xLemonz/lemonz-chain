@@ -13,20 +13,27 @@ import {
   TrustBadge,
   allConsentGiven,
   attachResumeRefresh,
+  buildAndSignTransferTx,
   buildUri,
   anchorStatusNote,
   cx,
+  decodePublicAddress,
+  derivePublicEd25519KeypairFromSeed,
   detectPrfSupport,
   detectWasmCapabilities,
+  encodePublicAddress,
   evaluateSend,
   fetchErrorCode,
   inputClass,
   isAbortError,
+  lemViewToBigInt,
   loadWasm,
   observedFrom,
   parseJson,
+  parseLect1AmountLem,
   parseProgress,
   parseVaultInfo,
+  planLect1Transfer,
   requiresConsent,
   sanitizeExplorerLocation,
   sanitizeMemoText,
@@ -36,10 +43,16 @@ import {
   type EdgeTelemetry,
   type FaucetBalanceResponse,
   type Lang,
+  type Lect1AmountParse,
+  type Lect1PlanResult,
+  type Lect1SpendableUtxo,
   type LecWasm,
   type NetworkId,
   type OnboardingAction,
   type OnboardingState,
+  type PublicAccountResponse,
+  type PublicAddressCheck,
+  type PublicEd25519Keypair,
   type TransportConfig,
   type VaultInfo,
   type ViewingKeyExportAck,
@@ -76,6 +89,8 @@ import {
   HomeScreen,
   LiveNodeCard,
   OnboardingScreen,
+  PublicLecCard,
+  PublicSendCard,
   ReceiveScreen,
   SendScreen,
   UnlockWalletScreen,
@@ -83,6 +98,7 @@ import {
   type BalanceView,
   type FaucetUiState,
   type GraftingInfo,
+  type PublicSendStatus,
 } from './screens';
 import { DEFAULT_WALLET_NETWORK_ID } from './network';
 
@@ -123,7 +139,15 @@ export default function App() {
 
   const [addresses, setAddresses] = useState<string[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
-  const [tuAddress, setTuAddress] = useState('');
+  // Phase 8 Wave 2B — Public LEC (`LECT1`) identity derived from the wallet phrase.
+  const [publicKeypair, setPublicKeypair] = useState<PublicEd25519Keypair | null>(null);
+  const [publicAccount, setPublicAccount] = useState<PublicAccountResponse | null>(null);
+  const [publicAccountError, setPublicAccountError] = useState<string | null>(null);
+  const [publicLoading, setPublicLoading] = useState(false);
+  const [pubRecipient, setPubRecipient] = useState('');
+  const [pubAmount, setPubAmount] = useState('');
+  const [pubSendStatus, setPubSendStatus] = useState<PublicSendStatus>({ phase: 'idle' });
+  const [pubSendBusy, setPubSendBusy] = useState(false);
   const [liveNode, setLiveNode] = useState<CloudStatusResponse | null>(null);
   const [liveNodeError, setLiveNodeError] = useState<string | null>(null);
   const [faucetBalance, setFaucetBalance] = useState<FaucetBalanceResponse | null>(null);
@@ -188,6 +212,17 @@ export default function App() {
     addresses,
     phrase: onboarding.recoveryPhrase || newRecoveryPhrase,
   };
+
+  // The wallet's public (`tut…`) LEC address is derived from its deterministic
+  // Ed25519 public key (network byte 0x54 testnet; other networks encode their own hrp).
+  const publicAddress = useMemo(() => {
+    if (!publicKeypair) return '';
+    try {
+      return encodePublicAddress(publicKeypair.accountId, networkId);
+    } catch {
+      return '';
+    }
+  }, [publicKeypair, networkId]);
 
   // Strip any sensitive query/hash from the address bar (defense in depth).
   useEffect(() => {
@@ -284,7 +319,7 @@ export default function App() {
   }, [transport, trustTick]);
 
   useEffect(() => {
-    if (!tuAddress) {
+    if (!publicAddress) {
       setFaucetBalance(null);
       setFaucetBalanceError(null);
       return;
@@ -297,7 +332,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const bal = await new IndexerClient(transport).faucetBalance(tuAddress);
+        const bal = await new IndexerClient(transport).faucetBalance(publicAddress);
         if (cancelled) return;
         setFaucetBalance(bal);
         setFaucetBalanceError(null);
@@ -310,9 +345,42 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [transport, trustTick, tuAddress]);
+  }, [transport, trustTick, publicAddress]);
 
-  // Tab-resume recovery (#8599): returning to the tab refreshes node status + faucet balance once.
+  // Phase 8 Wave 2B — live public LEC account view (`GET /v1/public/account`).
+  useEffect(() => {
+    if (!publicAddress) {
+      setPublicAccount(null);
+      setPublicAccountError(null);
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setPublicAccount(null);
+      setPublicAccountError('E-0501');
+      return;
+    }
+    let cancelled = false;
+    setPublicLoading(true);
+    (async () => {
+      try {
+        const acc = await new IndexerClient(transport).publicAccount(publicAddress);
+        if (cancelled) return;
+        setPublicAccount(acc);
+        setPublicAccountError(null);
+      } catch (e) {
+        if (cancelled || isAbortError(e)) return;
+        setPublicAccount(null);
+        setPublicAccountError(fetchErrorCode(e, 'E-0404'));
+      } finally {
+        if (!cancelled) setPublicLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [transport, trustTick, publicAddress]);
+
+  // Tab-resume recovery (#8599): returning to the tab refreshes node status + balances once.
   useEffect(() => {
     if (typeof window === 'undefined') return;
     return attachResumeRefresh({ win: window, doc: typeof document !== 'undefined' ? document : null }, () => {
@@ -321,7 +389,7 @@ export default function App() {
   }, []);
 
   const refreshFaucetBalance = async () => {
-    if (!tuAddress) {
+    if (!publicAddress) {
       setFaucetBalance(null);
       setFaucetBalanceError(null);
       return;
@@ -332,7 +400,7 @@ export default function App() {
       return;
     }
     try {
-      const bal = await new IndexerClient(transport).faucetBalance(tuAddress);
+      const bal = await new IndexerClient(transport).faucetBalance(publicAddress);
       setFaucetBalance(bal);
       setFaucetBalanceError(null);
     } catch (e) {
@@ -342,8 +410,41 @@ export default function App() {
     }
   };
 
+  const refreshPublicAccount = async () => {
+    if (!publicAddress) {
+      setPublicAccount(null);
+      setPublicAccountError(null);
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setPublicAccount(null);
+      setPublicAccountError('E-0501');
+      return;
+    }
+    setPublicLoading(true);
+    try {
+      const acc = await new IndexerClient(transport).publicAccount(publicAddress);
+      setPublicAccount(acc);
+      setPublicAccountError(null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setPublicAccount(null);
+      setPublicAccountError(fetchErrorCode(e, 'E-0404'));
+    } finally {
+      setPublicLoading(false);
+    }
+  };
+
+  const setupPublicIdentity = (phrase: string) => {
+    const p = phrase.trim();
+    if (!p) return;
+    void derivePublicEd25519KeypairFromSeed(p)
+      .then((kp) => setPublicKeypair(kp))
+      .catch(() => setPublicKeypair(null));
+  };
+
   const handleRequestFaucet = async () => {
-    if (!tuAddress) {
+    if (!publicAddress) {
       setFaucetState({
         phase: 'error',
         errorCode: 'E-0101',
@@ -359,10 +460,11 @@ export default function App() {
     }
     setFaucetState({ phase: 'loading' });
     try {
-      const claim = await new IndexerClient(transport).faucetClaim(tuAddress);
+      const claim = await new IndexerClient(transport).faucetClaim(publicAddress);
       setFaucetState({ phase: 'ok', claim });
-      // Balance is NEVER updated optimistically — re-read it strictly from the server.
+      // Balances are NEVER updated optimistically — re-read them strictly from the server.
       await refreshFaucetBalance();
+      await refreshPublicAccount();
     } catch (e) {
       if (isAbortError(e)) return;
       const err = e as { message?: string; status?: number; retryAfterSec?: number };
@@ -374,6 +476,85 @@ export default function App() {
         retryAfterSec: typeof err?.retryAfterSec === 'number' ? err.retryAfterSec : null,
       });
     }
+  };
+
+  // ---- Public LEC send (LECT1) — strict BigInt amount + coin selection + WebCrypto sign -----
+
+  const pubRecipientTrim = pubRecipient.trim();
+  const pubRecipientCheck: PublicAddressCheck | null = useMemo(
+    () => (pubRecipientTrim.length > 0 ? decodePublicAddress(pubRecipientTrim) : null),
+    [pubRecipientTrim],
+  );
+  const pubAmountTrim = pubAmount.trim();
+  const pubAmountCheck: Lect1AmountParse | null = useMemo(
+    () => (pubAmountTrim.length > 0 ? parseLect1AmountLem(pubAmountTrim) : null),
+    [pubAmountTrim],
+  );
+  const spendableUtxos: Lect1SpendableUtxo[] = useMemo(() => {
+    if (!publicAccount) return [];
+    const out: Lect1SpendableUtxo[] = [];
+    for (const u of publicAccount.utxos) {
+      if (!u.spendable) continue;
+      const v = lemViewToBigInt(u.value_lem);
+      if (v === null || v <= 0n) continue;
+      out.push({ txid: u.txid, vout: u.vout, valueLem: v });
+    }
+    return out;
+  }, [publicAccount]);
+  const spendableLem = useMemo(() => spendableUtxos.reduce((sum, u) => sum + u.valueLem, 0n), [spendableUtxos]);
+  const pubPlan: Lect1PlanResult | null = useMemo(() => {
+    if (!pubRecipientCheck?.ok || !pubAmountCheck?.ok) return null;
+    return planLect1Transfer({ utxos: spendableUtxos, amountLem: pubAmountCheck.lem });
+  }, [pubRecipientCheck, pubAmountCheck, spendableUtxos]);
+  const pubSendBlockHeight = useMemo(() => {
+    if (!pubSendStatus.txid || !publicAccount) return null;
+    const utxo = publicAccount.utxos.find((u) => u.txid === pubSendStatus.txid);
+    return utxo ? utxo.height : null;
+  }, [pubSendStatus.txid, publicAccount]);
+  const pubSendStatusView: PublicSendStatus = { ...pubSendStatus, blockHeight: pubSendBlockHeight };
+
+  const handlePublicSend = async () => {
+    if (!publicKeypair || !publicAddress) return;
+    if (!pubRecipientCheck?.ok || !pubAmountCheck?.ok) return;
+    if (transport.trustState === 'blocked') {
+      setPubSendStatus({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const genesis = liveNode?.genesis_hash;
+    if (!genesis) {
+      setPubSendStatus({ phase: 'error', errorCode: 'E-0404', errorMessage: 'node genesis not loaded yet — refresh node status first' });
+      return;
+    }
+    if (!pubPlan || !pubPlan.ok) return;
+    setPubSendBusy(true);
+    setPubSendStatus({ phase: 'signing' });
+    try {
+      const built = await buildAndSignTransferTx({
+        genesisHash: genesis,
+        keypair: publicKeypair,
+        recipientAccountId: pubRecipientCheck.accountId,
+        utxos: spendableUtxos,
+        amountLem: pubAmountCheck.lem,
+      });
+      setPubSendStatus({ phase: 'broadcasting', txid: built.txid });
+      const res = await new IndexerClient(transport).submitPublicTx(built.bytes);
+      setPubSendStatus({ phase: 'queued', txid: res.txid || built.txid });
+      setPubRecipient('');
+      setPubAmount('');
+      await refreshPublicAccount();
+    } catch (e) {
+      if (isAbortError(e)) {
+        setPubSendBusy(false);
+        return;
+      }
+      const err = e as { message?: string };
+      setPubSendStatus({
+        phase: 'error',
+        errorCode: fetchErrorCode(e, 'E-0404'),
+        errorMessage: err?.message ?? String(e),
+      });
+    }
+    setPubSendBusy(false);
   };
 
   const loadInfo: LoadBadgeInfo | null = telemetry
@@ -427,7 +608,8 @@ export default function App() {
       const account = wasm.LecWallet.fromPhrase(phrase, 0, networkId, 0);
       walletRef.current = account;
       const zu0 = account.zu_address(0);
-      setTuAddress(account.tu_address());
+      setupPublicIdentity(phrase);
+      void requestVaultPersistence();
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
         '',
@@ -464,7 +646,8 @@ export default function App() {
       const account = wasm.LecWallet.fromPhrase(phrase, 0, networkId, 0);
       walletRef.current = account;
       const zu0 = account.zu_address(0);
-      setTuAddress(account.tu_address());
+      setupPublicIdentity(phrase);
+      void requestVaultPersistence();
       const bodyHex = encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1 });
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
@@ -783,7 +966,8 @@ export default function App() {
       wasmVaultRef.current = hv;
       passphraseRef.current = passphrase;
       setNetworkId(net);
-      setTuAddress(account.tu_address());
+      setupPublicIdentity(body.phrase);
+      void requestVaultPersistence();
       const count = Math.max(1, Math.min(64, body.addressCount || 1));
       const addrs: string[] = [];
       for (let i = 0; i < count; i++) {
@@ -833,7 +1017,14 @@ export default function App() {
     setUnlockError(null);
     setPassphraseCleanup();
     setAddresses([]);
-    setTuAddress('');
+    setPublicKeypair(null);
+    setPublicAccount(null);
+    setPublicAccountError(null);
+    setPublicLoading(false);
+    setPubRecipient('');
+    setPubAmount('');
+    setPubSendStatus({ phase: 'idle' });
+    setPubSendBusy(false);
     setBalance(UNKNOWN_BALANCE);
     setProgress(null);
     setGrafting(EMPTY_GRAFTING);
@@ -1142,6 +1333,7 @@ export default function App() {
         <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'چه چیزی از دستگاه خارج می‌شود؟' : 'What leaves this device?'}</div>
         <ul className="list-disc space-y-1 ps-4">
           <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status؛ فاست فقط آدرس عمومی دریافت را می‌فرستد — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status; the faucet sends only your public receiving address — never /v1/tx/{txid}.'}</li>
+          <li>{lang === 'fa' ? 'LEC عمومی (tut…): خواندن /v1/public/account و ارسال /v1/submit با تراکنش امضاشدهٔ LECT1 — شفاف، نه محرمانه؛ هرگز /v1/tx/{txid}.' : 'Public LEC (tut…): reads /v1/public/account and submits the signed LECT1 tx to /v1/submit — transparent, not private; still never /v1/tx/{txid}.'}</li>
           <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
           <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
         </ul>
@@ -1237,15 +1429,53 @@ export default function App() {
             error={liveNodeError}
             onRefresh={() => setTrustTick((t) => t + 1)}
           />
+          <PublicLecCard
+            lang={lang}
+            address={publicAddress}
+            accountIdHex={publicKeypair?.accountIdHex}
+            account={publicAccount}
+            accountError={publicAccountError}
+            loading={publicLoading}
+            blocked={trustState === 'blocked'}
+            networkId={networkId}
+            onRefresh={() => void refreshPublicAccount()}
+          />
           <FaucetCard
             lang={lang}
-            address={tuAddress}
+            address={publicAddress}
             balance={faucetBalance}
             balanceError={faucetBalanceError}
             state={faucetState}
             blocked={trustState === 'blocked'}
             onRequest={() => void handleRequestFaucet()}
             onRefresh={() => void refreshFaucetBalance()}
+            publicAccount={publicAccount}
+            explorerBase={WALLET_EXPLORER_URL}
+          />
+          <PublicSendCard
+            lang={lang}
+            recipient={pubRecipient}
+            onRecipient={(v) => {
+              setPubRecipient(v);
+              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
+            }}
+            amountText={pubAmount}
+            onAmountText={(v) => {
+              setPubAmount(v);
+              if (pubSendStatus.phase === 'error') setPubSendStatus({ phase: 'idle' });
+            }}
+            recipientCheck={pubRecipientCheck}
+            amountCheck={pubAmountCheck}
+            plan={pubPlan}
+            spendableCount={spendableUtxos.length}
+            spendableLem={spendableLem}
+            onSend={() => void handlePublicSend()}
+            busy={pubSendBusy}
+            status={pubSendStatusView}
+            blocked={trustState === 'blocked'}
+            explorerBase={WALLET_EXPLORER_URL}
+            networkId={networkId}
+            onClearStatus={() => setPubSendStatus({ phase: 'idle' })}
           />
         </div>
       ) : null}

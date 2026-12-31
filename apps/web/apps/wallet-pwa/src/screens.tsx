@@ -17,14 +17,19 @@ import {
   cx,
   formatLem,
   inputClass,
+  lemViewToBigInt,
   type CloudStatusResponse,
   type FaucetBalanceResponse,
   type FaucetClaimResponse,
   type Lang,
+  type Lect1AmountParse,
+  type Lect1PlanResult,
   type OnboardingState,
   type ObservedLike,
   type PrivacyImplication,
   type ProgressLike,
+  type PublicAccountResponse,
+  type PublicAddressCheck,
   type SendEvaluation,
   type TrustState,
   type ViewingKeyExportAck,
@@ -33,7 +38,18 @@ import {
   type PoisoningFinding,
   type ByocNodeValidation,
 } from '@lec/core';
-import { StatusPill } from '@lec/ui';
+import { CopyHash, StatusPill } from '@lec/ui';
+
+/** Format a view amount (`number | string | bigint`) as a LEC decimal string; `—` when malformed. */
+export function lemText(v: number | string | bigint | null | undefined): string {
+  const b = lemViewToBigInt(v);
+  if (b === null) return '—';
+  try {
+    return formatLem(b);
+  } catch {
+    return '—';
+  }
+}
 
 export interface BalanceView {
   spendable: ObservedLike;
@@ -274,6 +290,13 @@ export function HomeScreen({
   const blocked = trustState === 'blocked';
   return (
     <div className="space-y-4" data-testid="home-screen">
+      <Banner tone="info">
+        <span data-testid="shielded-phase8b-note">
+          {lang === 'fa'
+            ? 'بخش محرمانه (zu…) فاز ۸B است و به ارتقای مدار BN254 Groth16 نیاز دارد. مسیر زندهٔ فعلی «Public LEC» (tut…) پایین‌تر است — شفاف، نه محرمانه.'
+            : 'Shielded (zu…) is Phase 8B — it requires the BN254 Groth16 circuit upgrade. The live path today is Public LEC (tut…) below — transparent, not private.'}
+        </span>
+      </Banner>
       {kickingIdle ? (
         <Banner tone="info">
           {lang === 'fa'
@@ -576,8 +599,8 @@ export function SendScreen({
   return (
     <div className="space-y-4" data-testid="send-screen">
       <SectionCard
-        title={lang === 'fa' ? 'ارسال' : 'Send'}
-        subtitle={lang === 'fa' ? 'آدرس مقصد، مبلغ و memo — همه محلی اعتبارسنجی می‌شوند' : 'Destination, amount and memo — validated locally'}
+        title={lang === 'fa' ? 'ارسال (محرمانه — فاز ۸B)' : 'Send (shielded — Phase 8B)'}
+        subtitle={lang === 'fa' ? 'آدرس مقصد، مبلغ و memo — همه محلی اعتبارسنجی می‌شوند؛ مدار محرمانه فاز ۸B است (ارتقای BN254 Groth16)' : 'Destination, amount and memo — validated locally; the shielded circuit is Phase 8B (BN254 Groth16 upgrade)'}
         actions={<TrustBadge state={transportState} lang={lang} />}
       >
         {noSpendableNotes ? (
@@ -1280,6 +1303,33 @@ export function faucetErrorText(state: FaucetUiState, lang: Lang): string {
   return fa ? `خطای فاست (${code}) — دوباره امتحان کن.` : `Faucet error (${code}) — retry.`;
 }
 
+export type FaucetMintPhase = 'confirmed' | 'mempool' | 'pending' | 'unconfigured' | 'rejected' | 'unsupported' | 'none';
+
+/** Derive the honest on-chain LECT1 mint status from the claim + live public account. */
+export function faucetMintView(
+  claim: FaucetClaimResponse,
+  account: PublicAccountResponse | null,
+): { phase: FaucetMintPhase; blockHeight: number | null; txid: string | null } {
+  const txid = typeof claim.mint_txid === 'string' && claim.mint_txid.length > 0 ? claim.mint_txid : null;
+  if (txid) {
+    const utxo = account?.utxos?.find((u) => u.txid === txid);
+    if (utxo) return { phase: 'confirmed', blockHeight: utxo.height, txid };
+    const pending = account?.incoming_pending?.some((p) => p.txid === txid) ?? false;
+    if (pending) return { phase: 'mempool', blockHeight: null, txid };
+    return { phase: claim.mint_state === 'pending' ? 'pending' : 'mempool', blockHeight: null, txid };
+  }
+  switch (claim.mint_state) {
+    case 'unconfigured':
+      return { phase: 'unconfigured', blockHeight: null, txid: null };
+    case 'rejected':
+      return { phase: 'rejected', blockHeight: null, txid: null };
+    case 'unsupported_address':
+      return { phase: 'unsupported', blockHeight: null, txid: null };
+    default:
+      return { phase: 'none', blockHeight: null, txid: null };
+  }
+}
+
 export function FaucetCard({
   lang,
   address,
@@ -1289,6 +1339,8 @@ export function FaucetCard({
   blocked,
   onRequest,
   onRefresh,
+  publicAccount = null,
+  explorerBase = 'https://lemonz-explorer-6zt.pages.dev',
 }: {
   lang: Lang;
   /** Compact public receiving address (testnet transparent `tut…` — never a seed phrase or viewing key). */
@@ -1299,6 +1351,10 @@ export function FaucetCard({
   blocked: boolean;
   onRequest: () => void;
   onRefresh: () => void;
+  /** Live `/v1/public/account` view — used to show real mint tx inclusion honestly. */
+  publicAccount?: PublicAccountResponse | null;
+  /** Explorer base for `/block/{H}` links (never `/tx/{txid}`). */
+  explorerBase?: string;
 }) {
   const fa = lang === 'fa';
   const shortAddr = address.length > 24 ? `${address.slice(0, 12)}…${address.slice(-6)}` : address;
@@ -1332,6 +1388,9 @@ export function FaucetCard({
         {fa
           ? 'این مبلغ ارزش واقعی ندارد و در دفتر جداگانهٔ سرور (با هش SHA-256 آدرس) نگه داشته می‌شود؛ با یادداشت‌های محرمانهٔ Groth16 یکی نیست. فقط آدرس فشردهٔ عمومی دریافت تست‌نت (tut…) را می‌فرستیم — هرگز آدرس محرمانهٔ ۲٬۷۱۱ کاراکتری zut…، عبارت بازیابی یا کلید مشاهده را نه!'
           : 'Testnet play-money with no real value, kept in a separate server ledger (keyed by a SHA-256 hash of your address); it is not a shielded Groth16 note. Only your compact PUBLIC receiving address on testnet (tut…, ~60 B JSON) is sent — never the 2,711-char shielded zut… address, your seed phrase or viewing key.'}
+        {fa
+          ? ' برای آدرس شفاف tut…، فاست یک تراکنش واقعی mint از نوع LECT1 روی زنجیره می‌سازد (Public — not private).'
+          : ' For a transparent tut… address the faucet now also creates a real on-chain LECT1 mint tx (Public — not private).'}
       </p>
       <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3">
         <div className="text-[10px] uppercase tracking-wide text-fg3">
@@ -1372,6 +1431,61 @@ export function FaucetCard({
           {fa
             ? `${formatLem(BigInt(state.claim.amount_lem))} LEC تست‌نت دریافت شد · claim #${state.claim.claim_id} · دریافت بعدی پس از ${state.claim.cooldown_s} ثانیه`
             : `Received ${formatLem(BigInt(state.claim.amount_lem))} testnet LEC · claim #${state.claim.claim_id} · next claim after ${state.claim.cooldown_s}s`}
+          {(() => {
+            const mint = faucetMintView(state.claim!, publicAccount);
+            if (mint.phase === 'none') return null;
+            return (
+              <div className="mt-2 border-t border-success/30 pt-2" data-testid="faucet-mint-status" data-mint-phase={mint.phase}>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">Public — not private</span>
+                  <span className="text-[11px] text-fg3">{fa ? 'تراکنش mint روی زنجیره (LECT1)' : 'on-chain LECT1 mint tx'}</span>
+                </div>
+                {mint.txid ? (
+                  <div className="mt-1 break-all font-mono text-[11px] text-fg2" data-testid="faucet-mint-txid">
+                    <bdi dir="ltr">{mint.txid}</bdi>
+                  </div>
+                ) : null}
+                <div className="mt-1 text-[11px]">
+                  {mint.phase === 'confirmed' ? (
+                    <span data-testid="faucet-mint-confirmed">
+                      {fa ? 'تأییدشده در بلاک ' : 'confirmed at block '}
+                      {mint.blockHeight !== null ? (
+                        <a
+                          href={`${explorerBase}/block/${mint.blockHeight}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-mono text-accent underline"
+                          data-testid="faucet-mint-block-link"
+                        >
+                          <bdi dir="ltr">{mint.blockHeight}</bdi>
+                        </a>
+                      ) : (
+                        <bdi dir="ltr" className="font-mono">—</bdi>
+                      )}
+                    </span>
+                  ) : mint.phase === 'mempool' || mint.phase === 'pending' ? (
+                    <span data-testid="faucet-mint-queued">{fa ? 'در صف mempool — در انتظار بلاک بعدی' : 'queued in mempool — awaiting the next block'}</span>
+                  ) : mint.phase === 'unconfigured' ? (
+                    <span data-testid="faucet-mint-unconfigured">
+                      {fa
+                        ? 'کلید اپراتور فاست روی این نود تنظیم نشده — فقط اعتبار دفتر فاست ثبت شد (mint روی زنجیره انجام نشد).'
+                        : 'Faucet operator key is not configured on this node — ledger credit only, no on-chain mint.'}
+                    </span>
+                  ) : mint.phase === 'rejected' ? (
+                    <span className="text-danger" data-testid="faucet-mint-rejected">
+                      {fa ? `mint رد شد: ${state.claim?.mint_error ?? 'unknown'}` : `mint rejected: ${state.claim?.mint_error ?? 'unknown'}`}
+                    </span>
+                  ) : (
+                    <span data-testid="faucet-mint-unsupported">
+                      {fa
+                        ? 'آدرس محرمانه حساب عمومی ندارد — فقط اعتبار دفتر فاست ثبت شد.'
+                        : 'Shielded address has no public account — faucet ledger credit only.'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       ) : null}
       {state.phase === 'error' ? (
@@ -1389,6 +1503,467 @@ export function FaucetCard({
 }
 
 
+
+// ---------------------------------------------------------------------------------------------
+// Phase 8 Wave 2B — Public LEC (transparent `LECT1`) balance + send
+// ---------------------------------------------------------------------------------------------
+
+export interface PublicSendStatus {
+  phase: 'idle' | 'signing' | 'broadcasting' | 'queued' | 'error';
+  txid?: string;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  blockHeight?: number | null;
+}
+
+export function PublicBadge({ lang }: { lang?: Lang }) {
+  return (
+    <span
+      data-testid="public-badge"
+      className="inline-flex items-center rounded-chip border border-warning/70 bg-warning/15 px-2 py-0.5 text-[10px] font-bold tracking-wide text-warning"
+      title={lang === 'fa' ? 'همهٔ ورودی‌ها، کلید عمومی و خروجی‌ها روی زنجیره دیده می‌شوند' : 'Every input, spender key and output is visible on chain'}
+    >
+      Public — not private
+    </span>
+  );
+}
+
+export function PublicLecCard({
+  lang,
+  address,
+  accountIdHex,
+  account,
+  accountError,
+  loading = false,
+  blocked,
+  networkId,
+  onRefresh,
+}: {
+  lang: Lang;
+  /** The wallet's public (`tut…`) LEC address derived from its Ed25519 public key. */
+  address: string;
+  accountIdHex?: string;
+  account: PublicAccountResponse | null;
+  accountError: string | null;
+  loading?: boolean;
+  blocked: boolean;
+  networkId?: number;
+  onRefresh: () => void;
+}) {
+  const fa = lang === 'fa';
+  const testnet = (networkId ?? 0x54) === 0x54;
+  const confirmedText = account ? `${lemText(account.confirmed_lem)} LEC` : accountError ? `— (${accountError})` : '—';
+  const pendingInText = account ? `${lemText(account.pending_in_lem)} LEC` : accountError ? `— (${accountError})` : '—';
+  const pendingOutText = account ? `${lemText(account.pending_out_lem)} LEC` : accountError ? `— (${accountError})` : '—';
+  const spendableUtxos = account ? account.utxos.filter((u) => u.spendable) : [];
+  return (
+    <SectionCard
+      title={fa ? 'LEC عمومی (شفاف) — tut…' : 'Public LEC (transparent) — tut…'}
+      subtitle={
+        fa
+          ? 'UTXO شفاف LECT1 روی تست‌نت — همهٔ ورودی‌ها/خروجی‌ها و کلید امضاکننده عمومی است'
+          : 'LECT1 transparent UTXOs on testnet — every input, output and spender key is public'
+      }
+      testId="public-lec-card"
+      actions={
+        <>
+          <PublicBadge lang={lang} />
+          <Button variant="secondary" onClick={onRefresh} disabled={blocked || !address || loading} data-testid="public-refresh">
+            {loading ? (fa ? 'در حال خواندن…' : 'Refreshing…') : fa ? 'به‌روزرسانی' : 'Refresh'}
+          </Button>
+        </>
+      }
+    >
+      <div className="rounded-card border border-borderSubtle bg-canvas p-3">
+        <div className="text-[10px] uppercase tracking-wide text-fg3">
+          {fa ? 'نشانی عمومی LEC (tut…)' : 'Public LEC address (tut…)'}
+        </div>
+        {address ? (
+          <CopyHash
+            value={address}
+            lang={lang}
+            truncate={{ head: 14, tail: 10 }}
+            testId="public-address"
+            buttonTestId="public-address-copy"
+            className="mt-1"
+          />
+        ) : (
+          <p className="mt-1 text-[11px] text-fg3" data-testid="public-address-missing">
+            {fa ? 'در حال مشتق‌سازی کلید عمومی Ed25519 از کیف‌پول…' : 'Deriving the public Ed25519 key from the wallet…'}
+          </p>
+        )}
+        {accountIdHex ? (
+          <div className="mt-1 text-[10px] text-fg3">
+            account_id{' '}
+            <bdi dir="ltr" className="font-mono text-fg2">
+              {accountIdHex}
+            </bdi>
+          </div>
+        ) : null}
+        {!testnet ? (
+          <p className="mt-2 text-[11px] text-warning" data-testid="public-testnet-only">
+            {fa ? 'مسیر LECT1 فقط تست‌نت (شبکهٔ 0x54) است — در «شبکه» تست‌نت را انتخاب کن.' : 'The LECT1 public path is testnet-only (network 0x54) — select testnet in Network.'}
+          </p>
+        ) : null}
+      </div>
+
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="public-confirmed-balance">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? 'تأییدشده' : 'Confirmed'}</div>
+          <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+            {confirmedText}
+          </bdi>
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="public-pending-in">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? 'دریافتی در انتظار' : 'Pending incoming'}</div>
+          <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+            {pendingInText}
+          </bdi>
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="public-pending-out">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? 'ارسالی در انتظار' : 'Pending outgoing'}</div>
+          <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+            {pendingOutText}
+          </bdi>
+        </div>
+        <div className="rounded-field border border-borderSubtle bg-canvas p-2.5" data-testid="public-spendable-utxo-count">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{fa ? 'UTXO قابل خرج' : 'Spendable UTXOs'}</div>
+          <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+            {account ? spendableUtxos.length : '—'}
+          </bdi>
+        </div>
+      </div>
+
+      {account && account.utxos.length > 0 ? (
+        <div className="mt-3 space-y-1" data-testid="public-utxo-list">
+          {account.utxos.slice(0, 8).map((u) => (
+            <div
+              key={`${u.txid}:${u.vout}`}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-field border border-borderSubtle bg-canvas px-2 py-1.5 text-[11px] text-fg2"
+              data-testid="public-utxo-row"
+            >
+              <bdi dir="ltr" className="font-mono text-fg2">
+                {u.txid.slice(0, 12)}…:{u.vout}
+              </bdi>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {lemText(u.value_lem)} LEC
+              </bdi>
+              <span className="text-fg3">
+                {fa ? 'بلاک ' : 'block '}
+                <bdi dir="ltr" className="font-mono">
+                  {u.height}
+                </bdi>
+              </span>
+              <span className={u.spendable ? 'text-success' : 'text-warning'}>
+                {u.spendable ? (fa ? 'قابل خرج' : 'spendable') : u.reserved_by ? (fa ? 'رزرو‌شده' : 'reserved') : fa ? 'غیرقابل خرج' : 'not spendable'}
+              </span>
+            </div>
+          ))}
+          {account.utxos.length > 8 ? (
+            <div className="text-[10px] text-fg3">{fa ? `و ${account.utxos.length - 8} مورد دیگر` : `and ${account.utxos.length - 8} more`}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {accountError ? (
+        <p className="mt-2 text-[11px] text-danger" data-testid="public-account-error">
+          {fa ? `خواندن حساب عمومی ناموفق بود — ${accountError}` : `Could not read the public account — ${accountError}`}
+        </p>
+      ) : null}
+
+      <Banner tone="warn" className="mt-3">
+        {fa
+          ? 'Public — not private: موجودی و تاریخچهٔ این حساب روی زنجیره برای همه قابل خواندن است. حریم محرمانه (zu…) فاز ۸B است و به مدار BN254 Groth16 نیاز دارد.'
+          : 'Public — not private: this account’s balance and history are readable by anyone on chain. Shielded privacy (zu…) is Phase 8B and requires the BN254 Groth16 circuit.'}
+      </Banner>
+    </SectionCard>
+  );
+}
+
+function publicAmountError(parsed: Lect1AmountParse | null, fa: boolean): string | null {
+  if (!parsed || parsed.ok) return null;
+  switch (parsed.reason) {
+    case 'empty':
+      return fa ? 'مبلغ را وارد کن.' : 'Enter an amount.';
+    case 'precision':
+      return fa ? 'حداکثر ۸ رقم اعشار مجاز است.' : 'At most 8 decimal places.';
+    case 'zero':
+      return fa ? 'مبلغ باید بیشتر از صفر باشد.' : 'Amount must be greater than zero.';
+    case 'overflow':
+      return fa ? 'مبلغ از سقف مجاز هر خروجی بیشتر است.' : 'Amount exceeds the per-output cap.';
+    default:
+      return fa ? 'مبلغ نامعتبر — فقط ارقام ساده مثل 1.25.' : 'Invalid amount — plain digits like 1.25 only.';
+  }
+}
+
+export function PublicSendCard({
+  lang,
+  recipient,
+  onRecipient,
+  amountText,
+  onAmountText,
+  recipientCheck,
+  amountCheck,
+  plan,
+  spendableCount,
+  spendableLem,
+  onSend,
+  busy,
+  status,
+  blocked,
+  explorerBase,
+  networkId,
+  onClearStatus,
+}: {
+  lang: Lang;
+  recipient: string;
+  onRecipient: (v: string) => void;
+  amountText: string;
+  onAmountText: (v: string) => void;
+  recipientCheck: PublicAddressCheck | null;
+  amountCheck: Lect1AmountParse | null;
+  plan: Lect1PlanResult | null;
+  spendableCount: number;
+  spendableLem: bigint;
+  onSend: () => void;
+  busy: boolean;
+  status: PublicSendStatus;
+  blocked: boolean;
+  explorerBase: string;
+  networkId?: number;
+  onClearStatus?: () => void;
+}) {
+  const fa = lang === 'fa';
+  const testnet = (networkId ?? 0x54) === 0x54;
+  const recipientErr = recipientCheck && !recipientCheck.ok
+    ? fa
+      ? `نشانی tut… معتبر نیست: ${recipientCheck.reason}`
+      : `Invalid tut… address: ${recipientCheck.reason}`
+    : null;
+  const amountErr = publicAmountError(amountCheck, fa);
+  const previewReady = !!recipientCheck?.ok && !!amountCheck?.ok && plan !== null;
+  const canSend = !busy && !blocked && testnet && previewReady && plan !== null && plan.ok;
+  const stage: 'broadcasting' | 'queued' | 'included' | 'error' | null =
+    status.phase === 'error'
+      ? 'error'
+      : status.phase === 'signing' || status.phase === 'broadcasting'
+        ? 'broadcasting'
+        : status.phase === 'queued'
+          ? status.blockHeight !== null && status.blockHeight !== undefined
+            ? 'included'
+            : 'queued'
+          : null;
+  return (
+    <SectionCard
+      title={fa ? 'ارسال LEC عمومی (LECT1)' : 'Send Public LEC (LECT1)'}
+      subtitle={
+        fa
+          ? 'تراکنش شفاف UTXO با امضای Ed25519 — تست‌نت، کارمزد ۰، بدون هیچ اثبات محرمانه'
+          : 'Transparent UTXO transfer signed with Ed25519 — testnet, fee 0, no shielded proof'
+      }
+      testId="public-send-card"
+      actions={<PublicBadge lang={lang} />}
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field
+          label={fa ? 'نشانی گیرنده (tut…)' : 'Recipient address (tut…)'}
+          hint={fa ? 'آدرس شفاف تست‌نت را کامل و کوچک‌حرفی بچسبان' : 'Paste the full lowercase testnet transparent address'}
+          error={recipientErr ?? undefined}
+        >
+          <input
+            className={cx(inputClass, 'font-mono text-[12px]')}
+            dir="ltr"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="tut1…"
+            value={recipient}
+            onChange={(e) => onRecipient(e.target.value)}
+            data-testid="public-send-recipient"
+          />
+        </Field>
+        <Field
+          label={fa ? 'مبلغ (LEC)' : 'Amount (LEC)'}
+          hint={
+            fa
+              ? `حداکثر ۸ اعشار · قابل خرج: ${formatLem(spendableLem)} LEC (${spendableCount} UTXO)`
+              : `Max 8 decimals · spendable: ${formatLem(spendableLem)} LEC (${spendableCount} UTXOs)`
+          }
+          error={amountErr ?? undefined}
+        >
+          <input
+            className={inputClass}
+            dir="ltr"
+            inputMode="decimal"
+            placeholder="10"
+            value={amountText}
+            onChange={(e) => onAmountText(e.target.value)}
+            data-testid="public-send-amount"
+          />
+        </Field>
+      </div>
+
+      {previewReady && plan ? (
+        <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs text-fg2" data-testid="public-send-preview">
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-fg">{fa ? 'پیش‌نمایش تراکنش' : 'Transaction preview'}</span>
+            <PublicBadge lang={lang} />
+          </div>
+          {plan.ok ? (
+            <dl className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+              <div>
+                <dt className="text-fg3">{fa ? 'ورودی‌ها (Σin)' : 'Inputs (Σin)'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    {formatLem(plan.totalInLem)} LEC
+                  </bdi>{' '}
+                  <span className="text-fg3">
+                    ({plan.selected.length} UTXO)
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{fa ? 'خروجی گیرنده' : 'Recipient output'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    {amountCheck?.ok ? formatLem(amountCheck.lem) : '—'} LEC
+                  </bdi>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{fa ? 'باقی‌مانده به خودت (change)' : 'Change back to self'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    {formatLem(plan.changeLem)} LEC
+                  </bdi>{' '}
+                  <span className="text-fg3">{plan.changeLem > 0n ? (fa ? '(به حساب خودت برمی‌گردد)' : '(back to your own account)') : fa ? '(بدون خروجی change)' : '(no change output)'}</span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{fa ? 'کارمزد (fee)' : 'Fee'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    0 LEC
+                  </bdi>{' '}
+                  <span className="text-fg3">{fa ? '(تست‌نت v1)' : '(testnet v1)'}</span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{fa ? 'خروجی‌ها (Σout)' : 'Outputs (Σout)'}</dt>
+                <dd data-testid="public-send-sum-check">
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    {formatLem(amountCheck?.ok ? amountCheck.lem + plan.changeLem : 0n)} LEC
+                  </bdi>{' '}
+                  <span className={amountCheck?.ok && amountCheck.lem + plan.changeLem === plan.totalInLem ? 'text-success' : 'text-danger'}>
+                    {amountCheck?.ok && amountCheck.lem + plan.changeLem === plan.totalInLem ? 'Σin = Σout ✓' : 'Σin ≠ Σout'}
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-fg3">{fa ? 'خروجی‌های تراکنش' : 'Outputs'}</dt>
+                <dd>
+                  <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                    {1 + (plan.changeLem > 0n ? 1 : 0)}
+                  </bdi>
+                </dd>
+              </div>
+            </dl>
+          ) : (
+            <p className="text-danger" data-testid="public-send-plan-error">
+              {plan.reason === 'too_many_inputs'
+                ? fa
+                  ? 'موجودی قابل خرج در ۸ ورودی کافی نیست — منتظر تأیید UTXOها بمان.'
+                  : 'Spendable funds do not fit within 8 inputs — wait for UTXOs to confirm.'
+                : plan.reason === 'insufficient'
+                  ? fa
+                    ? 'UTXO قابل خرج کافی نیست — اول از فاست بگیر یا منتظر تأیید بمان.'
+                    : 'Insufficient spendable UTXOs — claim from the faucet or wait for confirmations.'
+                  : fa
+                    ? 'مبلغ نامعتبر است.'
+                    : 'Invalid amount.'}
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button onClick={onSend} disabled={!canSend} data-testid="public-send-button">
+          {busy ? (fa ? 'در حال ارسال…' : 'Sending…') : fa ? 'ارسال LEC عمومی' : 'Send Public LEC'}
+        </Button>
+        {status.phase !== 'idle' && onClearStatus ? (
+          <Button variant="ghost" onClick={onClearStatus} data-testid="public-send-clear">
+            {fa ? 'پاک‌کردن وضعیت' : 'Clear status'}
+          </Button>
+        ) : null}
+        {!testnet ? (
+          <span className="text-[11px] text-warning">{fa ? 'فقط تست‌نت (0x54)' : 'Testnet only (0x54)'}</span>
+        ) : null}
+      </div>
+      {blocked ? (
+        <Banner tone="danger" className="mt-3">
+          {fa ? 'مسیر فعلی مسدود است (Fail-Closed) — ارسال متوقف شد.' : 'Current route is blocked (Fail-Closed) — sending is stopped.'}
+        </Banner>
+      ) : null}
+
+      {stage ? (
+        <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs text-fg2" data-testid="public-send-status" data-stage={stage}>
+          <ol className="flex flex-wrap items-center gap-2 text-[11px]">
+            <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'broadcasting' ? 'bg-accent/15 text-accent' : 'bg-surface2 text-fg3')} data-step="broadcasting">
+              {fa ? 'پخش' : 'Broadcasting'}
+            </li>
+            <li aria-hidden="true" className="text-fg3">
+              →
+            </li>
+            <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'queued' ? 'bg-warning/15 text-warning' : stage === 'included' ? 'bg-success/15 text-success' : 'bg-surface2 text-fg3')} data-step="queued">
+              {fa ? 'در صف mempool' : 'Queued in mempool'}
+            </li>
+            <li aria-hidden="true" className="text-fg3">
+              →
+            </li>
+            <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'included' ? 'bg-success/15 text-success' : 'bg-surface2 text-fg3')} data-step="included">
+              {stage === 'included' && status.blockHeight !== null && status.blockHeight !== undefined
+                ? fa
+                  ? `شامل‌شده در بلاک ${status.blockHeight}`
+                  : `Included at block ${status.blockHeight}`
+                : fa
+                  ? 'شامل‌شده در بلاک —'
+                  : 'Included at block —'}
+            </li>
+          </ol>
+          {status.txid ? (
+            <div className="mt-2 break-all font-mono text-[11px] text-fg2" data-testid="public-send-txid">
+              txid <bdi dir="ltr">{status.txid}</bdi>
+            </div>
+          ) : null}
+          {stage === 'included' && status.blockHeight !== null && status.blockHeight !== undefined ? (
+            <div className="mt-2">
+              <a
+                href={`${explorerBase}/block/${status.blockHeight}`}
+                target="_blank"
+                rel="noreferrer"
+                className="font-semibold text-accent underline"
+                data-testid="public-send-block-link"
+              >
+                {fa ? `مشاهدهٔ بلاک ${status.blockHeight} در اکسپلورر` : `View block ${status.blockHeight} in Explorer`}
+              </a>
+            </div>
+          ) : null}
+          {stage === 'error' ? (
+            <div className="mt-2 text-danger" data-testid="public-send-error">
+              {fa ? 'ارسال ناموفق: ' : 'Send failed: '}
+              <bdi dir="ltr" className="font-mono">
+                {status.errorCode ?? 'E-0404'}
+              </bdi>
+              {status.errorMessage ? <span className="break-all"> — {status.errorMessage}</span> : null}
+            </div>
+          ) : null}
+          {stage === 'broadcasting' ? (
+            <p className="mt-2 text-[11px] text-fg3">{fa ? 'امضای Ed25519 و ارسال به /v1/submit…' : 'Signing with Ed25519 and posting to /v1/submit…'}</p>
+          ) : null}
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}
 
 // ---------------------------------------------------------------------------------------------
 // Wave 6 — Unlock wallet (encrypted IndexedDB vault exists after reload)

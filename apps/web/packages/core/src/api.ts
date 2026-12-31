@@ -61,6 +61,11 @@ export interface ValuePools {
   epoch_enc_key_commitment?: string;
   turnstile_root: string;
   value_pools_root?: string;
+  /** Phase 8 Wave 2A — real on-chain public LEC sums (NOT the schedule projection above). */
+  public_utxo_supply_lem?: number | string;
+  testnet_faucet_minted_lem?: number | string;
+  public_tx_count?: number;
+  public_utxo_count?: number;
   height: number;
   epoch: number;
 }
@@ -103,6 +108,7 @@ export interface HeaderResponse {
   epoch: number;
   note_root?: string;
   nullifier_root?: string;
+  value_pools_root?: string;
   note_tree_size?: number;
   nullifier_tree_size?: number;
   finality_state?: 'FINALIZED_QC' | 'POW_UNFINALIZED' | string;
@@ -152,6 +158,16 @@ export interface CompactBlockJson {
       rk?: string;
       cv?: string;
     }>;
+    /** Phase 8 Wave 2A — public (transparent) LECT1 transactions are PUBLIC, never shielded. */
+    kind?: 'public' | string;
+    transparent?: { vin_count?: number; vout_count?: number };
+    public?: {
+      type?: 'public' | 'mint' | string;
+      in_count?: number;
+      out_count?: number;
+      inputs?: Array<{ txid: string; vout: number }>;
+      outputs?: Array<{ value_lem: number | string; account_id: string }>;
+    };
   }>;
 }
 
@@ -270,6 +286,14 @@ export interface CloudStatusResponse {
   archive_halt_reason?: string | null;
   circuit_version?: number;
   pvk_sha256?: string;
+  /** Phase 8 Wave 2A — honest testnet finality label + real public LEC pool sums. */
+  finality_model?: string;
+  finality_quorum?: string;
+  validator_count?: number;
+  validators?: Array<{ index: number; pubkey: string }>;
+  public_utxo_supply_lem?: string | number;
+  faucet_minted_lem?: string | number;
+  public_tx_count?: number;
   ts?: number;
 }
 
@@ -534,6 +558,50 @@ export interface FaucetClaimResponse {
   claims_today: number;
   max_claims_per_day: number;
   testnet_only: true;
+  /** Phase 8 Wave 2A — real on-chain LECT1 mint created for a transparent `tut…` address. */
+  mint_txid?: string | null;
+  mint_state?: string;
+  mint_error?: string;
+}
+
+/** `GET /v1/public/account` — confirmed + pending public LECT1 balance for one account. */
+export interface PublicUtxoView {
+  txid: string;
+  vout: number;
+  value_lem: number | string;
+  height: number;
+  finalized: boolean;
+  spendable: boolean;
+  reserved_by: string | null;
+}
+
+export interface PublicPendingIncoming {
+  txid: string;
+  value_lem: number | string;
+  vout: number;
+}
+
+export interface PublicAccountResponse {
+  ok: true;
+  account_id: string;
+  address?: string;
+  confirmed_lem: number | string;
+  pending_in_lem: number | string;
+  pending_out_lem: number | string;
+  finalized_height: number;
+  height: number;
+  utxo_count: number;
+  utxos: PublicUtxoView[];
+  incoming_pending: PublicPendingIncoming[];
+}
+
+/** `POST /v1/submit` (LECT1 binary) — accepted into the public mempool. */
+export interface PublicSubmitResponse {
+  ok: true;
+  txid: string;
+  state: 'accepted' | string;
+  kind: 'public' | 'mint' | string;
+  duplicate?: boolean;
 }
 
 export interface FaucetBalanceResponse {
@@ -779,6 +847,95 @@ export class IndexerClient {
   async faucetBalance(address: string, opts: IndexerRequestOptions = {}): Promise<FaucetBalanceResponse> {
     assertPublicAddressArg(address);
     return this.getJson(`/v1/faucet/balance?address=${encodeURIComponent(address)}`, opts);
+  }
+
+  // ---- Phase 8 Wave 2B — Public LEC (`LECT1`) endpoints -------------------------------
+
+  /**
+   * `GET /v1/public/account?address=tut…` (or `?account_id=<40hex>`) — confirmed UTXOs,
+   * confirmed balance and pending incoming/outgoing. Transparent = PUBLIC, never private.
+   */
+  async publicAccount(addressOrAccountId: string, opts: IndexerRequestOptions = {}): Promise<PublicAccountResponse> {
+    let path: string;
+    if (typeof addressOrAccountId !== 'string') {
+      throw new IndexerError('E-0101', 'public account requires a tut… address or 40-hex account_id', 0);
+    }
+    const v = addressOrAccountId.trim();
+    if (/^[0-9a-fA-F]{40}$/.test(v)) {
+      path = `/v1/public/account?account_id=${v.toLowerCase()}`;
+    } else if (/^tut1[a-z0-9]{42}$/.test(v)) {
+      path = `/v1/public/account?address=${encodeURIComponent(v)}`;
+    } else {
+      throw new IndexerError('E-0101', 'public account requires a testnet transparent tut… address or 40-hex account_id', 0);
+    }
+    return this.getJson<PublicAccountResponse>(path, opts);
+  }
+
+  /**
+   * `POST /v1/submit` — submit a signed `LECT1` public transfer (binary wire,
+   * `Content-Type: application/lect1`). The edge verifies the Ed25519 signature and
+   * enqueues it in the public mempool (never `/v1/tx/{txid}` lookups).
+   */
+  async submitPublicTx(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<PublicSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 213 || bytes.length > 8192) {
+      throw new IndexerError('E-0106', 'LECT1 tx bytes must be 213..8192 B', 0);
+    }
+    for (let i = 0; i < 5; i++) {
+      if (bytes[i] !== 'LECT1'.charCodeAt(i)) {
+        throw new IndexerError('E-0106', 'LECT1 tx magic mismatch', 0);
+      }
+    }
+    const res = await this.transport.fetch('/v1/submit', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/lect1' },
+      body: bytes as unknown as BodyInit,
+      signal: opts.signal,
+    });
+    const loadInfo = parseLoadHeaders(res.headers);
+    this.lastLoad = loadInfo;
+    this.lastTelemetry = {
+      load: loadInfo.level,
+      rawLoad: loadInfo.raw,
+      quota: loadInfo.quota,
+      failoverUrl: loadInfo.failoverUrl,
+      failoverRejected: loadInfo.failoverRejected,
+      nodeId: loadInfo.nodeId,
+      genesis: loadInfo.genesis,
+      cache: loadInfo.cache,
+      retryAfterSec: parseRetryAfter(res.headers.get('retry-after')),
+      etag: res.headers.get('etag'),
+      status: res.status,
+      path: '/v1/submit',
+      at: Date.now(),
+    };
+    let body: unknown = null;
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType === '' || contentType.includes('json') || contentType.includes('text/plain')) {
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+    }
+    if (!res.ok) {
+      const e = (body ?? {}) as IndexerErrorBody;
+      const loadState = loadInfo.level;
+      const fallbackCode =
+        res.status === 503 ? (loadState === 'shed' ? 'E-1107' : 'E-1102') : res.status === 429 ? 'E-1101' : 'E-0404';
+      const meta: IndexerErrorMeta = { loadState };
+      if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
+      throw new IndexerError(
+        e.error?.lec_code ?? e.lec_code ?? fallbackCode,
+        e.error?.message ?? e.message ?? `indexer returned HTTP ${res.status}`,
+        res.status,
+        meta,
+      );
+    }
+    if (body === null || typeof body !== 'object') {
+      throw new IndexerError('E-0404', 'indexer returned a non-JSON response', res.status);
+    }
+    return body as PublicSubmitResponse;
   }
 
   // ---- Cloud-LEC (apps/cloud) endpoints -------------------------------------------------

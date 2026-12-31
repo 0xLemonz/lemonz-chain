@@ -453,6 +453,7 @@ export default function App() {
                     note_root: h.note_root,
                     nullifier_tree_size: h.nullifier_tree_size,
                     nullifier_root: h.nullifier_root,
+                    value_pools_root: h.value_pools_root,
                     finality: h.finality_state ?? 'UNKNOWN',
                     txs: [],
                   },

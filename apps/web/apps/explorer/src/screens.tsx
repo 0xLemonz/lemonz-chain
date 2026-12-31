@@ -20,8 +20,17 @@ import {
 
 export type LoadStatus = 'idle' | 'loading' | 'ok' | 'error';
 
-function lemStr(s: string | undefined): string | null {
-  if (!s || !/^\d+$/.test(s)) return null;
+function lemStr(s: string | number | null | undefined): string | null {
+  if (s === null || s === undefined) return null;
+  if (typeof s === 'number') {
+    if (!Number.isFinite(s) || !Number.isInteger(s) || s < 0) return null;
+    try {
+      return formatLem(BigInt(s));
+    } catch {
+      return null;
+    }
+  }
+  if (!/^\d+$/.test(s)) return null;
   try {
     return formatLem(BigInt(s));
   } catch {
@@ -136,6 +145,49 @@ export function ValuePoolsCard({
           </bdi>
         </div>
       </div>
+      {pools ? (
+        <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-3" data-testid="public-onchain-pools">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <span
+              className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning"
+              data-testid="public-onchain-badge"
+            >
+              Public — not private
+            </span>
+            <span className="text-[11px] text-fg3">
+              {lang === 'fa'
+                ? 'مقادیر واقعی روی زنجیره (مسیر LECT1 شفاف) — جدا از پیش‌بینی جدول بالا'
+                : 'real on-chain sums (transparent LECT1 path) — distinct from the schedule projection above'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-field border border-borderSubtle bg-surface2/60 p-2" data-testid="vp-public-supply">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'عرضهٔ UTXO عمومی' : 'public_utxo_supply'}</div>
+              <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+                {lemStr(pools.public_utxo_supply_lem) !== null ? `${lemStr(pools.public_utxo_supply_lem)} LEC` : '—'}
+              </bdi>
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-surface2/60 p-2" data-testid="vp-faucet-minted">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'فاست mint شده' : 'faucet_minted'}</div>
+              <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+                {lemStr(pools.testnet_faucet_minted_lem) !== null ? `${lemStr(pools.testnet_faucet_minted_lem)} LEC` : '—'}
+              </bdi>
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-surface2/60 p-2" data-testid="vp-public-tx-count">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'تعداد تراکنش عمومی' : 'public_tx_count'}</div>
+              <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+                {typeof pools.public_tx_count === 'number' ? pools.public_tx_count : '—'}
+              </bdi>
+            </div>
+            <div className="rounded-field border border-borderSubtle bg-surface2/60 p-2" data-testid="vp-public-utxo-count">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-fg3">{lang === 'fa' ? 'تعداد UTXO عمومی' : 'public_utxo_count'}</div>
+              <bdi dir="ltr" className="mt-0.5 block font-mono text-sm font-semibold tabular-nums text-fg">
+                {typeof pools.public_utxo_count === 'number' ? pools.public_utxo_count : '—'}
+              </bdi>
+            </div>
+          </div>
+        </div>
+      ) : null}
       <Banner tone="info" className="mt-3">
         {lang === 'fa'
           ? 'اعداد از ایندکسر/نود محلی خوانده می‌شوند؛ اگر ایندکسری متصل نباشد مقدار «—» با کد E-0404 نمایش داده می‌شود، نه عدد ساختگی.'
@@ -700,7 +752,26 @@ export interface BlockDetailBlock {
   prev_hash: string;
   note_root?: string;
   note_tree_size?: number;
+  value_pools_root?: string;
   txs: unknown[];
+}
+
+interface PublicTxEntry {
+  txid?: string;
+  public?: {
+    type?: string;
+    in_count?: number;
+    out_count?: number;
+    inputs?: Array<{ txid?: string; vout?: number }>;
+    outputs?: Array<{ value_lem?: number | string; account_id?: string }>;
+  };
+}
+
+function asPublicTx(tx: unknown): PublicTxEntry | null {
+  if (!tx || typeof tx !== 'object') return null;
+  const t = tx as Record<string, unknown>;
+  if (t.kind !== 'public' || !t.public || typeof t.public !== 'object') return null;
+  return t as unknown as PublicTxEntry;
 }
 
 export function BlockDetailCard({
@@ -717,6 +788,7 @@ export function BlockDetailCard({
   onFetchHeader: () => void;
 }) {
   const fa = lang === 'fa';
+  const publicTxs = block ? block.txs.map(asPublicTx).filter((x): x is PublicTxEntry => x !== null) : [];
   return (
     <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="block-detail">
       <div className="text-sm font-semibold text-fg">{fa ? `بلاک #${height}` : `Block #${height}`}</div>
@@ -732,10 +804,90 @@ export function BlockDetailCard({
             note_root <bdi dir="ltr" className="font-mono">{block.note_root ?? '—'}</bdi>
           </div>
           <div>
+            value_pools_root <bdi dir="ltr" className="font-mono">{block.value_pools_root ?? '—'}</bdi>
+          </div>
+          <div>
             note_tree_size{' '}
             <bdi dir="ltr" className="font-mono tabular-nums">{block.note_tree_size ?? '—'}</bdi> · txs{' '}
             <bdi dir="ltr" className="font-mono tabular-nums">{block.txs.length}</bdi>
           </div>
+          {publicTxs.length > 0 ? (
+            <div className="mt-2 rounded-field border border-warning/50 bg-warning/5 p-2" data-testid="block-public-txs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning"
+                  data-testid="block-public-badge"
+                >
+                  Public — not private
+                </span>
+                <span className="text-[11px] text-fg3">
+                  {fa ? 'تراکنش‌های عمومی LECT1 در این بلاک: ' : 'public LECT1 txs in this block: '}
+                  <bdi dir="ltr" className="font-mono text-fg" data-testid="block-public-tx-count">
+                    {publicTxs.length}
+                  </bdi>
+                </span>
+              </div>
+              <div className="mt-2 space-y-1.5">
+                {publicTxs.map((pt, i) => {
+                  const kindLabel = pt.public?.type === 'mint' ? 'mint' : 'transfer';
+                  const outputs = pt.public?.outputs ?? [];
+                  let outSum = 0n;
+                  for (const o of outputs) {
+                    const v = o.value_lem;
+                    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) outSum += BigInt(v);
+                    else if (typeof v === 'string' && /^\d+$/.test(v)) outSum += BigInt(v);
+                  }
+                  return (
+                    <div
+                      key={`${pt.txid ?? i}`}
+                      className="rounded-field border border-borderSubtle bg-canvas p-2 text-[11px]"
+                      data-testid="block-public-tx-row"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className="rounded-chip bg-surface2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fg2"
+                          data-testid="block-public-tx-kind"
+                        >
+                          {kindLabel}
+                        </span>
+                        <bdi dir="ltr" className="break-all font-mono text-fg2">
+                          {pt.txid ?? '—'}
+                        </bdi>
+                      </div>
+                      <div className="mt-1 text-fg3">
+                        in{' '}
+                        <bdi dir="ltr" className="font-mono">
+                          {pt.public?.in_count ?? pt.public?.inputs?.length ?? '—'}
+                        </bdi>{' '}
+                        → out{' '}
+                        <bdi dir="ltr" className="font-mono">
+                          {pt.public?.out_count ?? outputs.length}
+                        </bdi>{' '}
+                        · Σout{' '}
+                        <bdi dir="ltr" className="font-mono text-fg2">
+                          {formatLem(outSum)} LEC
+                        </bdi>
+                      </div>
+                      {outputs.length > 0 ? (
+                        <ul className="mt-1 space-y-0.5">
+                          {outputs.slice(0, 4).map((o, j) => (
+                            <li key={j} className="flex flex-wrap justify-between gap-2">
+                              <bdi dir="ltr" className="font-mono text-fg2">
+                                {lemStr(o.value_lem) !== null ? `${lemStr(o.value_lem)} LEC` : '—'}
+                              </bdi>
+                              <bdi dir="ltr" className="font-mono text-fg3">
+                                → {typeof o.account_id === 'string' ? `${o.account_id.slice(0, 12)}…` : '—'}
+                              </bdi>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <p className="mt-1 text-fg3">

@@ -2,6 +2,7 @@ export * from './blake3';
 export * from './tokens';
 export * from './errors';
 export * from './address';
+export * from './lect1';
 export * from './uri';
 export * from './trust';
 export * from './load-header';

@@ -30,6 +30,7 @@ pub mod merkle;
 pub mod poseidon;
 pub mod prover;
 pub mod v2;
+pub mod v3;
 
 pub use circuit::{
     bundle_public_inputs, domain_id, public_inputs_len, testnet_domain_id, ActionWitness,

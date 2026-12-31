@@ -228,3 +228,103 @@ pub fn verify_lecs2(bundle: &[u8]) -> bool {
 pub fn derive_diversified_pk(nk_hex: &str, d_hex: &str) -> Result<String, JsError> {
     crate::derive_diversified_pk(nk_hex, d_hex).map_err(to_js)
 }
+
+// ───────────────────────────── Phase 14B MASP v3 ─────────────────────────────
+// Additive exports; every v1/v2 export above is unchanged. Slots: 0 = LECS3
+// (ShieldedActionCircuitV3<2>), 1 = LECM3 (MintNoteCircuit).
+
+/// `"lec-shielded-prover-wasm/3 (v3 K=2 vk 03d137e3…, mint vk 66cb9bee…, slots 0|1)"`.
+#[wasm_bindgen]
+pub fn prover_version_v3() -> String {
+    crate::pk_store_v3::prover_version_v3()
+}
+
+/// Compile-time SHA-256 pin of the compressed v3 PK for `slot` (0 = v3, 1 = mint).
+#[wasm_bindgen]
+pub fn pk_v3_sha256_pin(slot: u8) -> Result<String, JsError> {
+    crate::pk_store_v3::pk_v3_sha256_pin(slot).map_err(to_js)
+}
+
+/// Compile-time SHA-256 pin of the uncompressed v3 PK for `slot`.
+#[wasm_bindgen]
+pub fn pk_v3_uncompressed_sha256_pin(slot: u8) -> Result<String, JsError> {
+    crate::pk_store_v3::pk_v3_uncompressed_sha256_pin(slot).map_err(to_js)
+}
+
+/// Compile-time SHA-256 pin of the embedded v3 VK for `slot`.
+#[wasm_bindgen]
+pub fn vk_v3_sha256_pin(slot: u8) -> Result<String, JsError> {
+    crate::pk_store_v3::vk_v3_sha256_pin(slot).map_err(to_js)
+}
+
+/// Exact compressed PK byte length for `slot` (0 → 8,007,376, 1 → 368,880).
+#[wasm_bindgen]
+pub fn pk_v3_compressed_bytes(slot: u8) -> Result<u32, JsError> {
+    crate::pk_store_v3::pk_v3_compressed_bytes(slot).map_err(to_js)
+}
+
+/// Exact uncompressed PK byte length for `slot` (0 → 16,014,704, 1 → 737,712).
+#[wasm_bindgen]
+pub fn pk_v3_uncompressed_bytes(slot: u8) -> Result<u32, JsError> {
+    crate::pk_store_v3::pk_v3_uncompressed_bytes(slot).map_err(to_js)
+}
+
+/// Hash the embedded v3 VK for `slot` and compare with the pinned SHA-256.
+#[wasm_bindgen]
+pub fn verify_vk_pin_v3(slot: u8) -> Result<(), JsError> {
+    crate::pk_store_v3::verify_vk_pin_v3(slot).map_err(to_js)
+}
+
+/// `prover_init_pk_v3(slot, pk_bytes, compressed)` → JSON
+/// `{"ok":true,"ms":…,"mode":"compressed"|"cache","bytes":…,"v":3,"slot":…}`.
+#[wasm_bindgen]
+pub fn prover_init_pk_v3(
+    slot: u8,
+    pk_bytes: &[u8],
+    compressed: bool,
+) -> Result<String, JsError> {
+    crate::pk_store_v3::prover_init_pk_v3(slot, pk_bytes, compressed).map_err(to_js)
+}
+
+/// `prover_pk_uncompressed_v3(slot)` → canonical uncompressed PK bytes for Cache API.
+#[wasm_bindgen]
+pub fn prover_pk_uncompressed_v3(slot: u8) -> Result<Vec<u8>, JsError> {
+    crate::pk_store_v3::prover_pk_uncompressed_v3(slot).map_err(to_js)
+}
+
+/// `prover_drop_pk_v3(slot)` — drop the v3 proving key from Worker RAM.
+#[wasm_bindgen]
+pub fn prover_drop_pk_v3(slot: u8) {
+    crate::pk_store_v3::prover_drop_pk_v3(slot);
+}
+
+/// Prove a canonical v3 witness (`LECW3` 2,795 B or `LECW3F` 2,859 B) → canonical
+/// 420-byte `LECS3` bundle (real CSPRNG proof, self-verified against `vk2_v3`).
+#[wasm_bindgen]
+pub fn prove_lecs3(witness: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_lecs3(witness).map_err(to_js)
+}
+
+/// Prove a canonical `LEMW3` faucet voucher witness (368 B) → canonical 388-byte
+/// `LECM3` bundle (real CSPRNG proof, self-verified against `vk_mint_v3`).
+#[wasm_bindgen]
+pub fn prove_lecm3(witness: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_lecm3(witness).map_err(to_js)
+}
+
+/// Local self-check of a `LECS3` bundle against the embedded pinned `vk2_v3` +
+/// v3 policy.
+#[wasm_bindgen]
+pub fn verify_lecs3(bundle: &[u8]) -> bool {
+    crate::lecs3::verify_lecs3(bundle)
+}
+
+/// Local self-check of a `LECM3` faucet voucher bundle against the embedded pinned
+/// `vk_mint_v3` + faucet policy for `genesis_hash_hex` (64 hex chars).
+#[wasm_bindgen]
+pub fn verify_lecm3(bundle: &[u8], genesis_hash_hex: &str) -> bool {
+    match crate::lecm3::decode_genesis_hash_hex(genesis_hash_hex) {
+        Ok(genesis) => crate::lecm3::verify_lecm3_with_genesis(bundle, &genesis),
+        Err(_) => false,
+    }
+}

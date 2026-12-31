@@ -32,3 +32,7 @@ path = "examples/export_shielded_vk.rs"
 [[example]]
 name = "export_shielded_v2"
 path = "examples/export_shielded_v2.rs"
+
+[[example]]
+name = "export_shielded_v3"
+path = "examples/export_shielded_v3.rs"

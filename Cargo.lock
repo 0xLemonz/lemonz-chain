@@ -2212,6 +2212,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lec-groth16-gate-v3"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "lec-groth16-gate",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "lec-groth16-shielded"
 version = "0.1.0"
 dependencies = [

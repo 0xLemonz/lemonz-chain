@@ -31,7 +31,7 @@ use ark_snark::SNARK;
 use lec_groth16_gate::{fr_to_le_bytes, parse_public_input, sha256};
 use rand::SeedableRng;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const CIRCUIT_VERSION: u16 = 3;
 pub const NETWORK_ID: u8 = 1;
@@ -123,7 +123,7 @@ fn build_bundle_fixture(kind: usize, tag: u64, seed: u64) -> (Vec<u8>, Vec<u8>) 
         let cmx = fr_bytes(0xC00_0000 + tag * 100 + i as u64);
         let nf = fr_bytes(0x0F0_0000 + tag * 100 + i as u64);
         let epk = fr_bytes(0xEEE_0000 + tag * 100 + i as u64);
-        let view_tag = ((i as u8).wrapping_mul(37).wrapping_add(tag as u8)) & 0xff;
+        let view_tag = (i as u8).wrapping_mul(37).wrapping_add(tag as u8);
         actions.push(ActionFixture {
             cmx,
             nf,
@@ -250,10 +250,8 @@ fn make_bundle_fixture(kind: usize, tag: u64, seed: u64) -> BundleFixture {
     let (bundle, inputs) = build_bundle_fixture(kind, tag, seed);
     // Reproduce the setup/prove deterministically from the same derived inputs.
     let mut in_vec: Vec<[u8; 32]> = Vec::new();
-    for chunk in inputs.chunks_exact(32) {
-        let mut b = [0u8; 32];
-        b.copy_from_slice(chunk);
-        in_vec.push(b);
+    for b in inputs.as_chunks::<32>().0 {
+        in_vec.push(*b);
     }
     let values: Vec<Fr> = in_vec
         .iter()
@@ -279,7 +277,7 @@ fn make_bundle_fixture(kind: usize, tag: u64, seed: u64) -> BundleFixture {
     }
 }
 
-fn write_fixture(dir: &PathBuf, name: &str, f: &BundleFixture, tag: u64, kind: usize) {
+fn write_fixture(dir: &Path, name: &str, f: &BundleFixture, tag: u64, kind: usize) {
     let vk_bytes = ser(&f.vk);
     let pvk_bytes = ser(&f.pvk);
     let proof_bytes = ser(&f.proof);

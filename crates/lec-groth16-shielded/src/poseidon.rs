@@ -159,6 +159,21 @@ pub enum DomainTag {
     /// NOT part of [`DomainTag::ALL`] on purpose: the five v1 tags (and therefore
     /// `poseidon1_bn254.json` / `params_sha256`) stay byte-identical.
     Div = 0x07,
+    /// `TAG_CM_V3 = 0x11` — Phase 14B MASP **v3** note commitment
+    /// `cm3 = Poseidon1(Cm3, [asset_tag, value, owner_pk, rho, rcm])`.
+    ///
+    /// NOT part of [`DomainTag::ALL`]: the v1 parameter object / pin is unchanged.
+    Cm3 = 0x11,
+    /// `TAG_ASSET_V3 = 0x12` — private token asset tag
+    /// `asset_tag = Poseidon1(AssetV3, [creator_ot_pk_fr, creation_salt_fr, metadata_hash_fr])`.
+    AssetV3 = 0x12,
+    /// `TAG_LP_V3 = 0x13` — synthetic LP-share asset tag
+    /// `lp_asset_tag = Poseidon1(LpAssetV3, [asset0_tag, asset1_tag])`.
+    LpAssetV3 = 0x13,
+    /// `TAG_POS_V3 = 0x14` — batch AMM position commitment
+    /// `cm_pos = Poseidon1(PosV3, [kind, asset0, asset1, epoch, a, b, owner_pk, nf0, nf1,
+    /// rcm_pos, rcm_out, rcm_refund])` (12 inputs → 6 permutations).
+    PosV3 = 0x14,
 }
 
 impl DomainTag {
@@ -180,6 +195,10 @@ impl DomainTag {
             DomainTag::Ivk => "LEC_POSEIDON_BN254_IVK",
             DomainTag::Imt => "LEC_POSEIDON_BN254_IMT",
             DomainTag::Div => "LEC_POSEIDON_BN254_DIV_V2",
+            DomainTag::Cm3 => "LEC_POSEIDON_BN254_CM_V3",
+            DomainTag::AssetV3 => "LEC_POSEIDON_BN254_ASSET_V3",
+            DomainTag::LpAssetV3 => "LEC_POSEIDON_BN254_LP_ASSET_V3",
+            DomainTag::PosV3 => "LEC_POSEIDON_BN254_POS_V3",
         }
     }
 
@@ -319,6 +338,45 @@ pub fn hash_owner_pk(nk: Fr) -> Fr {
 /// diversifier `d_i`.
 pub fn hash_diversified_pk(nk: Fr, d: Fr) -> Fr {
     poseidon_hash_domain(DomainTag::Div, &[nk, d])
+}
+
+/// Phase 14B MASP **v3** note commitment:
+/// `cm3 = Poseidon1(TAG_CM_V3=0x11, [asset_tag, value, owner_pk, rho, rcm])`
+/// (5 inputs → 3 permutations).
+///
+/// `asset_tag = 0` is native LEC; any non-zero canonical `Fr` is a registered token
+/// or LP asset tag.
+pub fn hash_cm_v3(asset_tag: Fr, value: Fr, owner_pk: Fr, rho: Fr, rcm: Fr) -> Fr {
+    poseidon_hash_domain(DomainTag::Cm3, &[asset_tag, value, owner_pk, rho, rcm])
+}
+
+/// Private token asset tag derivation (`TAG_ASSET_V3 = 0x12`, 3 inputs → 2 perms):
+/// `asset_tag = Poseidon1(AssetV3, [creator_ot_pk_fr, creation_salt_fr, metadata_hash_fr])`.
+pub fn hash_asset_tag_v3(creator_ot_pk_fr: Fr, creation_salt_fr: Fr, metadata_hash_fr: Fr) -> Fr {
+    poseidon_hash_domain(
+        DomainTag::AssetV3,
+        &[creator_ot_pk_fr, creation_salt_fr, metadata_hash_fr],
+    )
+}
+
+/// Synthetic LP-share asset tag (`TAG_LP_V3 = 0x13`, 2 inputs → 1 perm):
+/// `lp_asset_tag = Poseidon1(LpAssetV3, [asset0_tag, asset1_tag])`.
+pub fn hash_lp_asset_v3(asset0_tag: Fr, asset1_tag: Fr) -> Fr {
+    poseidon_hash_domain(DomainTag::LpAssetV3, &[asset0_tag, asset1_tag])
+}
+
+/// Batch AMM position commitment (`TAG_POS_V3 = 0x14`, 12 inputs → 6 perms):
+/// `cm_pos = Poseidon1(PosV3, [kind, asset0, asset1, epoch, a, b, owner_pk, nf0, nf1,
+/// rcm_pos, rcm_out, rcm_refund])`.
+#[allow(clippy::too_many_arguments)]
+pub fn hash_pos_v3(kind: Fr, asset0: Fr, asset1: Fr, epoch: Fr, a: Fr, b: Fr, owner_pk: Fr, nf0: Fr, nf1: Fr, rcm_pos: Fr, rcm_out: Fr, rcm_refund: Fr) -> Fr {
+    poseidon_hash_domain(
+        DomainTag::PosV3,
+        &[
+            kind, asset0, asset1, epoch, a, b, owner_pk, nf0, nf1, rcm_pos, rcm_out,
+            rcm_refund,
+        ],
+    )
 }
 
 fn fr_le_bytes(v: &Fr) -> [u8; 32] {

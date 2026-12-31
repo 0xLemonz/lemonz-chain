@@ -1,0 +1,16 @@
+[package]
+name = "lec-groth16-gate-v3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Phase 14B — standalone zero-import `lec_groth16_gate_v3.wasm` bundle-level gate for MASP v3 (`LECS3` 420 B + `LECM3` 388 B): embedded pinned vk2_v3/vk_mint_v3, strict wire parse + v3 policy (domain 5,505,027 / 5,505,028, ext_data_hash_v3 / ext_mint recompute, transfer/burn/fee-burn classification), then the 7-point lec-groth16-gate pairing check. v1/v2 gates untouched."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# 7-point Groth16 gate (constant-time VK pin, canonical decode, subgroup, pairing).
+lec-groth16-gate = { path = "../lec-groth16-gate" }
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = "0.4"

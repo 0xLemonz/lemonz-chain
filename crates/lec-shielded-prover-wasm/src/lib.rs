@@ -53,10 +53,13 @@
 
 pub mod error;
 pub mod keys;
+pub mod lecm3;
 pub mod lecs1;
 pub mod lecs2;
+pub mod lecs3;
 pub mod pk_store;
 pub mod pk_store_v2;
+pub mod pk_store_v3;
 pub mod witness;
 pub mod witness_v2;
 
@@ -99,6 +102,26 @@ pub use witness_v2::{
     LECW2_ACTION_BYTES, LECW2_HEADER_BYTES, LECW2_K2_BYTES, LECW2_KIND_K2, LECW2_MAGIC,
     LECW2_VERSION,
 };
+pub use lecm3::{
+    check_lecm3_faucet_policy, compute_lecm3_txid, decode_genesis_hash_hex, encode_lecm3, parse_lecm3,
+    parse_lecm3_faucet, verify_lecm3_result, verify_lecm3_with_genesis, voucher_sign_message_v3,
+    ParsedLecm3, LECM3_BYTES, LECM3_FAUCET_DRIP_LEM, LECM3_MAGIC, LECM3_PUBLIC_INPUTS,
+};
+pub use lecs3::{
+    check_lecs3_policy, classify_lecs3, compute_lecs3_txid, encode_lecs3, encode_lecs3_k2,
+    parse_lecs3, parse_lecs3_k2, parse_lecs3_k2_any_shape, verify_lecs3, verify_lecs3_result,
+    Lecs3Kind, ParsedLecs3, LECS3_K2_BYTES, LECS3_PUBLIC_INPUTS_K2,
+};
+pub use pk_store_v3::{
+    load_pk_uncompressed_unchecked_v3, pk_is_loaded_v3, pk_v3_compressed_bytes,
+    pk_v3_sha256_pin, pk_v3_uncompressed_bytes, pk_v3_uncompressed_sha256_pin, prover_drop_pk_v3,
+    prover_init_pk_v3, prover_pk_uncompressed_v3, prover_version_v3, verify_vk_pin_v3,
+    vk_v3_sha256_pin, SLOT_MINT, SLOT_V3, V3_SLOTS, VK2_V3_BYTES, VK2_V3_SHA256,
+    VK_MINT_V3_BYTES, VK_MINT_V3_SHA256, PK2_V3_BYTES, PK2_V3_SHA256, PK2_V3_UNCOMPRESSED_BYTES,
+    PK2_V3_UNCOMPRESSED_SHA256, PK_MINT_V3_BYTES, PK_MINT_V3_SHA256,
+    PK_MINT_V3_UNCOMPRESSED_BYTES, PK_MINT_V3_UNCOMPRESSED_SHA256, SHIELDED_MINT_V3_DOMAIN_ID,
+    SHIELDED_V3_DOMAIN_ID,
+};
 
 use ark_bn254::Fr;
 use ark_ff::{PrimeField, Zero};
@@ -107,6 +130,11 @@ use lec_groth16_shielded::v2::prover::{
     ext_data_hash_for_bundle_v2, prove_bundle_v2, ACTION_KIND_SHIELDED_TRANSFER,
     ACTION_KIND_UNSHIELD,
 };
+use lec_groth16_shielded::v3::circuit::{domain_id_v3, ExtWitnessV3, ShieldedActionCircuitV3};
+use lec_groth16_shielded::v3::ext::{compute_mint_ext_hash_v3, voucher_digest_v3, SHIELDED_FAUCET_DRIP_LEM};
+use lec_groth16_shielded::v3::mint::{domain_id_mint, MintNoteCircuit};
+use lec_groth16_shielded::v3::prover::{prove_bundle_v3, prove_mint_v3};
+use lec_groth16_shielded::v3::{parse_lecw3_any, parse_lemw3, wipe_action_witness_v3, wipe_fr_v3};
 use lec_groth16_shielded::{
     fr_to_le_bytes, hash_diversified_pk, parse_public_input, prove_bundle, serialize_proof,
     testnet_domain_id, ProveError, ShieldedActionCircuit,
@@ -387,6 +415,206 @@ pub fn prove_shielded_bundle_lecs2(witness_lecw2: &[u8]) -> Result<Vec<u8>, Prov
 /// Blueprint §5.6 alias of [`prove_shielded_bundle_lecs2`].
 pub fn prove_lecs2(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
     prove_shielded_bundle_lecs2(witness)
+}
+
+/// **Prove a canonical v3 action witness** (`LECW3` 2,795 B for TRANSFER / BURN, or
+/// the additive `LECW3F` 2,859 B for the 5 LEC FEE_BURN) into a **canonical 420-byte
+/// `LECS3` bundle** (real CSPRNG Groth16 proof, self-verified against `vk2_v3`).
+///
+/// * TRANSFER (`pool_out = 0`): hidden asset, constant null `ext_data_hash_v3`.
+/// * BURN (`pool_out > 0`): `ext = ext_data_hash_v3(0x01, asset_id, pool_out, 0, deadline)`.
+/// * FEE_BURN (`LECW3F`): `ext = feeExt(create_digest, created_asset_id, icon_sha256)`.
+///
+/// Errors: `E-1109 PK_NOT_INITIALIZED / VK_PIN_MISMATCH`, `E-1113 WITNESS_INVALID /
+/// FEE_NONZERO / VALUE_BALANCE / ASSET_MISMATCH / ASSET_ID_INVALID / UNSATISFIABLE /
+/// RNG_UNAVAILABLE / PROOF_INVALID`.
+pub fn prove_lecs3(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
+    pk_store_v3::verify_vk_pin_v3(pk_store_v3::SLOT_V3)?;
+    preflight_csprng()?;
+
+    let mut raw = witness.to_vec();
+    let parsed_result = parse_lecw3_any(&raw);
+    raw.zeroize();
+    let mut parsed = parsed_result
+        .map_err(|e| ProverError::new("E-1113", e.kind, e.detail))?;
+
+    let fee_lem = parsed.fee_lem;
+    let deadline_height = parsed.deadline_height;
+    let asset_id = parsed.asset_id;
+    let pool_out = parsed.pool_out;
+    let mut circuit = ShieldedActionCircuitV3::<2>::new(
+        domain_id_v3(),
+        parsed.actions.to_vec(),
+        parsed.boundary_asset_tag,
+        Fr::from(pool_out),
+        ExtWitnessV3::new(parsed.ext_data_hash),
+        parsed.asset_common,
+    );
+    parsed.wipe();
+
+    let mut rng = OsCsprng;
+    let proof = pk_store_v3::with_pk_v3(pk_store_v3::SLOT_V3, |pk| {
+        prove_bundle_v3::<2>(pk, &circuit, &mut rng).map_err(|e| match e {
+            ProveError::Unsatisfiable => ProverError::new(
+                "E-1113",
+                "UNSATISFIABLE",
+                "witness does not satisfy ShieldedActionCircuitV3<2> (constraint check failed)",
+            ),
+            ProveError::Synthesis(s) => {
+                ProverError::new("E-1113", "UNSATISFIABLE", format!("witness synthesis failed: {s}"))
+            }
+        })
+    })?;
+    let public_inputs = circuit.public_inputs();
+    for action in circuit.actions.iter_mut() {
+        wipe_action_witness_v3(action);
+    }
+
+    let mut proof_bytes = serialize_proof(&proof);
+    if proof_bytes.len() != 128 {
+        return Err(ProverError::new(
+            "E-1113",
+            "UNSATISFIABLE",
+            format!("proof serialized to {} B, expected 128 B", proof_bytes.len()),
+        ));
+    }
+    let bundle_result = lecs3::encode_lecs3_k2(
+        fee_lem,
+        &proof_bytes,
+        &public_inputs,
+        &asset_id,
+        deadline_height,
+    );
+    proof_bytes.zeroize();
+    let bundle = bundle_result?;
+    if !lecs3::verify_lecs3(&bundle) {
+        return Err(ProverError::new(
+            "E-1113",
+            "PROOF_INVALID",
+            "generated LECS3 bundle failed the local self-check against the pinned vk2_v3",
+        ));
+    }
+    Ok(bundle)
+}
+
+/// **Prove a canonical `LEMW3` faucet-voucher mint witness** (368 B) into a
+/// **canonical 388-byte `LECM3` bundle** (real CSPRNG `MintNoteCircuit` proof,
+/// self-verified against the embedded pinned `vk_mint_v3`).
+///
+/// The witness must satisfy the faucet voucher shape: `asset_id == 0^32`,
+/// `pool_in == 1,000,000,000`, and `auth_digest == voucher_digest_v3(genesis_hash,
+/// nonce, pool_in, expiry_height)`.
+pub fn prove_lecm3(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
+    pk_store_v3::verify_vk_pin_v3(pk_store_v3::SLOT_MINT)?;
+    preflight_csprng()?;
+
+    let mut raw = witness.to_vec();
+    let parsed_result = parse_lemw3(&raw);
+    raw.zeroize();
+    let mut parsed = parsed_result
+        .map_err(|e| ProverError::new("E-1113", e.kind, e.detail))?;
+
+    if parsed.asset_id.iter().any(|&b| b != 0) {
+        parsed.wipe();
+        return Err(ProverError::new(
+            "E-1113",
+            "ASSET_ID_INVALID",
+            "faucet LECM3 requires asset_id == 0^32 (native LEC)",
+        ));
+    }
+    if parsed.pool_in != SHIELDED_FAUCET_DRIP_LEM {
+        parsed.wipe();
+        return Err(ProverError::new(
+            "E-1113",
+            "VALUE_BALANCE",
+            format!(
+                "faucet LECM3 requires pool_in == {SHIELDED_FAUCET_DRIP_LEM}, got {}",
+                parsed.pool_in
+            ),
+        ));
+    }
+    let expected_voucher = voucher_digest_v3(
+        &parsed.genesis_hash,
+        parsed.nonce,
+        parsed.pool_in,
+        parsed.expiry_height,
+    );
+    if parsed.auth_digest != expected_voucher {
+        parsed.wipe();
+        return Err(ProverError::new(
+            "E-1113",
+            "WITNESS_INVALID",
+            "auth_digest != voucher_digest_v3(genesis_hash, nonce, pool_in, expiry_height)",
+        ));
+    }
+    let ext = compute_mint_ext_hash_v3(
+        &parsed.genesis_hash,
+        &parsed.auth_digest,
+        &parsed.asset_id,
+        parsed.pool_in,
+    );
+    let pool_in = parsed.pool_in;
+    let nonce = parsed.nonce;
+    let expiry_height = parsed.expiry_height;
+    let faucet_pk = parsed.faucet_pk;
+    let voucher_sig = parsed.voucher_sig;
+    let genesis_hash = parsed.genesis_hash;
+    let mut circuit = MintNoteCircuit::new(
+        domain_id_mint(),
+        Fr::zero(),
+        Fr::from(pool_in),
+        ext,
+        Fr::zero(),
+        parsed.outputs.clone(),
+    );
+    parsed.wipe();
+
+    let mut rng = OsCsprng;
+    let proof = pk_store_v3::with_pk_v3(pk_store_v3::SLOT_MINT, |pk| {
+        prove_mint_v3(pk, &circuit, &mut rng).map_err(|e| match e {
+            ProveError::Unsatisfiable => ProverError::new(
+                "E-1113",
+                "UNSATISFIABLE",
+                "witness does not satisfy MintNoteCircuit (constraint check failed)",
+            ),
+            ProveError::Synthesis(s) => {
+                ProverError::new("E-1113", "UNSATISFIABLE", format!("witness synthesis failed: {s}"))
+            }
+        })
+    })?;
+    let public_inputs = circuit.public_inputs();
+    for out in circuit.outputs.iter_mut() {
+        wipe_fr_v3(&mut out.value);
+        wipe_fr_v3(&mut out.owner_pk);
+        wipe_fr_v3(&mut out.rcm);
+    }
+
+    let mut proof_bytes = serialize_proof(&proof);
+    if proof_bytes.len() != 128 {
+        return Err(ProverError::new(
+            "E-1113",
+            "UNSATISFIABLE",
+            format!("proof serialized to {} B, expected 128 B", proof_bytes.len()),
+        ));
+    }
+    let bundle_result = lecm3::encode_lecm3(
+        &proof_bytes,
+        &public_inputs,
+        nonce,
+        expiry_height,
+        &faucet_pk,
+        &voucher_sig,
+    );
+    proof_bytes.zeroize();
+    let bundle = bundle_result.map_err(|e| ProverError::new("E-1113", e.kind, e.detail))?;
+    if !lecm3::verify_lecm3_with_genesis(&bundle, &genesis_hash) {
+        return Err(ProverError::new(
+            "E-1113",
+            "PROOF_INVALID",
+            "generated LECM3 bundle failed the local self-check against the pinned vk_mint_v3",
+        ));
+    }
+    Ok(bundle)
 }
 
 fn decode_hex_arg(input: &str, what: &str) -> Result<Vec<u8>, ProverError> {

@@ -1959,7 +1959,7 @@ export interface ShieldedSendUiState {
 export interface ShieldedNoteView {
   cm_hex: string;
   value_lem: string;
-  status: 'pending' | 'confirmed' | 'spent';
+  status: 'pending' | 'pending_shield' | 'confirmed' | 'spent';
   leaf_index: number | null;
   height: number | null;
 }
@@ -2643,9 +2643,13 @@ export function ShieldedPoolCard({
                               ? fa
                                 ? 'خرج‌شده'
                                 : 'spent'
-                              : fa
-                                ? 'در انتظار بلاک'
-                                : 'pending — waiting for a block'}
+                              : n.status === 'pending_shield'
+                                ? fa
+                                  ? 'pending_shield — در انتظار بلاک'
+                                  : 'pending_shield — waiting for a block'
+                                : fa
+                                  ? 'در انتظار بلاک'
+                                  : 'pending — waiting for a block'}
                         </span>
                       </span>
                     </li>
@@ -3072,6 +3076,526 @@ function publicAmountError(parsed: Lect1AmountParse | null, fa: boolean): string
     default:
       return fa ? 'مبلغ نامعتبر — فقط ارقام ساده مثل 1.25.' : 'Invalid amount — plain digits like 1.25 only.';
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 9 Wave 2B — Bridge: Public (tut…) → Private (Shielded BN254). Two directional tabs.
+// `Shield (Public → Private)` is ACTIVE (LECT1 v1 kind=3). `Unshield (Private → Public)` stays
+// LOCKED until `ShieldedActionCircuit v2` binds the recipient in the proof (no fake action).
+// ---------------------------------------------------------------------------------------------
+
+export type BridgeTab = 'shield' | 'unshield';
+
+export interface BridgeShieldUiState {
+  phase: 'idle' | 'signing' | 'broadcasting' | 'queued' | 'reconcile' | 'error';
+  txid?: string | null;
+  cmHex?: string | null;
+  /** Block height of the change output once the shield tx is included (null while queued). */
+  blockHeight?: number | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface BridgeCardProps {
+  lang: Lang;
+  tab: BridgeTab;
+  onTab: (t: BridgeTab) => void;
+  amountText: string;
+  onAmountText: (v: string) => void;
+  onMax?: () => void;
+  amountCheck: Lect1AmountParse | null;
+  plan: Lect1PlanResult | null;
+  spendableCount: number;
+  spendableLem: bigint;
+  /** Confirmed public (`tut…`) balance in lemoni; null until loaded. */
+  publicConfirmedLem: bigint | null;
+  /** Confirmed shielded (BN254) balance in lemoni. */
+  shieldedConfirmedLem: bigint;
+  /** True after the first successful `/v1/shielded/leaves` sync. */
+  shieldedSynced: boolean;
+  publicAddress: string;
+  ownerPkHex: string | null;
+  busy: boolean;
+  status: BridgeShieldUiState;
+  blocked: boolean;
+  networkId?: number;
+  explorerBase: string;
+  onConfirm: () => void;
+  onSyncLeaves?: () => void;
+  onRebroadcast?: () => void;
+  onClearStatus?: () => void;
+  /** Set once the `pending_shield` note's `cm` appears in `/v1/shielded/leaves` (confirmed). */
+  noteConfirmed?: { leafIndex: number | null; height: number | null } | null;
+}
+
+export function BridgeCard({
+  lang,
+  tab,
+  onTab,
+  amountText,
+  onAmountText,
+  onMax,
+  amountCheck,
+  plan,
+  spendableCount,
+  spendableLem,
+  publicConfirmedLem,
+  shieldedConfirmedLem,
+  shieldedSynced,
+  publicAddress,
+  ownerPkHex,
+  busy,
+  status,
+  blocked,
+  networkId,
+  explorerBase,
+  onConfirm,
+  onSyncLeaves,
+  onRebroadcast,
+  onClearStatus,
+  noteConfirmed,
+}: BridgeCardProps) {
+  const fa = lang === 'fa';
+  const testnet = (networkId ?? 0x54) === 0x54;
+  const amountErr = publicAmountError(amountCheck, fa);
+  const previewReady = !!amountCheck?.ok && plan !== null;
+  const planOk = plan !== null && plan.ok;
+  const canShield = !busy && !blocked && testnet && previewReady && planOk && !!ownerPkHex && publicAddress.length > 0;
+  const shieldAmount = amountCheck?.ok ? amountCheck.lem : null;
+  const pubBefore = publicConfirmedLem;
+  const pubAfter = pubBefore !== null && shieldAmount !== null && pubBefore >= shieldAmount ? pubBefore - shieldAmount : null;
+  const privBefore = shieldedSynced ? shieldedConfirmedLem : null;
+  const privAfterLeaf = privBefore !== null && shieldAmount !== null ? privBefore + shieldAmount : null;
+  const stage: 'signing' | 'broadcasting' | 'queued' | null =
+    status.phase === 'signing' || status.phase === 'broadcasting'
+      ? status.phase
+      : status.phase === 'queued'
+        ? 'queued'
+        : null;
+
+  return (
+    <SectionCard
+      title={fa ? 'پل Bridge: پابلیک → پرایوت' : 'Bridge: Public → Private'}
+      subtitle={
+        fa
+          ? 'واریز از UTXOهای شفاف tut… به یادداشت محرمانهٔ BN254 (LECT1 v1 kind=3، کارمزد ۰)'
+          : 'Deposit from transparent tut… UTXOs into a private BN254 note (LECT1 v1 kind=3, fee 0)'
+      }
+      testId="bridge-card"
+      actions={
+        <>
+          <span
+            className="inline-flex items-center rounded-chip border border-warning/60 bg-warning/10 px-2 py-0.5 font-mono text-[10px] font-bold text-warning"
+            data-testid="bridge-badge"
+          >
+            t→z · public in
+          </span>
+          {onSyncLeaves ? (
+            <Button variant="secondary" onClick={onSyncLeaves} data-testid="bridge-sync-leaves">
+              {fa ? 'به‌روزرسانی برگ‌ها' : 'Sync leaves'}
+            </Button>
+          ) : null}
+        </>
+      }
+    >
+      <div
+        role="tablist"
+        aria-label={fa ? 'جهت پل' : 'Bridge direction'}
+        className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2"
+        data-testid="bridge-tabs"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'shield'}
+          onClick={() => onTab('shield')}
+          data-testid="bridge-tab-shield"
+          data-active={tab === 'shield' ? 'true' : 'false'}
+          className={cx(
+            'min-w-0 break-words rounded-field border px-3 py-2 text-start text-xs font-semibold transition',
+            tab === 'shield'
+              ? 'border-accent/60 bg-accent/10 text-fg'
+              : 'border-borderSubtle bg-surface2/60 text-fg3 hover:text-fg',
+          )}
+        >
+          {fa ? 'Shield (پابلیک → پرایوت)' : 'Shield (Public → Private)'}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'unshield'}
+          onClick={() => onTab('unshield')}
+          data-testid="bridge-tab-unshield"
+          data-active={tab === 'unshield' ? 'true' : 'false'}
+          className={cx(
+            'min-w-0 break-words rounded-field border px-3 py-2 text-start text-xs font-semibold transition',
+            tab === 'unshield'
+              ? 'border-accent/60 bg-accent/10 text-fg'
+              : 'border-borderSubtle bg-surface2/60 text-fg3 hover:text-fg',
+          )}
+        >
+          {fa ? 'Unshield (پرایوت → پابلیک)' : 'Unshield (Private → Public)'}
+          <span className="ms-1 rounded-chip border border-borderSubtle bg-surface1 px-1 py-0.5 text-[10px] text-fg3">
+            {fa ? 'قفل' : 'locked'}
+          </span>
+        </button>
+      </div>
+
+      {tab === 'unshield' ? (
+        <div
+          className="rounded-card border border-borderSubtle bg-canvas p-3 text-xs leading-5 text-fg2"
+          data-testid="bridge-unshield-locked"
+        >
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
+              Stage 2 · locked
+            </span>
+            <span className="font-semibold text-fg">{fa ? 'Unshield (Private → Public)' : 'Unshield (Private → Public)'}</span>
+          </div>
+          <p data-testid="bridge-unshield-notice">
+            {fa
+              ? 'Unshield به مدار ShieldedActionCircuit v2 (گره‌زدن گیرنده در پروف) نیاز دارد — در این نسخه فعال نیست.'
+              : 'Unshield requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in this build.'}
+          </p>
+          <p className="mt-1 text-[11px] text-fg3">
+            {fa
+              ? 'در مدار v1 گیرندهٔ tut… داخل پروف گره نمی‌خورد، پس هر رله‌کننده یا ماینر می‌تواند گیرنده را عوض کند (Recipient Hijack). هیچ دکمهٔ جعلی یا پیش‌نمایش ساختگی نمایش داده نمی‌شود.'
+              : 'The v1 circuit does not bind the tut… recipient inside the proof, so any relayer/miner could swap it (Recipient Hijack). No fake button or fake preview is shown.'}
+          </p>
+          <div className="mt-3">
+            <Button variant="secondary" disabled data-testid="bridge-unshield-button">
+              {fa ? 'Unshield — قفل تا مدار v2' : 'Unshield — locked until circuit v2'}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field
+              label={fa ? 'مبلغ Shield (LEC)' : 'Shield amount (LEC)'}
+              hint={
+                fa
+                  ? `حداکثر ۸ اعشار · قابل خرج: ${formatLem(spendableLem)} LEC (${spendableCount} UTXO) · صاحب یادداشت: ${ownerPkHex ? ownerPkHex.slice(0, 12) + '…' : 'در حال آماده‌سازی'}`
+                  : `Max 8 decimals · spendable: ${formatLem(spendableLem)} LEC (${spendableCount} UTXOs) · note owner: ${ownerPkHex ? ownerPkHex.slice(0, 12) + '…' : 'deriving…'}`
+              }
+              error={amountErr ?? undefined}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  className={inputClass}
+                  dir="ltr"
+                  inputMode="decimal"
+                  placeholder="4.2"
+                  value={amountText}
+                  onChange={(e) => onAmountText(e.target.value)}
+                  data-testid="bridge-amount"
+                />
+                {onMax ? (
+                  <Button variant="secondary" onClick={onMax} disabled={spendableLem <= 0n} data-testid="bridge-max">
+                    {fa ? 'حداکثر' : 'Max'}
+                  </Button>
+                ) : null}
+              </div>
+            </Field>
+            <div className="rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px] leading-5 text-fg3">
+              <div className="text-fg2" data-testid="bridge-from-to">
+                {fa ? 'از: پابلیک (tut…)' : 'From: Public (tut…)'}{' '}
+                <span aria-hidden="true">→</span> {fa ? 'به: پرایوت (Shielded BN254)' : 'To: Private (Shielded BN254)'}
+              </div>
+              <div className="mt-1 break-all font-mono text-[10px] text-fg3">
+                <bdi dir="ltr">{publicAddress || '—'}</bdi>
+              </div>
+            </div>
+          </div>
+
+          {previewReady && plan ? (
+            <div
+              className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs text-fg2"
+              data-testid="bridge-preview"
+            >
+              <div className="mb-1 flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-fg">{fa ? 'پیش‌نمایش پیش از امضا' : 'Pre-sign preview'}</span>
+                <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
+                  Public — not private
+                </span>
+              </div>
+              {plan.ok ? (
+                <dl className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                  <div>
+                    <dt className="text-fg3">{fa ? 'ورودی‌ها (Σin)' : 'Inputs (Σin)'}</dt>
+                    <dd>
+                      <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                        {formatLem(plan.totalInLem)} LEC
+                      </bdi>{' '}
+                      <span className="text-fg3">({plan.selected.length} UTXO)</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-fg3">{fa ? 'مبلغ Shield' : 'Shield amount'}</dt>
+                    <dd>
+                      <bdi dir="ltr" className="font-mono tabular-nums text-fg" data-testid="bridge-output-after-fee">
+                        {shieldAmount !== null ? formatLem(shieldAmount) : '—'} LEC
+                      </bdi>{' '}
+                      <span className="text-fg3">{fa ? '(پس از کارمزد ۰)' : '(after fee 0)'}</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-fg3">{fa ? 'باقی‌مانده به پابلیک (change)' : 'Change back to Public'}</dt>
+                    <dd>
+                      <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                        {formatLem(plan.changeLem)} LEC
+                      </bdi>{' '}
+                      <span className="text-fg3">
+                        {plan.changeLem > 0n
+                          ? fa
+                            ? '(به حساب tut… خودت برمی‌گردد)'
+                            : '(returns to your own tut… account)'
+                          : fa
+                            ? '(بدون change — کل ورودی Shield می‌شود)'
+                            : '(no change — full shield)'}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-fg3">{fa ? 'کارمزد (fee)' : 'Fee'}</dt>
+                    <dd>
+                      <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                        0 LEC
+                      </bdi>{' '}
+                      <span className="text-fg3">{fa ? '(تست‌نت v1)' : '(testnet v1)'}</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-fg3">{fa ? 'موجودی پابلیک (پس از تأیید)' : 'Public balance (after confirmation)'}</dt>
+                    <dd data-testid="bridge-public-after">
+                      {pubBefore !== null && pubAfter !== null ? (
+                        <>
+                          <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                            {formatLem(pubBefore)} → {formatLem(pubAfter)}
+                          </bdi>{' '}
+                          <span className="text-fg3">LEC</span>
+                        </>
+                      ) : (
+                        <span className="text-fg3">—</span>
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-fg3">{fa ? 'موجودی پرایوت (Shielded BN254)' : 'Private balance (Shielded BN254)'}</dt>
+                    <dd data-testid="bridge-private-after">
+                      {privBefore !== null && privAfterLeaf !== null ? (
+                        <>
+                          <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                            {formatLem(privBefore)} → {formatLem(privBefore)}
+                          </bdi>{' '}
+                          <span className="text-fg3">{fa ? 'تأییدشده' : 'confirmed'}</span> ·{' '}
+                          <bdi dir="ltr" className="font-mono tabular-nums text-fg3">
+                            +{formatLem(shieldAmount ?? 0n)}
+                          </bdi>{' '}
+                          <span className="text-fg3">{fa ? 'در انتظار' : 'pending'}</span> →{' '}
+                          <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                            {formatLem(privAfterLeaf)}
+                          </bdi>{' '}
+                          <span className="text-fg3">{fa ? 'پس از برگ' : 'after leaf'}</span>
+                        </>
+                      ) : (
+                        <span className="text-fg3">—</span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="text-danger" data-testid="bridge-plan-error">
+                  {plan.reason === 'too_many_inputs'
+                    ? fa
+                      ? 'موجودی قابل خرج در ۸ ورودی کافی نیست — منتظر تأیید UTXOها بمان.'
+                      : 'Spendable funds do not fit within 8 inputs — wait for UTXOs to confirm.'
+                    : plan.reason === 'insufficient'
+                      ? fa
+                        ? 'UTXO قابل خرج کافی نیست — اول از فاست بگیر یا منتظر تأیید بمان.'
+                        : 'Insufficient spendable UTXOs — claim from the faucet or wait for confirmations.'
+                      : fa
+                        ? 'مبلغ نامعتبر است.'
+                        : 'Invalid amount.'}
+                </p>
+              )}
+              <p className="mt-2 text-[11px] leading-5 text-warning" data-testid="bridge-visible-line">
+                {fa
+                  ? 'قابل‌مشاهده روی زنجیره: مبلغ + آدرس tut…. owner_pk محرمانهٔ شما پنهان می‌ماند — برای کاهش پیوند زمانی بین Shield و Unshield فاصله بیندازید و مبالغ را متفاوت بگیرید.'
+                  : 'On-chain visible: amount + tut… address. Your shielded owner_pk stays hidden — wait and vary amounts between Shield and Unshield to reduce timing link.'}
+              </p>
+            </div>
+          ) : null}
+
+          <p className="mt-2 text-[11px] leading-5 text-fg3" data-testid="bridge-warning">
+            {fa
+              ? 'این واریز عمومی است: آدرس tut…، مبلغ و زمان آن روی زنجیره دیده می‌شود. برای کاهش ردیابی، بین Shield و Unshield فاصله بیندازید و ترجیحاً از مبالغ متفاوت استفاده کنید.'
+              : 'This deposit is public: your tut… address, the amount and the time are visible on-chain. To reduce tracking, wait between Shield and Unshield and preferably use different amounts.'}
+          </p>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button onClick={onConfirm} disabled={!canShield} data-testid="bridge-confirm">
+              {busy
+                ? fa
+                  ? 'در حال امضا و ارسال…'
+                  : 'Signing & sending…'
+                : fa
+                  ? 'Shield کن (پابلیک → پرایوت)'
+                  : 'Shield (Public → Private)'}
+            </Button>
+            {status.phase !== 'idle' && onClearStatus ? (
+              <Button variant="ghost" onClick={onClearStatus} data-testid="bridge-clear">
+                {fa ? 'پاک‌کردن وضعیت' : 'Clear status'}
+              </Button>
+            ) : null}
+            {!testnet ? (
+              <span className="text-[11px] text-warning">{fa ? 'فقط تست‌نت (0x54)' : 'Testnet only (0x54)'}</span>
+            ) : null}
+            {!ownerPkHex ? (
+              <span className="text-[11px] text-warning" data-testid="bridge-owner-missing">
+                {fa ? 'هویت محرمانه هنوز آماده نیست' : 'Shielded identity not derived yet'}
+              </span>
+            ) : null}
+          </div>
+          {blocked ? (
+            <Banner tone="danger" className="mt-3">
+              {fa ? 'مسیر فعلی مسدود است (Fail-Closed) — ارسال متوقف شد.' : 'Current route is blocked (Fail-Closed) — sending is stopped.'}
+            </Banner>
+          ) : null}
+
+          {stage ? (
+            <div
+              className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3 text-xs text-fg2"
+              data-testid="bridge-progress"
+              data-stage={stage}
+            >
+              <ol className="flex flex-wrap items-center gap-2 text-[11px]">
+                <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'signing' ? 'bg-accent/15 text-accent' : 'bg-surface2 text-fg3')}>
+                  {fa ? '۱) پیش‌ذخیرهٔ رمزشده + امضا' : '1) encrypted pre-save + sign'}
+                </li>
+                <li aria-hidden="true" className="text-fg3">→</li>
+                <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'broadcasting' ? 'bg-accent/15 text-accent' : 'bg-surface2 text-fg3')}>
+                  {fa ? '۲) ارسال /v1/submit (lecshield1)' : '2) POST /v1/submit (lecshield1)'}
+                </li>
+                <li aria-hidden="true" className="text-fg3">→</li>
+                <li className={cx('rounded-chip px-1.5 py-0.5 font-semibold', stage === 'queued' ? 'bg-warning/15 text-warning' : 'bg-surface2 text-fg3')}>
+                  {fa ? '۳) در صف mempool' : '3) queued in mempool'}
+                </li>
+              </ol>
+              {status.txid ? (
+                <div className="mt-2 break-all font-mono text-[11px] text-fg2" data-testid="bridge-txid">
+                  txid <bdi dir="ltr">{status.txid}</bdi>
+                </div>
+              ) : null}
+              {stage === 'signing' ? (
+                <p className="mt-2 text-[11px] text-fg3">
+                  {fa ? 'یادداشت pending_shield رمزنگاری‌شده در والت ذخیره می‌شود، سپس امضای Ed25519 (LEC_SHIELD_V1)…' : 'Saving the pending_shield note encrypted in the vault, then signing with Ed25519 (LEC_SHIELD_V1)…'}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {status.phase === 'queued' && !noteConfirmed ? (
+            <div
+              className="mt-3 rounded-card border border-warning/40 bg-warning/5 p-3 text-xs text-fg2"
+              data-testid="bridge-result"
+            >
+              <div className="font-semibold text-fg">
+                {fa ? 'واریز در صف mempool — یادداشت pending_shield' : 'Deposit queued in mempool — note is pending_shield'}
+              </div>
+              <p className="mt-1 text-[11px] leading-5 text-fg3" data-testid="bridge-result-status">
+                {fa
+                  ? 'یادداشت تا وقتی cm آن در /v1/shielded/leaves و در یک بلاک دیده نشود تأیید نمی‌شود. پس از تأیید بلاک «به‌روزرسانی برگ‌ها» را بزن.'
+                  : 'The note stays pending_shield until its cm appears in /v1/shielded/leaves inside a block. Press “Sync leaves” after the block confirms.'}
+              </p>
+              {status.blockHeight !== null && status.blockHeight !== undefined ? (
+                <div className="mt-2">
+                  <a
+                    href={`${explorerBase}/block/${status.blockHeight}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-semibold text-accent underline"
+                    data-testid="bridge-block-link"
+                  >
+                    {fa ? `مشاهدهٔ بلاک ${status.blockHeight} در اکسپلورر` : `View block ${status.blockHeight} in Explorer`}
+                  </a>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {status.phase === 'reconcile' && !noteConfirmed ? (
+            <div
+              className="mt-3 rounded-card border border-warning/50 bg-warning/5 p-3 text-xs text-fg2"
+              role="status"
+              data-testid="bridge-reconcile"
+            >
+              <div className="font-semibold text-fg">
+                {fa ? 'pending_shield · آشتی لازم است' : 'pending_shield · reconcile'}
+              </div>
+              <p className="mt-1 text-[11px] leading-5 text-fg3">
+                {fa
+                  ? 'نتیجهٔ POST نامعلوم است (قطعی/تایم‌اوت). یادداشت به‌صورت رمزنگاری‌شده با وضعیت pending_shield در والت محفوظ است و هیچ ارسال مجدد خودکاری انجام نشد. از طریق /v1/shielded/leaves و UTXOها بررسی کن؛ فقط اگر برگ پیدا نشد، صریحاً «ارسال دوباره» با همان cm را بزن.'
+                  : 'POST outcome unknown (timeout/network). The note is safely stored encrypted as pending_shield and NO auto-retry was made. Reconcile via /v1/shielded/leaves + UTXOs; only if no leaf appears, explicitly “Broadcast again” with the same cm.'}
+              </p>
+              {status.errorCode ? (
+                <div className="mt-1 text-[11px] text-danger">
+                  <bdi dir="ltr" className="font-mono">
+                    {status.errorCode}
+                  </bdi>
+                  {status.errorMessage ? <span className="break-all"> — {status.errorMessage}</span> : null}
+                </div>
+              ) : null}
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {onRebroadcast ? (
+                  <Button variant="secondary" onClick={onRebroadcast} disabled={busy || blocked} data-testid="bridge-rebroadcast">
+                    {fa ? 'ارسال دوباره (همان cm)' : 'Broadcast again (same cm)'}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {noteConfirmed ? (
+            <div
+              className="mt-3 rounded-card border border-success/40 bg-success/5 p-3 text-xs text-fg2"
+              data-testid="bridge-confirmed"
+            >
+              <div className="font-semibold text-fg">
+                {fa ? 'یادداشت تأیید شد — برگ در NCT دیده شد' : 'Note confirmed — leaf observed in the NCT'}
+              </div>
+              <div className="mt-1 text-[11px] text-fg3">
+                {fa ? 'leaf_index ' : 'leaf_index '}
+                <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                  {noteConfirmed.leafIndex !== null ? noteConfirmed.leafIndex : '—'}
+                </bdi>
+                {' · '}
+                {fa ? 'بلاک ' : 'block '}
+                <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                  {noteConfirmed.height !== null ? noteConfirmed.height : '—'}
+                </bdi>
+              </div>
+            </div>
+          ) : null}
+
+          {status.phase === 'error' ? (
+            <div
+              className="mt-3 rounded-card border border-danger/40 bg-danger/5 p-3 text-xs text-danger"
+              role="alert"
+              data-testid="bridge-error"
+              data-code={status.errorCode ?? ''}
+            >
+              {fa ? 'Shield ناموفق: ' : 'Shield failed: '}
+              <bdi dir="ltr" className="font-mono">
+                {status.errorCode ?? 'E-0404'}
+              </bdi>
+              {status.errorMessage ? <span className="break-all"> — {status.errorMessage}</span> : null}
+            </div>
+          ) : null}
+        </>
+      )}
+    </SectionCard>
+  );
 }
 
 export function PublicSendCard({

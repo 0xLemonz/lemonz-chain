@@ -13,6 +13,7 @@ import {
   TrustBadge,
   allConsentGiven,
   attachResumeRefresh,
+  buildAndSignShieldTx,
   buildAndSignTransferTx,
   buildUri,
   anchorStatusNote,
@@ -24,6 +25,7 @@ import {
   encodePublicAddress,
   evaluateSend,
   fetchErrorCode,
+  formatLem,
   inputClass,
   isAbortError,
   lemViewToBigInt,
@@ -89,6 +91,7 @@ import {
   type NavItem as UiNavItem,
 } from '@lec/ui';
 import {
+  BridgeCard,
   ByocNodeSwitcher,
   FaucetCard,
   HomeScreen,
@@ -106,6 +109,8 @@ import {
   isShieldedSendBusyPhase,
   scanStateLabel,
   type BalanceView,
+  type BridgeShieldUiState,
+  type BridgeTab,
   type FaucetUiState,
   type GraftingInfo,
   type HomePublicSummary,
@@ -129,6 +134,7 @@ import { leHexToFrCanonical } from './shielded-poseidon';
 import {
   ShieldedWitnessError,
   buildShieldedSpendWitness,
+  createShieldNote,
   createShieldedMintNote,
   shieldedNoteCounts,
   shieldedPendingLem,
@@ -273,6 +279,12 @@ export default function App() {
   const proverClientRef = useRef<ShieldedProverClient | null>(null);
   const shieldedSendTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const shieldedSendAbortedRef = useRef(false);
+
+  // Phase 9 Wave 2B — Bridge: Shield (Public → Private) + locked Unshield tab.
+  const [bridgeTab, setBridgeTab] = useState<BridgeTab>('shield');
+  const [bridgeAmount, setBridgeAmount] = useState('');
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeShieldUiState>({ phase: 'idle' });
+  const [bridgeBusy, setBridgeBusy] = useState(false);
 
   vaultStateRef.current = {
     networkId,
@@ -1020,6 +1032,191 @@ export default function App() {
   }, [pubSendStatus.txid, publicAccount]);
   const pubSendStatusView: PublicSendStatus = { ...pubSendStatus, blockHeight: pubSendBlockHeight };
 
+  // ---- Phase 9 Wave 2B — Bridge: Shield (Public → Private), LECT1 v1 kind=3 ----------------
+
+  const bridgeAmountCheck: Lect1AmountParse | null = useMemo(
+    () => (bridgeAmount.trim().length > 0 ? parseLect1AmountLem(bridgeAmount.trim()) : null),
+    [bridgeAmount],
+  );
+  const bridgePlan: Lect1PlanResult | null = useMemo(
+    () => (bridgeAmountCheck?.ok ? planLect1Transfer({ utxos: spendableUtxos, amountLem: bridgeAmountCheck.lem }) : null),
+    [bridgeAmountCheck, spendableUtxos],
+  );
+  const bridgeBlockHeight = useMemo(() => {
+    if (!bridgeStatus.txid || !publicAccount) return null;
+    const utxo = publicAccount.utxos.find((u) => u.txid === bridgeStatus.txid);
+    return utxo ? utxo.height : null;
+  }, [bridgeStatus.txid, publicAccount]);
+  const bridgeNote = useMemo(
+    () => (bridgeStatus.cmHex ? shieldedNotes.find((n) => n.cm_hex === bridgeStatus.cmHex) ?? null : null),
+    [bridgeStatus.cmHex, shieldedNotes],
+  );
+  const bridgeNoteConfirmed = useMemo(
+    () =>
+      bridgeNote && bridgeNote.status === 'confirmed'
+        ? { leafIndex: bridgeNote.leaf_index, height: bridgeNote.height }
+        : null,
+    [bridgeNote],
+  );
+  const bridgeStatusView: BridgeShieldUiState = {
+    ...bridgeStatus,
+    blockHeight: bridgeBlockHeight ?? bridgeNoteConfirmed?.height ?? null,
+  };
+
+  /**
+   * `Shield (Public → Private)` — LECT1 v1 kind=3 (`application/lecshield1`).
+   * CRITICAL (Suçuk #721 / #741, D-20): the fresh note `{rho, rcm, owner_pk, cm}` is
+   * persisted ENCRYPTED in the IndexedDB vault body with `status: 'pending_shield'`
+   * BEFORE any signing / `POST /v1/submit`; if that save fails → E-0702 and ZERO POST.
+   * A timeout/network error keeps the `pending_shield` note safely in the vault and
+   * NEVER auto-retries (reconcile via `/v1/shielded/leaves` + UTXO scan).
+   */
+  const handleShieldBridge = async () => {
+    if (bridgeBusy) return;
+    if (!publicKeypair || !publicAddress) return;
+    if (!bridgeAmountCheck?.ok) return;
+    if (transport.trustState === 'blocked') {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const genesis = liveNode?.genesis_hash;
+    if (!genesis) {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-0404', errorMessage: 'node genesis not loaded yet — refresh node status first' });
+      return;
+    }
+    const ownerPkHex = shieldedIdentity?.ownerPkHex;
+    if (!ownerPkHex) {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-0611', errorMessage: 'shielded identity not derived yet' });
+      return;
+    }
+    const amountLem = bridgeAmountCheck.lem;
+    setBridgeBusy(true);
+    setBridgeStatus({ phase: 'signing' });
+
+    // 1) Locally derive a FRESH note and persist it ENCRYPTED as `pending_shield` BEFORE anything else.
+    const note = createShieldNote({ ownerPkHex, valueLem: amountLem });
+    const prevNotes = shieldedNotesRef.current;
+    const persisted = await applyShieldedNotes([...prevNotes, note]);
+    if (!persisted) {
+      setShieldedNotes(prevNotes);
+      shieldedNotesRef.current = prevNotes;
+      vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: prevNotes };
+      setBridgeStatus({
+        phase: 'error',
+        errorCode: 'E-0702',
+        errorMessage: 'set a vault password first so the shielded note is saved encrypted before sending',
+      });
+      setBridgeBusy(false);
+      return;
+    }
+
+    // 2) Build + sign the LECT1 v1 kind=3 tx locally (Ed25519 over LEC_SHIELD_V1).
+    let built: Awaited<ReturnType<typeof buildAndSignShieldTx>>;
+    try {
+      built = await buildAndSignShieldTx({
+        genesisHash: genesis,
+        keypair: publicKeypair,
+        utxos: spendableUtxos,
+        amountLem,
+        cmHex: note.cm_hex,
+      });
+    } catch (e) {
+      // Nothing was broadcast — no tx exists, so roll the pre-saved note back.
+      await applyShieldedNotes(prevNotes);
+      const err = e as { message?: string };
+      setBridgeStatus({ phase: 'error', errorCode: fetchErrorCode(e, 'E-1103'), errorMessage: err?.message ?? String(e) });
+      setBridgeBusy(false);
+      return;
+    }
+
+    // 3) Attach shield_txid to the pending_shield note and re-persist encrypted BEFORE the POST.
+    const withTxid = shieldedNotesRef.current.map((n) =>
+      n.cm_hex === note.cm_hex ? { ...n, shield_txid: built.txid } : n,
+    );
+    await applyShieldedNotes(withTxid);
+    setBridgeStatus({ phase: 'broadcasting', txid: built.txid, cmHex: note.cm_hex });
+
+    // 4) Single POST /v1/submit (Content-Type: application/lecshield1) — NO auto-retry.
+    await submitShieldOnce(built.bytes, built.txid, note.cm_hex, amountLem);
+    setBridgeBusy(false);
+  };
+
+  /** One single `POST /v1/submit` (application/lecshield1) — shared by Shield + explicit rebroadcast. */
+  const submitShieldOnce = async (bytes: Uint8Array, localTxid: string, cmHex: string, amountLem: bigint) => {
+    void amountLem;
+    try {
+      const res = await new IndexerClient(transport).submitShieldTx(bytes);
+      setBridgeStatus({ phase: 'queued', txid: res.txid || localTxid, cmHex });
+      setBridgeAmount('');
+      await refreshPublicAccount();
+      await refreshShielded();
+    } catch (e) {
+      // The pending_shield note stays safely in the encrypted vault — NEVER deleted, NEVER auto-retried.
+      const err = e as { message?: string; status?: number; name?: string };
+      const hasHttpStatus = typeof err?.status === 'number' && err.status > 0;
+      const code = fetchErrorCode(e, 'E-0404');
+      const message = err?.message ?? String(e);
+      if (hasHttpStatus) {
+        // Definitive server answer (4xx/5xx): keep the note as pending_shield and show the real code.
+        setBridgeStatus({ phase: 'error', txid: localTxid, cmHex, errorCode: code, errorMessage: message });
+      } else {
+        // Timeout / network / abort — outcome unknown: reconcile, don't resend.
+        setBridgeStatus({ phase: 'reconcile', txid: localTxid, cmHex, errorCode: code, errorMessage: message });
+      }
+    }
+  };
+
+  /**
+   * Explicit user-triggered "Broadcast again" from the reconcile state: re-uses the SAME
+   * `cm` / note preimage (no new note, no blind retry) and posts once.
+   */
+  const handleRebroadcastShield = async () => {
+    if (bridgeBusy) return;
+    const cmHex = bridgeStatus.cmHex;
+    if (!cmHex || !publicKeypair || !publicAddress) return;
+    const note = shieldedNotesRef.current.find((n) => n.cm_hex === cmHex && n.status === 'pending_shield');
+    if (!note) {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'no pending_shield note found for this cm' });
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked' });
+      return;
+    }
+    const genesis = liveNode?.genesis_hash;
+    if (!genesis) {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-0404', errorMessage: 'node genesis not loaded yet — refresh node status first' });
+      return;
+    }
+    setBridgeBusy(true);
+    let amountLem: bigint;
+    try {
+      amountLem = BigInt(note.value_lem);
+    } catch {
+      setBridgeStatus({ phase: 'error', errorCode: 'E-1103', errorMessage: 'saved note value is malformed' });
+      setBridgeBusy(false);
+      return;
+    }
+    try {
+      setBridgeStatus({ phase: 'signing', txid: bridgeStatus.txid ?? null, cmHex });
+      const built = await buildAndSignShieldTx({
+        genesisHash: genesis,
+        keypair: publicKeypair,
+        utxos: spendableUtxos,
+        amountLem,
+        cmHex,
+      });
+      const withTxid = shieldedNotesRef.current.map((n) => (n.cm_hex === cmHex ? { ...n, shield_txid: built.txid } : n));
+      await applyShieldedNotes(withTxid);
+      setBridgeStatus({ phase: 'broadcasting', txid: built.txid, cmHex });
+      await submitShieldOnce(built.bytes, built.txid, cmHex, amountLem);
+    } catch (e) {
+      const err = e as { message?: string };
+      setBridgeStatus({ phase: 'error', txid: bridgeStatus.txid ?? null, cmHex, errorCode: fetchErrorCode(e, 'E-1103'), errorMessage: err?.message ?? String(e) });
+    }
+    setBridgeBusy(false);
+  };
+
   const handlePublicSend = async () => {
     if (!publicKeypair || !publicAddress) return;
     if (!pubRecipientCheck?.ok || !pubAmountCheck?.ok) return;
@@ -1604,6 +1801,10 @@ export default function App() {
     setShieldedSendBusy(false);
     setShieldedImportText('');
     setShieldedImportMessage(null);
+    setBridgeTab('shield');
+    setBridgeAmount('');
+    setBridgeStatus({ phase: 'idle' });
+    setBridgeBusy(false);
     proverClientRef.current?.dispose();
     setLiveNode(null);
     setLiveNodeError(null);
@@ -1868,6 +2069,48 @@ export default function App() {
     error: publicAccountError,
   };
 
+  // Phase 9 Wave 2B — Bridge card (two directional tabs: Shield active, Unshield locked).
+  const bridgeCard = (
+    <BridgeCard
+      lang={lang}
+      tab={bridgeTab}
+      onTab={(t) => {
+        setBridgeTab(t);
+        if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
+      }}
+      amountText={bridgeAmount}
+      onAmountText={(v) => {
+        setBridgeAmount(v);
+        if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
+      }}
+      onMax={() => {
+        if (spendableLem > 0n) {
+          setBridgeAmount(formatLem(spendableLem));
+          if (bridgeStatus.phase === 'error' || bridgeStatus.phase === 'reconcile') setBridgeStatus({ phase: 'idle' });
+        }
+      }}
+      amountCheck={bridgeAmountCheck}
+      plan={bridgePlan}
+      spendableCount={spendableUtxos.length}
+      spendableLem={spendableLem}
+      publicConfirmedLem={publicAccount ? lemViewToBigInt(publicAccount.confirmed_lem) : null}
+      shieldedConfirmedLem={shieldedSpendableLem(shieldedNotes)}
+      shieldedSynced={shieldedNotesSynced}
+      publicAddress={publicAddress}
+      ownerPkHex={shieldedIdentity?.ownerPkHex ?? null}
+      busy={bridgeBusy}
+      status={bridgeStatusView}
+      blocked={trustState === 'blocked'}
+      networkId={networkId}
+      explorerBase={WALLET_EXPLORER_URL}
+      onConfirm={() => void handleShieldBridge()}
+      onSyncLeaves={() => void syncShieldedLeaves()}
+      onRebroadcast={() => void handleRebroadcastShield()}
+      onClearStatus={() => setBridgeStatus({ phase: 'idle' })}
+      noteConfirmed={bridgeNoteConfirmed}
+    />
+  );
+
   const sidebar = (
     <div className="flex h-full flex-col">
       <div className="p-3">
@@ -2057,6 +2300,7 @@ export default function App() {
             onClearSubmitState={() => setShieldedSubmitState({ phase: 'idle' })}
             flow={shieldedFlow}
           />
+          {bridgeCard}
           <PublicLecCard
             lang={lang}
             address={publicAddress}
@@ -2148,6 +2392,7 @@ export default function App() {
       {walletReady(onboarding) && tab === 'send' ? (
         <div className="space-y-4" data-testid="send-tab">
           <ShieldedSendCard lang={lang} flow={shieldedFlow} blocked={trustState === 'blocked'} />
+          {bridgeCard}
           <PublicSendCard
             lang={lang}
             recipient={pubRecipient}

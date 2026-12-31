@@ -27,6 +27,14 @@ export const LECT1_MAGIC_BYTES = 5;
 export const LECT1_VERSION = 1;
 export const LECT1_KIND_TRANSFER = 1;
 export const LECT1_KIND_MINT = 2;
+/**
+ * Phase 9 Wave 2B — kind=3: `SHIELD` (public `tut…` UTXOs → private BN254 note).
+ * Identical wire to `apps/cloud/src/lect1.ts`; signed with the separate
+ * `LEC_SHIELD_V1\0` domain over inputs (incl. `spender_pk`), change outputs,
+ * `cm_out`, `shield_value_lem` and `fee_lem` (0). On chain only `cm_out` +
+ * `shield_value_lem` are published — `rho`/`rcm`/`owner_pk`/`nk` never leave the device.
+ */
+export const LECT1_KIND_SHIELD = 3;
 /** Testnet transparent address network byte (`tut…` payload byte 1). Bound into every signature. */
 export const LECT1_NETWORK_ID = 0x54;
 export const LECT1_MAX_TX_BYTES = 8192;
@@ -36,6 +44,24 @@ export const LECT1_BASE_BYTES = 51;
 export const LECT1_INPUT_BYTES = 130;
 export const LECT1_OUTPUT_BYTES = 28;
 export const LECT1_MINT_TAIL_BYTES = 104;
+/** kind=3 tail: `cm_out[32] || shield_value_lem u64le[8]`. */
+export const LECT1_SHIELD_TAIL_BYTES = 40;
+/** Protocol constant for testnet v1 shield txs (still signed + inside the conservation law). */
+export const LECT1_SHIELD_FEE_LEM = 0n;
+/** Dedicated signature domain for kind=3 (`LEC_SHIELD_V1\0`, NUL-terminated, 14 B). */
+export const LECT1_SHIELD_SIGHASH_DOMAIN = 'LEC_SHIELD_V1\0';
+export const LECT1_MAX_SHIELD_OUTPUTS = 16;
+/** Minimal kind=3 wire: base 51 + 1 input 130 + tail 40 + trailer 4 = 225 B. */
+export const LECT1_MIN_SHIELD_BYTES = 51 + 130 + 40 + 4;
+/** Stream-enforced body cap for `application/lecshield1` (413 E-1106 before any DO hop). */
+export const LECT1_SHIELD_MAX_TX_BYTES = 4096;
+/** Dedicated media type for `LECT1` v1 kind=3 (never JSON / octet-stream). */
+export const LECSHIELD1_MEDIA_TYPE = 'application/lecshield1';
+/** Reserved Stage-2 media type for `Unshield` (z→t) — fail-closed until circuit v2 ships. */
+export const LECUNSHIELD1_MEDIA_TYPE = 'application/lecunshield1';
+/** BN254 scalar-field modulus `q` (Fr) — `cm_out` must be canonical `0 < cm < q`. */
+export const BN254_FR_MODULUS =
+  21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 export const LECT1_TRAILER_BYTES = 4;
 export const LECT1_ACCOUNT_ID_BYTES = 20;
 export const LECT1_PUBKEY_BYTES = 32;
@@ -369,7 +395,7 @@ export interface Lect1TxOutput {
 
 export interface Lect1Tx {
   version: number;
-  kind: typeof LECT1_KIND_TRANSFER | typeof LECT1_KIND_MINT;
+  kind: typeof LECT1_KIND_TRANSFER | typeof LECT1_KIND_MINT | typeof LECT1_KIND_SHIELD;
   genesisHash: Uint8Array; // 32
   networkId: number;
   expiryHeight: bigint;
@@ -378,6 +404,10 @@ export interface Lect1Tx {
   mintNonce?: bigint;
   faucetPk?: Uint8Array;
   faucetSig?: Uint8Array;
+  /** kind=3 only: canonical BN254 Fr, 32-byte LE, `0 < cm < q`. */
+  cmOut?: Uint8Array;
+  /** kind=3 only: amount entering the shielded pool (u64, `> 0`). */
+  shieldValueLem?: bigint;
 }
 
 export function lect1WireLength(kind: number, inputsCount: number, outputsCount: number): number {
@@ -386,6 +416,7 @@ export function lect1WireLength(kind: number, inputsCount: number, outputsCount:
     inputsCount * LECT1_INPUT_BYTES +
     outputsCount * LECT1_OUTPUT_BYTES +
     (kind === LECT1_KIND_MINT ? LECT1_MINT_TAIL_BYTES : 0) +
+    (kind === LECT1_KIND_SHIELD ? LECT1_SHIELD_TAIL_BYTES : 0) +
     LECT1_TRAILER_BYTES
   );
 }
@@ -424,11 +455,67 @@ export function canonicalSignedBytes(tx: Lect1Tx): Uint8Array {
     writeU64LE(nonce, 0, tx.mintNonce ?? 0n);
     parts.push(nonce);
   }
+  if (tx.kind === LECT1_KIND_SHIELD) {
+    if (!tx.cmOut || tx.cmOut.length !== 32) {
+      throw new Lect1Error('E-1103', 'shield tx requires a 32-byte cm_out');
+    }
+    parts.push(tx.cmOut);
+    const val = new Uint8Array(8);
+    writeU64LE(val, 0, tx.shieldValueLem ?? 0n);
+    parts.push(val);
+  }
   return concatBytes(parts);
 }
 
-/** `signing_digest = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)`. */
+/**
+ * Phase 9 Wave 2B (Bob #739, D-3) — dedicated kind-3 signing preimage:
+ *   `"LEC_SHIELD_V1\0" || genesis_hash || network_id || expiry_height ||
+ *    inputs_count || (prev_txid || prev_vout || spender_pk)×inputs ||
+ *    outputs_count || (value_lem || account_id)×outputs ||
+ *    cm_out[32] || shield_value_lem u64le || fee_lem u64le`
+ * Byte-for-byte identical to `shieldV1Preimage` in `apps/cloud/src/lect1.ts`.
+ */
+export function shieldV1Preimage(tx: Lect1Tx): Uint8Array {
+  if (tx.kind !== LECT1_KIND_SHIELD) {
+    throw new Lect1Error('E-1103', 'shieldV1Preimage requires a kind=3 tx');
+  }
+  if (!tx.cmOut || tx.cmOut.length !== 32) {
+    throw new Lect1Error('E-1103', 'shield tx requires a 32-byte cm_out');
+  }
+  const parts: Uint8Array[] = [utf8Encode(LECT1_SHIELD_SIGHASH_DOMAIN)];
+  parts.push(tx.genesisHash);
+  parts.push(Uint8Array.of(tx.networkId & 0xff));
+  const expiry = new Uint8Array(8);
+  writeU64LE(expiry, 0, tx.expiryHeight);
+  parts.push(expiry);
+  parts.push(Uint8Array.of(tx.inputs.length & 0xff));
+  for (const inp of tx.inputs) {
+    parts.push(inp.prevTxid);
+    const vout = new Uint8Array(2);
+    new DataView(vout.buffer).setUint16(0, inp.prevVout, true);
+    parts.push(vout);
+    parts.push(inp.spenderPk);
+  }
+  parts.push(Uint8Array.of(tx.outputs.length & 0xff));
+  for (const o of tx.outputs) {
+    const val = new Uint8Array(8);
+    writeU64LE(val, 0, o.valueLem);
+    parts.push(val);
+    parts.push(o.accountId);
+  }
+  parts.push(tx.cmOut);
+  const shieldVal = new Uint8Array(8);
+  writeU64LE(shieldVal, 0, tx.shieldValueLem ?? 0n);
+  parts.push(shieldVal);
+  const fee = new Uint8Array(8);
+  writeU64LE(fee, 0, LECT1_SHIELD_FEE_LEM);
+  parts.push(fee);
+  return concatBytes(parts);
+}
+
+/** `signing_digest = SHA-256("LECT1_SIGN_V1\0" || canonical_signed_bytes)` (kind 3: `LEC_SHIELD_V1`). */
 export async function lect1SigHash(tx: Lect1Tx): Promise<Uint8Array> {
+  if (tx.kind === LECT1_KIND_SHIELD) return sha256(shieldV1Preimage(tx));
   return sha256(concatBytes([utf8Encode(LECT1_SIGHASH_DOMAIN), canonicalSignedBytes(tx)]));
 }
 
@@ -443,7 +530,8 @@ export async function lect1TxidHex(tx: Lect1Tx): Promise<string> {
 
 /** Canonical encode (round-trips through `parseLect1Tx`). */
 export function encodeLect1Tx(tx: Lect1Tx): Uint8Array {
-  if (tx.inputs.length > LECT1_MAX_INPUTS || tx.outputs.length > LECT1_MAX_OUTPUTS) {
+  const maxOut = tx.kind === LECT1_KIND_SHIELD ? LECT1_MAX_SHIELD_OUTPUTS : LECT1_MAX_OUTPUTS;
+  if (tx.inputs.length > LECT1_MAX_INPUTS || tx.outputs.length > maxOut) {
     throw new Lect1Error('E-1103', 'input/output count out of range');
   }
   const total = lect1WireLength(tx.kind, tx.inputs.length, tx.outputs.length);
@@ -496,6 +584,14 @@ export function encodeLect1Tx(tx: Lect1Tx): Uint8Array {
     out.set(sig, o);
     o += 64;
   }
+  if (tx.kind === LECT1_KIND_SHIELD) {
+    const cm = tx.cmOut;
+    if (!cm || cm.length !== 32) throw new Lect1Error('E-1103', 'shield tx requires a 32-byte cm_out');
+    out.set(cm, o);
+    o += 32;
+    writeU64LE(out, o, tx.shieldValueLem ?? 0n);
+    o += 8;
+  }
   new DataView(out.buffer).setUint32(o, total, true);
   o += 4;
   if (o !== total) throw new Lect1Error('E-1103', 'internal encoder length mismatch');
@@ -521,7 +617,7 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   const kindRaw = bytes[o++]!;
   const reserved = bytes[o++]!;
   if (version !== LECT1_VERSION) throw new Lect1Error('E-1103', `unsupported version ${version}`);
-  if (kindRaw !== LECT1_KIND_TRANSFER && kindRaw !== LECT1_KIND_MINT) {
+  if (kindRaw !== LECT1_KIND_TRANSFER && kindRaw !== LECT1_KIND_MINT && kindRaw !== LECT1_KIND_SHIELD) {
     throw new Lect1Error('E-1103', `unknown kind ${kindRaw}`);
   }
   const kind = kindRaw as Lect1Tx['kind'];
@@ -540,6 +636,13 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   if (kind === LECT1_KIND_MINT) {
     if (inputsCount !== 0) throw new Lect1Error('E-1103', 'mint must have 0 inputs');
     if (outputsCount !== 1) throw new Lect1Error('E-1103', 'mint must have exactly 1 output');
+  } else if (kind === LECT1_KIND_SHIELD) {
+    if (inputsCount < 1 || inputsCount > LECT1_MAX_INPUTS) {
+      throw new Lect1Error('E-1103', `shield inputs ${inputsCount} outside [1, ${LECT1_MAX_INPUTS}]`);
+    }
+    if (outputsCount > LECT1_MAX_SHIELD_OUTPUTS) {
+      throw new Lect1Error('E-1103', `shield outputs ${outputsCount} > ${LECT1_MAX_SHIELD_OUTPUTS}`);
+    }
   } else {
     if (inputsCount < 1 || inputsCount > LECT1_MAX_INPUTS) throw new Lect1Error('E-1103', 'transfer inputs out of range');
     if (outputsCount < 1 || outputsCount > LECT1_MAX_OUTPUTS) throw new Lect1Error('E-1103', 'transfer outputs out of range');
@@ -584,6 +687,8 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
   let mintNonce: bigint | undefined;
   let faucetPk: Uint8Array | undefined;
   let faucetSig: Uint8Array | undefined;
+  let cmOut: Uint8Array | undefined;
+  let shieldValueLem: bigint | undefined;
   if (kind === LECT1_KIND_MINT) {
     mintNonce = readU64LE(bytes, o);
     o += 8;
@@ -596,12 +701,30 @@ export function parseLect1Tx(bytes: Uint8Array): Lect1Tx {
       throw new Lect1Error('E-1103', `mint value_lem ${outputs[0]!.valueLem} != FAUCET_DRIP_LEM ${LECT1_FAUCET_DRIP_LEM}`);
     }
   }
+  if (kind === LECT1_KIND_SHIELD) {
+    cmOut = bytes.slice(o, o + 32);
+    o += 32;
+    // Canonical BN254 Fr: 32-byte little-endian, strictly `0 < cm < q` (mirrors the edge).
+    const cmFr = leBytesToBigInt(cmOut);
+    if (cmFr <= 0n || cmFr >= BN254_FR_MODULUS) {
+      throw new Lect1Error('E-1103', 'shield cm_out must be a canonical 0 < cm < q');
+    }
+    shieldValueLem = readU64LE(bytes, o);
+    o += 8;
+    if (shieldValueLem <= 0n) throw new Lect1Error('E-1103', 'shield_value_lem must be > 0');
+    if (shieldValueLem > LECT1_MAX_VALUE_LEM || shieldValueLem > LECT1_MAX_SAFE_BIGINT) {
+      throw new Lect1Error('E-1103', 'shield_value_lem exceeds the allowed cap');
+    }
+    if (outSum + shieldValueLem > MAX_SUPPLY_LEM) {
+      throw new Lect1Error('E-1106', 'total output value + shield_value exceeds MAX_SUPPLY');
+    }
+  }
   const declared = new DataView(bytes.buffer, bytes.byteOffset + o, 4).getUint32(0, true);
   o += 4;
   if (declared !== bytes.length || o !== bytes.length) {
     throw new Lect1Error('E-1103', `tx_len trailer ${declared} != byte length ${bytes.length}`);
   }
-  return { version, kind, genesisHash, networkId, expiryHeight, inputs, outputs, mintNonce, faucetPk, faucetSig };
+  return { version, kind, genesisHash, networkId, expiryHeight, inputs, outputs, mintNonce, faucetPk, faucetSig, cmOut, shieldValueLem };
 }
 
 // ───────────────────────────── Ed25519 verify (strict RFC 8032) ─────────────────────────────
@@ -817,6 +940,212 @@ export async function buildAndSignTransferTx(params: BuildLect1TransferParams): 
     inputs: plan.selected,
     totalInLem: plan.totalInLem,
     totalOutLem: amountLem + plan.changeLem,
+    changeLem: plan.changeLem,
+    feeLem: 0n,
+    outputsCount: outputs.length,
+  };
+}
+
+// ───────────────────────────── Phase 9 Wave 2B — Shield (Public → Private) builder ─────────────────────────────
+
+/** True when `hex` is a 64-char lowercase little-endian BN254 Fr with `0 < v < q`. */
+export function isCanonicalNonZeroFrHex(hex: string): boolean {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) return false;
+  let v = 0n;
+  for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+  return v > 0n && v < BN254_FR_MODULUS;
+}
+
+export interface BuildLect1ShieldParams {
+  genesisHash: string | Uint8Array;
+  keypair: PublicEd25519Keypair;
+  /** Real spendable public `tut…` UTXOs (from `GET /v1/public/account`). */
+  utxos: readonly Lect1SpendableUtxo[];
+  /** Amount entering the shielded pool (`shield_value_lem`, > 0). */
+  amountLem: bigint;
+  /** Client-computed note commitment: 32-byte LE canonical Fr hex (`0 < cm < q`). */
+  cmHex: string;
+  /** Change goes back to the wallet's own public account (defaults to `keypair.accountId`). */
+  changeAccountId?: Uint8Array;
+  networkId?: number; // default LECT1_NETWORK_ID (0x54)
+  expiryHeight?: bigint; // default 0n (no expiry)
+}
+
+export interface BuiltLect1Shield {
+  tx: Lect1Tx;
+  bytes: Uint8Array;
+  txid: string;
+  inputs: Lect1SpendableUtxo[];
+  totalInLem: bigint;
+  shieldValueLem: bigint;
+  /** Public change output back to self (0 when the whole input is shielded). */
+  changeLem: bigint;
+  feeLem: 0n;
+  /** 0 (full shield) or 1 (change back to self). */
+  outputsCount: number;
+}
+
+export interface Lect1ShieldTxParts {
+  genesisHash: string | Uint8Array;
+  keypair: PublicEd25519Keypair;
+  /** Explicit inputs in wire order (1..8). */
+  inputs: readonly Lect1SpendableUtxo[];
+  /** Change outputs back to public (0..16; 0 = full shield). */
+  outputs: readonly Lect1TxOutput[];
+  /** Client-computed note commitment: 32-byte LE canonical Fr hex (`0 < cm < q`). */
+  cmHex: string;
+  /** Amount entering the shielded pool (`shield_value_lem`, > 0). */
+  shieldValueLem: bigint;
+  networkId?: number; // default LECT1_NETWORK_ID (0x54)
+  expiryHeight?: bigint; // default 0n (no expiry)
+}
+
+export interface SignedLect1Shield {
+  tx: Lect1Tx;
+  bytes: Uint8Array;
+  txid: string;
+}
+
+/**
+ * Assemble, sign (WebCrypto Ed25519 over `LEC_SHIELD_V1\0`), strict-low-S check,
+ * self-verify and canonically encode an explicit `LECT1` v1 kind=3 SHIELD tx.
+ * Byte-for-byte identical to `apps/cloud/src/lect1.ts` (`encodeLect1Tx` / `shieldV1Preimage`).
+ */
+export async function signLect1ShieldTx(parts: Lect1ShieldTxParts): Promise<SignedLect1Shield> {
+  const genesis = typeof parts.genesisHash === 'string' ? hexToBytes(parts.genesisHash) : parts.genesisHash;
+  if (!(genesis instanceof Uint8Array) || genesis.length !== 32) {
+    throw new Lect1Error('E-1103', 'genesis_hash must be 32 bytes');
+  }
+  const netId = parts.networkId ?? LECT1_NETWORK_ID;
+  if (netId !== LECT1_NETWORK_ID) {
+    throw new Lect1Error('E-1103', `LECT1 shield is testnet-only (network_id 0x54, got 0x${netId.toString(16)})`);
+  }
+  if (parts.inputs.length < 1 || parts.inputs.length > LECT1_MAX_INPUTS) {
+    throw new Lect1Error('E-1103', `shield inputs ${parts.inputs.length} outside [1, ${LECT1_MAX_INPUTS}]`);
+  }
+  if (parts.outputs.length > LECT1_MAX_SHIELD_OUTPUTS) {
+    throw new Lect1Error('E-1103', `shield outputs ${parts.outputs.length} > ${LECT1_MAX_SHIELD_OUTPUTS}`);
+  }
+  const shieldValueLem = parts.shieldValueLem;
+  if (typeof shieldValueLem !== 'bigint' || shieldValueLem <= 0n || shieldValueLem > LECT1_MAX_OUTPUT_LEM) {
+    throw new Lect1Error('E-1103', `shield amount_lem must be 1..${LECT1_MAX_OUTPUT_LEM} lem`);
+  }
+  const cmHex = typeof parts.cmHex === 'string' ? parts.cmHex.toLowerCase() : '';
+  if (!isCanonicalNonZeroFrHex(cmHex)) {
+    throw new Lect1Error('E-1103', 'cm_hex must be a 64-hex canonical non-zero BN254 Fr');
+  }
+  let inSum = 0n;
+  for (const u of parts.inputs) inSum += u.valueLem;
+  let outSum = 0n;
+  for (const o of parts.outputs) {
+    if (o.valueLem <= 0n || o.valueLem > LECT1_MAX_OUTPUT_LEM) throw new Lect1Error('E-1103', 'change output value out of range');
+    if (!(o.accountId instanceof Uint8Array) || o.accountId.length !== 20 || isZeroBytes(o.accountId)) {
+      throw new Lect1Error('E-1103', 'change output account_id must be 20 non-zero bytes');
+    }
+    outSum += o.valueLem;
+  }
+  if (inSum !== outSum + shieldValueLem + LECT1_SHIELD_FEE_LEM) {
+    throw new Lect1Error('E-1103', `VALUE_CONSERVATION: Σin ${inSum} != Σchange ${outSum} + shield ${shieldValueLem} + fee 0`);
+  }
+
+  const tx: Lect1Tx = {
+    version: LECT1_VERSION,
+    kind: LECT1_KIND_SHIELD,
+    genesisHash: new Uint8Array(genesis),
+    networkId: netId,
+    expiryHeight: parts.expiryHeight ?? 0n,
+    inputs: parts.inputs.map((u) => ({
+      prevTxid: hexToBytes(u.txid),
+      prevVout: u.vout,
+      spenderPk: new Uint8Array(parts.keypair.publicKey),
+      signature: new Uint8Array(64),
+    })),
+    outputs: parts.outputs.map((o) => ({ valueLem: o.valueLem, accountId: new Uint8Array(o.accountId) })),
+    cmOut: hexToBytes(cmHex),
+    shieldValueLem,
+  };
+
+  const digest = await lect1SigHash(tx); // kind=3 ⇒ SHA-256(shieldV1Preimage(tx))
+  const sigBuf = await webCrypto().subtle.sign({ name: 'Ed25519' }, parts.keypair.privateKey, digest as unknown as BufferSource);
+  const signature = new Uint8Array(sigBuf);
+  if (signature.length !== 64) throw new Lect1Error('E-0611', 'Ed25519 signer returned an unexpected signature length');
+  // Strict RFC 8032 low-S check on our own signature before it leaves the device.
+  const strict = ed25519StrictCheck(parts.keypair.publicKey, signature);
+  if (!strict.ok) throw new Lect1Error('E-0204', `local Ed25519 strict check failed: ${strict.reason ?? 'invalid'}`);
+  for (const inp of tx.inputs) inp.signature = new Uint8Array(signature);
+
+  // Local self-verification before anything leaves the device.
+  const verified = await verifyLect1Signatures(tx);
+  if (!verified.ok) throw new Lect1Error('E-0204', `local signature self-check failed: ${verified.reason ?? 'invalid'}`);
+
+  const bytes = encodeLect1Tx(tx);
+  if (bytes.length > LECT1_SHIELD_MAX_TX_BYTES) {
+    throw new Lect1Error('E-1106', `shield tx ${bytes.length} B exceeds ${LECT1_SHIELD_MAX_TX_BYTES} B`);
+  }
+  const txid = bytesToHex(await lect1Txid(tx));
+  return { tx, bytes, txid };
+}
+
+/**
+ * Build, sign (WebCrypto Ed25519 over `LEC_SHIELD_V1\0`) and locally verify a
+ * `LECT1` v1 `kind=3` SHIELD transaction via largest-first coin selection.
+ *
+ * Wire rule (mirrors `apps/cloud/src/lect1.ts` bit-for-bit):
+ *   inputs 1..8, change outputs 0..16, `0 < cm < q`, `shield_value_lem > 0`,
+ *   `fee = 0`, `Σin == Σout_change + shield_value_lem`.
+ * The tx only carries `cm_out` + `shield_value_lem` — never `rho`/`rcm`/`owner_pk`/`nk`.
+ */
+export async function buildAndSignShieldTx(params: BuildLect1ShieldParams): Promise<BuiltLect1Shield> {
+  const netId = params.networkId ?? LECT1_NETWORK_ID;
+  if (netId !== LECT1_NETWORK_ID) {
+    throw new Lect1Error('E-1103', `LECT1 shield is testnet-only (network_id 0x54, got 0x${netId.toString(16)})`);
+  }
+  const sender = params.changeAccountId ?? params.keypair.accountId;
+  if (!(sender instanceof Uint8Array) || sender.length !== 20 || isZeroBytes(sender)) {
+    throw new Lect1Error('E-1103', 'change account_id must be 20 non-zero bytes');
+  }
+  const amountLem = params.amountLem;
+  if (typeof amountLem !== 'bigint' || amountLem <= 0n || amountLem > LECT1_MAX_OUTPUT_LEM) {
+    throw new Lect1Error('E-1103', `shield amount_lem must be 1..${LECT1_MAX_OUTPUT_LEM} lem`);
+  }
+  const cmHex = typeof params.cmHex === 'string' ? params.cmHex.toLowerCase() : '';
+  if (!isCanonicalNonZeroFrHex(cmHex)) {
+    throw new Lect1Error('E-1103', 'cm_hex must be a 64-hex canonical non-zero BN254 Fr');
+  }
+  const plan = planLect1Transfer({ utxos: params.utxos, amountLem, maxInputs: LECT1_MAX_INPUTS });
+  if (!plan.ok) {
+    const code = plan.reason === 'insufficient' || plan.reason === 'too_many_inputs' ? 'E-0102' : 'E-1103';
+    const msg =
+      plan.reason === 'too_many_inputs'
+        ? `insufficient funds within ${LECT1_MAX_INPUTS} inputs (largest-first coin selection)`
+        : plan.reason === 'insufficient'
+          ? 'insufficient spendable public UTXOs for this shield amount'
+          : 'invalid shield amount';
+    throw new Lect1Error(code, msg);
+  }
+  // Change output back to the sender's own public account (0 outputs = full shield).
+  const outputs: Lect1TxOutput[] = [];
+  if (plan.changeLem > 0n) {
+    if (plan.changeLem > LECT1_MAX_OUTPUT_LEM) throw new Lect1Error('E-1103', 'change output exceeds the per-output cap');
+    outputs.push({ valueLem: plan.changeLem, accountId: new Uint8Array(sender) });
+  }
+  const signed = await signLect1ShieldTx({
+    genesisHash: params.genesisHash,
+    keypair: params.keypair,
+    inputs: plan.selected,
+    outputs,
+    cmHex,
+    shieldValueLem: amountLem,
+    networkId: netId,
+    expiryHeight: params.expiryHeight,
+  });
+  return {
+    tx: signed.tx,
+    bytes: signed.bytes,
+    txid: signed.txid,
+    inputs: plan.selected,
+    totalInLem: plan.totalInLem,
+    shieldValueLem: amountLem,
     changeLem: plan.changeLem,
     feeLem: 0n,
     outputsCount: outputs.length,

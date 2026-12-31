@@ -118,7 +118,22 @@ export function ValuePoolsCard({
           ) : null}
         </div>
       ) : null}
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      <div
+        className="mb-2 flex flex-wrap items-center gap-2 text-[11px]"
+        data-testid="projection-label"
+      >
+        <span className="rounded-chip border border-warning/60 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-warning">
+          {lang === 'fa'
+            ? 'پیش‌بینی جدول صدور (جدا از جمع‌های زندهٔ فاست/بریج)'
+            : 'Issuance schedule projection (distinct from live faucet/bridge sums)'}
+        </span>
+        <span className="text-fg3">
+          {lang === 'fa'
+            ? 'این شش عدد تابع ارتفاع‌اند — دفتر UTXO نیستند'
+            : 'these six numbers are a function of height — not a UTXO ledger'}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" data-testid="projection-values">
         {row('Transparent supply', 'عرضهٔ شفاف', lemStr(pools?.transparent_supply), 'pool-transparent')}
         {row('Shielded pool supply', 'عرضهٔ استخر محرمانه', lemStr(pools?.shielded_pool_supply), 'pool-shielded')}
         {row('Lockbox supply', 'عرضهٔ Lockbox (پاداش ترک)', lemStr(pools?.lockbox_supply), 'pool-lockbox')}
@@ -782,6 +797,8 @@ export interface BlockDetailBlock {
   /** Phase 8B Wave 3/4 — `LECS1` shielded bundles/leaves admitted at this height. */
   shielded_bundle_count?: number;
   shielded_leaf_count?: number;
+  /** Phase 9 Wave 2A — `LECT1 kind=3` SHIELD (t→z) txs admitted at this height. */
+  shield_tx_count?: number;
   body_root?: string;
   block_id?: string;
   txs: unknown[];
@@ -795,6 +812,9 @@ interface PublicTxEntry {
     out_count?: number;
     inputs?: Array<{ txid?: string; vout?: number }>;
     outputs?: Array<{ value_lem?: number | string; account_id?: string }>;
+    /** Phase 9 — kind=3 SHIELD row: net amount entering the pool + note commitment. */
+    shield_value_lem?: number | string;
+    cm_out?: string;
   };
 }
 
@@ -854,6 +874,27 @@ export function BlockDetailCard({
               </bdi>
             </div>
           ) : null}
+          {typeof block.shield_tx_count === 'number' && block.shield_tx_count > 0 ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="block-shield-row">
+              <span
+                className="rounded-chip border border-accent/60 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-accent"
+                data-testid="block-shield-badge"
+              >
+                SHIELD
+              </span>
+              <span className="text-[11px] text-fg3">
+                {fa ? 'ورودی پابلیک → محرمانه (t→z) در این بلاک: ' : 'Public → Private (t→z) deposits in this block: '}
+                <bdi dir="ltr" className="font-mono tabular-nums text-fg" data-testid="block-shield-count">
+                  {block.shield_tx_count}
+                </bdi>
+              </span>
+              <span className="text-[11px] text-fg3">
+                {fa
+                  ? 'فقط مبلغ و cm_out عمومی است — بدون لینک تراکنش خصوصی'
+                  : 'only amount + cm_out are public — no private tx link'}
+              </span>
+            </div>
+          ) : null}
           {block.body_root ? (
             <div data-testid="block-body-root">
               body_root <bdi dir="ltr" className="break-all font-mono">{block.body_root}</bdi>
@@ -877,7 +918,7 @@ export function BlockDetailCard({
               </div>
               <div className="mt-2 space-y-1.5">
                 {publicTxs.map((pt, i) => {
-                  const kindLabel = pt.public?.type === 'mint' ? 'mint' : 'transfer';
+                  const kindLabel = pt.public?.type === 'mint' ? 'mint' : pt.public?.type === 'shield' ? 'shield' : 'transfer';
                   const outputs = pt.public?.outputs ?? [];
                   let outSum = 0n;
                   for (const o of outputs) {
@@ -885,6 +926,7 @@ export function BlockDetailCard({
                     if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) outSum += BigInt(v);
                     else if (typeof v === 'string' && /^\d+$/.test(v)) outSum += BigInt(v);
                   }
+                  const shieldNet = kindLabel === 'shield' ? pt.public?.shield_value_lem : undefined;
                   return (
                     <div
                       key={`${pt.txid ?? i}`}
@@ -893,7 +935,10 @@ export function BlockDetailCard({
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <span
-                          className="rounded-chip bg-surface2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fg2"
+                          className={cx(
+                            'rounded-chip px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                            kindLabel === 'shield' ? 'border border-accent/60 bg-accent/10 text-accent' : 'bg-surface2 text-fg2',
+                          )}
                           data-testid="block-public-tx-kind"
                         >
                           {kindLabel}
@@ -911,9 +956,11 @@ export function BlockDetailCard({
                         <bdi dir="ltr" className="font-mono">
                           {pt.public?.out_count ?? outputs.length}
                         </bdi>{' '}
-                        · Σout{' '}
+                        · {kindLabel === 'shield' ? (fa ? 'مبلغ خالص Shield ' : 'net shielded ') : 'Σout '}
                         <bdi dir="ltr" className="font-mono text-fg2">
-                          {formatLem(outSum)} LEC
+                          {kindLabel === 'shield'
+                            ? `${lemStr(shieldNet) !== null ? lemStr(shieldNet) : '—'} LEC`
+                            : `${formatLem(outSum)} LEC`}
                         </bdi>
                       </div>
                       {outputs.length > 0 ? (

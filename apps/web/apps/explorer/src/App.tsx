@@ -73,6 +73,7 @@ import {
   PowPanel,
   ShieldedPanel,
   TipStrip,
+  TurnstileCard,
   inspectBundle,
   type BundleFetchResult,
 } from './cloud';
@@ -488,6 +489,7 @@ export default function App() {
                     value_pools_root: h.value_pools_root,
                     shielded_bundle_count: h.shielded_bundle_count,
                     shielded_leaf_count: h.shielded_leaf_count,
+                    shield_tx_count: h.shield_tx_count,
                     body_root: h.body_root,
                     block_id: h.block_id,
                     finality: h.finality_state ?? 'UNKNOWN',
@@ -972,6 +974,13 @@ export default function App() {
             statusError={shieldedError}
             params={shieldedParams}
             paramsError={shieldedParamsError}
+            lang={lang}
+            onRetry={() => void fetchAll()}
+          />
+          <TurnstileCard
+            status={shieldedStatus}
+            pools={pools}
+            errorCode={shieldedError ?? poolsError}
             lang={lang}
             onRetry={() => void fetchAll()}
           />

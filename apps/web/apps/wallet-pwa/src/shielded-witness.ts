@@ -319,11 +319,11 @@ export function shieldedSpendableLem(notes: readonly ShieldedNoteRecord[]): bigi
   return sum;
 }
 
-/** Pending shielded notes (minted / change, not yet seen in the canonical NCT leaves). */
+/** Pending shielded notes (minted / change / pending_shield deposits not yet seen in the canonical NCT leaves). */
 export function shieldedPendingLem(notes: readonly ShieldedNoteRecord[]): bigint {
   let sum = 0n;
   for (const n of notes) {
-    if (n.status !== 'pending') continue;
+    if (n.status !== 'pending' && n.status !== 'pending_shield') continue;
     try {
       const v = BigInt(n.value_lem);
       if (v > 0n) sum += v;
@@ -334,7 +334,7 @@ export function shieldedPendingLem(notes: readonly ShieldedNoteRecord[]): bigint
   return sum;
 }
 
-/** Count shielded notes by status (confirmed / pending / spent). */
+/** Count shielded notes by status (confirmed / pending incl. `pending_shield` / spent). */
 export function shieldedNoteCounts(notes: readonly ShieldedNoteRecord[]): {
   confirmed: number;
   pending: number;
@@ -345,7 +345,7 @@ export function shieldedNoteCounts(notes: readonly ShieldedNoteRecord[]): {
   let spent = 0;
   for (const n of notes) {
     if (n.status === 'confirmed') confirmed += 1;
-    else if (n.status === 'pending') pending += 1;
+    else if (n.status === 'pending' || n.status === 'pending_shield') pending += 1;
     else if (n.status === 'spent') spent += 1;
   }
   return { confirmed, pending, spent };
@@ -376,6 +376,42 @@ export function createShieldedMintNote(args: {
     leaf_index: null,
     height: null,
     status: 'pending',
+    created_at: args.nowSec ?? Math.floor(Date.now() / 1000),
+  };
+}
+
+/**
+ * Phase 9 Wave 2B — fresh `pending_shield` note for the `Shield (Public → Private)`
+ * bridge. `rho` / `rcm` are generated locally with CSPRNG and
+ * `cm = Poseidon1(Cm, [value, owner_pk, rho, rcm])` is computed here; only the
+ * commitment (`cm_out` inside the signed LECT1 kind=3 tx) leaves the device.
+ *
+ * CRITICAL (Suçuk #721 / #741, D-20): this note MUST be persisted ENCRYPTED in the
+ * IndexedDB vault body with `status: 'pending_shield'` BEFORE `POST /v1/submit`.
+ */
+export function createShieldNote(args: {
+  ownerPkHex: string;
+  valueLem: bigint;
+  rhoHex?: string;
+  rcmHex?: string;
+  nowSec?: number;
+}): ShieldedNoteRecord {
+  if (typeof args.valueLem !== 'bigint' || args.valueLem <= 0n) {
+    throw new ShieldedWitnessError('E-1103', 'shield note value must be > 0');
+  }
+  const rhoHex = args.rhoHex ?? randomFrHex();
+  const rcmHex = args.rcmHex ?? randomFrHex();
+  const cmHex = noteCommitmentHex(args.valueLem, args.ownerPkHex, rhoHex, rcmHex);
+  return {
+    cm_hex: cmHex,
+    value_lem: args.valueLem.toString(),
+    rho_hex: rhoHex,
+    rcm_hex: rcmHex,
+    owner_pk_hex: args.ownerPkHex,
+    leaf_index: null,
+    height: null,
+    status: 'pending_shield',
+    source: 'shield',
     created_at: args.nowSec ?? Math.floor(Date.now() / 1000),
   };
 }

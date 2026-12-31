@@ -66,6 +66,23 @@ export interface ValuePools {
   testnet_faucet_minted_lem?: number | string;
   public_tx_count?: number;
   public_utxo_count?: number;
+  /** Phase 9 Wave 2A — honest Turnstile fields (real tables only, never the projection). */
+  projection_note?: string;
+  shielded_pool_supply_lem?: string;
+  shielded_mint_count?: number;
+  shield_tx_count?: number;
+  public_to_shielded_count?: number;
+  shielded_faucet_minted_lem?: string;
+  total_shielded_in_lem?: string;
+  total_unshielded_out_lem?: string;
+  shielded_pool_balance_lem?: string;
+  tracked_issuance_lem?: string;
+  public_plus_shielded_lem?: string;
+  turnstile_ok?: boolean;
+  turnstile_violation?: boolean;
+  turnstile_root_v1?: string;
+  value_pools_v2_active?: boolean;
+  value_pools_root_v2?: string;
   height: number;
   epoch: number;
 }
@@ -116,6 +133,8 @@ export interface HeaderResponse {
   /** Phase 8B Wave 3/4 — per-height shielded bundle/leaf counts + body commitment. */
   shielded_bundle_count?: number;
   shielded_leaf_count?: number;
+  /** Phase 9 Wave 2A — number of `LECT1 kind=3` SHIELD txs admitted at this height. */
+  shield_tx_count?: number;
   body_root?: string;
   block_id?: string;
 }
@@ -149,6 +168,8 @@ export interface CompactBlockJson {
   shielded_bundle_count?: number;
   /** Phase 8B Wave 3 — `cm_out` leaves inserted into the BN254 NCT at this height. */
   shielded_leaf_count?: number;
+  /** Phase 9 Wave 2A — `LECT1 kind=3` SHIELD txs admitted at this height. */
+  shield_tx_count?: number;
   /** Phase 8B Wave 4 — committed block body root + body-committed block id. */
   body_root?: string;
   block_id?: string;
@@ -174,11 +195,14 @@ export interface CompactBlockJson {
     kind?: 'public' | string;
     transparent?: { vin_count?: number; vout_count?: number };
     public?: {
-      type?: 'public' | 'mint' | string;
+      type?: 'public' | 'mint' | 'shield' | string;
       in_count?: number;
       out_count?: number;
       inputs?: Array<{ txid: string; vout: number }>;
       outputs?: Array<{ value_lem: number | string; account_id: string }>;
+      /** Phase 9 Wave 2A — kind=3 SHIELD rows carry the net amount + note commitment only. */
+      shield_value_lem?: number | string;
+      cm_out?: string;
     };
   }>;
 }
@@ -225,6 +249,7 @@ export function normalizeCompactBlockJson(raw: CompactBlockJson): CompactBlockJs
   if (nullifierRoot !== undefined) out.nullifier_root = nullifierRoot;
   if (typeof raw.shielded_bundle_count === 'number' && Number.isFinite(raw.shielded_bundle_count)) out.shielded_bundle_count = raw.shielded_bundle_count;
   if (typeof raw.shielded_leaf_count === 'number' && Number.isFinite(raw.shielded_leaf_count)) out.shielded_leaf_count = raw.shielded_leaf_count;
+  if (typeof raw.shield_tx_count === 'number' && Number.isFinite(raw.shield_tx_count)) out.shield_tx_count = raw.shield_tx_count;
   if (typeof raw.body_root === 'string' && raw.body_root) out.body_root = raw.body_root;
   if (typeof raw.block_id === 'string' && raw.block_id) out.block_id = raw.block_id;
   if (noteTreeSize !== undefined) out.note_tree_size = noteTreeSize;
@@ -347,6 +372,22 @@ export interface ShieldedStatusResponse {
   shielded_pending_mint_count?: number;
   shielded_pending_mint_includable?: number;
   shielded_leaf_count?: number;
+  shielded_leaf_count_by_source?: Record<string, number>;
+  /** Phase 9 Wave 2A — `Shield` (t→z) counters + honest Turnstile (real tables only). */
+  shield_tx_count?: number;
+  public_to_shielded_count?: number;
+  shield_pending_count?: number;
+  shield_last_height?: number | null;
+  total_shielded_in_lem?: string;
+  shielded_faucet_minted_lem?: string;
+  total_unshielded_out_lem?: string;
+  shielded_pool_balance_lem?: string;
+  tracked_issuance_lem?: string;
+  public_plus_shielded_lem?: string;
+  turnstile_ok?: boolean;
+  turnstile_violation?: boolean;
+  turnstile_root_v1?: string;
+  value_pools_v2_active?: boolean;
   shielded_mint_domain?: string;
   shielded_faucet_drip_lem?: string;
   ts?: number;
@@ -1010,6 +1051,27 @@ export class IndexerClient {
       }
     }
     return this.postBinary<PublicSubmitResponse>('/v1/submit', bytes, 'application/lect1', opts);
+  }
+
+  /**
+   * `POST /v1/submit` — submit a signed `LECT1` v1 `kind=3` SHIELD tx (binary wire,
+   * `Content-Type: application/lecshield1`, 225..4096 B). Only `cm_out` +
+   * `shield_value_lem` cross the wire — never `rho`/`rcm`/`owner_pk`/`nk`. Single
+   * upstream POST (no auto-retry); the caller keeps the `pending_shield` note encrypted.
+   */
+  async submitShieldTx(bytes: Uint8Array, opts: IndexerRequestOptions = {}): Promise<PublicSubmitResponse> {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 225 || bytes.length > 4096) {
+      throw new IndexerError('E-1106', 'LECT1 shield tx bytes must be 225..4096 B', 0);
+    }
+    for (let i = 0; i < 5; i++) {
+      if (bytes[i] !== 'LECT1'.charCodeAt(i)) {
+        throw new IndexerError('E-1103', 'LECT1 shield tx magic mismatch', 0);
+      }
+    }
+    if (bytes[5] !== 1 || bytes[6] !== 3 || bytes[7] !== 0) {
+      throw new IndexerError('E-1103', 'LECT1 shield tx must be v1 kind=3 reserved=0', 0);
+    }
+    return this.postBinary<PublicSubmitResponse>('/v1/submit', bytes, 'application/lecshield1', opts);
   }
 
   // ---- Phase 8B — Shielded pool (`LECS1`, BN254 Groth16) endpoints --------------------

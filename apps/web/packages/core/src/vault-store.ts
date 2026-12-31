@@ -353,12 +353,19 @@ export function recoveryWordCount(raw: string): number {
 // Wallet vault body (lives ONLY inside the WASM vault's AES/XChaCha-encrypted body)
 // ---------------------------------------------------------------------------------------------
 
-export type ShieldedNoteStatus = 'pending' | 'confirmed' | 'spent';
+export type ShieldedNoteStatus = 'pending' | 'pending_shield' | 'confirmed' | 'spent';
+
+/** Where a shielded note came from: Client-Blind faucet mint or the Shield (t→z) bridge. */
+export type ShieldedNoteSource = 'mint' | 'shield';
 
 /**
  * One BN254 shielded note (`LECS1`). Lives ONLY inside the encrypted vault body —
  * `rho`/`rcm` are spending secrets and must never be persisted in plaintext.
  * `cm_hex`, `rho_hex`, `rcm_hex`, `owner_pk_hex` are 32-byte little-endian BN254 Fr hex.
+ *
+ * Phase 9 Wave 2B: `pending_shield` is the pre-broadcast state written ENCRYPTED
+ * before `POST /v1/submit` for a Shield (t→z) deposit — so a timeout/failure never
+ * loses the note preimage.
  */
 export interface ShieldedNoteRecord {
   cm_hex: string;
@@ -373,6 +380,10 @@ export interface ShieldedNoteRecord {
   nonce?: string | null;
   mint_id?: number | null;
   created_at?: number;
+  /** Phase 9 Wave 2B — provenance of the note (`mint` faucet vs `shield` bridge). */
+  source?: ShieldedNoteSource;
+  /** Phase 9 Wave 2B — LECT1 kind=3 txid attached to a `pending_shield` note. */
+  shield_txid?: string;
 }
 
 const SHIELDED_HEX64 = /^[0-9a-f]{64}$/;
@@ -394,7 +405,7 @@ export function sanitizeShieldedNoteRecord(raw: unknown): ShieldedNoteRecord | n
         : null;
   if (!valueStr || !SHIELDED_DEC_U64.test(valueStr)) return null;
   const status: ShieldedNoteStatus | null =
-    r.status === 'pending' || r.status === 'confirmed' || r.status === 'spent' ? r.status : null;
+    r.status === 'pending' || r.status === 'pending_shield' || r.status === 'confirmed' || r.status === 'spent' ? r.status : null;
   if (!status) return null;
   const leafIndex =
     typeof r.leaf_index === 'number' && Number.isSafeInteger(r.leaf_index) && r.leaf_index >= 0
@@ -415,6 +426,8 @@ export function sanitizeShieldedNoteRecord(raw: unknown): ShieldedNoteRecord | n
   if (typeof r.nonce === 'string' && SHIELDED_DEC_U64.test(r.nonce)) out.nonce = r.nonce;
   if (typeof r.mint_id === 'number' && Number.isSafeInteger(r.mint_id)) out.mint_id = r.mint_id;
   if (typeof r.created_at === 'number' && Number.isFinite(r.created_at)) out.created_at = r.created_at;
+  if (r.source === 'mint' || r.source === 'shield') out.source = r.source;
+  if (typeof r.shield_txid === 'string' && /^[0-9a-f]{64}$/.test(r.shield_txid)) out.shield_txid = r.shield_txid;
   return out;
 }
 

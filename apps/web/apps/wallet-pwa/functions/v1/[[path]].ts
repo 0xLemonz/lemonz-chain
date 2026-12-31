@@ -22,10 +22,16 @@
  *       (canonical non-zero BN254 Fr) + ACTUAL streamed byte cap of 256 B, single upstream
  *       attempt (NO auto-retry), `no-store`, `x-robots-tag: noindex, nofollow`, zero CORS,
  *     · `POST /v1/submit`: `Content-Type: application/lect1` + cheap `LECT1` transfer magic gate
- *       + ACTUAL streamed byte cap of 8,192 B (mirrors `LECT1_MAX_TX_BYTES`), OR
+ *       (kind=1 ONLY) + ACTUAL streamed byte cap of 8,192 B (mirrors `LECT1_MAX_TX_BYTES`), OR
  *       `Content-Type: application/lecs1` + cheap `LECS1` shielded bundle wire gate
  *       (magic, version 1, kind 2|8, flags 0, exact length, total_len trailer)
- *       + ACTUAL streamed byte cap of 1,172 B (mirrors `SHIELDED_MAX_BUNDLE_BYTES`);
+ *       + ACTUAL streamed byte cap of 1,172 B (mirrors `SHIELDED_MAX_BUNDLE_BYTES`), OR
+ *       (Phase 9 Wave 2B) `Content-Type: application/lecshield1` + cheap `LECT1` v1 kind=3
+ *       (Shield) gate: magic/version/kind/reserved, 1..8 inputs, 0..16 outputs, exact wire
+ *       length + tx_len trailer, canonical non-zero `cm_out`, `shield_value_lem > 0`, and
+ *       ACTUAL streamed byte cap of 4,096 B (mirrors `LECT1_SHIELD_MAX_TX_BYTES`; `413 E-1106`).
+ *       Strict media ↔ magic/kind match, single upstream attempt (NO auto-retry);
+ *       `application/lecunshield1` is rejected fail-closed `501 UNSHIELD_DISABLED` (Stage 2);
  *       JSON is always rejected with 415,
  *     · `redirect: 'manual'` and all 3xx rejected.
  * - `GET /v1/public/account` is allowlisted with a strict query allowlist
@@ -72,6 +78,25 @@ export const SUBMIT_PROXY_CONTENT_TYPE = 'application/lect1';
 
 /** Canonical LECS1 shielded (BN254 Groth16) bundle content type on `POST /v1/submit`. */
 export const SHIELDED_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecs1';
+
+/**
+ * Phase 9 Wave 2B (D-16, Suçuk #741) — dedicated media type for `LECT1` v1 kind=3
+ * (`Shield`, public `tut…` → private BN254 note). Strict exact match — never JSON /
+ * octet-stream fallback, never accepted under `application/lect1`.
+ */
+export const LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecshield1';
+
+/** Reserved Stage-2 media type for `Unshield` (z→t) — fail-closed 501 until circuit v2 ships. */
+export const LECUNSHIELD1_SUBMIT_PROXY_CONTENT_TYPE = 'application/lecunshield1';
+
+/** Stream-enforced body cap for `application/lecshield1` — mirrors `LECT1_SHIELD_MAX_TX_BYTES` (4 KiB, 413 E-1106). */
+export const MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES = 4096;
+
+/** Minimal kind=3 wire: base 51 + 1 input 130 + tail 40 + trailer 4 = 225 B. */
+export const MIN_LECT1_SHIELD_BYTES = 51 + 130 + 40 + 4;
+
+export const LECT1_KIND_TRANSFER_BYTE = 1;
+export const LECT1_KIND_SHIELD_BYTE = 3;
 
 /** Minimum LECT1 transfer wire: base(51) + 1 input(130) + 1 output(28) + trailer(4). */
 export const MIN_LECT1_TRANSFER_BYTES = 51 + 130 + 28 + 4;
@@ -508,6 +533,12 @@ export function isCanonicalNonZeroFrHex(hex: string): boolean {
   return v > 0n && v < BN254_FR_MODULUS;
 }
 
+function bytesToHexLower(bytes: Uint8Array): string {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
 async function handleFaucetPost(
   request: Request,
   url: URL,
@@ -667,8 +698,24 @@ async function handleSubmitPost(
   if (ct === SHIELDED_SUBMIT_PROXY_CONTENT_TYPE) {
     return handleShieldedSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
   }
+  // Phase 9 Wave 2B — Unshield (`z→t`) is fail-closed (501) until `ShieldedActionCircuit v2`
+  // (recipient binding in the proof) ships. Never a fake path, never forwarded upstream.
+  if (ct === LECUNSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
+    return jsonError(
+      501,
+      'E-1103',
+      'UNSHIELD_DISABLED: Unshield (z→t) requires ShieldedActionCircuit v2 (recipient binding in the proof) — not available in Stage 1',
+    );
+  }
+  if (ct === LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE) {
+    return handleShieldSubmit(request, url, upstreamBase, fetchImpl, timeoutMs);
+  }
   if (ct !== SUBMIT_PROXY_CONTENT_TYPE) {
-    return jsonError(415, 'E-0903', `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE} or ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE}`);
+    return jsonError(
+      415,
+      'E-0903',
+      `content-type must be ${SUBMIT_PROXY_CONTENT_TYPE}, ${SHIELDED_SUBMIT_PROXY_CONTENT_TYPE} or ${LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE}`,
+    );
   }
   const declared = request.headers.get('content-length');
   if (declared !== null) {
@@ -696,7 +743,7 @@ async function handleSubmitPost(
     }
   }
   if (bytes[5] !== 1 || bytes[6] !== 1 || bytes[7] !== 0) {
-    return jsonError(400, 'E-1103', 'only LECT1 v1 transfer txs (kind=1) are accepted on /v1/submit');
+    return jsonError(400, 'E-1103', 'only LECT1 v1 transfer txs (kind=1) are accepted with application/lect1; Shield (kind=3) requires application/lecshield1');
   }
   const target = `${upstreamBase}${url.pathname}`;
   return fetchUpstream(
@@ -713,6 +760,95 @@ async function handleSubmitPost(
 
 function readU32LE(bytes: Uint8Array, off: number): number {
   return (bytes[off]! | (bytes[off + 1]! << 8) | (bytes[off + 2]! << 16) | (bytes[off + 3]! << 24)) >>> 0;
+}
+
+/**
+ * `POST /v1/submit` with `Content-Type: application/lecshield1` — Phase 9 Wave 2B
+ * `LECT1` v1 `kind=3` (Shield). Query/CSRF gates already ran in `handleSubmitPost`.
+ *
+ * Strict media ↔ magic match (no fallback): this media carries ONLY `LECT1` v1 kind=3.
+ * Enforces:
+ *   · declared + ACTUAL streamed byte cap `≤ 4,096 B` (`413 E-1106`) BEFORE any DO hop;
+ *   · magic `LECT1`, version 1, kind 3, reserved 0 (`400 E-1103` otherwise);
+ *   · `1..8` inputs, `0..16` change outputs, exact wire length + `tx_len` trailer;
+ *   · canonical non-zero BN254 Fr `cm_out` and `shield_value_lem > 0`.
+ * The edge re-parses the whole tx + verifies every Ed25519 signature itself.
+ * Single upstream attempt — NO auto-retry on this POST.
+ */
+async function handleShieldSubmit(
+  request: Request,
+  url: URL,
+  upstreamBase: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES) {
+      return jsonError(413, 'E-1106', `shield tx exceeds ${MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES} B`);
+    }
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBodyCapped(request, MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES);
+  } catch {
+    return jsonError(400, 'E-0903', 'unreadable request body');
+  }
+  if (bytes === null) {
+    return jsonError(413, 'E-1106', `shield tx exceeds ${MAX_SHIELD_SUBMIT_PROXY_BODY_BYTES} B`);
+  }
+  if (bytes.length < MIN_LECT1_SHIELD_BYTES) {
+    return jsonError(400, 'E-1103', `LECT1 shield tx truncated (${bytes.length} B < ${MIN_LECT1_SHIELD_BYTES} B)`);
+  }
+  for (let i = 0; i < LECT1_MAGIC.length; i++) {
+    if (bytes[i] !== LECT1_MAGIC.charCodeAt(i)) {
+      return jsonError(400, 'E-1103', 'shield tx magic invalid, expected LECT1');
+    }
+  }
+  if (bytes[5] !== 1 || bytes[6] !== LECT1_KIND_SHIELD_BYTE || bytes[7] !== 0) {
+    return jsonError(400, 'E-1103', `application/lecshield1 carries only LECT1 v1 kind=${LECT1_KIND_SHIELD_BYTE} (reserved 0)`);
+  }
+  const inputsCount = bytes[49]!;
+  const outputsCount = bytes[50]!;
+  if (inputsCount < 1 || inputsCount > 8) {
+    return jsonError(400, 'E-1103', `shield inputs ${inputsCount} outside [1, 8]`);
+  }
+  if (outputsCount > 16) {
+    return jsonError(400, 'E-1103', `shield outputs ${outputsCount} > 16`);
+  }
+  const expectedLen = 51 + inputsCount * 130 + outputsCount * 28 + 40 + 4;
+  if (bytes.length !== expectedLen) {
+    return jsonError(400, 'E-1103', `LECT1 shield wire length ${bytes.length} != expected ${expectedLen}`);
+  }
+  if (readU32LE(bytes, bytes.length - 4) !== bytes.length) {
+    return jsonError(400, 'E-1103', 'LECT1 shield tx_len trailer does not match byte length');
+  }
+  const cmOff = 51 + inputsCount * 130 + outputsCount * 28;
+  if (!isCanonicalNonZeroFrHex(bytesToHexLower(bytes.subarray(cmOff, cmOff + 32)))) {
+    return jsonError(400, 'E-1103', 'shield cm_out must be a canonical 0 < cm < q BN254 Fr');
+  }
+  let shieldValuePositive = false;
+  for (let i = cmOff + 32; i < cmOff + 40; i++) {
+    if (bytes[i] !== 0) {
+      shieldValuePositive = true;
+      break;
+    }
+  }
+  if (!shieldValuePositive) {
+    return jsonError(400, 'E-1103', 'shield_value_lem must be > 0');
+  }
+  const target = `${upstreamBase}${url.pathname}`;
+  return fetchUpstream(
+    target,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': LECSHIELD1_SUBMIT_PROXY_CONTENT_TYPE },
+      body: bytes as unknown as BodyInit,
+    },
+    fetchImpl,
+    timeoutMs,
+  );
 }
 
 /**

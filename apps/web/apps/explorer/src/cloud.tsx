@@ -24,6 +24,7 @@ import {
   type Lang,
   type ShieldedParamsResponse,
   type ShieldedStatusResponse,
+  type ValuePools,
 } from '@lec/core';
 import {
   Banner,
@@ -421,6 +422,16 @@ export function ShieldedPanel({
       return null;
     }
   })();
+  // Phase 9 Wave 2B — Total Shielded In (t→z) formatted in LEC (real table sum).
+  const totalInLemText = (() => {
+    const raw = status?.total_shielded_in_lem;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+    try {
+      return `${formatLem(BigInt(raw))} LEC`;
+    } catch {
+      return null;
+    }
+  })();
   return (
     <SectionCard
       title={fa ? 'استخر محرمانه BN254 Groth16 (/v1/shielded/status)' : 'Shielded pool — BN254 Groth16 (/v1/shielded/status)'}
@@ -560,6 +571,28 @@ export function ShieldedPanel({
               label="shielded_leaf_count"
               value={typeof status.shielded_leaf_count === 'number' ? <Mono>{status.shielded_leaf_count}</Mono> : dash}
             />
+            <StatTile
+              testId="shielded-total-in"
+              label="total_shielded_in_lem"
+              value={totalInLemText !== null ? <Mono>{totalInLemText}</Mono> : <PlainDash />}
+            />
+            <StatTile
+              testId="shielded-p2s-count"
+              label="public_to_shielded_count"
+              value={typeof status.public_to_shielded_count === 'number' ? <Mono>{status.public_to_shielded_count}</Mono> : <PlainDash />}
+            />
+            <StatTile
+              testId="shielded-pending-shield-count"
+              label="shield_pending_count"
+              value={typeof status.shield_pending_count === 'number' ? <Mono>{status.shield_pending_count}</Mono> : <PlainDash />}
+            />
+            <StatTile
+              testId="shielded-shield-last-height"
+              label="shield_last_height"
+              value={
+                typeof status.shield_last_height === 'number' ? <Mono>{status.shield_last_height}</Mono> : <PlainDash />
+              }
+            />
           </div>
           <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]">
             <div className="text-fg3">shielded_note_root</div>
@@ -620,6 +653,144 @@ export function ShieldedPanel({
                 : 'The real BN254 Groth16 verifier is live on-chain (pinned vk2/vk8, single-party testnet setup — NOT a mainnet MPC ceremony). Proofs are not generated in this browser; every submitted LECS1 is re-verified at the edge through the Groth16 gate.'}
             </span>
           </Banner>
+        </>
+      )}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 9 Wave 2B — `Shielded Pool Turnstile` card (/v1/shielded/status + /v1/value-pools)
+// Honest directional counters derived ONLY from real tracked tables (never the schedule
+// projection). Green `OK · conserved` iff `turnstile_ok === true`; red `TURNSTILE VIOLATION`
+// alert when `turnstile_violation === true` (pool < 0) or `turnstile_ok === false`.
+// ---------------------------------------------------------------------------------------------
+
+function parseLemSigned(v: string | number | null | undefined): bigint | null {
+  if (typeof v === 'string' && /^-?\d+$/.test(v)) {
+    try {
+      return BigInt(v);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+  return null;
+}
+
+export function TurnstileCard({
+  status,
+  pools,
+  errorCode = null,
+  lang = 'en',
+  onRetry,
+}: {
+  status: ShieldedStatusResponse | null;
+  pools: ValuePools | null;
+  errorCode?: string | null;
+  lang?: Lang;
+  onRetry?: () => void;
+}) {
+  const fa = lang === 'fa';
+  const pick = <T,>(a: T | undefined, b: T | undefined): T | undefined => (a !== undefined ? a : b);
+  const totalIn = pick(status?.total_shielded_in_lem, pools?.total_shielded_in_lem);
+  const faucetMinted = pick(status?.shielded_faucet_minted_lem, pools?.shielded_faucet_minted_lem);
+  const totalOut = pick(status?.total_unshielded_out_lem, pools?.total_unshielded_out_lem);
+  const poolBalance = pick(status?.shielded_pool_supply_lem, pools?.shielded_pool_supply_lem);
+  const shieldCount = pick(status?.public_to_shielded_count, pools?.public_to_shielded_count) ?? pick(status?.shield_tx_count, pools?.shield_tx_count);
+  const turnstileOk = pick(status?.turnstile_ok, pools?.turnstile_ok);
+  const violationFlag = pick(status?.turnstile_violation, pools?.turnstile_violation);
+  const rootV1 = pick(status?.turnstile_root_v1, pools?.turnstile_root_v1);
+  const loaded = status !== null || pools !== null;
+
+  const poolBig = parseLemSigned(poolBalance);
+  const poolNegative = poolBig !== null && poolBig < 0n;
+  const isViolation = violationFlag === true || poolNegative || turnstileOk === false;
+  const isOk = !isViolation && turnstileOk === true;
+
+  const lecValue = (v: string | number | undefined): string | null => {
+    const b = parseLemSigned(v);
+    if (b === null) return null;
+    return `${b.toString().startsWith('-') ? '-' : ''}${formatLem(b < 0n ? -b : b)}`;
+  };
+  const tileValue = (v: string | number | undefined) => {
+    const text = lecValue(v);
+    return text !== null ? <Mono>{text} LEC</Mono> : <UnknownDash />;
+  };
+
+  return (
+    <SectionCard
+      title={fa ? 'Shielded Pool Turnstile — گردش ارزش استخر محرمانه' : 'Shielded Pool Turnstile'}
+      subtitle={
+        fa
+          ? 'شمارنده‌های جهت‌دار واقعی از جدول‌های زنجیره (t→z / z→t) و تراز بقای ارزش — نه پیش‌بینی زمان‌بندی'
+          : 'Real directional counters from on-chain tables (t→z / z→t) and value conservation — never the schedule projection'
+      }
+      testId="turnstile-panel"
+      actions={
+        <StatusPill tone={isOk ? 'ok' : isViolation ? 'danger' : 'neutral'} dot testId="turnstile-status">
+          {isOk ? (fa ? 'OK · محفوظ' : 'OK · conserved') : isViolation ? 'TURNSTILE VIOLATION' : loaded ? (fa ? 'نامعلوم' : 'unknown') : fa ? 'در حال خواندن' : 'loading'}
+        </StatusPill>
+      }
+    >
+      {!loaded ? (
+        <EmptyFailClosedState
+          code={errorCode ?? 'E-0404'}
+          lang={lang}
+          onRetry={onRetry}
+          testId="turnstile-fail-closed"
+          description={
+            fa
+              ? 'وضعیت استخر محرمانه یا value-pools در دسترس نیست — هیچ عددی ساخته نشد.'
+              : 'Shielded status / value-pools are unavailable — nothing was invented.'
+          }
+        />
+      ) : (
+        <>
+          {isViolation ? (
+            <div
+              role="alert"
+              data-testid="turnstile-violation"
+              className="mb-3 rounded-card border border-danger/60 bg-danger/10 p-3 text-xs font-semibold leading-5 text-danger"
+            >
+              TURNSTILE VIOLATION — {fa
+                ? 'موجودی استخر محرمانه منفی است یا ارزش کل محفوظ نمانده. به این زنجیره اعتماد نکن.'
+                : 'the shielded pool balance is negative or the tracked value is not conserved. Do not trust this chain.'}
+            </div>
+          ) : null}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" data-testid="turnstile-values">
+            <StatTile testId="turnstile-in" label={fa ? 'کل ورودی Shield (t→z)' : 'Total Shielded In (t→z)'} value={tileValue(totalIn)} />
+            <StatTile testId="turnstile-faucet-minted" label={fa ? 'Mint فاست محرمانه' : 'Faucet Shielded Minted'} value={tileValue(faucetMinted)} />
+            <StatTile testId="turnstile-out" label={fa ? 'کل خروجی Unshield (z→t)' : 'Total Unshielded Out (z→t)'} value={tileValue(totalOut)} />
+            <StatTile testId="turnstile-balance" label={fa ? 'موجودی فعلی استخر (in − out)' : 'Current Pool Balance (in − out)'} value={tileValue(poolBalance)} />
+            <StatTile
+              testId="turnstile-shield-count"
+              label={fa ? 'تراکنش‌های پابلیک → پرایوت' : 'Public → Shielded Txs'}
+              value={typeof shieldCount === 'number' ? <Mono>{shieldCount}</Mono> : <UnknownDash />}
+            />
+            <StatTile
+              testId="turnstile-ok-flag"
+              label="turnstile_ok"
+              value={typeof turnstileOk === 'boolean' ? <Mono>{turnstileOk ? 'true' : 'false'}</Mono> : <UnknownDash />}
+            />
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-fg3" data-testid="turnstile-formula">
+            {fa
+              ? 'تراز: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance'
+              : 'Balance: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance'}
+          </p>
+          {typeof rootV1 === 'string' && /^[0-9a-fA-F]{64}$/.test(rootV1) ? (
+            <div className="mt-2 rounded-field border border-borderSubtle bg-canvas p-2 text-[11px]">
+              <div className="text-fg3">turnstile_root_v1</div>
+              <CopyHash
+                value={rootV1}
+                lang={lang}
+                truncate={{ head: 12, tail: 8 }}
+                testId="turnstile-root-v1"
+                buttonTestId="turnstile-root-v1-copy"
+              />
+            </div>
+          ) : null}
         </>
       )}
     </SectionCard>

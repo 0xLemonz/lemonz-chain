@@ -6,7 +6,8 @@
  *   GET  /v1/tip
  *   GET  /v1/status
  *   POST /v1/submit                 (P0-04 pre-verify weight gate → 413 E-1112)
- *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate)
+ *   POST /v1/block                  (LEC-Light-PoW + LWMA + timestamp + shape gate + Groth16 gate;
+ *                                    LECBLK3 shielded bundles are re-verified through the shielded gate)
  *   GET  /v1/pow                    (LWMA window + expected next target for miners)
  *   GET  /v1/compact?start&count     (compact block feed for the explorer, count ≤ 64)
  *   GET  /v1/subtrees?pool&start&count (wallet subtree grafting page, count ≤ 64)
@@ -96,14 +97,18 @@ import {
 import {
   SHIELDED_CIRCUIT_VERSION,
   SHIELDED_DOMAIN_ID,
+  SHIELDED_MAX_ACTION_WEIGHT,
   SHIELDED_MAX_BUNDLE_BYTES,
+  SHIELDED_MAX_BUNDLES_PER_BLOCK,
   SHIELDED_SETUP_LABEL,
   SHIELDED_VK2_PIN,
   SHIELDED_VK8_PIN,
   ShieldedVerifier,
+  checkShieldedPolicy,
   hasShieldedMagic,
   parseShieldedBundle,
   shieldedGateError,
+  type ParsedShieldedBundle,
 } from './shielded-v1';
 import { EMPTY_ROOT_BN254_HEX } from './poseidon-bn254';
 import {
@@ -1023,7 +1028,7 @@ interface PowWindowBody {
   window: Array<{ height: number; timestamp: number; target: string }>;
   mempool: { verified_pending: number; oldest_received_at: number | null };
   consecutive_empty_blocks: number;
-  pending?: { public_hex: string[]; public_count: number };
+  pending?: { public_hex: string[]; public_count: number; shielded_hex?: string[]; shielded_count?: number };
 }
 
 /**
@@ -1225,6 +1230,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/turnstile' ||
           path === '/v1/fee-schedule' ||
           path === '/v1/shielded/params' ||
+          path === '/v1/shielded/status' ||
           path === '/v1/public/account' ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
@@ -1421,6 +1427,21 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+    // ---- GET /v1/shielded/status — live shielded chain + mempool status (Phase 8B Wave 3) ----
+    if (method === 'GET' && path === '/v1/shielded/status') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const r = await doRpc(env, '/internal/shielded/status');
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify({ ...(r.body as Record<string, unknown>), ok: true });
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
     if (method === 'POST' && path === '/v1/faucet') {
       // Quota-state fast-fail (steering #649–#651): when the node is not in `ok` load
@@ -1778,8 +1799,11 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         tip_target: wt.tip.tip_target,
         expected_target: expectedTarget.toString(),
         // Phase 8 Wave 2A: verified pending LECT1 txs to pack into a LECBLK2 block.
+        // Phase 8B Wave 3: verified pending LECS1 shielded bundles (≤ 2, weight ≤ 8)
+        // to pack into a LECBLK3 block.
         pending: {
           public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
+          shielded_hex: Array.isArray(wt.pending?.shielded_hex) ? wt.pending.shielded_hex : [],
         },
         ts: now,
       };
@@ -1886,6 +1910,31 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         const sig = await verifyLect1Signatures(tx);
         if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: public tx ${i} ${sig.reason ?? 'Ed25519 signature invalid'}`);
       }
+      // Phase 8B Wave 3 — LECBLK3 shielded bundles: strict `LECS1` parse (already run by
+      // `parseBlockWire`) + policy (`domain_id`, canonical `< q`, Σ value_balance == fee)
+      // + block-wide weight cap, BEFORE any DO write or proof work.
+      const shieldedRaw = block.shieldedBundles ?? [];
+      if (shieldedRaw.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError(
+          'E-1112',
+          `block carries ${shieldedRaw.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+        );
+      }
+      const parsedShielded: ParsedShieldedBundle[] = [];
+      let shieldedWeight = 0;
+      for (let i = 0; i < shieldedRaw.length; i++) {
+        const sb = parseShieldedBundle(shieldedRaw[i]!);
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        parsedShielded.push(sb);
+        shieldedWeight += sb.actionWeight;
+      }
+      if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          'E-1112',
+          `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+        );
+      }
       const activeVersion = Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
       for (const b of parsedBundles) {
         if (b.circuitVersion !== activeVersion) {
@@ -1925,7 +1974,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         nowSec: nowOf(env),
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length + publicTxsRaw.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShielded.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -1942,6 +1991,29 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           const b = parsedBundles[i]!;
           const ok = rv.kind === 'custom' ? await rv.fn(b) : await rv.verifier.verifyBundle(b);
           if (!ok) throw new LecError('E-1103', `PROOF_INVALID: Groth16 gate rejected bundle ${i} of the block`);
+        }
+      }
+      // Phase 8B Wave 3 — every `LECS1` shielded bundle in a LECBLK3 block is
+      // re-verified at the edge through the real `lec-groth16-gate.wasm` shielded
+      // verifier (`ShieldedVerifier`, pinned `vk2_shielded` / `vk8_shielded`). A miner's
+      // word that a proof is valid is NEVER trusted.
+      if (parsedShielded.length > 0) {
+        // Anchor history first: fail-fast 422 BAD_ANCHOR before any pairing work.
+        const anchorRes = await doRpc(env, '/internal/shielded/anchor-check', {
+          method: 'POST',
+          body: { anchors: parsedShielded.flatMap((sb) => sb.actions.map((a) => toHex(a.anchor))) },
+        });
+        if (anchorRes.status !== 200) throw mapDoError(anchorRes);
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === 'failed') {
+          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === 'none') {
+          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
+        }
+        for (let i = 0; i < parsedShielded.length; i++) {
+          const gateResult = srv.verifier.verifyBundle(parsedShielded[i]!);
+          if (!gateResult.ok) throw shieldedGateError(gateResult);
         }
       }
       const writeLease = await quota.acquire('rows_written');
@@ -1963,6 +2035,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
             header_hex: toHex(block.headerBytes),
             bundles: block.bundles.map((b) => ({ bytes_hex: toHex(b), proofVerified: true })),
             public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
+            shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
             qc: null,
             transition: null,
           },

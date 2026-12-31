@@ -46,6 +46,13 @@ import {
   type LoadState,
 } from './types';
 import {
+  SHIELDED_MAX_ACTION_WEIGHT,
+  SHIELDED_MAX_BUNDLE_BYTES,
+  SHIELDED_MAX_BUNDLES_PER_BLOCK,
+  hasShieldedMagic,
+  parseShieldedBundle,
+} from './shielded-v1';
+import {
   assertAllowedRegistryUrl,
   selectWorkNode,
   shouldFailover,
@@ -92,6 +99,8 @@ export interface WorkInfo {
   tip_target?: string;
   /** Phase 8 Wave 2A: decoded pending LECT1 txs to pack into a LECBLK2 block. */
   pendingPublic?: Uint8Array[];
+  /** Phase 8B Wave 3: validated pending LECS1 shielded bundles (≤ 2, weight ≤ 8) to pack into a LECBLK3 block. */
+  pendingShielded?: Uint8Array[];
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -209,6 +218,39 @@ export function parseWorkBody(
       if (out.length > 0) pendingPublic = out;
     }
   }
+  // Phase 8B Wave 3: optional `pending.shielded_hex` — verified LECS1 shielded
+  // bundles. Cheap shape gate: valid hex, ≤ SHIELDED_MAX_BUNDLE_BYTES, LECS1 magic,
+  // strict parse, ≤ 2 bundles and total action weight ≤ 8 (first-fit, in order).
+  let pendingShielded: Uint8Array[] | undefined;
+  if (pend !== null && typeof pend === 'object' && !Array.isArray(pend)) {
+    const arr = (pend as Record<string, unknown>).shielded_hex;
+    if (Array.isArray(arr)) {
+      const out: Uint8Array[] = [];
+      let weight = 0;
+      for (const item of arr.slice(0, 16)) {
+        if (out.length >= SHIELDED_MAX_BUNDLES_PER_BLOCK) break;
+        if (typeof item !== 'string' || item.length < 2 || item.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        if (item.length / 2 > SHIELDED_MAX_BUNDLE_BYTES) continue;
+        let bytes: Uint8Array;
+        try {
+          bytes = fromHex(item);
+        } catch {
+          continue;
+        }
+        if (!hasShieldedMagic(bytes)) continue;
+        let actionWeight: number;
+        try {
+          actionWeight = parseShieldedBundle(bytes).actionWeight;
+        } catch {
+          continue;
+        }
+        if (weight + actionWeight > SHIELDED_MAX_ACTION_WEIGHT) continue;
+        weight += actionWeight;
+        out.push(bytes);
+      }
+      if (out.length > 0) pendingShielded = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -231,6 +273,7 @@ export function parseWorkBody(
     expected_target: b.expected_target,
     ...(tip_target !== undefined ? { tip_target } : {}),
     ...(pendingPublic ? { pendingPublic } : {}),
+    ...(pendingShielded ? { pendingShielded } : {}),
   };
 }
 
@@ -649,7 +692,12 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
       };
     }
     const minedHeader: LightPowHeader = { ...header, nonce: solve.nonce };
-    const wire = encodeBlockWire(minedHeader, [], work.pendingPublic ?? []);
+    const wire = encodeBlockWire(
+      minedHeader,
+      [],
+      work.pendingPublic ?? [],
+      work.pendingShielded ?? [],
+    );
     const post = await postBlock(new URL(node.card.url).origin, wire, deps.minerId, {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     });

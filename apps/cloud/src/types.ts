@@ -122,6 +122,13 @@ export const PUBLIC_MEMPOOL_CAP = 256;
 export const PUBLIC_BLOCK_MAX_TXS = 8;
 /** Second-generation block wire magic carrying `LECT1` public txs after the bundles. */
 export const LECBLK2_MAGIC = 'LECBLK2';
+/**
+ * Phase 8B Wave 3 — third-generation block wire magic: `LECBLK2` body followed by the
+ * `LECS1` shielded bundle section (`shielded_count(u8) | (u32 len | LECS1)*`). Emitted
+ * only when a block carries at least one shielded bundle; `LECBLK1`/`LECBLK2` stay
+ * byte-identical for every block without one.
+ */
+export const LECBLK3_MAGIC = 'LECBLK3';
 export const PUBLIC_UTXO_ROOT_DOMAIN = 'LEC_PUBLIC_UTXO_ROOT_V1\0';
 /** Binary domain tag for the LECT1 signing digest (NUL-terminated, never JSON). */
 export const LECT1_SIGHASH_DOMAIN = 'LECT1_SIGN_V1\0';

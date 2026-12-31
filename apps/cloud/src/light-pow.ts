@@ -37,6 +37,7 @@ import { blake3, Blake3Hasher } from './blake3';
 import { fromHex, toHex, utf8Encode } from './crypto';
 import {
   LECBLK2_MAGIC,
+  LECBLK3_MAGIC,
   LECT1_MAX_TX_BYTES,
   LecError,
   MAX_BLOCK_BYTES,
@@ -44,6 +45,12 @@ import {
   MAX_TX_BODY_BYTES,
   PUBLIC_BLOCK_MAX_TXS,
 } from './types';
+import {
+  SHIELDED_MAX_ACTION_WEIGHT,
+  SHIELDED_MAX_BUNDLE_BYTES,
+  SHIELDED_MAX_BUNDLES_PER_BLOCK,
+  parseShieldedBundle,
+} from './shielded-v1';
 
 // ───────────────────────────── Locked constants ─────────────────────────────
 
@@ -568,13 +575,25 @@ export interface ParsedBlockWire {
   bundles: Uint8Array[];
   /** `LECT1` public txs (empty for LECBLK1 blocks). */
   publicTxs: Uint8Array[];
-  /** 1 = `LECBLK1`, 2 = `LECBLK2`. */
-  wireVersion: 1 | 2;
+  /** `LECS1` shielded bundles (empty for LECBLK1/LECBLK2 blocks). */
+  shieldedBundles: Uint8Array[];
+  /** `Σ actionWeight` of the shielded bundles (0 when none; always ≤ 8). */
+  shieldedWeight: number;
+  /** 1 = `LECBLK1`, 2 = `LECBLK2`, 3 = `LECBLK3` (public + shielded). */
+  wireVersion: 1 | 2 | 3;
   totalBytes: number;
 }
 
 const MAGIC_BYTES = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 const MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
+const MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
+
+function magicMatches(bytes: Uint8Array, magic: readonly number[]): boolean {
+  for (let i = 0; i < magic.length; i++) {
+    if (bytes[i] !== magic[i]) return false;
+  }
+  return true;
+}
 
 /**
  * Parse the canonical block wire:
@@ -582,8 +601,16 @@ const MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
  *   LECBLK1: `"LECBLK1"(7) | header(316) | bundle_count(u8 ≤ 2) | (u32 LE len | bundle)* | u32 LE total_len`
  *   LECBLK2: `"LECBLK2"(7) | header(316) | bundle_count(u8 ≤ 2) | (u32 LE len | bundle)* |
  *             public_count(u8 ≤ 8) | (u32 LE len | LECT1)* | u32 LE total_len`
+ *   LECBLK3: `"LECBLK3"(7) | header(316) | bundle_count(u8 ≤ 2) | (u32 LE len | bundle)* |
+ *             public_count(u8 ≤ 8) | (u32 LE len | LECT1)* |
+ *             shielded_count(u8 ∈ [1, 2]) | (u32 LE len | LECS1)* | u32 LE total_len`
  *
- * LECBLK1 stays byte-identical for blocks without public txs.
+ * LECBLK1 stays byte-identical for blocks without public txs, LECBLK2 stays
+ * byte-identical for public-only blocks; `LECBLK3` is emitted ONLY when the block
+ * carries at least one `LECS1` shielded bundle, and a `LECBLK3` with zero shielded
+ * bundles is rejected as a non-canonical encoding. Every `LECS1` bundle is run through
+ * `parseShieldedBundle` (magic, exact length, trailer, canonical `< q` scalars,
+ * `fee_lem < q`) and the block-wide shielded action weight must stay ≤ 8.
  */
 export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   if (bytes.length > MAX_BLOCK_BYTES) {
@@ -592,19 +619,15 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
   if (bytes.length < CLOUD_BLOCK_MIN_BYTES) {
     throw new LecError('E-1103', `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
   }
-  let v2 = true;
-  for (let i = 0; i < MAGIC_BYTES_V2.length; i++) {
-    if (bytes[i] !== MAGIC_BYTES_V2[i]) {
-      v2 = false;
-      break;
-    }
-  }
-  if (!v2) {
-    for (let i = 0; i < MAGIC_BYTES.length; i++) {
-      if (bytes[i] !== MAGIC_BYTES[i]) {
-        throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1 or LECBLK2');
-      }
-    }
+  let wireVersion: 1 | 2 | 3;
+  if (magicMatches(bytes, MAGIC_BYTES_V3)) {
+    wireVersion = 3;
+  } else if (magicMatches(bytes, MAGIC_BYTES_V2)) {
+    wireVersion = 2;
+  } else if (magicMatches(bytes, MAGIC_BYTES)) {
+    wireVersion = 1;
+  } else {
+    throw new LecError('E-1103', 'BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2 or LECBLK3');
   }
   const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
   const header = decodeLightPowHeader(headerBytes);
@@ -638,8 +661,10 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
     cursor += len;
   }
   const publicTxs: Uint8Array[] = [];
-  if (v2) {
-    if (cursor + 1 > trailerOff) throw new LecError('E-1103', 'BLOCK_WIRE: missing public_count in LECBLK2 body');
+  if (wireVersion >= 2) {
+    if (cursor + 1 > trailerOff) {
+      throw new LecError('E-1103', `BLOCK_WIRE: missing public_count in ${wireVersion === 3 ? 'LECBLK3' : 'LECBLK2'} body`);
+    }
     const publicCount = bytes[cursor++]!;
     if (publicCount > PUBLIC_BLOCK_MAX_TXS) {
       throw new LecError(
@@ -661,24 +686,81 @@ export function parseBlockWire(bytes: Uint8Array): ParsedBlockWire {
       cursor += len;
     }
   }
+  const shieldedBundles: Uint8Array[] = [];
+  let shieldedWeight = 0;
+  if (wireVersion === 3) {
+    if (cursor + 1 > trailerOff) throw new LecError('E-1103', 'BLOCK_WIRE: missing shielded_count in LECBLK3 body');
+    const shieldedCount = bytes[cursor++]!;
+    if (shieldedCount === 0) {
+      throw new LecError(
+        'E-1103',
+        'BLOCK_WIRE: non-canonical LECBLK3 with zero shielded bundles (encode public-only blocks as LECBLK2)',
+      );
+    }
+    if (shieldedCount > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+      throw new LecError(
+        'E-1112',
+        `block carries ${shieldedCount} shielded bundles; max ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+      );
+    }
+    for (let i = 0; i < shieldedCount; i++) {
+      if (cursor + 4 > trailerOff) {
+        throw new LecError('E-1103', `BLOCK_WIRE: truncated shielded bundle length at index ${i}`);
+      }
+      const len = dv.getUint32(cursor, true);
+      cursor += 4;
+      if (len > SHIELDED_MAX_BUNDLE_BYTES) {
+        throw new LecError(
+          'E-1106',
+          `PAYLOAD_TOO_LARGE: shielded bundle ${i} is ${len} B > ${SHIELDED_MAX_BUNDLE_BYTES} B`,
+        );
+      }
+      if (len === 0 || cursor + len > trailerOff) {
+        throw new LecError('E-1103', `BLOCK_WIRE: shielded bundle ${i} length ${len} overruns the block body`);
+      }
+      const rawShielded = bytes.slice(cursor, cursor + len);
+      cursor += len;
+      // Strict `LECS1` decode: magic, exact length/trailer, canonical `< q` scalars.
+      const parsedShielded = parseShieldedBundle(rawShielded);
+      shieldedWeight += parsedShielded.actionWeight;
+      if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          'E-1112',
+          `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+        );
+      }
+      shieldedBundles.push(rawShielded);
+    }
+  }
   if (cursor !== trailerOff) {
     throw new LecError(
       'E-1103',
       `BLOCK_WIRE: ${trailerOff - cursor} trailing byte(s) between txs and trailer`,
     );
   }
-  return { header, headerBytes, bundles, publicTxs, wireVersion: v2 ? 2 : 1, totalBytes: bytes.length };
+  return {
+    header,
+    headerBytes,
+    bundles,
+    publicTxs,
+    shieldedBundles,
+    shieldedWeight,
+    wireVersion,
+    totalBytes: bytes.length,
+  };
 }
 
 /**
- * Encode a block into canonical wire bytes. With no public txs this emits the
- * exact legacy `LECBLK1` layout (byte-identical to previous releases); with
- * public txs it emits `LECBLK2`.
+ * Encode a block into canonical wire bytes:
+ *  - no public txs and no shielded bundles ⇒ exact legacy `LECBLK1` layout (byte-identical);
+ *  - public txs only ⇒ `LECBLK2` (byte-identical);
+ *  - at least one shielded bundle ⇒ `LECBLK3` carrying both public txs and shielded bundles.
  */
 export function encodeBlockWire(
   header: LightPowHeader,
   bundles: readonly Uint8Array[],
   publicTxs: readonly Uint8Array[] = [],
+  shieldedBundles: readonly Uint8Array[] = [],
 ): Uint8Array {
   if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
@@ -689,9 +771,32 @@ export function encodeBlockWire(
   if (publicTxs.length > PUBLIC_BLOCK_MAX_TXS) {
     throw new LecError('E-1112', `block carries ${publicTxs.length} public txs; max ${PUBLIC_BLOCK_MAX_TXS}`);
   }
+  if (shieldedBundles.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+    throw new LecError(
+      'E-1112',
+      `block carries ${shieldedBundles.length} shielded bundles; max ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+    );
+  }
+  let shieldedWeight = 0;
+  for (const sb of shieldedBundles) {
+    if (sb.length > SHIELDED_MAX_BUNDLE_BYTES) {
+      throw new LecError(
+        'E-1106',
+        `PAYLOAD_TOO_LARGE: shielded bundle is ${sb.length} B > ${SHIELDED_MAX_BUNDLE_BYTES} B`,
+      );
+    }
+    // Strict `LECS1` decode (also rejects non-canonical `< q` scalars / bad trailers).
+    shieldedWeight += parseShieldedBundle(sb).actionWeight;
+    if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+      throw new LecError(
+        'E-1112',
+        `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+      );
+    }
+  }
   const headerBytes = encodeLightPowHeader(header);
-  const isV2 = publicTxs.length > 0;
-  let total = CLOUD_BLOCK_MIN_BYTES + (isV2 ? 1 : 0);
+  const version: 1 | 2 | 3 = shieldedBundles.length > 0 ? 3 : publicTxs.length > 0 ? 2 : 1;
+  let total = CLOUD_BLOCK_MIN_BYTES + (version >= 2 ? 1 : 0) + (version === 3 ? 1 : 0);
   for (const b of bundles) {
     if (b.length > MAX_TX_BODY_BYTES) {
       throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: bundle is ${b.length} B > ${MAX_TX_BODY_BYTES} B`);
@@ -704,11 +809,14 @@ export function encodeBlockWire(
     }
     total += 4 + p.length;
   }
+  for (const s of shieldedBundles) {
+    total += 4 + s.length;
+  }
   if (total > MAX_BLOCK_BYTES) {
     throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: block is ${total} B > ${MAX_BLOCK_BYTES} B`);
   }
   const out = new Uint8Array(total);
-  out.set(isV2 ? MAGIC_BYTES_V2 : MAGIC_BYTES, 0);
+  out.set(version === 3 ? MAGIC_BYTES_V3 : version === 2 ? MAGIC_BYTES_V2 : MAGIC_BYTES, 0);
   out.set(headerBytes, CLOUD_BLOCK_MAGIC_BYTES);
   let o = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
   out[o++] = bundles.length;
@@ -719,13 +827,22 @@ export function encodeBlockWire(
     out.set(b, o);
     o += b.length;
   }
-  if (isV2) {
+  if (version >= 2) {
     out[o++] = publicTxs.length;
     for (const p of publicTxs) {
       dv.setUint32(o, p.length, true);
       o += 4;
       out.set(p, o);
       o += p.length;
+    }
+  }
+  if (version === 3) {
+    out[o++] = shieldedBundles.length;
+    for (const s of shieldedBundles) {
+      dv.setUint32(o, s.length, true);
+      o += 4;
+      out.set(s, o);
+      o += s.length;
     }
   }
   dv.setUint32(o, total, true);

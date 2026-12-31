@@ -94,6 +94,19 @@ import {
   type PinnedCircuitKey,
 } from './verifier';
 import {
+  SHIELDED_CIRCUIT_VERSION,
+  SHIELDED_DOMAIN_ID,
+  SHIELDED_MAX_BUNDLE_BYTES,
+  SHIELDED_SETUP_LABEL,
+  SHIELDED_VK2_PIN,
+  SHIELDED_VK8_PIN,
+  ShieldedVerifier,
+  hasShieldedMagic,
+  parseShieldedBundle,
+  shieldedGateError,
+} from './shielded-v1';
+import { EMPTY_ROOT_BN254_HEX } from './poseidon-bn254';
+import {
   EdgeQuotaClient,
   loadHeaderValue,
   nextUtcMidnight,
@@ -457,6 +470,7 @@ export function resetAllIsolateState(): void {
   currentQuotaEnvs.clear();
   bucketSets.clear();
   verifierCache.clear();
+  shieldedVerifierCache.clear();
   selfRegistryCache = null;
   resetSigningKeyCache();
 }
@@ -676,6 +690,51 @@ export function resetVerifierForTest(env: WorkerEnv): void {
   const key = verifierCacheKey(env);
   if (key === null) verifierCache.clear();
   else verifierCache.delete(key);
+}
+
+// ───────────────────────────── Shielded (`LECS1`) verifier resolution (Phase 8B Wave 2) ─────────────────────────────
+
+export type ResolvedShieldedVerifier =
+  | { kind: 'wasm'; verifier: ShieldedVerifier }
+  | { kind: 'failed'; message: string }
+  | { kind: 'none' };
+
+const shieldedVerifierCache = new Map<string, Promise<ResolvedShieldedVerifier>>();
+
+function shieldedVerifierCacheKey(env: WorkerEnv): string | null {
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return null;
+  return `${isolateKeyOf(env)}|mod=${wasmModuleId(mod)}|shielded-v1`;
+}
+
+/**
+ * Resolve the dedicated shielded `lec-groth16-gate` verifier (embedded pinned
+ * `vk2_shielded.bin` / `vk8_shielded.bin`, circuit version 1, 9 / 33 inputs).
+ * Fail-closed: a missing wasm module ⇒ `none` (503 E-1114 on `LECS1` submit).
+ */
+export function resolveShieldedVerifier(env: WorkerEnv): Promise<ResolvedShieldedVerifier> {
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return Promise.resolve({ kind: 'none' });
+  const key = shieldedVerifierCacheKey(env)!;
+  let cached = shieldedVerifierCache.get(key);
+  if (!cached) {
+    cached = (async (): Promise<ResolvedShieldedVerifier> => {
+      try {
+        const verifier = await ShieldedVerifier.create(mod);
+        return { kind: 'wasm', verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: 'shielded_verifier_unavailable', message }));
+        return { kind: 'failed', message };
+      }
+    })();
+    if (shieldedVerifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = shieldedVerifierCache.keys().next().value;
+      if (oldest !== undefined) shieldedVerifierCache.delete(oldest);
+    }
+    shieldedVerifierCache.set(key, cached);
+  }
+  return cached;
 }
 
 // ───────────────────────────── Headers ─────────────────────────────
@@ -1165,6 +1224,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/value-pools' ||
           path === '/v1/turnstile' ||
           path === '/v1/fee-schedule' ||
+          path === '/v1/shielded/params' ||
           path === '/v1/public/account' ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
@@ -1326,6 +1386,16 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
+        shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+        shielded_domain_id: SHIELDED_DOMAIN_ID,
+        shielded_setup_label: SHIELDED_SETUP_LABEL,
+        vk2_shielded_sha256: SHIELDED_VK2_PIN,
+        vk8_shielded_sha256: SHIELDED_VK8_PIN,
+        empty_root_bn254: EMPTY_ROOT_BN254_HEX,
+        shielded_note_tree_size: s.shielded_note_tree_size ?? 0,
+        shielded_note_root: s.shielded_note_root ?? EMPTY_ROOT_BN254_HEX,
+        shielded_nullifier_count: s.shielded_nullifier_count ?? 0,
+        shielded_valid_anchor_count: s.shielded_valid_anchor_count ?? 0,
         faucet_drip_total_lem: s.faucet_drip_total_lem ?? 0,
         faucet: faucetStatusSummary(
           env,
@@ -1339,7 +1409,19 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
 
-    // ---- POST /v1/faucet — testnet-only drip (opt-in gate already checked above) ----
+    // ---- GET /v1/shielded/params — pinned shielded circuit / poseidon / NCT params ----
+    if (method === 'GET' && path === '/v1/shielded/params') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, '/internal/shielded/params');
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
     if (method === 'POST' && path === '/v1/faucet') {
       // Quota-state fast-fail (steering #649–#651): when the node is not in `ok` load
       // state, faucet claims answer 503 E-1102 IMMEDIATELY — before the body is read or
@@ -1513,6 +1595,45 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         }
       }
       const buf = await readBodyCapped(request, MAX_TX_BODY_BYTES);
+      // Phase 8B Wave 2 — magic dispatch: real shielded BN254 Groth16 bundles
+      // (magic "LECS1") are verified through the dedicated `lec-groth16-gate.wasm`
+      // shielded verifier (embedded `vk2_shielded.bin` / `vk8_shielded.bin`).
+      if (hasShieldedMagic(buf)) {
+        if (buf.length > SHIELDED_MAX_BUNDLE_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: shielded bundle ${buf.length} B exceeds ${SHIELDED_MAX_BUNDLE_BYTES} B`);
+        }
+        const sb = parseShieldedBundle(buf);
+        // 1) canonical anchor history pre-check (422 BAD_ANCHOR before any proof work).
+        const anchorRes = await doRpc(env, '/internal/shielded/anchor-check', {
+          method: 'POST',
+          body: { anchors: sb.actions.map((a) => toHex(a.anchor)) },
+        });
+        if (anchorRes.status !== 200) throw mapDoError(anchorRes);
+        // 2) real Groth16 proof through the wasm gate (policy + pairing check).
+        const srv = await resolveShieldedVerifier(env);
+        if (srv.kind === 'failed') {
+          throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv.message}`);
+        }
+        if (srv.kind === 'none') {
+          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded proof verifier configured');
+        }
+        const gateResult = srv.verifier.verifyBundle(sb);
+        if (!gateResult.ok) throw shieldedGateError(gateResult);
+        // 3) enqueue in ChainDO (nullifier double-spend / pending reservation checks).
+        const writeLease = await quota.acquire('rows_written');
+        if (!writeLease.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+        }
+        quota.consume('rows_written', 2);
+        const r = await doRpc(env, '/internal/submit-shielded', {
+          method: 'POST',
+          body: { bytes_hex: toHex(buf), verified: true, nowSec: nowOf(env) },
+        });
+        if (r.status !== 202 && r.status !== 200) throw mapDoError(r);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse(202, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+      }
       // Phase 8 Wave 2A — magic dispatch: LECT1 public txs (magic "LECT1") take the
       // Ed25519 path; everything else stays on the untouched LECB1 Groth16 path.
       if (hasLect1Magic(buf)) {

@@ -113,6 +113,31 @@ import {
   type StorageAdapter,
   type StorageKind,
 } from './storage-adapter';
+import {
+  EMPTY_NCT_ROOT_HEX,
+  NCT_SCHEMA_STATEMENTS,
+  appendNctLeaves,
+  computeShieldedTxid,
+  decodeNctFrontier,
+  encodeAddedNullifiers,
+  isValidAnchor,
+  loadNctState,
+  nctRootHex,
+  recordNctSubtree,
+  recordValidAnchor,
+  rollbackShieldedState,
+  snapshotNctState,
+  writeNctState,
+  type NctState,
+} from './nct';
+import {
+  SHIELDED_MAX_ACTION_WEIGHT,
+  SHIELDED_MAX_BUNDLES_PER_BLOCK,
+  checkShieldedPolicy,
+  parseShieldedBundle,
+  shieldedParamsStatic,
+  type ParsedShieldedBundle,
+} from './shielded-v1';
 
 // ───────────────────────────── ChainDO structural types ─────────────────────────────
 
@@ -434,6 +459,11 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     note_root TEXT PRIMARY KEY,
     height INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  // Phase 8B Wave 2 — real depth-32 Poseidon1-BN254 NCT tables (nct_frontier,
+  // nct_subtrees, shielded_nullifiers, valid_anchors, nct_undo, shielded_txs,
+  // shielded_pending, pending_shielded_nullifiers). Additive: blocks without
+  // shielded bundles never touch these tables (zero re-genesis for blocks 0..4).
+  ...NCT_SCHEMA_STATEMENTS,
 ];
 
 // ───────────────────────────── Chain metadata (CBOR single row) ─────────────────────────────
@@ -839,6 +869,12 @@ export interface BlockPublicTxInput {
   sigVerified: boolean;
 }
 
+export interface BlockShieldedBundleInput {
+  bytes: Uint8Array;
+  /** Attested by the edge `ShieldedVerifier` (real BN254 Groth16 gate) before the DO is called. */
+  proofVerified: boolean;
+}
+
 export interface BlockCandidateInput {
   height: number;
   hash: string;
@@ -852,6 +888,8 @@ export interface BlockCandidateInput {
   bundles: BlockBundleInput[];
   /** Phase 8 Wave 2A: LECT1 public txs carried by a LECBLK2 block. */
   publicTxs?: BlockPublicTxInput[];
+  /** Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block. */
+  shieldedBundles?: BlockShieldedBundleInput[];
   /** Pinned faucet operator pubkey (hex) resolved by the DO fetch handler from env/secrets. */
   faucetOperatorPubkey?: string | null;
   qc?: QuorumCertificate | null;
@@ -865,6 +903,10 @@ export interface AdmitBlockResult {
   actionWeight: number;
   bundleCount: number;
   publicTxCount: number;
+  /** Phase 8B Wave 2: number of `LECS1` shielded bundles admitted in this block. */
+  shieldedBundleCount: number;
+  /** Total `cm_out` leaves appended to the BN254 NCT by this block. */
+  shieldedLeafCount: number;
   qcPhase: QcPhase;
   finalized: boolean;
   finalizedEpoch: number | null;
@@ -887,6 +929,16 @@ export interface SubmitBundleResult {
   bundleKind: 2 | 8;
   actionWeight: number;
   verified: boolean;
+}
+
+export interface SubmitShieldedBundleResult {
+  ok: true;
+  txid: string;
+  state: 'accepted';
+  bundleKind: 2 | 8;
+  actionWeight: number;
+  verified: true;
+  duplicate?: boolean;
 }
 
 export interface SyncStateView {
@@ -914,6 +966,8 @@ export interface SyncBlockInput {
   /** Canonical 316-byte Light-PoW header (hex); hash/height/prev/target/nonce are read from it. */
   header_hex: string;
   bundles: Array<{ bytes_hex: string }>;
+  /** Phase 8B Wave 2: real `LECS1` shielded bundles carried by this block. */
+  shielded_bundles?: Array<{ bytes_hex: string }>;
   qc?: QuorumCertificate | null;
   transition?: ValidatorSetTransition | null;
 }
@@ -926,6 +980,7 @@ export interface SyncBlockView {
   cumulative_work: string;
   header_hex: string;
   bundles: Array<{ bytes_hex: string }>;
+  shielded_bundles?: Array<{ bytes_hex: string }>;
 }
 
 export interface SyncBranchResult {
@@ -1500,6 +1555,7 @@ export class ChainDO {
       public_utxo_supply_lem: m.public_utxo_supply_lem ?? '0',
       faucet_minted_lem: m.faucet_minted_lem ?? '0',
       public_tx_count: Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM public_txs`)?.c ?? 0),
+      ...this.getShieldedStateView(),
       ts: now,
     };
   }
@@ -1972,6 +2028,193 @@ export class ChainDO {
     });
   }
 
+  // ─────────── Phase 8B Wave 2 — real `LECS1` shielded bundles ───────────
+
+  /** Current shielded NCT state + anchor/nullifier counts (read-only). */
+  getShieldedStateView() {
+    const nct = loadNctState(this.sql);
+    const shieldedNullifiers = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_nullifiers`)?.c ?? 0,
+    );
+    const validAnchors = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM valid_anchors`)?.c ?? 0,
+    );
+    const subtrees = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM nct_subtrees`)?.c ?? 0,
+    );
+    return {
+      shielded_note_tree_size: nct.treeSize,
+      shielded_note_root: nct.rootHex,
+      shielded_nullifier_count: shieldedNullifiers,
+      shielded_valid_anchor_count: validAnchors,
+      shielded_subtree_count: subtrees,
+    };
+  }
+
+  /** Canonical anchor-history check (`BAD_ANCHOR` ⇒ 422 E-1105). */
+  checkShieldedAnchors(anchorsHex: readonly string[]): { ok: true; valid: true } {
+    for (const a of anchorsHex) {
+      if (typeof a !== 'string' || !/^[0-9a-fA-F]{64}$/.test(a)) {
+        throw new LecError('E-1103', 'SHIELDED_ANCHOR: anchor must be 32-byte hex');
+      }
+      if (!isValidAnchor(this.sql, a.toLowerCase())) {
+        throw new LecError(
+          'E-1105',
+          `BAD_ANCHOR: anchor ${a.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 },
+        );
+      }
+    }
+    return { ok: true, valid: true };
+  }
+
+  private purgeExpiredShieldedPending(now: number): void {
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE expires_at <= ?1`, now);
+    this.sql.exec(
+      `DELETE FROM shielded_pending WHERE txid NOT IN (SELECT txid FROM pending_shielded_nullifiers)
+         AND received_at < ?1`,
+      now - 3600,
+    );
+  }
+
+  /**
+   * Validate and enqueue one real `LECS1` shielded bundle (proof verified by the
+   * edge `ShieldedVerifier` through `lec-groth16-gate.wasm`).
+   *
+   *   - wire/policy re-check (`domain_id`, canonical `< q`, `Σ value_balance == fee`)
+   *   - anchor must be in canonical anchor history (`422 BAD_ANCHOR`)
+   *   - every non-zero `nf` is checked against `shielded_nullifiers` + pending
+   *     reservations (`409 NULLIFIER_SPENT`); `nf == 0` dummy actions are skipped
+   *     from the nullifier set (so a dummy bundle may be re-submitted freely)
+   */
+  submitShieldedBundle(
+    bytes: Uint8Array,
+    opts: { nowSec?: number; verified?: boolean } = {},
+  ): SubmitShieldedBundleResult {
+    const now = opts.nowSec ?? this.nowSec();
+    const bundle: ParsedShieldedBundle = parseShieldedBundle(bytes);
+    const policy = checkShieldedPolicy(bundle);
+    if (!policy.ok) throw new LecError('E-1103', policy.message);
+    if (opts.verified !== true) {
+      throw new LecError('E-1103', 'PROOF_NOT_VERIFIED: shielded bundle requires edge Groth16 verification');
+    }
+    const txidBytes = computeShieldedTxid(bytes);
+    const txidHex = toHex(txidBytes);
+    for (const a of bundle.actions) {
+      const anchorHex = toHex(a.anchor);
+      if (!isValidAnchor(this.sql, anchorHex)) {
+        throw new LecError(
+          'E-1105',
+          `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+          { httpStatus: 422 },
+        );
+      }
+    }
+    return this.ctx.storage.transactionSync(() => {
+      this.purgeExpiredShieldedPending(now);
+      // Non-zero nullifiers only (dummy actions, nf == 0, never enter seenNf/IMT).
+      const seen = new Set<string>();
+      for (const nf of policy.spendNullifiers) {
+        const hex = toHex(nf);
+        if (seen.has(hex)) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate nullifier inside shielded bundle');
+        }
+        seen.add(hex);
+        const spent = queryOne<{ nf: unknown }>(
+          this.sql,
+          `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf),
+        );
+        if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent on chain');
+        const reserved = queryOne<{ txid: unknown; expires_at: number }>(
+          this.sql,
+          `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+          toBlob(nf),
+        );
+        if (reserved && Number(reserved.expires_at) > now) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier reserved by a pending shielded transaction');
+        }
+        if (reserved) {
+          this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+        }
+      }
+      const minedSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM shielded_txs WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (minedSame) {
+        return {
+          ok: true as const,
+          txid: txidHex,
+          state: 'accepted' as const,
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true as const,
+          duplicate: true,
+        };
+      }
+      const pendingSame = queryOne<{ txid: unknown }>(
+        this.sql,
+        `SELECT txid FROM shielded_pending WHERE txid = ?1`,
+        toBlob(txidBytes),
+      );
+      if (pendingSame) {
+        return {
+          ok: true as const,
+          txid: txidHex,
+          state: 'accepted' as const,
+          bundleKind: bundle.kind,
+          actionWeight: bundle.actionWeight,
+          verified: true as const,
+          duplicate: true,
+        };
+      }
+      const pendingCount = Number(
+        queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM shielded_pending WHERE verified = 1`)?.c ?? 0,
+      );
+      if (pendingCount >= 1024) {
+        throw new LecError('E-1107', 'NODE_PAUSED: shielded mempool full (1024 pending shielded bundles)');
+      }
+      this.sql.exec(
+        `INSERT INTO shielded_pending (txid, kind, fee_lem, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)`,
+        toBlob(txidBytes),
+        bundle.kind,
+        bundle.feeLem.toString(10),
+        toBlob(bytes),
+        now,
+      );
+      for (const nf of policy.spendNullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(txidBytes),
+          now + 3600,
+        );
+      }
+      this.dataWrites += 1 + policy.spendNullifiers.length;
+      return {
+        ok: true as const,
+        txid: txidHex,
+        state: 'accepted' as const,
+        bundleKind: bundle.kind,
+        actionWeight: bundle.actionWeight,
+        verified: true as const,
+      };
+    });
+  }
+
+  /** Pending (verified) `LECS1` shielded bundles hex, oldest first (block builder/tests). */
+  getPendingShieldedHex(limit = 2): string[] {
+    const rows = queryAll<{ raw: unknown }>(
+      this.sql,
+      `SELECT raw FROM shielded_pending WHERE verified = 1 ORDER BY received_at ASC, txid ASC LIMIT ?1`,
+      Math.max(1, Math.min(limit, SHIELDED_MAX_BUNDLES_PER_BLOCK)),
+    );
+    return rows.map((r) => toHex(toBytes(r.raw)));
+  }
+
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
   markBundleVerified(txidHex: string): boolean {
     if (!isHexOfLength(txidHex, 32)) throw new LecError('E-1103', 'txid must be 32-byte hex');
@@ -2030,6 +2273,32 @@ export class ChainDO {
     }
     if (parsed.length > MAX_BUNDLES_PER_BLOCK) {
       throw new LecError('E-1112', `block carries ${parsed.length} bundles > ${MAX_BUNDLES_PER_BLOCK}`);
+    }
+    // Phase 8B Wave 2 — parse + shape-check real `LECS1` shielded bundles.
+    const shieldedInputs = candidate.shieldedBundles ?? [];
+    if (shieldedInputs.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+      throw new LecError(
+        'E-1112',
+        `block carries ${shieldedInputs.length} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+      );
+    }
+    const parsedShielded: ParsedShieldedBundle[] = [];
+    let shieldedWeight = 0;
+    for (let i = 0; i < shieldedInputs.length; i++) {
+      if (!shieldedInputs[i]!.proofVerified) {
+        throw new LecError('E-1103', `PROOF_NOT_VERIFIED: shielded bundle ${i} has no edge Groth16 attestation`);
+      }
+      const sb = parseShieldedBundle(shieldedInputs[i]!.bytes);
+      const policy = checkShieldedPolicy(sb);
+      if (!policy.ok) throw new LecError('E-1103', policy.message);
+      parsedShielded.push(sb);
+      shieldedWeight += sb.actionWeight;
+    }
+    if (shieldedWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+      throw new LecError(
+        'E-1112',
+        `shielded action weight ${shieldedWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+      );
     }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
@@ -2211,6 +2480,33 @@ export class ChainDO {
         seenNf.add(hex);
         const spent = queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM nullifiers WHERE nf = ?1`, toBlob(nf));
         if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: nullifier already spent');
+      }
+    }
+    // 4b) Real shielded bundles: canonical anchor history + non-zero nullifier
+    //     double-spend check (`nf == 0` dummy actions are never nullifiers).
+    const shieldedSeenNf = new Set<string>();
+    for (const sb of parsedShielded) {
+      for (const a of sb.actions) {
+        const anchorHex = toHex(a.anchor);
+        if (!isValidAnchor(this.sql, anchorHex)) {
+          throw new LecError(
+            'E-1105',
+            `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+            { httpStatus: 422 },
+          );
+        }
+        if (a.isDummy) continue;
+        const hex = toHex(a.nf);
+        if (shieldedSeenNf.has(hex)) {
+          throw new LecError('E-1104', 'NULLIFIER_SPENT: duplicate shielded nullifier inside block');
+        }
+        shieldedSeenNf.add(hex);
+        const spent = queryOne<{ nf: unknown }>(
+          this.sql,
+          `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`,
+          toBlob(a.nf),
+        );
+        if (spent) throw new LecError('E-1104', 'NULLIFIER_SPENT: shielded nullifier already spent on chain');
       }
     }
 
@@ -2443,6 +2739,80 @@ export class ChainDO {
         );
       }
 
+      // Phase 8B Wave 2 — apply real shielded bundles: append cm_out leaves to the
+      // depth-32 Poseidon1-BN254 NCT, journal the undo snapshot, insert non-zero
+      // nullifiers, checkpoint completed 2^16 subtrees, commit the new anchor.
+      let shieldedLeafCount = 0;
+      let shieldedRootHex: string | null = null;
+      const shieldedNfHex: string[] = [];
+      if (parsedShielded.length > 0) {
+        const stored = loadNctState(this.sql);
+        const prevState: NctState = { treeSize: stored.treeSize, frontier: stored.frontier.slice() };
+        const snap = snapshotNctState(prevState);
+        const leaves: bigint[] = [];
+        for (const sb of parsedShielded) for (const a of sb.actions) leaves.push(a.cmOutFr);
+        const appended = appendNctLeaves(prevState, leaves);
+        shieldedLeafCount = leaves.length;
+        shieldedRootHex = writeNctState(this.sql, appended.state, candidate.height);
+        for (const sub of appended.completedSubtrees) {
+          recordNctSubtree(this.sql, sub, candidate.height, candidate.hash.toLowerCase());
+        }
+        const addedNfBytes: Uint8Array[] = [];
+        for (const sb of parsedShielded) {
+          for (const a of sb.actions) {
+            if (a.isDummy) continue;
+            addedNfBytes.push(a.nf);
+            shieldedNfHex.push(toHex(a.nf));
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO nct_undo (height, prev_tree_size, prev_frontier_blob, prev_note_root, prev_nullifier_root, added_nfs_blob)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+           ON CONFLICT(height) DO UPDATE SET prev_tree_size = excluded.prev_tree_size,
+             prev_frontier_blob = excluded.prev_frontier_blob, prev_note_root = excluded.prev_note_root,
+             prev_nullifier_root = excluded.prev_nullifier_root, added_nfs_blob = excluded.added_nfs_blob`,
+          candidate.height,
+          snap.prevTreeSize,
+          toBlob(snap.prevFrontierBlob),
+          meta.note_root.toLowerCase(),
+          meta.nullifier_root.toLowerCase(),
+          addedNfBytes.length === 0 ? null : toBlob(encodeAddedNullifiers(addedNfBytes)),
+        );
+        for (const sb of parsedShielded) {
+          const sbTxid = computeShieldedTxid(sb.raw);
+          for (const a of sb.actions) {
+            if (a.isDummy) continue;
+            this.sql.exec(
+              `INSERT INTO shielded_nullifiers (nf, height, block_hash, leaf_index) VALUES (?1, ?2, ?3, ?4)`,
+              toBlob(a.nf),
+              candidate.height,
+              toBlob(blockHashBytes),
+              leafIndex++,
+            );
+            this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(a.nf));
+          }
+          this.sql.exec(
+            `INSERT INTO shielded_txs (txid, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+            toBlob(sbTxid),
+            sb.kind,
+            candidate.height,
+            toBlob(sb.raw),
+            now,
+          );
+          this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(sbTxid));
+          this.sql.exec(
+            `INSERT INTO archive_outbox (kind, ref_id, payload, sha256, byte_len, synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(kind, ref_id) DO NOTHING`,
+            `shielded:${candidate.height}:${sb.kind}`,
+            String(candidate.height),
+            toBlob(sb.raw),
+            toBlob(sha256(sb.raw)),
+            sb.raw.length,
+          );
+        }
+        recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
+      }
+
       // epoch_finality row when a boundary QC finalized this epoch.
       if (finalized && candidate.qc) {
         this.sql.exec(
@@ -2477,6 +2847,18 @@ export class ChainDO {
       nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = leafIndex;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${nextMeta.nullifier_root}:${actionWeight}`)));
+      if (parsedShielded.length > 0 && shieldedRootHex !== null) {
+        // Real BN254 NCT state commits to the chain's canonical note_root; the
+        // tree size counts the appended shielded cm_out leaves on top of the
+        // legacy action accounting so non-shielded blocks stay byte-identical.
+        nextMeta.note_tree_size = nextMeta.note_tree_size + shieldedLeafCount;
+        nextMeta.note_root = shieldedRootHex;
+        if (shieldedNfHex.length > 0) {
+          nextMeta.nullifier_root = toHex(
+            sha256(utf8Encode(`${nextMeta.nullifier_root}:shield:${shieldedNfHex.join(',')}`)),
+          );
+        }
+      }
       nextMeta.cumulative_work = cumulative;
       nextMeta.quota_day = utcDay(now);
       // Real public-UTXO commitment: value_pools_root becomes the canonical sorted
@@ -2490,7 +2872,7 @@ export class ChainDO {
       this.recordNoteRootSeen(nextMeta.note_root, candidate.height);
       this.writeMeta(nextMeta);
 
-      this.dataWrites += 6 + actionWeight + parsedPublic.length;
+      this.dataWrites += 6 + actionWeight + parsedPublic.length + (parsedShielded.length > 0 ? 4 + parsedShielded.length : 0);
       return {
         ok: true as const,
         height: candidate.height,
@@ -2498,6 +2880,8 @@ export class ChainDO {
         actionWeight,
         bundleCount: parsed.length,
         publicTxCount: parsedPublic.length,
+        shieldedBundleCount: parsedShielded.length,
+        shieldedLeafCount,
         qcPhase: nextMeta.qc_phase,
         finalized,
         finalizedEpoch: finalized ? epoch : null,
@@ -2737,6 +3121,16 @@ export class ChainDO {
         cumulative_work: cumulativeFromBytes(r.cumulative_work),
         header_hex: toHex(toBytes(r.header)),
         bundles: bundles.map((b) => ({ bytes_hex: toHex(toBytes(b.payload)) })),
+        ...(() => {
+          const shielded = queryAll<{ raw: unknown }>(
+            this.sql,
+            `SELECT raw FROM shielded_txs WHERE height = ?1 ORDER BY rowid ASC`,
+            height,
+          );
+          return shielded.length > 0
+            ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) }
+            : {};
+        })(),
       });
     }
     return out;
@@ -2840,6 +3234,25 @@ export class ChainDO {
           throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} bundle without bytes_hex`);
         }
         totalBundleHexChars += b.bytes_hex.length;
+        if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
+          throw new LecError(
+            'E-1106',
+            `SYNC_BRANCH: total branch bundle bytes exceed ${MAX_SYNC_BRANCH_BUNDLE_BYTES} B`,
+          );
+        }
+      }
+      const rawShieldedIn = item.shielded_bundles ?? [];
+      if (!Array.isArray(rawShieldedIn) || rawShieldedIn.length > SHIELDED_MAX_BUNDLES_PER_BLOCK) {
+        throw new LecError(
+          'E-1112',
+          `SYNC_BRANCH: branch block ${i + 1} carries ${Array.isArray(rawShieldedIn) ? rawShieldedIn.length : 'invalid'} shielded bundles > ${SHIELDED_MAX_BUNDLES_PER_BLOCK}`,
+        );
+      }
+      for (const s of rawShieldedIn) {
+        if (typeof s?.bytes_hex !== 'string') {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i + 1} shielded bundle without bytes_hex`);
+        }
+        totalBundleHexChars += s.bytes_hex.length;
         if (totalBundleHexChars > MAX_SYNC_BRANCH_BUNDLE_BYTES * 2) {
           throw new LecError(
             'E-1106',
@@ -2987,12 +3400,48 @@ export class ChainDO {
 
     // Dry-run the suffix (forkHeight+1 .. branch.length).
     const spentSuffix = new Set<string>();
+    // Phase 8B Wave 2 — dry-run shielded NCT state anchored at forkHeight.
+    // If orphaned blocks above the fork touched the NCT, the lowest orphan undo
+    // row's snapshot is the exact frontier state at forkHeight; otherwise the
+    // current NCT state already is the state at forkHeight.
+    const storedNctFork = loadNctState(this.sql);
+    let simNct: NctState = { treeSize: storedNctFork.treeSize, frontier: storedNctFork.frontier.slice() };
+    if (forkHeight < meta.tip_height) {
+      const undoRow = queryOne<{ prev_tree_size: number; prev_frontier_blob: unknown }>(
+        this.sql,
+        `SELECT prev_tree_size, prev_frontier_blob FROM nct_undo WHERE height > ?1 ORDER BY height ASC LIMIT 1`,
+        forkHeight,
+      );
+      if (undoRow) {
+        simNct = {
+          treeSize: Number(undoRow.prev_tree_size),
+          frontier: decodeNctFrontier(toBytes(undoRow.prev_frontier_blob)),
+        };
+      }
+    }
+    const simAnchors = new Set<string>([EMPTY_NCT_ROOT_HEX]);
+    for (const r of queryAll<{ anchor: string }>(
+      this.sql,
+      `SELECT anchor FROM valid_anchors WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simAnchors.add(String(r.anchor).toLowerCase());
+    }
+    const simShieldedNf = new Set<string>();
+    for (const r of queryAll<{ nf: unknown }>(
+      this.sql,
+      `SELECT nf FROM shielded_nullifiers WHERE height <= ?1`,
+      forkHeight,
+    )) {
+      simShieldedNf.add(toHex(toBytes(r.nf)));
+    }
     interface PlanEntry {
       height: number;
       header: LightPowHeader;
       bytes: Uint8Array;
       hashHex: string;
       bundles: Uint8Array[];
+      shieldedBundles: Uint8Array[];
       qc: QuorumCertificate | null;
       transition: ValidatorSetTransition | null;
     }
@@ -3058,6 +3507,66 @@ export class ChainDO {
         }
       }
       const actionWeight = assertBlockShape(parsed);
+      const shieldedBytes: Uint8Array[] = (item.shielded_bundles ?? []).map((s) => {
+        if (typeof s?.bytes_hex !== 'string') {
+          throw new LecError('E-1103', `SYNC_BRANCH: branch block ${i} shielded bundle without bytes_hex`);
+        }
+        return fromHex(s.bytes_hex);
+      });
+      const parsedShielded = shieldedBytes.map((b) => parseShieldedBundle(b));
+      let shieldWeight = 0;
+      for (const sb of parsedShielded) {
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        for (const a of sb.actions) {
+          const anchorHex = toHex(a.anchor);
+          if (!simAnchors.has(anchorHex)) {
+            throw new LecError(
+              'E-1105',
+              `BAD_ANCHOR: branch block ${i} anchor ${anchorHex.slice(0, 16)}… is not a canonical BNCT root in valid_anchors history`,
+              { httpStatus: 422 },
+            );
+          }
+          if (a.isDummy) continue;
+          const hex = toHex(a.nf);
+          if (simShieldedNf.has(hex)) {
+            throw new LecError('E-1104', `NULLIFIER_SPENT: branch block ${i} re-spends a shielded nullifier`);
+          }
+        }
+        shieldWeight += sb.actionWeight;
+      }
+      if (shieldWeight > SHIELDED_MAX_ACTION_WEIGHT) {
+        throw new LecError(
+          'E-1112',
+          `shielded action weight ${shieldWeight} > MAX_ACTION_WEIGHT=${SHIELDED_MAX_ACTION_WEIGHT}`,
+        );
+      }
+      let simShieldLeafCount = 0;
+      let simShieldRootHex: string | null = null;
+      const simShieldNfHex: string[] = [];
+      if (parsedShielded.length > 0) {
+        const simLeaves: bigint[] = [];
+        const simAddedNf = new Set<string>();
+        for (const sb of parsedShielded) {
+          for (const a of sb.actions) {
+            simLeaves.push(a.cmOutFr);
+            if (!a.isDummy) {
+              const hex = toHex(a.nf);
+              if (simAddedNf.has(hex)) {
+                throw new LecError('E-1104', `NULLIFIER_SPENT: duplicate shielded nullifier inside branch block ${i}`);
+              }
+              simAddedNf.add(hex);
+              simShieldedNf.add(hex);
+              simShieldNfHex.push(hex);
+            }
+          }
+        }
+        const simOut = appendNctLeaves(simNct, simLeaves);
+        simNct = simOut.state;
+        simShieldLeafCount = simLeaves.length;
+        simShieldRootHex = nctRootHex(simNct);
+        simAnchors.add(simShieldRootHex);
+      }
       const seenNf = new Set<string>();
       for (const p of parsed) {
         for (const nf of p.nullifiers) {
@@ -3120,6 +3629,15 @@ export class ChainDO {
       nextMeta.note_root = canonicalNoteRoot(nextMeta.note_tree_size, nextMeta.note_root);
       nextMeta.nullifier_tree_size = simMeta.nullifier_tree_size + nullCount;
       nextMeta.nullifier_root = toHex(sha256(utf8Encode(`${simMeta.nullifier_root}:${actionWeight}`)));
+      if (parsedShielded.length > 0 && simShieldRootHex !== null) {
+        nextMeta.note_tree_size = nextMeta.note_tree_size + simShieldLeafCount;
+        nextMeta.note_root = simShieldRootHex;
+        if (simShieldNfHex.length > 0) {
+          nextMeta.nullifier_root = toHex(
+            sha256(utf8Encode(`${nextMeta.nullifier_root}:shield:${simShieldNfHex.join(',')}`)),
+          );
+        }
+      }
       nextMeta.cumulative_work = cumulative;
       if (finalized && qc) {
         nextMeta.finalized_height = i;
@@ -3132,7 +3650,7 @@ export class ChainDO {
       simMeta = nextMeta;
       simTarget = h.target;
       simTimestamps.push(h.timestamp);
-      plan.push({ height: i, header: h, bytes: raw, hashHex, bundles, qc, transition });
+      plan.push({ height: i, header: h, bytes: raw, hashHex, bundles, shieldedBundles: shieldedBytes, qc, transition });
     }
 
     // Fork choice: heaviest cumulative work, deterministic tie-break on lower block hash.
@@ -3373,6 +3891,14 @@ export class ChainDO {
         }
       }
       this.sql.exec(`DELETE FROM epoch_finality WHERE checkpoint_height > ?1`, forkHeight);
+      // Phase 8B Wave 2 — atomically roll back shielded NCT state / nullifiers /
+      // subtrees / anchors above the fork using `nct_undo` (restores note_root and
+      // nullifier_root from the lowest orphan undo snapshot).
+      const shieldRollback = rollbackShieldedState(this.sql, forkHeight);
+      if (shieldRollback.restored) {
+        if (shieldRollback.prevNoteRoot) forkMeta.note_root = shieldRollback.prevNoteRoot;
+        if (shieldRollback.prevNullifierRoot) forkMeta.nullifier_root = shieldRollback.prevNullifierRoot;
+      }
       // Recompute the real public supply fields on the unwound state.
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
@@ -3390,6 +3916,7 @@ export class ChainDO {
         nonce: p.header.nonce.toString(),
         header: p.bytes,
         bundles: p.bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        shieldedBundles: p.shieldedBundles.map((bytes) => ({ bytes, proofVerified: true })),
         qc: p.qc,
         transition: p.transition,
       };
@@ -4354,6 +4881,29 @@ export class ChainDO {
         const now = url.searchParams.get('now');
         return jsonResponse(this.getStatus(now ? Number(now) : undefined));
       }
+      if (request.method === 'GET' && path === '/internal/shielded/params') {
+        return jsonResponse({ ...shieldedParamsStatic(), ...this.getShieldedStateView() });
+      }
+      if (request.method === 'POST' && path === '/internal/shielded/anchor-check') {
+        const body = (await request.json()) as { anchors?: unknown };
+        const anchors = Array.isArray(body.anchors) ? body.anchors.map((a) => String(a)) : [];
+        return jsonResponse(this.checkShieldedAnchors(anchors));
+      }
+      if (request.method === 'POST' && path === '/internal/submit-shielded') {
+        const body = (await request.json()) as {
+          bytes_hex?: string;
+          verified?: boolean;
+          nowSec?: number;
+        };
+        if (typeof body.bytes_hex !== 'string') {
+          throw new LecError('E-1103', 'bytes_hex required');
+        }
+        const res = this.submitShieldedBundle(fromHex(body.bytes_hex), {
+          verified: body.verified === true,
+          nowSec: body.nowSec,
+        });
+        return jsonResponse(res, 202);
+      }
       if (request.method === 'POST' && path === '/internal/submit') {
         const body = (await request.json()) as {
           bundle_hex?: string;
@@ -4457,6 +5007,7 @@ export class ChainDO {
             header_hex?: string;
             bundles: Array<{ bytes_hex: string; proofVerified: boolean }>;
             public_txs?: Array<{ bytes_hex: string }>;
+            shielded_bundles?: Array<{ bytes_hex: string }>;
             qc?: QuorumCertificate | null;
             transition?: ValidatorSetTransition | null;
           };
@@ -4525,6 +5076,14 @@ export class ChainDO {
             ...(c.header_hex ? { header: fromHex(c.header_hex) } : {}),
             bundles: c.bundles.map((b) => ({ bytes: fromHex(b.bytes_hex), proofVerified: b.proofVerified })),
             publicTxs,
+            shieldedBundles: (c.shielded_bundles ?? []).map((s, i) => {
+              if (typeof s.bytes_hex !== 'string') {
+                throw new LecError('E-1103', `SHIELDED_INVALID: shielded_bundles[${i}].bytes_hex required`);
+              }
+              const rawSb = fromHex(s.bytes_hex);
+              parseShieldedBundle(rawSb);
+              return { bytes: rawSb, proofVerified: true };
+            }),
             faucetOperatorPubkey,
             qc: c.qc ?? null,
             transition: c.transition ?? null,

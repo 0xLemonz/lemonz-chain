@@ -9,6 +9,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "build:gate": "bash scripts/build-gate-wasm.sh",
+    "gen:shielded": "node scripts/gen-shielded-artifacts.mjs",
+    "check:shielded": "node scripts/gen-shielded-artifacts.mjs --check",
     "build:miner": "esbuild tools/byoc-miner.ts --bundle --platform=node --format=esm --target=node22 --outfile=tools/byoc-miner.mjs",
     "bench:cpu": "node tests/bench-cpu.mjs",
     "deploy": "wrangler deploy",

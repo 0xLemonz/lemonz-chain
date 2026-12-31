@@ -82,7 +82,7 @@
   --violet: #b9a2ff;
 
   /* Trust states (fail-closed) */
-  --trust-live: #f69c0a;
+  --trust-live: #3ddc97;
   --trust-local: #3ddc97;
   --trust-ohttp: #6ac8ff;
   --trust-tor: #b9a2ff;

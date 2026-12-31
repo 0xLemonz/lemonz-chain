@@ -54,14 +54,14 @@ export const VERIFIER_BENCH_NOTE =
 // NodeStatusCard — /v1/status (+ /health pins)
 // ---------------------------------------------------------------------------------------------
 
-function UnknownDash() {
+function UnknownDash({ badge = 'E-0404' }: { badge?: string }) {
   return (
     <span className="inline-flex items-baseline gap-1.5 text-fg3">
       <bdi dir="ltr" className="font-mono text-sm tabular-nums">
         —
       </bdi>
       <span className="rounded-chip border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[10px] text-warning">
-        E-0404
+        {badge}
       </span>
     </span>
   );
@@ -108,10 +108,14 @@ export function NodeStatusCard({
     return r === '' || /archive|conflict|prun/i.test(r);
   })())));
   const limit = load?.level === 'limit' || load?.level === 'shed';
-  const tone = errorCode && !status ? 'danger' : halted ? 'danger' : limit ? 'warn' : status ? 'ok' : 'neutral';
+  const degraded = status?.degraded === true;
+  const tone = errorCode && !status ? 'danger' : halted ? 'danger' : degraded ? 'warn' : limit ? 'warn' : status ? 'ok' : 'neutral';
   const mismatch = isPinMismatch(status, health);
   const haltReason = archiveHaltReason(status);
   const sync = status?.sync;
+  // Breaker-open diagnostics have no DO-only fields: `—` means "degraded/unavailable",
+  // never a 404 E-0404 "not found".
+  const dash = <UnknownDash badge={degraded ? 'degraded' : undefined} />;
   return (
     <StatusCard
       title={lang === 'fa' ? 'وضعیت نود Cloud-LEC (/v1/status)' : 'Cloud-LEC node status (/v1/status)'}
@@ -127,8 +131,8 @@ export function NodeStatusCard({
         <>
           <LoadBadge info={load} lang={lang} compact testId="node-load-badge" />
           {status ? (
-            <StatusPill tone={tone === 'ok' ? 'ok' : tone === 'danger' ? 'danger' : tone === 'warn' ? 'warn' : 'neutral'} dot>
-              {sync?.syncing ? 'sync' : halted ? 'HALTED' : status.ok ? 'ok' : 'degraded'}
+            <StatusPill tone={tone === 'ok' ? 'ok' : tone === 'danger' ? 'danger' : tone === 'warn' ? 'warn' : 'neutral'} dot testId="node-status-pill">
+              {sync?.syncing ? 'sync' : halted ? 'HALTED' : degraded ? 'degraded' : status.ok ? 'ok' : 'degraded'}
             </StatusPill>
           ) : null}
         </>
@@ -198,28 +202,28 @@ export function NodeStatusCard({
           ) : null}
 
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-            <StatTile testId="node-height" label="height" value={status?.height !== undefined ? <Mono>{status.height}</Mono> : <UnknownDash />} />
+            <StatTile testId="node-height" label="height" value={typeof status?.height === 'number' ? <Mono>{status.height}</Mono> : dash} />
             <StatTile
               testId="node-finalized"
               label="finalized_height"
-              value={status?.finalized_height !== undefined ? <Mono>{status.finalized_height}</Mono> : <UnknownDash />}
+              value={typeof status?.finalized_height === 'number' ? <Mono>{status.finalized_height}</Mono> : dash}
             />
-            <StatTile testId="node-epoch" label="epoch" value={status?.epoch !== undefined ? <Mono>{status.epoch}</Mono> : <UnknownDash />} />
+            <StatTile testId="node-epoch" label="epoch" value={typeof status?.epoch === 'number' ? <Mono>{status.epoch}</Mono> : dash} />
             <StatTile
               testId="node-qc-phase"
               label="qc_phase"
-              value={status?.qc_phase ? <Mono>{sanitizeLabel(status.qc_phase, 24)}</Mono> : <UnknownDash />}
+              value={typeof status?.qc_phase === 'string' && status.qc_phase ? <Mono>{sanitizeLabel(status.qc_phase, 24)}</Mono> : dash}
             />
-            <StatTile testId="node-peers" label="peers" value={status?.peers !== undefined ? <Mono>{status.peers}</Mono> : <UnknownDash />} />
+            <StatTile testId="node-peers" label="peers" value={typeof status?.peers === 'number' ? <Mono>{status.peers}</Mono> : dash} />
             <StatTile
               testId="node-storage"
               label="storage_backend"
-              value={status?.storage_backend ? <Mono>{sanitizeLabel(status.storage_backend, 24)}</Mono> : <UnknownDash />}
+              value={typeof status?.storage_backend === 'string' && status.storage_backend ? <Mono>{sanitizeLabel(status.storage_backend, 24)}</Mono> : dash}
             />
             <StatTile
               testId="node-circuit"
               label="circuit_version"
-              value={status?.circuit_version !== undefined ? <Mono>v{status.circuit_version}</Mono> : <UnknownDash />}
+              value={typeof status?.circuit_version === 'number' ? <Mono>v{status.circuit_version}</Mono> : dash}
             />
             <StatTile
               testId="node-sync"
@@ -227,7 +231,7 @@ export function NodeStatusCard({
               value={
                 sync
                   ? <Mono>{sync.halted ? 'halted' : sync.syncing ? 'syncing' : 'idle'}</Mono>
-                  : <UnknownDash />
+                  : dash
               }
             />
           </div>
@@ -237,17 +241,13 @@ export function NodeStatusCard({
               <div className="text-fg3">genesis_hash</div>
               {status?.genesis_hash ? (
                 <CopyHash value={status.genesis_hash} lang={lang} truncate={{ head: 12, tail: 8 }} testId="node-genesis" buttonTestId="node-genesis-copy" />
-              ) : (
-                <UnknownDash />
-              )}
+              ) : dash}
             </div>
             <div className="rounded-field border border-borderSubtle bg-canvas p-2">
               <div className="text-fg3">pvk_sha256</div>
               {status?.pvk_sha256 ? (
                 <CopyHash value={status.pvk_sha256} lang={lang} truncate={{ head: 12, tail: 8 }} testId="node-pvk" buttonTestId="node-pvk-copy" />
-              ) : (
-                <UnknownDash />
-              )}
+              ) : dash}
             </div>
           </div>
 

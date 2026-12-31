@@ -249,6 +249,8 @@ export interface CloudHealthResponse {
 
 export interface CloudStatusResponse {
   ok: boolean;
+  /** Breaker-open diagnostics mode: `/v1/status` answered 200 from isolate cache with DO-only fields null. */
+  degraded?: boolean;
   chain_id?: string;
   network_id?: number;
   genesis_hash?: string;
@@ -256,7 +258,7 @@ export interface CloudStatusResponse {
   finalized_height?: number;
   finalized_epoch?: number;
   epoch?: number;
-  qc_phase?: string;
+  qc_phase?: string | null;
   load?: LoadLevel | { level?: string; [k: string]: unknown } | string;
   quota?: Partial<LoadQuota> & { load?: string; [k: string]: unknown };
   sync?: { syncing?: boolean; halted?: boolean; halt_reason?: string | null };

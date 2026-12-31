@@ -284,10 +284,11 @@ export function resetQuotaClient(env: WorkerEnv): void {
   quotaClients.delete(isolateKeyOf(env));
 }
 
-/** Test helper: clear every cached per-isolate quota client and token bucket. */
+/** Test helper: clear every cached per-isolate quota client, token bucket and verifier. */
 export function resetAllIsolateState(): void {
   quotaClients.clear();
   bucketSets.clear();
+  verifierCache.clear();
 }
 
 // ───────────────────────────── Per-client token buckets (Phase 7 Wave 2) ─────────────────────────────
@@ -370,7 +371,47 @@ export type ResolvedVerifier =
   | { kind: 'failed'; message: string };
 
 let isolateGateWasm: WebAssembly.Module | null = null;
-const verifierCache = new WeakMap<object, Promise<ResolvedVerifier>>();
+/**
+ * Suçuk #636 / Jack #637 (P0): workerd hands every invocation a fresh `env` proxy, so
+ * the old `WeakMap<object, …>` keyed by `env` missed on every request and rebuilt the
+ * Groth16 verifier + WASM instance each time. Keyed on a stable chain/verifier
+ * identity string instead (module memory = isolate memory), and cleared by
+ * `resetAllIsolateState()` so tests remain isolated.
+ */
+const verifierCache = new Map<string, Promise<ResolvedVerifier>>();
+const VERIFIER_CACHE_MAX_ENTRIES = 16;
+/** Module identity tokens for cache-key disambiguation (weak: modules are GC-safe). */
+const wasmModuleIds = new WeakMap<WebAssembly.Module, number>();
+let nextWasmModuleId = 1;
+function wasmModuleId(mod: WebAssembly.Module): number {
+  let id = wasmModuleIds.get(mod);
+  if (id === undefined) {
+    id = nextWasmModuleId++;
+    wasmModuleIds.set(mod, id);
+  }
+  return id;
+}
+function pinnedKeyFingerprint(keys: PinnedCircuitKey[]): string {
+  return keys
+    .map((k) => {
+      const digest = k.pinSha256 || toHex(sha256(k.artifact));
+      return `${k.kind}:${k.artifactKind ?? 'vk'}:${k.nPublicInputs}:${digest}:${k.artifact.length}`;
+    })
+    .join(',');
+}
+/** Stable per-isolate cache key; `null` for non-wasm slots that are resolved cheaply. */
+function verifierCacheKey(env: WorkerEnv): string | null {
+  if (env.PROOF_VERIFIER !== undefined) return null;
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return null;
+  let keys = env.PINNED_VERIFIER_KEYS ?? null;
+  if (!keys || keys.length === 0) keys = keysFromEnvVars(env);
+  if (!keys || keys.length === 0) {
+    // A misconfigured wasm slot must still be cached by identity (cached `failed`).
+    return `${isolateKeyOf(env)}|cv=${Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION))}|node=${env.NODE_ID ?? ''}|genesis=${env.GENESIS_HASH ?? ''}|mod=${wasmModuleId(mod)}|keys=missing`;
+  }
+  return `${isolateKeyOf(env)}|cv=${Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION))}|node=${env.NODE_ID ?? ''}|genesis=${env.GENESIS_HASH ?? ''}|mod=${wasmModuleId(mod)}|keys=${pinnedKeyFingerprint(keys)}`;
+}
 
 /**
  * Production entry (`src/entry.ts`) registers the statically imported `lec-groth16-gate`
@@ -411,7 +452,8 @@ function keysFromEnvVars(env: WorkerEnv): PinnedCircuitKey[] | null {
 }
 
 /**
- * Resolve the `PROOF_VERIFIER` slot for this env (cached per env object):
+ * Resolve the `PROOF_VERIFIER` slot for this env (cached per stable chain/verifier
+ * identity — NOT per `env` object, which is a fresh proxy on every request):
  *  - `env.PROOF_VERIFIER` (custom fn or explicit `null`) wins;
  *  - otherwise a wasm gate module (env field or injected by the entry) must build a
  *    complete pinned verifier, or the slot is `failed` → fail-closed 503 E-1114;
@@ -419,15 +461,17 @@ function keysFromEnvVars(env: WorkerEnv): PinnedCircuitKey[] | null {
  *    `/v1/submit` queues with `pending_verification`).
  */
 export function resolveVerifier(env: WorkerEnv): Promise<ResolvedVerifier> {
-  let cached = verifierCache.get(env);
+  if (env.PROOF_VERIFIER !== undefined) {
+    if (env.PROOF_VERIFIER === null) return Promise.resolve({ kind: 'none' });
+    return Promise.resolve({ kind: 'custom', fn: env.PROOF_VERIFIER });
+  }
+  const wasmModule = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!wasmModule) return Promise.resolve({ kind: 'none' });
+
+  const key = verifierCacheKey(env)!;
+  let cached = verifierCache.get(key);
   if (!cached) {
     cached = (async (): Promise<ResolvedVerifier> => {
-      if (env.PROOF_VERIFIER !== undefined) {
-        if (env.PROOF_VERIFIER === null) return { kind: 'none' };
-        return { kind: 'custom', fn: env.PROOF_VERIFIER };
-      }
-      const wasmModule = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
-      if (!wasmModule) return { kind: 'none' };
       try {
         let keys = env.PINNED_VERIFIER_KEYS ?? null;
         if (!keys || keys.length === 0) keys = keysFromEnvVars(env);
@@ -448,14 +492,20 @@ export function resolveVerifier(env: WorkerEnv): Promise<ResolvedVerifier> {
         return { kind: 'failed', message };
       }
     })();
-    verifierCache.set(env, cached);
+    if (verifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = verifierCache.keys().next().value;
+      if (oldest !== undefined) verifierCache.delete(oldest);
+    }
+    verifierCache.set(key, cached);
   }
   return cached;
 }
 
-/** Test helper: clear the cached verifier slot for an env object. */
+/** Test helper: clear the cached verifier slot for an env's stable identity. */
 export function resetVerifierForTest(env: WorkerEnv): void {
-  verifierCache.delete(env);
+  const key = verifierCacheKey(env);
+  if (key === null) verifierCache.clear();
+  else verifierCache.delete(key);
 }
 
 // ───────────────────────────── Headers ─────────────────────────────

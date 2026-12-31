@@ -12,6 +12,7 @@ import { buildBundle, buildTruncatedActionBundle, toHexStr } from './helpers/bun
 import { sha256, toHex, utf8Encode, canonicalJson } from '../src/crypto';
 import { computeTxid, parseBundle } from '../src/bundle';
 import { peerCardSigningBytes } from '../src/peer-card';
+import { MAX_IDEMPOTENCY_ROWS } from '../src/chain-do';
 import { BOOTSTRAP_QUANTA, LecError, MAX_BLOCK_BYTES, MAX_TX_BODY_BYTES } from '../src/types';
 
 const NOW = 1_800_000_000; // fixed clock
@@ -316,6 +317,31 @@ describe('POST /v1/submit — P0-04 pre-verify fast-fail path (#552)', () => {
     expect(qb.verified).toBe(false);
     expect(doObj2.markBundleVerified(qb.txid)).toBe(true);
     expect(doObj2.markBundleVerified(qb.txid)).toBe(false); // already verified
+  });
+
+  it('bounds the idempotency table at MAX_IDEMPOTENCY_ROWS=4096, pruning the oldest keys', async () => {
+    const { env, sql } = await makeWorker({ PROOF_VERIFIER: async () => true });
+    expect(MAX_IDEMPOTENCY_ROWS).toBe(4096);
+    const blob = new Uint8Array(32).buffer;
+    for (let i = 0; i < MAX_IDEMPOTENCY_ROWS; i++) {
+      sql.exec(
+        `INSERT INTO idempotency (key, request_hash, txid, status, created_at) VALUES (?1, ?2, ?3, 202, ?4)`,
+        `old-${String(i).padStart(5, '0')}`,
+        blob,
+        blob,
+        NOW - 10_000 + i,
+      );
+    }
+    const res = await handleRequest(post('/v1/submit', buildBundle(2, { seed: 11 }), { 'idempotency-key': 'fresh-key' }), env);
+    expect(res.status).toBe(202);
+    const count = (sql.db.prepare(`SELECT COUNT(*) AS c FROM idempotency`).get() as { c: number }).c;
+    expect(count).toBe(MAX_IDEMPOTENCY_ROWS);
+    const oldest = sql.db.prepare(`SELECT key FROM idempotency WHERE key = 'old-00000'`).get();
+    expect(oldest).toBeUndefined();
+    const newest = sql.db.prepare(`SELECT key FROM idempotency WHERE key = 'old-04095'`).get();
+    expect(newest).toBeDefined();
+    const fresh = sql.db.prepare(`SELECT key FROM idempotency WHERE key = 'fresh-key'`).get();
+    expect(fresh).toBeDefined();
   });
 
   it('rejected proof (gate returns false) ⇒ 400 E-1103', async () => {

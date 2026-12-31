@@ -21,7 +21,7 @@ android {
         // Provisioned per release; empty ⇒ fail-closed E-0510 until pinning is configured.
         buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"\"")
         // Cloud-LEC Phase 7 One-Tap bundle pins (assets/one-tap/manifest.json).
-        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"d4bd0e64d8302178aa61785379fd3dcde9d63b321d1df53df8c7b07a77e19b5e\"")
+        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"35a8e1cac695ec7618568c87e48a14939adfe5f8b7a37840693b15e15374ce11\"")
         buildConfigField("String", "ONE_TAP_BUNDLE_VERSION", "\"1.0.0\"")
         // Risk acknowledgement text version; must equal RISK_ACK_VERSION in core.
         buildConfigField("String", "RISK_ACK_VERSION", "\"p7.1\"")

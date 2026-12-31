@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { MinerDO, MINER_DO_DDL, MINER_DO_HEALTH_DDL, type MinerDoEnv, type MinerDoStateLike } from '../src/miner-do';
+import {
+  MinerDO,
+  MINER_DO_DDL,
+  MINER_DO_HEALTH_DDL,
+  MAX_NODE_HEALTH_ROWS,
+  type MinerDoEnv,
+  type MinerDoStateLike,
+} from '../src/miner-do';
 import { ALARM_BOOST_MAX_PER_DAY, ALARM_BOOST_MS } from '../src/types';
 import { utcDay } from '../src/quota-lease';
 import { FakeDoStorage } from './helpers/node-sql';
@@ -138,6 +145,52 @@ describe('MinerDO — Alarm-Boost 30 s cadence with a hard 2,880/day cap', () =>
     const r = await doObj.alarm();
     expect(r.ran).toBe(true);
     expect(r.alarms_today).toBe(1);
+  });
+
+  it('clock rollback does NOT reset alarms_today (monotonic UTC-day guard: day_utc < day, not !==)', async () => {
+    const { doObj, clock } = makeMinerDo({ PEERS_JSON: '[]' });
+    await doObj.arm();
+    for (let i = 0; i < 3; i++) await doObj.alarm();
+    expect(doObj.readState().alarms_today).toBe(3);
+    const dayBefore = doObj.readState().day_utc;
+    // Jump the clock backward across UTC midnight (e.g. NTP/skew rollback).
+    clock.sec = Date.UTC(2026, 11, 29, 23, 59, 0) / 1000;
+    clock.ms = clock.sec * 1000;
+    const rolled = doObj.readState();
+    expect(rolled.day_utc).toBe(dayBefore);
+    expect(rolled.alarms_today).toBe(3);
+    expect(rolled.remaining_today).toBe(ALARM_BOOST_MAX_PER_DAY - 3);
+    // A subsequent alarm still accrues on the same day (no fresh budget).
+    const r = await doObj.alarm();
+    expect(r.ran).toBe(true);
+    expect(r.alarms_today).toBe(4);
+  });
+
+  it('caps miner_node_health at MAX_NODE_HEALTH_ROWS=64, pruning the oldest updated_at rows', async () => {
+    const { doObj, storage } = makeMinerDo({ PEERS_JSON: '[]' });
+    expect(MAX_NODE_HEALTH_ROWS).toBe(64);
+    const internals = doObj as unknown as {
+      updateHealthFromProbes: (
+        probes: ReadonlyArray<{ card: { node_id: string }; healthy: boolean; maxPct?: number; rttMs: number }>,
+        nowSec: number,
+      ) => void;
+    };
+    for (let i = 0; i < 100; i++) {
+      internals.updateHealthFromProbes(
+        [{ card: { node_id: `node-${String(i).padStart(3, '0')}` }, healthy: true, maxPct: 40, rttMs: 10 + i }],
+        NOW + i,
+      );
+    }
+    const rows = storage.sql.db
+      .prepare(`SELECT node_id FROM miner_node_health ORDER BY node_id`)
+      .all() as Array<{ node_id: string }>;
+    expect(rows.length).toBe(MAX_NODE_HEALTH_ROWS);
+    expect(rows.length).toBeLessThanOrEqual(64);
+    const ids = rows.map((r) => r.node_id);
+    expect(ids).not.toContain('node-000');
+    expect(ids).not.toContain('node-035');
+    expect(ids).toContain('node-036'); // exactly the newest 64 survive
+    expect(ids).toContain('node-099');
   });
 
   it('tick errors are captured (never crash the alarm) and counted', async () => {

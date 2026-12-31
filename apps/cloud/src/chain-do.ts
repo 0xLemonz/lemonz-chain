@@ -51,6 +51,9 @@ import { sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, 
 import { cborDecode, cborEncode, type CborValue } from './cbor';
 import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
 import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, utcDay } from './quota-lease';
+
+/** Hard cap on persisted idempotency keys so unique-key submissions cannot grow DO SQLite unboundedly. */
+export const MAX_IDEMPOTENCY_ROWS = 4096;
 import {
   CLOUD_HEADER_BYTES,
   EMPTY_BLOCK_STARVATION_LIMIT,
@@ -1112,6 +1115,16 @@ export class ChainDO {
           toBlob(txidBytes),
           now,
         );
+        // Bound the idempotency ledger: keep only the newest MAX_IDEMPOTENCY_ROWS.
+        const idemCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM idempotency`)?.c ?? 0;
+        if (idemCount > MAX_IDEMPOTENCY_ROWS) {
+          this.sql.exec(
+            `DELETE FROM idempotency WHERE key IN (
+               SELECT key FROM idempotency ORDER BY created_at ASC, key ASC LIMIT ?1
+             )`,
+            idemCount - MAX_IDEMPOTENCY_ROWS,
+          );
+        }
       }
       this.dataWrites += 1 + bundle.nullifiers.length;
       return {

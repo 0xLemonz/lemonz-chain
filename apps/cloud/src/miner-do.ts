@@ -39,6 +39,9 @@ export const MINER_DO_DDL = `CREATE TABLE IF NOT EXISTS miner_state (
   updated_at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID`;
 
+/** Hard cap on per-node health rows so rotating PeerCards cannot grow DO SQLite unboundedly. */
+export const MAX_NODE_HEALTH_ROWS = 64;
+
 export const MINER_DO_HEALTH_DDL = `CREATE TABLE IF NOT EXISTS miner_node_health (
   node_id TEXT PRIMARY KEY,
   max_pct REAL NOT NULL DEFAULT 0,
@@ -160,7 +163,11 @@ export class MinerDO {
   readState(nowSec = this.nowSec()): MinerStateView {
     const day = utcDay(nowSec);
     let row = this.readRow();
-    if (row.day_utc !== day) {
+    // Monotonic day guard: reset ONLY when the UTC day moves forward. A backward
+    // clock jump (row.day_utc > day) must never zero daily alarm accounting and
+    // hand out a fresh 2,880/day budget. ISO `YYYY-MM-DD` compares lexicographically;
+    // the empty initial day (`'' < day`) still resets on first read.
+    if (row.day_utc < day) {
       // New UTC day: alarms_today resets; `armed` is preserved.
       this.sql.exec(
         `UPDATE miner_state SET day_utc = ?1, alarms_today = 0, updated_at = ?2 WHERE id = 1`,
@@ -248,6 +255,17 @@ export class MinerDO {
         next.ewmaErrorRate ?? 0,
         next.ewmaRttMs ?? 0,
         nowSec,
+      );
+    }
+    // Enforce a hard row cap: prune the oldest `updated_at` rows beyond MAX_NODE_HEALTH_ROWS.
+    const countRow = queryOne<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM miner_node_health`);
+    const total = Number(countRow?.n ?? 0);
+    if (total > MAX_NODE_HEALTH_ROWS) {
+      this.sql.exec(
+        `DELETE FROM miner_node_health WHERE node_id IN (
+           SELECT node_id FROM miner_node_health ORDER BY updated_at ASC, node_id ASC LIMIT ?1
+         )`,
+        total - MAX_NODE_HEALTH_ROWS,
       );
     }
   }

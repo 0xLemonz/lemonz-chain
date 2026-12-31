@@ -96,6 +96,35 @@ describe('NodeStatusCard (/v1/status + /health) — fail-closed states', () => {
     expect(html).not.toContain('data-testid="pin-mismatch"');
   });
 
+  it('degraded /v1/status (ok=true, degraded=true): pill says degraded (not ok) and null QC_PHASE shows—degraded, never E-0404', () => {
+    const degraded = {
+      ...okStatus,
+      ok: true,
+      degraded: true,
+      height: null,
+      finalized_height: null,
+      epoch: null,
+      qc_phase: null,
+      peers: null,
+      sync: null,
+      storage_backend: 'do',
+      pvk_sha256: null,
+    } as unknown as CloudStatusResponse;
+    const html = renderToStaticMarkup(
+      <NodeStatusCard status={degraded} health={null} errorCode={null} load={{ level: 'limit' }} lang="en" onRetry={noop} />,
+    );
+    expect(html).toContain('data-testid="node-status-pill"');
+    expect(html).toMatch(/data-testid="node-status-pill"[^>]*>.*?degraded<\/span>/);
+    expect(html).toContain('data-testid="node-qc-phase"');
+    expect(html).not.toContain('E-0404');
+    expect(html).toContain('degraded');
+    // Non-degraded live status still shows the healthy ok pill.
+    const live = renderToStaticMarkup(
+      <NodeStatusCard status={okStatus} health={null} errorCode={null} load={{ level: 'ok' }} lang="en" onRetry={noop} />,
+    );
+    expect(live).toMatch(/data-testid="node-status-pill"[^>]*>.*?ok<\/span>/);
+  });
+
   it('ARCHIVE_CONFLICT (sync.halted) is a red banner — never shown green — with operator guide', () => {
     const halted: CloudStatusResponse = {
       ...okStatus,

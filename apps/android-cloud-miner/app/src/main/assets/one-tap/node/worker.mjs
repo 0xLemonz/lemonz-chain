@@ -3946,6 +3946,7 @@ var SupabaseAdapter = class {
 };
 
 // src/chain-do.ts
+var MAX_IDEMPOTENCY_ROWS = 4096;
 var MAX_SYNC_BRANCH_BLOCKS = 1e4;
 var MAX_SYNC_BRANCH_BUNDLE_BYTES = 16 * 1024 * 1024;
 var CHAIN_SCHEMA_STATEMENTS = [
@@ -4635,6 +4636,15 @@ var ChainDO = class {
           toBlob(txidBytes),
           now
         );
+        const idemCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM idempotency`)?.c ?? 0;
+        if (idemCount > MAX_IDEMPOTENCY_ROWS) {
+          this.sql.exec(
+            `DELETE FROM idempotency WHERE key IN (
+               SELECT key FROM idempotency ORDER BY created_at ASC, key ASC LIMIT ?1
+             )`,
+            idemCount - MAX_IDEMPOTENCY_ROWS
+          );
+        }
       }
       this.dataWrites += 1 + bundle.nullifiers.length;
       return {
@@ -6508,7 +6518,35 @@ function bucketsFor(env) {
 }
 var MINER_ID_RE = /^[0-9a-f]{16,32}$/;
 var isolateGateWasm = null;
-var verifierCache = /* @__PURE__ */ new WeakMap();
+var verifierCache = /* @__PURE__ */ new Map();
+var VERIFIER_CACHE_MAX_ENTRIES = 16;
+var wasmModuleIds = /* @__PURE__ */ new WeakMap();
+var nextWasmModuleId = 1;
+function wasmModuleId(mod) {
+  let id = wasmModuleIds.get(mod);
+  if (id === void 0) {
+    id = nextWasmModuleId++;
+    wasmModuleIds.set(mod, id);
+  }
+  return id;
+}
+function pinnedKeyFingerprint(keys) {
+  return keys.map((k) => {
+    const digest = k.pinSha256 || toHex(sha256(k.artifact));
+    return `${k.kind}:${k.artifactKind ?? "vk"}:${k.nPublicInputs}:${digest}:${k.artifact.length}`;
+  }).join(",");
+}
+function verifierCacheKey(env) {
+  if (env.PROOF_VERIFIER !== void 0) return null;
+  const mod = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!mod) return null;
+  let keys = env.PINNED_VERIFIER_KEYS ?? null;
+  if (!keys || keys.length === 0) keys = keysFromEnvVars(env);
+  if (!keys || keys.length === 0) {
+    return `${isolateKeyOf(env)}|cv=${Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION))}|node=${env.NODE_ID ?? ""}|genesis=${env.GENESIS_HASH ?? ""}|mod=${wasmModuleId(mod)}|keys=missing`;
+  }
+  return `${isolateKeyOf(env)}|cv=${Number(env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION))}|node=${env.NODE_ID ?? ""}|genesis=${env.GENESIS_HASH ?? ""}|mod=${wasmModuleId(mod)}|keys=${pinnedKeyFingerprint(keys)}`;
+}
 function injectGateWasm(env, mod) {
   isolateGateWasm = mod;
   return env;
@@ -6537,15 +6575,16 @@ function keysFromEnvVars(env) {
   return keys;
 }
 function resolveVerifier(env) {
-  let cached = verifierCache.get(env);
+  if (env.PROOF_VERIFIER !== void 0) {
+    if (env.PROOF_VERIFIER === null) return Promise.resolve({ kind: "none" });
+    return Promise.resolve({ kind: "custom", fn: env.PROOF_VERIFIER });
+  }
+  const wasmModule = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
+  if (!wasmModule) return Promise.resolve({ kind: "none" });
+  const key = verifierCacheKey(env);
+  let cached = verifierCache.get(key);
   if (!cached) {
     cached = (async () => {
-      if (env.PROOF_VERIFIER !== void 0) {
-        if (env.PROOF_VERIFIER === null) return { kind: "none" };
-        return { kind: "custom", fn: env.PROOF_VERIFIER };
-      }
-      const wasmModule = env.GATE_WASM_MODULE ?? isolateGateWasm ?? null;
-      if (!wasmModule) return { kind: "none" };
       try {
         let keys = env.PINNED_VERIFIER_KEYS ?? null;
         if (!keys || keys.length === 0) keys = keysFromEnvVars(env);
@@ -6566,7 +6605,11 @@ function resolveVerifier(env) {
         return { kind: "failed", message };
       }
     })();
-    verifierCache.set(env, cached);
+    if (verifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = verifierCache.keys().next().value;
+      if (oldest !== void 0) verifierCache.delete(oldest);
+    }
+    verifierCache.set(key, cached);
   }
   return cached;
 }

@@ -2016,6 +2016,7 @@ var MINER_DO_DDL = `CREATE TABLE IF NOT EXISTS miner_state (
   last_outcome TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID`;
+var MAX_NODE_HEALTH_ROWS = 64;
 var MINER_DO_HEALTH_DDL = `CREATE TABLE IF NOT EXISTS miner_node_health (
   node_id TEXT PRIMARY KEY,
   max_pct REAL NOT NULL DEFAULT 0,
@@ -2069,7 +2070,7 @@ var MinerDO = class {
   readState(nowSec = this.nowSec()) {
     const day = utcDay(nowSec);
     let row = this.readRow();
-    if (row.day_utc !== day) {
+    if (row.day_utc < day) {
       this.sql.exec(
         `UPDATE miner_state SET day_utc = ?1, alarms_today = 0, updated_at = ?2 WHERE id = 1`,
         day,
@@ -2147,6 +2148,16 @@ var MinerDO = class {
         next.ewmaErrorRate ?? 0,
         next.ewmaRttMs ?? 0,
         nowSec
+      );
+    }
+    const countRow = queryOne(this.sql, `SELECT COUNT(*) AS n FROM miner_node_health`);
+    const total = Number(countRow?.n ?? 0);
+    if (total > MAX_NODE_HEALTH_ROWS) {
+      this.sql.exec(
+        `DELETE FROM miner_node_health WHERE node_id IN (
+           SELECT node_id FROM miner_node_health ORDER BY updated_at ASC, node_id ASC LIMIT ?1
+         )`,
+        total - MAX_NODE_HEALTH_ROWS
       );
     }
   }

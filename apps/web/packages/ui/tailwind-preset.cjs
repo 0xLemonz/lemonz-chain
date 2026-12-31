@@ -37,7 +37,7 @@ module.exports = {
         info: '#6AC8FF',
         violet: '#B9A2FF',
 
-        trustLive: '#F69C0A',
+        trustLive: '#3DDC97',
         trustLocal: '#3DDC97',
         trustOhttp: '#6AC8FF',
         trustTor: '#B9A2FF',

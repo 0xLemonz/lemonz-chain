@@ -36,7 +36,7 @@ export const tokenColors = {
   info: '#6AC8FF',
   violet: '#B9A2FF',
   trust: {
-    live: '#F69C0A',
+    live: '#3DDC97',
     local: '#3DDC97',
     ohttp: '#6AC8FF',
     tor: '#B9A2FF',

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { handleRequest, resetAllIsolateState, resolveVerifier, type WorkerEnv } from '../src/worker';
 import { makeTestDo, InProcessDoNamespace, InMemoryEdgeCache } from './helpers/node-sql';
 import { compileGateWasm, fixturePinnedKeys, readFixture } from './helpers/groth16-fixtures';
@@ -14,6 +14,7 @@ import {
   type LightPowHeader,
 } from '../src/light-pow';
 import { parseBundle } from '../src/bundle';
+import { GateWasm } from '../src/verifier';
 import { sha256, toHex, utf8Encode } from '../src/crypto';
 
 const NOW = 1_800_000_000;
@@ -304,6 +305,31 @@ describe('GET /v1/pow + POST /v1/block — Light-PoW/LWMA wired into Worker + Ch
     const rbig = await handleRequest(postBlock(big), env);
     expect(rbig.status).toBe(413);
     expect(((await rbig.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1106');
+  });
+
+  it('P0: verifierCache is keyed on stable chain identity — `{ ...env }` request proxies reuse the SAME verifier with ONE WASM instantiation', async () => {
+    const { env } = await makeBlockWorker();
+    const spy = vi.spyOn(GateWasm, 'instantiate');
+    try {
+      const first = await resolveVerifier(env);
+      expect(first.kind).toBe('wasm');
+      // Every workerd invocation gets a fresh env proxy: simulate with spread copies.
+      const second = await resolveVerifier({ ...env } as WorkerEnv);
+      expect(second).toBe(first);
+      if (first.kind === 'wasm' && second.kind === 'wasm') {
+        expect(second.verifier).toBe(first.verifier);
+      }
+      const third = await resolveVerifier({ ...env, LOGGER: { log: () => undefined } } as WorkerEnv);
+      expect(third).toBe(first);
+      expect(spy).toHaveBeenCalledTimes(1); // no re-instantiation across request objects
+      // resetAllIsolateState clears the cache so tests stay isolated.
+      resetAllIsolateState();
+      const fourth = await resolveVerifier({ ...env } as WorkerEnv);
+      expect(fourth).not.toBe(first);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('admits a block carrying a real Groth16 bundle ([2] shape) once the WASM gate verifies it', async () => {

@@ -47,6 +47,10 @@ describe('@lec/ui design tokens v2 (Lemon Grove on Obsidian)', () => {
     expect(tokenColors.bg.surface1).toBe('#1E2126');
     expect(tokenColors.bg.surface2).toBe('#262A30');
     expect(tokenColors.ember).toBe('#F69C0A');
+    // TrustBadge live dot is GREEN (not amber warning) and AA-contrast on dark surfaces.
+    expect(tokenColors.trust.live).toBe('#3DDC97');
+    expect(contrast(tokenColors.trust.live, tokenColors.bg.surface2)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(tokenColors.trust.live, tokenColors.bg.canvas)).toBeGreaterThanOrEqual(4.5);
     expect(tokenColors.text.onAccent).toBe('#101204');
     expect(BRAND.logoLock).toBe('ZK Eclipse');
     expect(LAYOUT.railW).toBe(72);

@@ -10,11 +10,14 @@ import {
   OhttpClient,
   TransportController,
   TrustBadge,
+  attachResumeRefresh,
   cx,
   decodeCompactTxLocal,
   decodeMemoHexLocal,
   explorerPath,
+  fetchErrorCode,
   inputClass,
+  isAbortError,
   isArchiveHalted,
   loadWasm,
   parseJson,
@@ -240,7 +243,10 @@ export default function App() {
       setFeedStatus('ok');
       setFeedError(null);
     } catch (e) {
-      const code = codeOf(e, 'E-0404');
+      // Tab suspend / bfcache abort (Android Chrome resume bug #8599): NEVER wipe the valid
+      // tip or flash E-0404 — keep the last good state and let the resume refresh retry.
+      if (isAbortError(e)) return;
+      const code = fetchErrorCode(e, 'E-0404');
       setTip(null);
       setPage(null);
       setGenesisHash(null);
@@ -257,8 +263,9 @@ export default function App() {
       const n = (vp as unknown as { snapshot?: { provenance?: string } }).snapshot;
       setProvenance(n?.provenance?.toLowerCase() === 'state' ? 'state' : 'fetch');
     } catch (e) {
+      if (isAbortError(e)) return;
       setPoolsStatus('error');
-      setPoolsError(codeOf(e, 'E-0404'));
+      setPoolsError(fetchErrorCode(e, 'E-0404'));
       setPools(null);
       setProvenance(null);
     }
@@ -268,8 +275,9 @@ export default function App() {
       setFee(await client.feeSchedule());
       setFeeError(null);
     } catch (e) {
+      if (isAbortError(e)) return;
       setFee(null);
-      setFeeError(codeOf(e, 'E-0404'));
+      setFeeError(fetchErrorCode(e, 'E-0404'));
     }
 
     // ---- Cloud-LEC: /v1/status --------------------------------------------------------
@@ -277,8 +285,9 @@ export default function App() {
       setNodeStatus(await client.status());
       setNodeError(null);
     } catch (e) {
+      if (isAbortError(e)) return;
       setNodeStatus(null);
-      setNodeError(codeOf(e, 'E-0404'));
+      setNodeError(fetchErrorCode(e, 'E-0404'));
     }
 
     // ---- Cloud-LEC: /health (not proxied in live mode — /v1/* only) ------------------
@@ -297,8 +306,9 @@ export default function App() {
       setPow(await client.pow());
       setPowError(null);
     } catch (e) {
+      if (isAbortError(e)) return;
       setPow(null);
-      setPowError(codeOf(e, 'E-0404'));
+      setPowError(fetchErrorCode(e, 'E-0404'));
     }
 
     // ---- Cloud-LEC: /v1/peers ---------------------------------------------------------
@@ -306,8 +316,9 @@ export default function App() {
       setPeers(await client.peers());
       setPeersError(null);
     } catch (e) {
+      if (isAbortError(e)) return;
       setPeers(null);
-      setPeersError(codeOf(e, 'E-0404'));
+      setPeersError(fetchErrorCode(e, 'E-0404'));
     }
 
     setLastUpdatedAt(Date.now());
@@ -344,6 +355,17 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trustState, wasmReady, fetchAll, trustTick]);
+
+  // Tab-resume recovery (#8599): when the tab becomes visible again or is restored from
+  // the bfcache, refresh cleanly once instead of leaving a suspended-abort error card.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (trustState === 'blocked') return;
+    return attachResumeRefresh(
+      { win: window, doc: typeof document !== 'undefined' ? document : null },
+      () => setTrustTick((t) => t + 1),
+    );
+  }, [trustState]);
 
   const handleDecode = () => {
     setDecodeResult(null);
@@ -992,10 +1014,7 @@ export default function App() {
 }
 
 function codeOf(e: unknown, fallback: string): string {
-  const err = e as Error & { code?: string };
-  if (err?.code && /^E-\d{4}$/.test(err.code)) return err.code;
-  const m = /E-\d{4}/.exec(err?.message ?? '');
-  return m ? m[0] : fallback;
+  return fetchErrorCode(e, fallback);
 }
 
 // Unused-import guards kept for tree-shaking clarity.

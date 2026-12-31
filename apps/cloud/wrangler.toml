@@ -34,6 +34,10 @@ GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64
 # Storage backend: "do" (PureCF, default) | "neon" | "supabase"
 LEC_STORAGE = "do"
 CIRCUIT_VERSION = "3"
+# Testnet-only LEC faucet (POST /v1/faucet, GET /v1/faucet/balance): default OFF in code
+# (any deployment without this var returns 404 FAUCET_DISABLED). Only enabled here for the
+# live testnet chain CHAIN_ID=lec-cloud-1 + NETWORK_ID=1; never enable on a mainnet chain.
+TESTNET_FAUCET_ENABLED = "1"
 # Fail closed (503 E-1111 on /health) when WebCrypto ML-KEM-768 is unavailable.
 # Phase 6 (Suçuk #580/#584): production must fail closed, so this is "1".
 PQ_CAPABILITY_REQUIRED = "1"

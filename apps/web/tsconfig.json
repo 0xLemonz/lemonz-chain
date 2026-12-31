@@ -19,6 +19,7 @@
     "packages/core/tests/**/*.tsx",
     "apps/wallet-pwa/src/**/*.ts",
     "apps/wallet-pwa/src/**/*.tsx",
+    "apps/wallet-pwa/functions/**/*.ts",
     "apps/wallet-pwa/tests/**/*.ts",
     "apps/wallet-pwa/tests/**/*.tsx",
     "apps/explorer/src/**/*.ts",
@@ -28,6 +29,7 @@
     "apps/explorer/tests/**/*.tsx",
     "apps/portal/src/**/*.ts",
     "apps/portal/src/**/*.tsx",
+    "apps/portal/functions/**/*.ts",
     "apps/portal/tests/**/*.ts",
     "apps/portal/tests/**/*.tsx",
     "vitest.config.ts"

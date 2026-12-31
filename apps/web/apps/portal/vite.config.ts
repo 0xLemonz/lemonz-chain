@@ -10,6 +10,16 @@ const HEADERS_BASE = {
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
+// Same-origin `/v1/*` development/preview proxy — mirrors the Cloudflare Pages Function
+// in functions/v1/[[path]].ts (live testnet edge) so the browser CSP stays `connect-src 'self'`.
+const LIVE_EDGE_ORIGIN = 'https://lec-edge.lemonz-chain.workers.dev';
+const LIVE_PROXY = {
+  '/v1': {
+    target: LIVE_EDGE_ORIGIN,
+    changeOrigin: true,
+  },
+};
+
 // Dev server needs `'unsafe-inline'` styles for Vite HMR style injection; the production
 // preview serves the same strict CSP as `public/_headers` (style-src 'self', Phase 6).
 const DEV_HEADERS = {
@@ -32,7 +42,7 @@ export default defineConfig({
       '@lec/ui': path.resolve(__dirname, '../../packages/ui/src/index.ts'),
     },
   },
-  server: { host: '127.0.0.1', port: 5175, headers: DEV_HEADERS },
-  preview: { host: '127.0.0.1', port: 4175, headers: PROD_HEADERS },
+  server: { host: '127.0.0.1', port: 5175, headers: DEV_HEADERS, proxy: LIVE_PROXY },
+  preview: { host: '127.0.0.1', port: 4175, headers: PROD_HEADERS, proxy: LIVE_PROXY },
   build: { target: 'es2022', sourcemap: false, assetsInlineLimit: 0 },
 });

@@ -29,7 +29,7 @@ describe('App smoke render (initial SSR state under jsdom) — new shell + brand
     expect(html).toContain('data-testid="sidebar-nav-item"');
   });
 
-  it('Portal renders the ZK Eclipse lockup hero, BYOC checklist, miner control (off) and fail-closed status card', () => {
+  it('Portal renders the ZK Eclipse lockup hero, BYOC checklist, miner control (off) and the Live Testnet same-origin status card', () => {
     const html = renderToStaticMarkup(<PortalApp />);
     expect(html).toContain('data-testid="zk-eclipse-lockup"');
     expect(html).toContain('data-testid="hero"');
@@ -38,9 +38,11 @@ describe('App smoke render (initial SSR state under jsdom) — new shell + brand
     expect(html).toContain('data-testid="byoc-node-panel"');
     expect(html).toContain('data-testid="miner-control-card"');
     expect(html).toContain('data-testid="miner-mode-off"');
-    // Default portal route is OHTTP without gateway/relay → TrustBadge is blocked (fail-closed).
-    expect(html).toContain('data-trust="blocked"');
-    expect(html).toContain('Fail-Closed');
+    // Wave 3: default portal route is the same-origin Live Testnet proxy (no longer stuck
+    // on Fail-Closed E-0501); the trust badge reports the live testnet route.
+    expect(html).toContain('data-trust="live"');
+    expect(html).toContain('Live Testnet');
+    expect(html).not.toContain('data-trust="blocked"');
     expect(html).toContain('data-testid="xlec-diagnostics"');
   });
 });

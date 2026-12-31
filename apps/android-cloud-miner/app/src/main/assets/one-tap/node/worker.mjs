@@ -2754,6 +2754,167 @@ async function persistWatchdog(rpc, snapshot) {
 }
 var WATCHDOG_DAILY_LIMITS = { ...DAILY_LIMITS };
 
+// src/faucet.ts
+var LEM_PER_LEC = 1e8;
+var FAUCET_DRIP_LEM = 10 * LEM_PER_LEC;
+var FAUCET_COOLDOWN_SECONDS = 600;
+var MAX_FAUCET_CLAIMS_PER_DAY = 50;
+var MAX_FAUCET_ROWS = 2048;
+var FAUCET_ROW_TTL_SECONDS = 86400;
+var MAX_FAUCET_BODY_BYTES = 4096;
+var FAUCET_ADDRESS_MAX_CHARS = 4096;
+var FAUCET_CLAIMS_WRITE_COST = 4;
+var FAUCET_BALANCE_READ_COST = 2;
+var FAUCET_TESTNET_CHAIN_ID = "lec-cloud-1";
+var MAINNET_NETWORK_ID = 76;
+function isTestnetChainId(chainId) {
+  return (chainId ?? "").trim() === FAUCET_TESTNET_CHAIN_ID;
+}
+function isFaucetEnabled(env) {
+  if (env.TESTNET_FAUCET_ENABLED !== "1") return false;
+  if (!isTestnetChainId(env.CHAIN_ID ?? FAUCET_TESTNET_CHAIN_ID)) return false;
+  const networkId = Number(env.NETWORK_ID ?? "1");
+  if (!Number.isFinite(networkId) || networkId === MAINNET_NETWORK_ID) return false;
+  return true;
+}
+var FAUCET_DISABLED_MESSAGE = "FAUCET_DISABLED: the testnet faucet is not enabled on this node (requires TESTNET_FAUCET_ENABLED=1, CHAIN_ID=lec-cloud-1 and a non-mainnet NETWORK_ID)";
+var BIDI_AND_FORMAT_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+function canonicalAddressText(address) {
+  return address.replace(BIDI_AND_FORMAT_RE, "").trim();
+}
+var CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+var BECH32M_CONST = 734539939;
+function polymod(values) {
+  const GEN = [996825010, 642813549, 513874426, 1027748829, 705979059];
+  let chk = 1;
+  for (const v of values) {
+    const b = chk >>> 25;
+    chk = ((chk & 33554431) << 5 ^ v) >>> 0;
+    for (let i = 0; i < 5; i++) if ((b >>> i & 1) === 1) chk = (chk ^ GEN[i]) >>> 0;
+  }
+  return chk >>> 0;
+}
+function hrpExpand(hrp) {
+  const out = [];
+  for (const c of hrp) out.push(c.charCodeAt(0) >>> 5);
+  out.push(0);
+  for (const c of hrp) out.push(c.charCodeAt(0) & 31);
+  return out;
+}
+function convertBits(data, from, to, pad) {
+  let acc = 0;
+  let bits = 0;
+  const out = [];
+  const maxv = (1 << to) - 1;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (v < 0 || v >>> from !== 0) return null;
+    acc = (acc << from | v) >>> 0;
+    bits += from;
+    while (bits >= to) {
+      bits -= to;
+      out.push(acc >>> bits & maxv);
+    }
+  }
+  if (pad) {
+    if (bits > 0) out.push(acc << to - bits & maxv);
+  } else if (bits >= from || (acc << to - bits & maxv) !== 0) {
+    return null;
+  }
+  return out;
+}
+var ADDRESS_HRP_NETWORK = {
+  zu: { networkId: 76, shielded: true },
+  zut: { networkId: 84, shielded: true },
+  zud: { networkId: 68, shielded: true },
+  zur: { networkId: 82, shielded: true },
+  tu: { networkId: 76, shielded: false },
+  tut: { networkId: 84, shielded: false },
+  tud: { networkId: 68, shielded: false },
+  tur: { networkId: 82, shielded: false }
+};
+function validateFaucetAddress(input) {
+  if (typeof input !== "string") return { ok: false, reason: "address must be a string" };
+  const s = input;
+  if (s.length === 0) return { ok: false, reason: "address is empty" };
+  if (s.length > FAUCET_ADDRESS_MAX_CHARS) return { ok: false, reason: "address is too long" };
+  if (/[\u0000-\u001f\u007f\s]/.test(s) || /[^\x21-\x7e]/.test(s)) return { ok: false, reason: "address contains invalid characters" };
+  if (/[A-Z]/.test(s)) return { ok: false, reason: "bech32m addresses must be lowercase" };
+  const sep = s.lastIndexOf("1");
+  if (sep <= 0 || sep + 7 > s.length) return { ok: false, reason: "not a bech32m address" };
+  const hrp = s.slice(0, sep);
+  const info = ADDRESS_HRP_NETWORK[hrp];
+  if (!info) return { ok: false, reason: "unknown Lemonz address prefix" };
+  const dataPart = s.slice(sep + 1);
+  const data = [];
+  for (const ch of dataPart) {
+    const v = CHARSET.indexOf(ch);
+    if (v < 0) return { ok: false, reason: "address contains a non-bech32 character" };
+    data.push(v);
+  }
+  if (data.length < 7) return { ok: false, reason: "address payload is too short" };
+  const check = [...hrpExpand(hrp), ...data];
+  if (polymod(check) !== BECH32M_CONST) return { ok: false, reason: "address checksum failed" };
+  const bytes = convertBits(data.slice(0, -6), 5, 8, false);
+  if (!bytes || bytes.length < 2) return { ok: false, reason: "address payload is malformed" };
+  const p = Uint8Array.from(bytes);
+  if (p[0] !== 1) return { ok: false, reason: "unsupported address version" };
+  if (p[1] !== info.networkId) return { ok: false, reason: "address network byte does not match its prefix" };
+  if (!info.shielded) {
+    if (p.length !== 22) return { ok: false, reason: "transparent address payload has the wrong length" };
+    return { ok: true, address: s, kind: "transparent-tu" };
+  }
+  let pos = 2;
+  let lastType = 0;
+  let hasOrchard = false;
+  let hasPq = false;
+  let hasQk = false;
+  while (pos < p.length) {
+    if (pos + 3 > p.length) return { ok: false, reason: "shielded address is truncated" };
+    const ty = p[pos];
+    const len = p[pos + 1] | p[pos + 2] << 8;
+    pos += 3;
+    if (pos + len > p.length) return { ok: false, reason: "shielded address is truncated" };
+    if (ty <= lastType) return { ok: false, reason: "shielded address has duplicate or out-of-order receivers" };
+    lastType = ty;
+    if (ty === 1 && len === 43) hasOrchard = true;
+    else if (ty === 2 && len === 1602) hasPq = true;
+    else if (ty === 3 && len === 32) hasQk = true;
+    else if (ty === 4 && len === 20) {
+    } else {
+      return { ok: false, reason: "shielded address has an unknown receiver" };
+    }
+    pos += len;
+  }
+  if (!hasOrchard || !hasPq || !hasQk) {
+    return { ok: false, reason: "shielded address needs Orchard + PQ + recovery receivers" };
+  }
+  return { ok: true, address: s, kind: "shielded-zu" };
+}
+function parseFaucetClaimBody(raw) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new LecError("E-1103", 'INVALID_BODY: body must be a JSON object {"address":"<address>"}');
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== "address") {
+    throw new LecError("E-1103", 'INVALID_BODY: body must be exactly {"address":"<address>"} with no extra fields');
+  }
+  const checked = validateFaucetAddress(raw.address);
+  if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
+  return { ok: true, address: checked.address };
+}
+function faucetStatusSummary(env, claimsToday, totalDripped) {
+  return {
+    enabled: isFaucetEnabled(env),
+    drip_lem: FAUCET_DRIP_LEM,
+    cooldown_s: FAUCET_COOLDOWN_SECONDS,
+    max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+    claims_today: claimsToday,
+    total_dripped_lem: totalDripped,
+    testnet_only: true
+  };
+}
+
 // src/cbor.ts
 var MAX_DEPTH = 32;
 function encodeHead(major, n) {
@@ -4071,6 +4232,28 @@ var CHAIN_SCHEMA_STATEMENTS = [
     operator_id TEXT NOT NULL,
     valid_until INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Testnet-only faucet ledger — separate from the shielded UTXO set and from the
+  // consensus value pools (`deriveValuePools()` never reads these tables). Stores ONLY
+  // `SHA-256(canonical address)` — never the raw address, IP or any PII. Row count is
+  // hard-capped at MAX_FAUCET_ROWS (2,048) by `claimFaucet()` (expired rows pruned first,
+  // fail-closed 429 if all rows are active within 24 h).
+  `CREATE TABLE IF NOT EXISTS faucet_claims (
+    address_hash TEXT PRIMARY KEY,
+    balance_lem INTEGER NOT NULL CHECK(balance_lem > 0),
+    claim_count INTEGER NOT NULL DEFAULT 1,
+    first_grant_ts INTEGER NOT NULL,
+    last_grant_ts INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS faucet_claims_last_grant ON faucet_claims(last_grant_ts)`,
+  // Single-row daily counter. Rollover is clock-skew-safe: only `day_utc < today` resets
+  // the counter (a backwards clock never resets it).
+  `CREATE TABLE IF NOT EXISTS faucet_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    day_utc TEXT NOT NULL,
+    claims_today INTEGER NOT NULL DEFAULT 0,
+    claim_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`
 ];
 function metaToCborObject(m) {
@@ -4425,6 +4608,16 @@ var ChainDO = class {
     const sync = this.syncState();
     const peerCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
     const watchdog = this.getWatchdog();
+    const day = utcDay(now);
+    const faucet = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(balance_lem), 0) AS total FROM faucet_claims`
+    );
+    const faucetState = queryOne(
+      this.sql,
+      `SELECT day_utc, claims_today FROM faucet_state WHERE id = 1`
+    );
+    const faucetClaimsToday = faucetState && faucetState.day_utc >= day ? Number(faucetState.claims_today) : 0;
     return {
       ok: true,
       chain_id: m.chain_id,
@@ -4457,7 +4650,179 @@ var ChainDO = class {
       sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
       peers: peerCount,
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
+      faucet_drip_total_lem: Number(faucet?.total ?? 0),
+      faucet_claims_today: faucetClaimsToday,
       ts: now
+    };
+  }
+  // ─────────── Testnet-only faucet (separate SQLite ledger; value pools untouched) ───────────
+  /**
+   * Record one faucet drip for a validated address. Enforces the per-address cooldown,
+   * the global daily cap (clock-skew-safe `day_utc < today` rollover) and the hard
+   * 2,048-row cap (prune expired rows first; fail-closed 429 if still full) inside one
+   * synchronous transaction. Never touches `chain_meta`, `blocks` or the value pools.
+   * Only `SHA-256(canonical address)` is persisted — the raw address is never stored.
+   */
+  claimFaucet(address, nowSec) {
+    const checked = validateFaucetAddress(address);
+    if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
+    const canonical = canonicalAddressText(checked.address);
+    const addressHash = toHex(sha256(utf8Encode(canonical)));
+    const now = nowSec ?? this.nowSec();
+    const today = utcDay(now);
+    return this.ctx.storage.transactionSync(() => {
+      const state = queryOne(
+        this.sql,
+        `SELECT day_utc, claims_today, claim_seq FROM faucet_state WHERE id = 1`
+      );
+      let stateDay;
+      let todayCount;
+      let seq;
+      if (!state) {
+        stateDay = today;
+        todayCount = 0;
+        seq = 0;
+        this.sql.exec(
+          `INSERT INTO faucet_state (id, day_utc, claims_today, claim_seq, updated_at) VALUES (1, ?1, 0, 0, ?2)`,
+          today,
+          now
+        );
+        this.dataWrites += 1;
+      } else if (state.day_utc < today) {
+        stateDay = today;
+        todayCount = 0;
+        seq = Number(state.claim_seq);
+        this.sql.exec(
+          `UPDATE faucet_state SET day_utc = ?1, claims_today = 0, updated_at = ?2 WHERE id = 1`,
+          today,
+          now
+        );
+        this.dataWrites += 1;
+      } else {
+        stateDay = state.day_utc;
+        todayCount = Number(state.claims_today);
+        seq = Number(state.claim_seq);
+      }
+      if (todayCount >= MAX_FAUCET_CLAIMS_PER_DAY) {
+        const retry = Math.max(1, secondsToUtcMidnight(now));
+        throw new LecError(
+          "E-1101",
+          `FAUCET_DAILY_CAP: ${MAX_FAUCET_CLAIMS_PER_DAY} claims/day reached; retry after ${retry}s`,
+          { retryAfterSeconds: retry }
+        );
+      }
+      const row = queryOne(
+        this.sql,
+        `SELECT balance_lem, claim_count, last_grant_ts FROM faucet_claims WHERE address_hash = ?1`,
+        addressHash
+      );
+      if (row) {
+        const elapsed = now - Number(row.last_grant_ts);
+        if (elapsed < FAUCET_COOLDOWN_SECONDS) {
+          const retry = elapsed < 0 ? FAUCET_COOLDOWN_SECONDS : FAUCET_COOLDOWN_SECONDS - elapsed;
+          throw new LecError("E-1101", `FAUCET_COOLDOWN: address already claimed; retry in ${retry}s`, {
+            retryAfterSeconds: Math.max(1, retry)
+          });
+        }
+      }
+      if (!row) {
+        const count = Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM faucet_claims`)?.c ?? 0);
+        if (count >= MAX_FAUCET_ROWS) {
+          this.sql.exec(`DELETE FROM faucet_claims WHERE last_grant_ts < ?1`, now - FAUCET_ROW_TTL_SECONDS);
+          this.dataWrites += 1;
+          const afterPrune = Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM faucet_claims`)?.c ?? 0);
+          if (afterPrune >= MAX_FAUCET_ROWS) {
+            throw new LecError(
+              "E-1101",
+              `FAUCET_FULL: all ${MAX_FAUCET_ROWS} faucet rows are active within 24h; retry later`,
+              { retryAfterSeconds: 600 }
+            );
+          }
+        }
+      }
+      let balanceLem;
+      let claimCount;
+      if (row) {
+        balanceLem = Number(row.balance_lem) + FAUCET_DRIP_LEM;
+        claimCount = Number(row.claim_count) + 1;
+        this.sql.exec(
+          `UPDATE faucet_claims SET balance_lem = ?1, claim_count = ?2, last_grant_ts = ?3 WHERE address_hash = ?4`,
+          balanceLem,
+          claimCount,
+          now,
+          addressHash
+        );
+      } else {
+        balanceLem = FAUCET_DRIP_LEM;
+        claimCount = 1;
+        this.sql.exec(
+          `INSERT INTO faucet_claims (address_hash, balance_lem, claim_count, first_grant_ts, last_grant_ts) VALUES (?1, ?2, 1, ?3, ?3)`,
+          addressHash,
+          FAUCET_DRIP_LEM,
+          now
+        );
+      }
+      seq += 1;
+      this.sql.exec(
+        `UPDATE faucet_state SET claims_today = ?1, claim_seq = ?2, updated_at = ?3 WHERE id = 1`,
+        todayCount + 1,
+        seq,
+        now
+      );
+      this.dataWrites += 2;
+      return {
+        ok: true,
+        address: checked.address,
+        amount_lem: FAUCET_DRIP_LEM,
+        balance_lem: balanceLem,
+        claim_id: seq,
+        cooldown_s: FAUCET_COOLDOWN_SECONDS,
+        next_claim_at: now + FAUCET_COOLDOWN_SECONDS,
+        claimed_at: now,
+        day_utc: stateDay,
+        claims_today: todayCount + 1,
+        max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+        testnet_only: true
+      };
+    });
+  }
+  faucetReadDay(today) {
+    const state = queryOne(
+      this.sql,
+      `SELECT day_utc, claims_today FROM faucet_state WHERE id = 1`
+    );
+    if (!state) return 0;
+    return state.day_utc < today ? 0 : Number(state.claims_today);
+  }
+  /** Read-only: the server-persisted testnet faucet balance for one address. */
+  getFaucetBalance(address, nowSec) {
+    const checked = validateFaucetAddress(address);
+    if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
+    const canonical = canonicalAddressText(checked.address);
+    const addressHash = toHex(sha256(utf8Encode(canonical)));
+    const now = nowSec ?? this.nowSec();
+    const today = utcDay(now);
+    const row = queryOne(
+      this.sql,
+      `SELECT balance_lem, claim_count, last_grant_ts FROM faucet_claims WHERE address_hash = ?1`,
+      addressHash
+    );
+    const lastAt = row ? Number(row.last_grant_ts) : null;
+    const nextAt = lastAt === null ? null : lastAt + FAUCET_COOLDOWN_SECONDS;
+    const remaining = nextAt === null ? 0 : Math.max(0, nextAt - now);
+    return {
+      ok: true,
+      address: checked.address,
+      balance_lem: row ? Number(row.balance_lem) : 0,
+      claim_count: row ? Number(row.claim_count) : 0,
+      last_claim_at: lastAt,
+      next_claim_at: nextAt,
+      cooldown_remaining_s: remaining,
+      cooldown_s: FAUCET_COOLDOWN_SECONDS,
+      day_utc: today,
+      claims_today: this.faucetReadDay(today),
+      max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+      testnet_only: true
     };
   }
   // ─────────── Phase 7 Wave 2: L1 watchdog + combined /v1/work read view ───────────
@@ -6303,13 +6668,30 @@ var ChainDO = class {
       if (request.method === "GET" && path === "/internal/value-pools") {
         return jsonResponse(this.getValuePoolsView());
       }
+      if (request.method === "POST" && path === "/internal/faucet/claim") {
+        if (!isFaucetEnabled({ TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED, CHAIN_ID: this.env.CHAIN_ID, NETWORK_ID: this.env.NETWORK_ID })) {
+          throw new LecError("E-0404", "FAUCET_DISABLED: the testnet faucet is not enabled on this node");
+        }
+        const body = await request.json();
+        return jsonResponse(this.claimFaucet(String(body.address ?? ""), body.nowSec));
+      }
+      if (request.method === "GET" && path === "/internal/faucet/balance") {
+        if (!isFaucetEnabled({ TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED, CHAIN_ID: this.env.CHAIN_ID, NETWORK_ID: this.env.NETWORK_ID })) {
+          throw new LecError("E-0404", "FAUCET_DISABLED: the testnet faucet is not enabled on this node");
+        }
+        const address = url.searchParams.get("address") ?? "";
+        const nowParam = url.searchParams.get("now");
+        return jsonResponse(this.getFaucetBalance(address, nowParam !== null ? Number(nowParam) : void 0));
+      }
       if (request.method === "GET" && path === "/internal/fee-schedule") {
         return jsonResponse(this.getFeeScheduleView());
       }
       return jsonResponse({ ok: false, error: { lec_code: "E-0404", message: `unknown DO route ${request.method} ${path}` } }, 404);
     } catch (err) {
       if (err instanceof LecError) {
-        return jsonResponse(err.toBody(), err.httpStatus);
+        const body = err.toBody();
+        if (err.retryAfterSeconds !== void 0) body.retry_after_s = Math.max(1, Math.ceil(err.retryAfterSeconds));
+        return jsonResponse(body, err.httpStatus);
       }
       const msg = err instanceof Error ? err.message : String(err);
       return jsonResponse({ ok: false, error: { lec_code: "E-1103", message: msg } }, 500);
@@ -6866,13 +7248,17 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path)) || method === "POST" && (path === "/v1/submit" || path === "/v1/block");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
     };
     if (!isHealth && !isKnownRoute) {
       const err = new LecError("E-0404", `unknown route ${method} ${path}`);
+      return finalize(errorResponse(err, baseCtx()), baseCtx());
+    }
+    if ((path === "/v1/faucet" || path === "/v1/faucet/balance") && !isFaucetEnabled(env)) {
+      const err = new LecError("E-0404", FAUCET_DISABLED_MESSAGE);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
     if (isHealth) {
@@ -6990,11 +7376,82 @@ async function handleRequest(request, env, ctx = {}) {
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
+        faucet_drip_total_lem: s.faucet_drip_total_lem ?? 0,
+        faucet: faucetStatusSummary(
+          env,
+          typeof s.faucet_claims_today === "number" ? s.faucet_claims_today : null,
+          typeof s.faucet_drip_total_lem === "number" ? s.faucet_drip_total_lem : null
+        ),
         ts: nowOf(env)
       };
       const body = JSON.stringify(payload);
       const headers = { "Cache-Control": "no-store" };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+    if (method === "POST" && path === "/v1/faucet") {
+      const faucetLoad = quota.currentLoad();
+      if (faucetLoad !== "ok") {
+        headerCtx = baseCtx();
+        const retry = Math.max(1, secondsToUtcMidnight(nowOf(env)));
+        const err = new LecError(
+          "E-1102",
+          `QUOTA_SHED: faucet paused while node load is "${faucetLoad}" (fast-fail so tip/block traffic is never starved)`,
+          { retryAfterSeconds: retry }
+        );
+        return finalize(
+          jsonResponse2(503, err.toBody(), headerCtx, { "Cache-Control": "no-store", "Retry-After": String(retry) }),
+          headerCtx
+        );
+      }
+      const declared = request.headers.get("content-length");
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_FAUCET_BODY_BYTES) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: faucet body ${declared} exceeds ${MAX_FAUCET_BODY_BYTES} B`);
+        }
+      }
+      const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+      if (!ct.startsWith("application/json")) {
+        throw new LecError("E-1103", "INVALID_BODY: content-type must be application/json");
+      }
+      const buf = await readBodyCapped(request, MAX_FAUCET_BODY_BYTES);
+      let parsed;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(buf));
+      } catch {
+        throw new LecError("E-1103", "INVALID_BODY: body must be valid JSON");
+      }
+      const body = parseFaucetClaimBody(parsed);
+      const writeLease = await quota.acquire("rows_written");
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume("rows_written", FAUCET_CLAIMS_WRITE_COST);
+      const r = await doRpc(env, "/internal/faucet/claim", {
+        method: "POST",
+        body: { address: body.address, nowSec: nowOf(env) }
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/faucet/balance") {
+      const checked = validateFaucetAddress(url.searchParams.get("address"));
+      if (!checked.ok) throw new LecError("E-1103", `INVALID_ADDRESS: ${checked.reason}`);
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(readLease, headerCtx), headerCtx);
+      }
+      quota.consume("rows_read", FAUCET_BALANCE_READ_COST);
+      const r = await doRpc(
+        env,
+        `/internal/faucet/balance?address=${encodeURIComponent(checked.address)}&now=${nowOf(env)}`
+      );
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
     if (method === "POST" && path === "/v1/submit") {
       const declared = request.headers.get("content-length");
@@ -7468,7 +7925,8 @@ function mapDoError(r) {
   const b = r.body ?? {};
   const code = b.error?.lec_code ?? "E-1102";
   const known = code in ERROR_HTTP_STATUS ? code : "E-1102";
-  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`);
+  const retry = typeof b.retry_after_s === "number" && Number.isFinite(b.retry_after_s) && b.retry_after_s > 0 ? { retryAfterSeconds: b.retry_after_s } : {};
+  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, retry);
 }
 function commonHeaderObject(ctx) {
   const h = new Headers();

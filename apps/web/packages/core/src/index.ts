@@ -12,6 +12,7 @@ export * from './storage';
 export * from './proving-cache';
 export * from './worker';
 export * from './api';
+export * from './resilience';
 export * from './privacy-sheet';
 export * from './explorer';
 export * from './wasm';

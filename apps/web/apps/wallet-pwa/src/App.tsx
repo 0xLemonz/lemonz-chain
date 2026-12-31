@@ -12,12 +12,15 @@ import {
   TransportController,
   TrustBadge,
   allConsentGiven,
+  attachResumeRefresh,
   buildUri,
   cx,
   detectPrfSupport,
   detectWasmCapabilities,
   evaluateSend,
+  fetchErrorCode,
   inputClass,
+  isAbortError,
   loadWasm,
   observedFrom,
   parseJson,
@@ -28,7 +31,9 @@ import {
   sanitizeMemoText,
   validateByocNodeUrl,
   type ByocNodeValidation,
+  type CloudStatusResponse,
   type EdgeTelemetry,
+  type FaucetBalanceResponse,
   type Lang,
   type LecWasm,
   type NetworkId,
@@ -53,12 +58,15 @@ import {
 } from '@lec/ui';
 import {
   ByocNodeSwitcher,
+  FaucetCard,
   HomeScreen,
+  LiveNodeCard,
   OnboardingScreen,
   ReceiveScreen,
   SendScreen,
   VaultScreen,
   type BalanceView,
+  type FaucetUiState,
   type GraftingInfo,
 } from './screens';
 
@@ -81,7 +89,7 @@ const UNKNOWN_BALANCE: BalanceView = {
 
 const EMPTY_GRAFTING: GraftingInfo = { size: 0, completeSubtrees: 0, grafted: 0, verified: 0 };
 
-const DEFAULT_TRANSPORT: TransportConfig = { mode: 'ohttp' };
+const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
@@ -97,6 +105,12 @@ export default function App() {
 
   const [addresses, setAddresses] = useState<string[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [tuAddress, setTuAddress] = useState('');
+  const [liveNode, setLiveNode] = useState<CloudStatusResponse | null>(null);
+  const [liveNodeError, setLiveNodeError] = useState<string | null>(null);
+  const [faucetBalance, setFaucetBalance] = useState<FaucetBalanceResponse | null>(null);
+  const [faucetBalanceError, setFaucetBalanceError] = useState<string | null>(null);
+  const [faucetState, setFaucetState] = useState<FaucetUiState>({ phase: 'idle' });
   const [balance, setBalance] = useState<BalanceView>(UNKNOWN_BALANCE);
   const [progress, setProgress] = useState<ReturnType<typeof parseProgress>>(null);
   const [grafting, setGrafting] = useState<GraftingInfo>(EMPTY_GRAFTING);
@@ -186,6 +200,126 @@ export default function App() {
   }, [transportConfig, ohttpClient, trustTick]);
 
   const trustState = transport.trustState;
+
+  // ---- Live Testnet node status (same-origin /v1 proxy) + honest faucet balance -------
+  useEffect(() => {
+    if (transport.trustState === 'blocked') {
+      setLiveNode(null);
+      setLiveNodeError('E-0501');
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const st = await new IndexerClient(transport).status();
+        if (cancelled) return;
+        setLiveNode(st);
+        setLiveNodeError(null);
+      } catch (e) {
+        // Tab-suspend abort: keep the last valid node status — never flash a fake error.
+        if (cancelled || isAbortError(e)) return;
+        setLiveNode(null);
+        setLiveNodeError(fetchErrorCode(e, 'E-0404'));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [transport, trustTick]);
+
+  useEffect(() => {
+    if (!tuAddress) {
+      setFaucetBalance(null);
+      setFaucetBalanceError(null);
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setFaucetBalance(null);
+      setFaucetBalanceError('E-0501');
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const bal = await new IndexerClient(transport).faucetBalance(tuAddress);
+        if (cancelled) return;
+        setFaucetBalance(bal);
+        setFaucetBalanceError(null);
+      } catch (e) {
+        if (cancelled || isAbortError(e)) return;
+        setFaucetBalance(null);
+        setFaucetBalanceError(fetchErrorCode(e, 'E-0404'));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [transport, trustTick, tuAddress]);
+
+  // Tab-resume recovery (#8599): returning to the tab refreshes node status + faucet balance once.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    return attachResumeRefresh({ win: window, doc: typeof document !== 'undefined' ? document : null }, () => {
+      setTrustTick((t) => t + 1);
+    });
+  }, []);
+
+  const refreshFaucetBalance = async () => {
+    if (!tuAddress) {
+      setFaucetBalance(null);
+      setFaucetBalanceError(null);
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setFaucetBalance(null);
+      setFaucetBalanceError('E-0501');
+      return;
+    }
+    try {
+      const bal = await new IndexerClient(transport).faucetBalance(tuAddress);
+      setFaucetBalance(bal);
+      setFaucetBalanceError(null);
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setFaucetBalance(null);
+      setFaucetBalanceError(fetchErrorCode(e, 'E-0404'));
+    }
+  };
+
+  const handleRequestFaucet = async () => {
+    if (!tuAddress) {
+      setFaucetState({
+        phase: 'error',
+        errorCode: 'E-0101',
+        errorMessage: 'create wallet first',
+        httpStatus: null,
+        retryAfterSec: null,
+      });
+      return;
+    }
+    if (transport.trustState === 'blocked') {
+      setFaucetState({ phase: 'error', errorCode: 'E-0501', errorMessage: 'transport blocked', httpStatus: null, retryAfterSec: null });
+      return;
+    }
+    setFaucetState({ phase: 'loading' });
+    try {
+      const claim = await new IndexerClient(transport).faucetClaim(tuAddress);
+      setFaucetState({ phase: 'ok', claim });
+      // Balance is NEVER updated optimistically — re-read it strictly from the server.
+      await refreshFaucetBalance();
+    } catch (e) {
+      if (isAbortError(e)) return;
+      const err = e as { message?: string; status?: number; retryAfterSec?: number };
+      setFaucetState({
+        phase: 'error',
+        errorCode: fetchErrorCode(e, 'E-0404'),
+        errorMessage: err?.message ?? '',
+        httpStatus: typeof err?.status === 'number' ? err.status : null,
+        retryAfterSec: typeof err?.retryAfterSec === 'number' ? err.retryAfterSec : null,
+      });
+    }
+  };
+
   const loadInfo: LoadBadgeInfo | null = telemetry
     ? {
         level: telemetry.load,
@@ -235,6 +369,7 @@ export default function App() {
       const account = wasm.LecWallet.fromPhrase(phrase, 0, networkId, 0);
       walletRef.current = account;
       const zu0 = account.zu_address(0);
+      setTuAddress(account.tu_address());
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
         '',
@@ -276,6 +411,10 @@ export default function App() {
       try {
         page = await client.compact(start, 20);
       } catch (e) {
+        if (isAbortError(e)) {
+          setSyncing(false);
+          return;
+        }
         setSyncErrorCode(extractCode(e, 'E-0404'));
         setSyncing(false);
         return;
@@ -297,7 +436,7 @@ export default function App() {
           wallet.apply_subtrees_json(JSON.stringify(subtrees), '[]', '{}');
         }
       } catch (e) {
-        setSyncErrorCode(extractCode(e, 'E-0402'));
+        if (!isAbortError(e)) setSyncErrorCode(extractCode(e, 'E-0402'));
       }
       const fs = parseJson<Record<string, unknown>>(wallet.frontier_status_json());
       setGrafting({
@@ -332,7 +471,7 @@ export default function App() {
             : 'No valid anchor (E-0604) — sync before spending.',
       );
     } catch (e) {
-      setSyncErrorCode(extractCode(e, 'E-0404'));
+      if (!isAbortError(e)) setSyncErrorCode(extractCode(e, 'E-0404'));
     }
     setSyncing(false);
   };
@@ -686,7 +825,7 @@ export default function App() {
       <div className="rounded-card border border-borderSubtle bg-surface1 p-3 text-[11px] leading-5 text-fg3">
         <div className="mb-1 text-xs font-semibold text-fg">{lang === 'fa' ? 'چه چیزی از دستگاه خارج می‌شود؟' : 'What leaves this device?'}</div>
         <ul className="list-disc space-y-1 ps-4">
-          <li>{lang === 'fa' ? 'فقط /v1/compact و /v1/subtrees از مسیر محافظت‌شده؛ هرگز /v1/tx/{txid}.' : 'Only /v1/compact and /v1/subtrees over the protected route; never /v1/tx/{txid}.'}</li>
+          <li>{lang === 'fa' ? 'همگام‌سازی فقط /v1/compact و /v1/subtrees؛ وضعیت /v1/status؛ فاست فقط آدرس عمومی دریافت را می‌فرستد — هرگز /v1/tx/{txid}.' : 'Sync reads only /v1/compact and /v1/subtrees; status reads /v1/status; the faucet sends only your public receiving address — never /v1/tx/{txid}.'}</li>
           <li>{lang === 'fa' ? 'کلیدها فقط در حافظهٔ WASM همین دستگاه می‌مانند.' : 'Keys stay only in this device’s WASM memory.'}</li>
           <li>{lang === 'fa' ? 'هیچ کوکی/آنالیتیکس؛ هدرهای X-LEC-* فقط برای نمایش وضعیت خوانده می‌شوند.' : 'No cookies/analytics; X-LEC-* headers are read for status display only.'}</li>
         </ul>
@@ -734,9 +873,15 @@ export default function App() {
             walletRef.current = null;
             wasmVaultRef.current = null;
             setAddresses([]);
+            setTuAddress('');
             setBalance(UNKNOWN_BALANCE);
             setProgress(null);
             setLastHeight(null);
+            setLiveNode(null);
+            setLiveNodeError(null);
+            setFaucetBalance(null);
+            setFaucetBalanceError(null);
+            setFaucetState({ phase: 'idle' });
             dispatchOnboarding({ type: 'reset' });
           }}
         />
@@ -754,22 +899,41 @@ export default function App() {
       ) : null}
 
       {walletReady(onboarding) && tab === 'home' ? (
-        <HomeScreen
-          lang={lang}
-          balance={balance}
-          progress={progress}
-          grafting={grafting}
-          trustState={trustState}
-          syncing={syncing}
-          syncErrorCode={syncErrorCode}
-          lastHeight={lastHeight}
-          anchorNote={anchorNote}
-          onSync={handleSync}
-          onRetryTransport={() => {
-            transport.retry();
-            setTrustTick((t) => t + 1);
-          }}
-        />
+        <div className="space-y-4">
+          <HomeScreen
+            lang={lang}
+            balance={balance}
+            progress={progress}
+            grafting={grafting}
+            trustState={trustState}
+            syncing={syncing}
+            syncErrorCode={syncErrorCode}
+            lastHeight={lastHeight}
+            anchorNote={anchorNote}
+            onSync={handleSync}
+            onRetryTransport={() => {
+              transport.retry();
+              setTrustTick((t) => t + 1);
+            }}
+          />
+          <LiveNodeCard
+            lang={lang}
+            trustState={trustState}
+            node={liveNode}
+            error={liveNodeError}
+            onRefresh={() => setTrustTick((t) => t + 1)}
+          />
+          <FaucetCard
+            lang={lang}
+            address={tuAddress}
+            balance={faucetBalance}
+            balanceError={faucetBalanceError}
+            state={faucetState}
+            blocked={trustState === 'blocked'}
+            onRequest={() => void handleRequestFaucet()}
+            onRefresh={() => void refreshFaucetBalance()}
+          />
+        </div>
       ) : null}
 
       {walletReady(onboarding) && tab === 'receive' ? (
@@ -892,8 +1056,8 @@ export default function App() {
             </h2>
             <p className="mb-3 text-xs text-fg3">
               {lang === 'fa'
-                ? 'هیچ fallback به clearnet وجود ندارد. OHTTP به gateway و relay با منشأ https مجزا نیاز دارد؛ Tor فقط loopback یا .onion.'
-                : 'There is no clearnet fallback. OHTTP requires an https gateway AND a distinct https relay; Tor is loopback (or https .onion) only.'}
+                ? 'تست‌نت زنده دادهٔ عمومی /v1/* را از پروکسی هم‌مبدأ همین سایت می‌خواند (فقط‌خواندنی + فاست تست‌نت). هیچ fallback به clearnet وجود ندارد؛ برای حریم کامل OHTTP (gateway و relay با منشأ https مجزا) یا Tor (فقط loopback/.onion) یا نود BYOC/محلی را انتخاب کن.'
+                : 'Live Testnet reads public /v1/* data through this site’s same-origin proxy (read-only testnet data + faucet). There is no clearnet fallback: OHTTP requires an https gateway AND a distinct https relay, Tor is loopback (or https .onion) only, and BYOC/local verify directly.'}
             </p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label={lang === 'fa' ? 'حالت' : 'Mode'}>
@@ -905,12 +1069,25 @@ export default function App() {
                   }
                   data-testid="transport-mode"
                 >
+                  <option value="live">{lang === 'fa' ? 'تست‌نت زنده (/v1 هم‌مبدأ)' : 'Live Testnet (/v1 same-origin)'}</option>
                   <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                   <option value="ohttp">{lang === 'fa' ? 'OHTTP (سرور ریموت محافظت‌شده)' : 'OHTTP (remote protected server)'}</option>
                   <option value="tor">Tor</option>
                   <option value="byoc">{lang === 'fa' ? 'نود BYOC (https)' : 'BYOC node (https)'}</option>
                 </select>
               </Field>
+              {draftTransport.mode === 'live' ? (
+                <Field
+                  label={lang === 'fa' ? 'پروکسی هم‌مبدأ (تست‌نت زنده)' : 'Same-origin proxy (Live Testnet)'}
+                  hint={
+                    lang === 'fa'
+                      ? 'خواندن /v1/* از ایندکسر و فاست تست‌نت؛ برای حریم کامل OHTTP/BYOC را انتخاب کن'
+                      : 'Reads /v1/* from the testnet indexer + faucet; switch to OHTTP/BYOC anytime for full privacy'
+                  }
+                >
+                  <input className={inputClass} dir="ltr" value="/v1/* → lec-edge (Live Testnet)" readOnly data-testid="wallet-live-endpoint" />
+                </Field>
+              ) : null}
               {draftTransport.mode === 'local' ? (
                 <Field label={lang === 'fa' ? 'آدرس نود محلی' : 'Local node URL'} hint="http://127.0.0.1:17101">
                   <input

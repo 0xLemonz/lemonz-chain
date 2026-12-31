@@ -14,7 +14,11 @@ import {
   TrustBadge,
   ViewingKeyWarningDialog,
   cx,
+  formatLem,
   inputClass,
+  type CloudStatusResponse,
+  type FaucetBalanceResponse,
+  type FaucetClaimResponse,
   type Lang,
   type OnboardingState,
   type ObservedLike,
@@ -28,6 +32,7 @@ import {
   type PoisoningFinding,
   type ByocNodeValidation,
 } from '@lec/core';
+import { StatusPill } from '@lec/ui';
 
 export interface BalanceView {
   spendable: ObservedLike;
@@ -1011,3 +1016,264 @@ export function ByocNodeSwitcher({
     </SectionCard>
   );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Live Testnet node status (same-origin /v1 proxy)
+// ---------------------------------------------------------------------------------------------
+
+export function LiveNodeCard({
+  lang,
+  trustState,
+  node,
+  error,
+  onRefresh,
+}: {
+  lang: Lang;
+  trustState: TrustState;
+  node: CloudStatusResponse | null;
+  error: string | null;
+  onRefresh: () => void;
+}) {
+  if (trustState !== 'live') return null;
+  const fa = lang === 'fa';
+  return (
+    <SectionCard
+      title={fa ? 'نود تست‌نت زنده (پروکسی هم‌مبدأ /v1)' : 'Live Testnet node (same-origin /v1 proxy)'}
+      subtitle={
+        fa
+          ? 'دادهٔ عمومی فقط‌خواندنی از ایندکسر هم‌مبدأ؛ برای حریم کامل OHTTP/BYOC را در «شبکه» انتخاب کن.'
+          : 'Read-only public testnet data via the same-origin indexer; switch to OHTTP / BYOC in Network for full privacy.'
+      }
+      testId="live-node-card"
+      actions={
+        <>
+          <StatusPill tone="ok" dot testId="live-node-pill">
+            {fa ? 'تست‌نت زنده' : 'Live Testnet'}
+          </StatusPill>
+          <Button variant="secondary" onClick={onRefresh} data-testid="live-node-refresh">
+            {fa ? 'به‌روزرسانی' : 'Refresh'}
+          </Button>
+        </>
+      }
+    >
+      {node ? (
+        <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4" data-testid="live-node-values">
+          <div>
+            <dt className="text-[10px] uppercase text-fg3">{fa ? 'ارتفاع نوک' : 'tip height'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg" data-testid="live-node-height">
+                {node.height ?? '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[10px] uppercase text-fg3">{fa ? 'نهایی‌شده' : 'finalized height'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono tabular-nums text-fg">
+                {node.finalized_height ?? '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[10px] uppercase text-fg3">{fa ? 'بار' : 'load'}</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono text-fg" data-testid="live-node-load">
+                {typeof node.load === 'string' ? node.load : '—'}
+              </bdi>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[10px] uppercase text-fg3">genesis</dt>
+            <dd>
+              <bdi dir="ltr" className="font-mono text-fg" data-testid="live-node-genesis">
+                {node.genesis_hash ? `${node.genesis_hash.slice(0, 12)}…` : '—'}
+              </bdi>
+            </dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="text-xs text-fg3" data-testid="live-node-empty">
+          {error
+            ? `${fa ? 'وضعیت نود در دسترس نیست' : 'Node status unavailable'} — ${error}`
+            : fa
+              ? 'در حال خواندن وضعیت زنده…'
+              : 'Reading live status…'}
+        </p>
+      )}
+      {error && node ? (
+        <p className="mt-2 text-[11px] text-danger" data-testid="live-node-error">
+          {error}
+        </p>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Testnet-only faucet (honest: separate server ledger, NOT a shielded Groth16 note)
+// ---------------------------------------------------------------------------------------------
+
+export interface FaucetUiState {
+  phase: 'idle' | 'loading' | 'ok' | 'error';
+  claim?: FaucetClaimResponse;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  httpStatus?: number | null;
+  retryAfterSec?: number | null;
+}
+
+/** Map a faucet failure to a clear, honest message (404/403 disabled, 429 cooldown, 503 busy). */
+export function faucetErrorText(state: FaucetUiState, lang: Lang): string {
+  const fa = lang === 'fa';
+  const code = state.errorCode ?? 'E-0404';
+  const status = state.httpStatus ?? null;
+  const retry = state.retryAfterSec ?? null;
+  const msg = state.errorMessage ?? '';
+  if (status === 404 || status === 403 || /FAUCET_DISABLED/i.test(msg)) {
+    return fa
+      ? 'فاست روی این شبکه غیرفعال است (فقط تست‌نت lec-cloud-1).'
+      : 'Faucet is disabled on this network (testnet lec-cloud-1 only).';
+  }
+  if (status === 429 || code === 'E-1101') {
+    if (/FAUCET_DAILY_CAP/i.test(msg)) {
+      return fa
+        ? `سقف روزانهٔ فاست پر شده — ${retry ?? 0} ثانیهٔ دیگر (پس از ۰۰:۰۰ UTC) دوباره امتحان کن.`
+        : `Daily faucet cap reached — retry in ${retry ?? 0}s (after 00:00 UTC).`;
+    }
+    if (/FAUCET_FULL/i.test(msg)) {
+      return fa
+        ? 'دفتر فاست پر است — کمی بعد دوباره امتحان کن (۴۲۹).'
+        : 'Faucet ledger is full — retry later (429).';
+    }
+    if (retry !== null && retry > 0) {
+      return fa
+        ? `همین حالا دریافت کردی — ${retry} ثانیهٔ دیگر دوباره امتحان کن.`
+        : `Cooldown active — try again in ${retry}s.`;
+    }
+    return fa ? 'محدودیت نرخ فاست فعال است — کمی بعد دوباره امتحان کن.' : 'Faucet rate limit active — try again shortly.';
+  }
+  if (status === 503 || code === 'E-1102' || code === 'E-1107') {
+    return fa
+      ? 'نود شلوغ است یا سهمیهٔ روزانهٔ آن تمام شده (E-1102) — بعداً دوباره امتحان کن.'
+      : 'Node busy or daily quota shed (E-1102) — try again later.';
+  }
+  if (status === 413 || code === 'E-1106') {
+    return fa ? 'درخواست بزرگ‌تر از حد مجاز است.' : 'Request body exceeds the size limit.';
+  }
+  if (code === 'E-0501') {
+    return fa ? 'مسیر فعلی مسدود است — در «شبکه» یک مسیر فعال انتخاب کن.' : 'Current route is blocked — pick an active route in Network.';
+  }
+  if (code === 'E-0101') {
+    return fa ? 'اول «ساخت کیف‌پول (۱ لمس)» را بزن.' : 'Tap “Create wallet (1 tap)” first.';
+  }
+  return fa ? `خطای فاست (${code}) — دوباره امتحان کن.` : `Faucet error (${code}) — retry.`;
+}
+
+export function FaucetCard({
+  lang,
+  address,
+  balance,
+  balanceError,
+  state,
+  blocked,
+  onRequest,
+  onRefresh,
+}: {
+  lang: Lang;
+  /** Public receiving address (transparent tu… — never a seed phrase or viewing key). */
+  address: string;
+  balance: FaucetBalanceResponse | null;
+  balanceError: string | null;
+  state: FaucetUiState;
+  blocked: boolean;
+  onRequest: () => void;
+  onRefresh: () => void;
+}) {
+  const fa = lang === 'fa';
+  const shortAddr = address.length > 24 ? `${address.slice(0, 12)}…${address.slice(-6)}` : address;
+  let balanceText: string;
+  if (balance) {
+    balanceText = `${formatLem(BigInt(balance.balance_lem))} LEC`;
+  } else if (balanceError) {
+    balanceText = `— (${balanceError})`;
+  } else {
+    balanceText = '—';
+  }
+  return (
+    <SectionCard
+      title={fa ? 'دریافت LEC تست‌نت (فاست)' : 'Request Testnet LEC (Faucet)'}
+      subtitle={
+        fa
+          ? 'فقط برای تست‌نت — دفتر جداگانهٔ سرور؛ یادداشت محرمانهٔ Groth16 نیست'
+          : 'Testnet-only — separate server ledger; it is NOT a shielded Groth16 note'
+      }
+      testId="faucet-card"
+      actions={
+        <span
+          data-testid="faucet-testnet-badge"
+          className="inline-flex items-center rounded-chip border border-warning/60 bg-warning/10 px-2 py-0.5 text-[10px] font-bold tracking-wide text-warning"
+        >
+          TESTNET ONLY
+        </span>
+      }
+    >
+      <p className="text-[11px] leading-5 text-fg3">
+        {fa
+          ? 'این مبلغ ارزش واقعی ندارد و در دفتر جداگانهٔ سرور (با هش SHA-256 آدرس) نگه داشته می‌شود؛ با یادداشت‌های محرمانهٔ Groth16 یکی نیست. فقط آدرس عمومی دریافت را می‌فرستیم — هرگز عبارت بازیابی یا کلید مشاهده را نه!'
+          : 'Testnet play-money with no real value, kept in a separate server ledger (keyed by a SHA-256 hash of your address); it is not a shielded Groth16 note. Only your PUBLIC receiving address is sent — never your seed phrase or viewing key.'}
+      </p>
+      <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3">
+        <div className="text-[10px] uppercase tracking-wide text-fg3">
+          {fa ? 'آدرس عمومی دریافت (tu…)' : 'Public receiving address (tu…)'}
+        </div>
+        {address ? (
+          <bdi dir="ltr" className="mt-1 block break-all font-mono text-[11px] text-fg2" data-testid="faucet-address">
+            {shortAddr}
+          </bdi>
+        ) : (
+          <p className="mt-1 text-[11px] text-fg3" data-testid="faucet-need-wallet">
+            {fa
+              ? 'اول «ساخت کیف‌پول (۱ لمس)» را بزن — فاست به آدرس عمومی دریافت نیاز دارد.'
+              : 'Tap “Create wallet (1 tap)” first — the faucet needs your public receiving address.'}
+          </p>
+        )}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-[10px] uppercase tracking-wide text-fg3">
+            {fa ? 'موجودی فاست تست‌نت' : 'Testnet Faucet balance'}
+          </div>
+          <bdi dir="ltr" className="font-mono tabular-nums text-sm text-fg" data-testid="faucet-balance">
+            {balanceText}
+          </bdi>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={onRequest} disabled={blocked || !address || state.phase === 'loading'} data-testid="faucet-request">
+            {state.phase === 'loading' ? (fa ? 'در حال درخواست…' : 'Requesting…') : fa ? 'دریافت ۱۰ LEC' : 'Request 10 LEC'}
+          </Button>
+          <Button variant="secondary" onClick={onRefresh} disabled={blocked || !address} data-testid="faucet-refresh">
+            {fa ? 'به‌روزرسانی موجودی' : 'Refresh balance'}
+          </Button>
+        </div>
+      </div>
+      {state.phase === 'ok' && state.claim ? (
+        <div className="mt-3 rounded-card border border-success/40 bg-success/5 p-3 text-xs text-fg2" data-testid="faucet-result">
+          {fa
+            ? `${formatLem(BigInt(state.claim.amount_lem))} LEC تست‌نت دریافت شد · claim #${state.claim.claim_id} · دریافت بعدی پس از ${state.claim.cooldown_s} ثانیه`
+            : `Received ${formatLem(BigInt(state.claim.amount_lem))} testnet LEC · claim #${state.claim.claim_id} · next claim after ${state.claim.cooldown_s}s`}
+        </div>
+      ) : null}
+      {state.phase === 'error' ? (
+        <div role="alert" data-testid="faucet-error" data-code={state.errorCode ?? ''} data-http={state.httpStatus ?? ''} className="mt-3 rounded-card border border-danger/40 bg-danger/5 p-3 text-xs text-danger">
+          {faucetErrorText(state, lang)}
+        </div>
+      ) : null}
+      {blocked ? (
+        <Banner tone="danger" className="mt-3">
+          {fa ? 'مسیر فعلی مسدود است (Fail-Closed) — فاست به یک مسیر فعال نیاز دارد.' : 'Current route is blocked (Fail-Closed) — the faucet needs an active route.'}
+        </Banner>
+      ) : null}
+    </SectionCard>
+  );
+}
+

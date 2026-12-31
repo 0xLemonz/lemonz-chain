@@ -708,7 +708,15 @@ export function PortalStatusCard({
   return (
     <SectionCard
       title={lang === 'fa' ? 'وضعیت شبکه' : 'Network status'}
-      subtitle={lang === 'fa' ? 'از مسیر محافظت‌شده؛ بدون دادهٔ ساختگی' : 'Over the protected route; never invented data'}
+      subtitle={
+        trustState === 'live'
+          ? lang === 'fa'
+            ? 'تست‌نت زنده — از پروکسی هم‌مبدأ /v1/*؛ بدون دادهٔ ساختگی'
+            : 'Live Testnet — same-origin /v1/* proxy; never invented data'
+          : lang === 'fa'
+            ? 'از مسیر محافظت‌شده؛ بدون دادهٔ ساختگی'
+            : 'Over the protected route; never invented data'
+      }
       testId="status-card"
       actions={
         <>
@@ -740,10 +748,10 @@ export function PortalStatusCard({
         </div>
       ) : (
         <p className="text-xs text-fg3">
-          {status === 'loading'
+          {status === 'loading' || trustState === 'live'
             ? lang === 'fa'
-              ? 'در حال خواندن…'
-              : 'Loading…'
+              ? 'در حال خواندن وضعیت زنده…'
+              : 'Reading live status…'
             : lang === 'fa'
               ? 'برای دیدن وضعیت زنده، مسیر محافظت‌شده (نود محلی / OHTTP) را در کیف‌پول یا اکسپلورر تنظیم کن.'
               : 'Configure a protected route (local node / OHTTP) in the wallet or explorer to see live status.'}
@@ -789,6 +797,14 @@ export function PortalStatusCard({
           <span>
             circuit: <bdi dir="ltr" className="font-mono text-fg2">{cloudStatus.circuit_version ?? '—'}</bdi>
           </span>
+          {cloudStatus.genesis_hash ? (
+            <span>
+              genesis:{' '}
+              <bdi dir="ltr" className="font-mono text-fg2" data-testid="portal-genesis">
+                {cloudStatus.genesis_hash.slice(0, 12)}…
+              </bdi>
+            </span>
+          ) : null}
         </div>
       ) : null}
     </SectionCard>

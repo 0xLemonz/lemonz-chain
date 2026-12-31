@@ -521,6 +521,43 @@ export interface IndexerRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface FaucetClaimResponse {
+  ok: true;
+  address: string;
+  amount_lem: number;
+  balance_lem: number;
+  claim_id: number;
+  cooldown_s: number;
+  next_claim_at: number;
+  claimed_at: number;
+  day_utc: string;
+  claims_today: number;
+  max_claims_per_day: number;
+  testnet_only: true;
+}
+
+export interface FaucetBalanceResponse {
+  ok: true;
+  address: string;
+  balance_lem: number;
+  claim_count: number;
+  last_claim_at: number | null;
+  next_claim_at: number | null;
+  cooldown_remaining_s: number;
+  cooldown_s: number;
+  day_utc: string;
+  claims_today: number;
+  max_claims_per_day: number;
+  testnet_only: true;
+}
+
+/** Validate the PUBLIC receiving address argument before it is put in a body or query. */
+function assertPublicAddressArg(address: string): void {
+  if (typeof address !== 'string' || address.length < 10 || address.length > 4096 || !/^[a-z0-9]+$/.test(address)) {
+    throw new IndexerError('E-0101', 'faucet requires a public Lemonz address (bech32m zu…/tu…)', 0);
+  }
+}
+
 /** Strict typed indexer client over the protected transport. */
 export class IndexerClient {
   private readonly etagCache = new Map<string, { etag: string; body: unknown }>();
@@ -660,6 +697,88 @@ export class IndexerClient {
     const path = `/v1/subtrees?pool=${pool}&start=${start}&count=${count}`;
     assertWalletSyncPath(path);
     return this.getJson(path);
+  }
+
+  /**
+   * POST a strict JSON body (used only for the testnet faucet claim) with the same
+   * fail-closed error mapping as `getJson`. Never caches (no ETag).
+   */
+  private async postJson<T>(path: string, payload: unknown, opts: IndexerRequestOptions = {}): Promise<T> {
+    const res = await this.transport.fetch(path, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: opts.signal,
+    });
+    const loadInfo = parseLoadHeaders(res.headers);
+    this.lastLoad = loadInfo;
+    this.lastTelemetry = {
+      load: loadInfo.level,
+      rawLoad: loadInfo.raw,
+      quota: loadInfo.quota,
+      failoverUrl: loadInfo.failoverUrl,
+      failoverRejected: loadInfo.failoverRejected,
+      nodeId: loadInfo.nodeId,
+      genesis: loadInfo.genesis,
+      cache: loadInfo.cache,
+      retryAfterSec: parseRetryAfter(res.headers.get('retry-after')),
+      etag: res.headers.get('etag'),
+      status: res.status,
+      path,
+      at: Date.now(),
+    };
+    let body: unknown = null;
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const jsonLike = contentType === '' || contentType.includes('json') || contentType.includes('text/plain');
+    if (jsonLike) {
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+    }
+    if (!res.ok) {
+      const e = (body ?? {}) as IndexerErrorBody;
+      const loadState = loadInfo.level;
+      const fallbackCode =
+        res.status === 503
+          ? loadState === 'shed'
+            ? 'E-1107'
+            : 'E-1102'
+          : res.status === 429
+            ? 'E-1101'
+            : 'E-0404';
+      const meta: IndexerErrorMeta = { loadState };
+      if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
+      throw new IndexerError(
+        e.error?.lec_code ?? e.lec_code ?? fallbackCode,
+        e.error?.message ?? e.message ?? `indexer returned HTTP ${res.status}`,
+        res.status,
+        meta,
+      );
+    }
+    if (body === null || typeof body !== 'object') {
+      throw new IndexerError('E-0404', 'indexer returned a non-JSON response', res.status);
+    }
+    return body as T;
+  }
+
+  // ---- Testnet-only faucet endpoints -------------------------------------------------
+
+  /**
+   * `POST /v1/faucet` — request the fixed testnet drip for the wallet's PUBLIC receiving
+   * address. Never sends a seed phrase, viewing key or any private material.
+   */
+  async faucetClaim(address: string, opts: IndexerRequestOptions = {}): Promise<FaucetClaimResponse> {
+    assertPublicAddressArg(address);
+    return this.postJson('/v1/faucet', { address }, opts);
+  }
+
+  /** `GET /v1/faucet/balance?address=…` — server-persisted testnet faucet balance. */
+  async faucetBalance(address: string, opts: IndexerRequestOptions = {}): Promise<FaucetBalanceResponse> {
+    assertPublicAddressArg(address);
+    return this.getJson(`/v1/faucet/balance?address=${encodeURIComponent(address)}`, opts);
   }
 
   // ---- Cloud-LEC (apps/cloud) endpoints -------------------------------------------------

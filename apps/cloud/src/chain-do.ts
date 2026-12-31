@@ -50,7 +50,19 @@ import {
 import { sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
 import { cborDecode, cborEncode, type CborValue } from './cbor';
 import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
-import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, utcDay } from './quota-lease';
+import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, secondsToUtcMidnight, utcDay } from './quota-lease';
+import {
+  FAUCET_COOLDOWN_SECONDS,
+  FAUCET_DRIP_LEM,
+  FAUCET_ROW_TTL_SECONDS,
+  MAX_FAUCET_CLAIMS_PER_DAY,
+  MAX_FAUCET_ROWS,
+  canonicalAddressText,
+  isFaucetEnabled,
+  validateFaucetAddress,
+  type FaucetBalanceResponse,
+  type FaucetClaimResponse,
+} from './faucet';
 
 /** Hard cap on persisted idempotency keys so unique-key submissions cannot grow DO SQLite unboundedly. */
 export const MAX_IDEMPOTENCY_ROWS = 4096;
@@ -127,6 +139,8 @@ export interface ChainDoEnv {
   LIGHT_POW_GENESIS_TARGET?: string;
   /** Phase 7 Wave 2: lease ceiling ratio override (`0.59` for both+Alarm-Boost; default 0.65). */
   LEASE_CEILING_RATIO?: string;
+  /** Testnet-only faucet opt-in (`"1"` enables it; absent ⇒ disabled). */
+  TESTNET_FAUCET_ENABLED?: string;
   /** Test-only clock override (production uses Date.now()). */
   NOW?: () => number;
 }
@@ -254,6 +268,28 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     card TEXT NOT NULL,
     operator_id TEXT NOT NULL,
     valid_until INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Testnet-only faucet ledger — separate from the shielded UTXO set and from the
+  // consensus value pools (`deriveValuePools()` never reads these tables). Stores ONLY
+  // `SHA-256(canonical address)` — never the raw address, IP or any PII. Row count is
+  // hard-capped at MAX_FAUCET_ROWS (2,048) by `claimFaucet()` (expired rows pruned first,
+  // fail-closed 429 if all rows are active within 24 h).
+  `CREATE TABLE IF NOT EXISTS faucet_claims (
+    address_hash TEXT PRIMARY KEY,
+    balance_lem INTEGER NOT NULL CHECK(balance_lem > 0),
+    claim_count INTEGER NOT NULL DEFAULT 1,
+    first_grant_ts INTEGER NOT NULL,
+    last_grant_ts INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS faucet_claims_last_grant ON faucet_claims(last_grant_ts)`,
+  // Single-row daily counter. Rollover is clock-skew-safe: only `day_utc < today` resets
+  // the counter (a backwards clock never resets it).
+  `CREATE TABLE IF NOT EXISTS faucet_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    day_utc TEXT NOT NULL,
+    claims_today INTEGER NOT NULL DEFAULT 0,
+    claim_seq INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
 ];
@@ -863,6 +899,17 @@ export class ChainDO {
     const sync = this.syncState();
     const peerCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
     const watchdog = this.getWatchdog();
+    const day = utcDay(now);
+    const faucet = queryOne<{ total: number | null }>(
+      this.sql,
+      `SELECT COALESCE(SUM(balance_lem), 0) AS total FROM faucet_claims`,
+    );
+    const faucetState = queryOne<{ day_utc: string; claims_today: number }>(
+      this.sql,
+      `SELECT day_utc, claims_today FROM faucet_state WHERE id = 1`,
+    );
+    const faucetClaimsToday =
+      faucetState && faucetState.day_utc >= day ? Number(faucetState.claims_today) : 0;
     return {
       ok: true,
       chain_id: m.chain_id,
@@ -895,7 +942,190 @@ export class ChainDO {
       sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
       peers: peerCount,
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
+      faucet_drip_total_lem: Number(faucet?.total ?? 0),
+      faucet_claims_today: faucetClaimsToday,
       ts: now,
+    };
+  }
+
+  // ─────────── Testnet-only faucet (separate SQLite ledger; value pools untouched) ───────────
+
+  /**
+   * Record one faucet drip for a validated address. Enforces the per-address cooldown,
+   * the global daily cap (clock-skew-safe `day_utc < today` rollover) and the hard
+   * 2,048-row cap (prune expired rows first; fail-closed 429 if still full) inside one
+   * synchronous transaction. Never touches `chain_meta`, `blocks` or the value pools.
+   * Only `SHA-256(canonical address)` is persisted — the raw address is never stored.
+   */
+  claimFaucet(address: string, nowSec?: number): FaucetClaimResponse {
+    const checked = validateFaucetAddress(address);
+    if (!checked.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${checked.reason}`);
+    const canonical = canonicalAddressText(checked.address);
+    const addressHash = toHex(sha256(utf8Encode(canonical)));
+    const now = nowSec ?? this.nowSec();
+    const today = utcDay(now);
+    return this.ctx.storage.transactionSync(() => {
+      // 1) Daily counter. Clock-skew-safe: ONLY `state.day_utc < today` rolls forward;
+      //    if the clock moved backwards (`state.day_utc > today`) the counter never resets.
+      const state = queryOne<{ day_utc: string; claims_today: number; claim_seq: number }>(
+        this.sql,
+        `SELECT day_utc, claims_today, claim_seq FROM faucet_state WHERE id = 1`,
+      );
+      let stateDay: string;
+      let todayCount: number;
+      let seq: number;
+      if (!state) {
+        stateDay = today;
+        todayCount = 0;
+        seq = 0;
+        this.sql.exec(
+          `INSERT INTO faucet_state (id, day_utc, claims_today, claim_seq, updated_at) VALUES (1, ?1, 0, 0, ?2)`,
+          today,
+          now,
+        );
+        this.dataWrites += 1;
+      } else if (state.day_utc < today) {
+        stateDay = today;
+        todayCount = 0;
+        seq = Number(state.claim_seq);
+        this.sql.exec(
+          `UPDATE faucet_state SET day_utc = ?1, claims_today = 0, updated_at = ?2 WHERE id = 1`,
+          today,
+          now,
+        );
+        this.dataWrites += 1;
+      } else {
+        stateDay = state.day_utc;
+        todayCount = Number(state.claims_today);
+        seq = Number(state.claim_seq);
+      }
+      if (todayCount >= MAX_FAUCET_CLAIMS_PER_DAY) {
+        const retry = Math.max(1, secondsToUtcMidnight(now));
+        throw new LecError(
+          'E-1101',
+          `FAUCET_DAILY_CAP: ${MAX_FAUCET_CLAIMS_PER_DAY} claims/day reached; retry after ${retry}s`,
+          { retryAfterSeconds: retry },
+        );
+      }
+      // 2) Per-address cooldown (row keyed by hash; raw address is never stored).
+      const row = queryOne<{ balance_lem: number; claim_count: number; last_grant_ts: number }>(
+        this.sql,
+        `SELECT balance_lem, claim_count, last_grant_ts FROM faucet_claims WHERE address_hash = ?1`,
+        addressHash,
+      );
+      if (row) {
+        const elapsed = now - Number(row.last_grant_ts);
+        if (elapsed < FAUCET_COOLDOWN_SECONDS) {
+          const retry = elapsed < 0 ? FAUCET_COOLDOWN_SECONDS : FAUCET_COOLDOWN_SECONDS - elapsed;
+          throw new LecError('E-1101', `FAUCET_COOLDOWN: address already claimed; retry in ${retry}s`, {
+            retryAfterSeconds: Math.max(1, retry),
+          });
+        }
+      }
+      // 3) Hard row cap: prune expired rows (idle > 24 h) first; if every remaining row
+      //    is 24 h-active, fail closed with 429 rather than growing past MAX_FAUCET_ROWS.
+      if (!row) {
+        const count = Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM faucet_claims`)?.c ?? 0);
+        if (count >= MAX_FAUCET_ROWS) {
+          this.sql.exec(`DELETE FROM faucet_claims WHERE last_grant_ts < ?1`, now - FAUCET_ROW_TTL_SECONDS);
+          this.dataWrites += 1;
+          const afterPrune = Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM faucet_claims`)?.c ?? 0);
+          if (afterPrune >= MAX_FAUCET_ROWS) {
+            throw new LecError(
+              'E-1101',
+              `FAUCET_FULL: all ${MAX_FAUCET_ROWS} faucet rows are active within 24h; retry later`,
+              { retryAfterSeconds: 600 },
+            );
+          }
+        }
+      }
+      // 4) Upsert the hashed address row.
+      let balanceLem: number;
+      let claimCount: number;
+      if (row) {
+        balanceLem = Number(row.balance_lem) + FAUCET_DRIP_LEM;
+        claimCount = Number(row.claim_count) + 1;
+        this.sql.exec(
+          `UPDATE faucet_claims SET balance_lem = ?1, claim_count = ?2, last_grant_ts = ?3 WHERE address_hash = ?4`,
+          balanceLem,
+          claimCount,
+          now,
+          addressHash,
+        );
+      } else {
+        balanceLem = FAUCET_DRIP_LEM;
+        claimCount = 1;
+        this.sql.exec(
+          `INSERT INTO faucet_claims (address_hash, balance_lem, claim_count, first_grant_ts, last_grant_ts) VALUES (?1, ?2, 1, ?3, ?3)`,
+          addressHash,
+          FAUCET_DRIP_LEM,
+          now,
+        );
+      }
+      seq += 1;
+      this.sql.exec(
+        `UPDATE faucet_state SET claims_today = ?1, claim_seq = ?2, updated_at = ?3 WHERE id = 1`,
+        todayCount + 1,
+        seq,
+        now,
+      );
+      this.dataWrites += 2;
+      return {
+        ok: true,
+        address: checked.address,
+        amount_lem: FAUCET_DRIP_LEM,
+        balance_lem: balanceLem,
+        claim_id: seq,
+        cooldown_s: FAUCET_COOLDOWN_SECONDS,
+        next_claim_at: now + FAUCET_COOLDOWN_SECONDS,
+        claimed_at: now,
+        day_utc: stateDay,
+        claims_today: todayCount + 1,
+        max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+        testnet_only: true,
+      };
+    });
+  }
+
+  private faucetReadDay(today: string): number {
+    const state = queryOne<{ day_utc: string; claims_today: number }>(
+      this.sql,
+      `SELECT day_utc, claims_today FROM faucet_state WHERE id = 1`,
+    );
+    // Clock-skew-safe: only a strictly older state day means the daily count is 0.
+    if (!state) return 0;
+    return state.day_utc < today ? 0 : Number(state.claims_today);
+  }
+
+  /** Read-only: the server-persisted testnet faucet balance for one address. */
+  getFaucetBalance(address: string, nowSec?: number): FaucetBalanceResponse {
+    const checked = validateFaucetAddress(address);
+    if (!checked.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${checked.reason}`);
+    const canonical = canonicalAddressText(checked.address);
+    const addressHash = toHex(sha256(utf8Encode(canonical)));
+    const now = nowSec ?? this.nowSec();
+    const today = utcDay(now);
+    const row = queryOne<{ balance_lem: number; claim_count: number; last_grant_ts: number }>(
+      this.sql,
+      `SELECT balance_lem, claim_count, last_grant_ts FROM faucet_claims WHERE address_hash = ?1`,
+      addressHash,
+    );
+    const lastAt = row ? Number(row.last_grant_ts) : null;
+    const nextAt = lastAt === null ? null : lastAt + FAUCET_COOLDOWN_SECONDS;
+    const remaining = nextAt === null ? 0 : Math.max(0, nextAt - now);
+    return {
+      ok: true,
+      address: checked.address,
+      balance_lem: row ? Number(row.balance_lem) : 0,
+      claim_count: row ? Number(row.claim_count) : 0,
+      last_claim_at: lastAt,
+      next_claim_at: nextAt,
+      cooldown_remaining_s: remaining,
+      cooldown_s: FAUCET_COOLDOWN_SECONDS,
+      day_utc: today,
+      claims_today: this.faucetReadDay(today),
+      max_claims_per_day: MAX_FAUCET_CLAIMS_PER_DAY,
+      testnet_only: true,
     };
   }
 
@@ -3044,13 +3274,31 @@ export class ChainDO {
       if (request.method === 'GET' && path === '/internal/value-pools') {
         return jsonResponse(this.getValuePoolsView());
       }
+      // Testnet-only faucet (defense-in-depth gate: the DO env must also opt in).
+      if (request.method === 'POST' && path === '/internal/faucet/claim') {
+        if (!isFaucetEnabled({ TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED, CHAIN_ID: this.env.CHAIN_ID, NETWORK_ID: this.env.NETWORK_ID })) {
+          throw new LecError('E-0404', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node');
+        }
+        const body = (await request.json()) as { address?: unknown; nowSec?: number };
+        return jsonResponse(this.claimFaucet(String(body.address ?? ''), body.nowSec));
+      }
+      if (request.method === 'GET' && path === '/internal/faucet/balance') {
+        if (!isFaucetEnabled({ TESTNET_FAUCET_ENABLED: this.env.TESTNET_FAUCET_ENABLED, CHAIN_ID: this.env.CHAIN_ID, NETWORK_ID: this.env.NETWORK_ID })) {
+          throw new LecError('E-0404', 'FAUCET_DISABLED: the testnet faucet is not enabled on this node');
+        }
+        const address = url.searchParams.get('address') ?? '';
+        const nowParam = url.searchParams.get('now');
+        return jsonResponse(this.getFaucetBalance(address, nowParam !== null ? Number(nowParam) : undefined));
+      }
       if (request.method === 'GET' && path === '/internal/fee-schedule') {
         return jsonResponse(this.getFeeScheduleView());
       }
       return jsonResponse({ ok: false, error: { lec_code: 'E-0404', message: `unknown DO route ${request.method} ${path}` } }, 404);
     } catch (err) {
       if (err instanceof LecError) {
-        return jsonResponse(err.toBody(), err.httpStatus);
+        const body = err.toBody() as unknown as Record<string, unknown>;
+        if (err.retryAfterSeconds !== undefined) body.retry_after_s = Math.max(1, Math.ceil(err.retryAfterSeconds));
+        return jsonResponse(body, err.httpStatus);
       }
       const msg = err instanceof Error ? err.message : String(err);
       return jsonResponse({ ok: false, error: { lec_code: 'E-1103', message: msg } }, 500);

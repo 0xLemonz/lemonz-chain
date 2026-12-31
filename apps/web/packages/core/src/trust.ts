@@ -332,7 +332,12 @@ function hexToBytes(hex: string): Uint8Array {
 
 const SECRET_PATH_RE = /viewkey|view_key|ivk|ovk|fvk|seed|mnemonic/i;
 
-/** Validate an API path supplied by callers: absolute, no `//host`, no backslash, no controls. */
+/**
+ * Validate an API path supplied by callers: absolute, no `//host`, no backslash, no controls.
+ * Secret-looking names are rejected on the pathname and on query PARAMETER NAMES only —
+ * query VALUES are never inspected, because a legitimate public `zu…` address in
+ * `/v1/faucet/balance?address=zu1…` can randomly contain the triplet `fvk`.
+ */
 export function assertSafeApiPath(path: string): void {
   if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('\\')) {
     throw new LecError('E-0404', 'API path must be an absolute same-origin path');
@@ -341,8 +346,24 @@ export function assertSafeApiPath(path: string): void {
   if (/[\u0000-\u001f\u007f\s]/.test(path)) {
     throw new LecError('E-0404', 'API path contains control characters');
   }
-  if (SECRET_PATH_RE.test(path)) {
+  const qIdx = path.indexOf('?');
+  const pathname = qIdx === -1 ? path : path.slice(0, qIdx);
+  if (SECRET_PATH_RE.test(pathname)) {
     throw new LecError('E-0404', 'secrets are never allowed in URLs');
+  }
+  if (qIdx !== -1) {
+    for (const part of path.slice(qIdx + 1).split('&')) {
+      const rawName = part.split('=')[0] ?? '';
+      let name = rawName;
+      try {
+        name = decodeURIComponent(rawName);
+      } catch {
+        /* keep the raw parameter name */
+      }
+      if (SECRET_PATH_RE.test(name)) {
+        throw new LecError('E-0404', 'secrets are never allowed in URLs');
+      }
+    }
   }
 }
 

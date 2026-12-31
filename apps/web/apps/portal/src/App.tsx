@@ -9,6 +9,9 @@ import {
   OhttpClient,
   TransportController,
   TrustBadge,
+  attachResumeRefresh,
+  fetchErrorCode,
+  isAbortError,
   cx,
   inputClass,
   loadWasm,
@@ -49,7 +52,7 @@ import {
   type DexQuote,
 } from './dex';
 
-const DEFAULT_TRANSPORT: TransportConfig = { mode: 'ohttp' };
+const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
 export const PORTAL_WALLET_URL = 'https://wallet.lemonz.example';
 export const PORTAL_EXPLORER_URL = 'https://explorer.lemonz.example';
@@ -150,14 +153,17 @@ export default function App() {
       setStatus('ok');
       setStatusError(null);
     } catch (e) {
-      const err = e as Error & { code?: string };
+      // Tab suspend / bfcache abort (Android Chrome resume bug #8599): keep the last valid
+      // tip instead of flashing a fake fail-closed error; the resume refresh retries.
+      if (isAbortError(e)) return;
       setStatus('error');
-      setStatusError(err?.code && /^E-\d{4}$/.test(err.code) ? err.code : 'E-0404');
+      setStatusError(fetchErrorCode(e, 'E-0404'));
       setTip(null);
     }
     try {
       setCloudStatus(await client.status());
-    } catch {
+    } catch (e) {
+      if (isAbortError(e)) return;
       setCloudStatus(null);
     }
   }, [transport]);
@@ -166,6 +172,16 @@ export default function App() {
     if (wasmReady) void refreshStatus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trustState, wasmReady, refreshStatus]);
+
+  // Tab-resume recovery (#8599): refresh once when the tab becomes visible again / bfcache.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (trustState === 'blocked') return;
+    return attachResumeRefresh(
+      { win: window, doc: typeof document !== 'undefined' ? document : null },
+      () => void refreshStatus(),
+    );
+  }, [trustState, refreshStatus]);
 
   const navigate = (next: PortalRoute) => {
     setRoute(next);
@@ -345,22 +361,24 @@ export default function App() {
       </div>
       <div className="mx-3 mb-3 rounded-field border border-borderSubtle bg-surface1/70 p-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <StatusPill tone={trustState === 'blocked' ? 'danger' : trustState === 'live' ? 'warn' : 'ok'} dot testId="network-pill">
+          <StatusPill tone={trustState === 'blocked' ? 'danger' : 'ok'} dot testId="network-pill">
             {trustState === 'blocked'
-              ? lang === 'fa'
-                ? 'مسیر مسدود'
-                : 'Route blocked'
-              : trustState === 'local'
+              ? lang === 'fa' ? 'مسیر مسدود' : 'Route blocked'
+              : trustState === 'live'
                 ? lang === 'fa'
-                  ? 'نود محلی'
-                  : 'Local node'
-                : trustState === 'ohttp'
-                  ? 'OHTTP'
-                  : trustState === 'tor'
-                    ? 'Tor'
-                    : trustState === 'byoc'
-                      ? 'BYOC'
-                      : 'Live'}
+                  ? 'تست‌نت زنده'
+                  : 'Live Testnet'
+                : trustState === 'local'
+                  ? lang === 'fa'
+                    ? 'نود محلی'
+                    : 'Local node'
+                  : trustState === 'ohttp'
+                    ? 'OHTTP'
+                    : trustState === 'tor'
+                      ? 'Tor'
+                      : trustState === 'byoc'
+                        ? 'BYOC'
+                        : 'Live'}
           </StatusPill>
           <LoadBadge info={diagnostics} lang={lang} compact testId="sidebar-load-badge" />
         </div>
@@ -459,12 +477,21 @@ export default function App() {
                 onChange={(e) => setDraft({ ...draft, mode: e.target.value as TransportConfig['mode'] })}
                 data-testid="portal-mode"
               >
+                <option value="live">{lang === 'fa' ? 'تست‌نت زنده (/v1 هم‌مبدأ)' : 'Live Testnet (/v1 same-origin)'}</option>
                 <option value="local">{lang === 'fa' ? 'نود محلی (127.0.0.1)' : 'Local node (127.0.0.1)'}</option>
                 <option value="ohttp">OHTTP</option>
                 <option value="tor">Tor</option>
                 <option value="byoc">{lang === 'fa' ? 'نود BYOC (https)' : 'BYOC node (https)'}</option>
               </select>
             </Field>
+            {draft.mode === 'live' ? (
+              <Field
+                label={lang === 'fa' ? 'پروکسی هم‌مبدأ (تست‌نت زنده)' : 'Same-origin proxy (Live Testnet)'}
+                hint={lang === 'fa' ? 'فقط خواندنی /v1/* → لبهٔ تست‌نت؛ برای حریم کامل OHTTP/BYOC را انتخاب کن' : 'Read-only /v1/* → testnet edge; switch to OHTTP/BYOC anytime for full privacy'}
+              >
+                <input className={inputClass} dir="ltr" value="/v1/* → lec-edge (Live Testnet)" readOnly data-testid="portal-live-endpoint" />
+              </Field>
+            ) : null}
             {draft.mode === 'local' ? (
               <Field label="Local node URL">
                 <input className={inputClass} dir="ltr" placeholder="http://127.0.0.1:17101" value={draft.localUrl ?? ''} onChange={(e) => setDraft({ ...draft, localUrl: e.target.value })} data-testid="portal-local-url" />

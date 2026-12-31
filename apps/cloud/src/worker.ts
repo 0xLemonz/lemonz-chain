@@ -75,10 +75,21 @@ import {
   parseLeaseCeilingRatio,
   quotaFailureCode,
   quotaHeaderValue,
+  secondsToUtcMidnight,
 } from './quota-lease';
 import { validatePeerUrl } from './peer-card';
 import type { QuotaResource } from './types';
 import { fetchAccountUsage, persistWatchdog, type UsageSnapshot } from './usage-watchdog';
+import {
+  FAUCET_BALANCE_READ_COST,
+  FAUCET_CLAIMS_WRITE_COST,
+  FAUCET_DISABLED_MESSAGE,
+  MAX_FAUCET_BODY_BYTES,
+  faucetStatusSummary,
+  isFaucetEnabled,
+  parseFaucetClaimBody,
+  validateFaucetAddress,
+} from './faucet';
 
 // ───────────────────────────── Environment / bindings ─────────────────────────────
 
@@ -125,6 +136,8 @@ export interface WorkerEnv {
   FETCH?: (input: string, init?: RequestInit) => Promise<Response>;
   /** Bob #552: fail-closed PVK pin check at startup; any mismatch ⇒ 503 E-1109. */
   EXPECTED_PVK_SHA256?: string;
+  /** Testnet-only faucet opt-in (`"1"`; default OFF — absent ⇒ 404 FAUCET_DISABLED). */
+  TESTNET_FAUCET_ENABLED?: string;
   /**
    * Wave 2: pinned Groth16 verifier wiring. `GATE_WASM_MODULE` is the compiled
    * `lec-groth16-gate` wasm module; pinned keys come from `PINNED_VERIFIER_KEYS`
@@ -897,8 +910,9 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/fee-schedule' ||
           /^\/v1\/bundles\/\d+$/.test(path) ||
           /^\/v1\/archive\/receipt\/\d+$/.test(path) ||
-          /^\/v1\/headers\/\d+$/.test(path))) ||
-      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block'));
+          /^\/v1\/headers\/\d+$/.test(path) ||
+          path === '/v1/faucet/balance')) ||
+      (method === 'POST' && (path === '/v1/submit' || path === '/v1/block' || path === '/v1/faucet'));
 
     // Refresh genesis from status lazily; use env for headers until we have it.
     const baseCtx = (): HeaderContext => {
@@ -908,6 +922,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     if (!isHealth && !isKnownRoute) {
       const err = new LecError('E-0404', `unknown route ${method} ${path}`);
+      return finalize(errorResponse(err, baseCtx()), baseCtx());
+    }
+
+    // Testnet-only faucet gate: fail-closed (404, zero quota leases) unless the node
+    // explicitly opted in with TESTNET_FAUCET_ENABLED=1 on a testnet CHAIN_ID.
+    if ((path === '/v1/faucet' || path === '/v1/faucet/balance') && !isFaucetEnabled(env)) {
+      const err = new LecError('E-0404', FAUCET_DISABLED_MESSAGE);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
 
@@ -1037,11 +1058,89 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
+        faucet_drip_total_lem: s.faucet_drip_total_lem ?? 0,
+        faucet: faucetStatusSummary(
+          env,
+          typeof s.faucet_claims_today === 'number' ? s.faucet_claims_today : null,
+          typeof s.faucet_drip_total_lem === 'number' ? s.faucet_drip_total_lem : null,
+        ),
         ts: nowOf(env),
       };
       const body = JSON.stringify(payload);
       const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
+
+    // ---- POST /v1/faucet — testnet-only drip (opt-in gate already checked above) ----
+    if (method === 'POST' && path === '/v1/faucet') {
+      // Quota-state fast-fail (steering #649–#651): when the node is not in `ok` load
+      // state, faucet claims answer 503 E-1102 IMMEDIATELY — before the body is read or
+      // the faucet table is touched — so faucet traffic can never starve tip/block traffic.
+      const faucetLoad = quota.currentLoad();
+      if (faucetLoad !== 'ok') {
+        headerCtx = baseCtx();
+        const retry = Math.max(1, secondsToUtcMidnight(nowOf(env)));
+        const err = new LecError(
+          'E-1102',
+          `QUOTA_SHED: faucet paused while node load is "${faucetLoad}" (fast-fail so tip/block traffic is never starved)`,
+          { retryAfterSeconds: retry },
+        );
+        return finalize(
+          jsonResponse(503, err.toBody(), headerCtx, { 'Cache-Control': 'no-store', 'Retry-After': String(retry) }),
+          headerCtx,
+        );
+      }
+      const declared = request.headers.get('content-length');
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > MAX_FAUCET_BODY_BYTES) {
+          throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: faucet body ${declared} exceeds ${MAX_FAUCET_BODY_BYTES} B`);
+        }
+      }
+      const ct = (request.headers.get('content-type') ?? '').toLowerCase();
+      if (!ct.startsWith('application/json')) {
+        throw new LecError('E-1103', 'INVALID_BODY: content-type must be application/json');
+      }
+      const buf = await readBodyCapped(request, MAX_FAUCET_BODY_BYTES);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(buf));
+      } catch {
+        throw new LecError('E-1103', 'INVALID_BODY: body must be valid JSON');
+      }
+      const body = parseFaucetClaimBody(parsed);
+      const writeLease = await quota.acquire('rows_written');
+      if (!writeLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(writeLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_written', FAUCET_CLAIMS_WRITE_COST);
+      const r = await doRpc(env, '/internal/faucet/claim', {
+        method: 'POST',
+        body: { address: body.address, nowSec: nowOf(env) },
+      });
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- GET /v1/faucet/balance?address=… — read-only testnet faucet balance ----
+    if (method === 'GET' && path === '/v1/faucet/balance') {
+      const checked = validateFaucetAddress(url.searchParams.get('address'));
+      if (!checked.ok) throw new LecError('E-1103', `INVALID_ADDRESS: ${checked.reason}`);
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return finalize(breakerResponse(readLease, headerCtx), headerCtx);
+      }
+      quota.consume('rows_read', FAUCET_BALANCE_READ_COST);
+      const r = await doRpc(
+        env,
+        `/internal/faucet/balance?address=${encodeURIComponent(checked.address)}&now=${nowOf(env)}`,
+      );
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
     }
 
     // ---- POST /v1/submit ----
@@ -1557,10 +1656,14 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 }
 
 function mapDoError(r: { status: number; body: unknown }): LecError {
-  const b = (r.body ?? {}) as { error?: { lec_code?: string; message?: string } };
+  const b = (r.body ?? {}) as { error?: { lec_code?: string; message?: string }; retry_after_s?: number };
   const code = (b.error?.lec_code ?? 'E-1102') as LecError['lecCode'];
   const known = code in ERROR_HTTP_STATUS ? code : 'E-1102';
-  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`);
+  const retry =
+    typeof b.retry_after_s === 'number' && Number.isFinite(b.retry_after_s) && b.retry_after_s > 0
+      ? { retryAfterSeconds: b.retry_after_s }
+      : {};
+  return new LecError(known, b.error?.message ?? `DO returned HTTP ${r.status}`, retry);
 }
 
 function commonHeaderObject(ctx: HeaderContext): Record<string, string> {

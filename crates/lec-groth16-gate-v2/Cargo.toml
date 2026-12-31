@@ -1,0 +1,16 @@
+[package]
+name = "lec-groth16-gate-v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lemonz Chain Phase 9B — standalone `lec_groth16_gate_v2.wasm` bundle-level gate for `LECS2` (circuit v2): embedded pinned vk2_v2/vk8_v2, strict LECS2 parse + v2 policy (domain 5,505,026, ext_data_hash recompute, Σvb signed == amount, fee 0), then the 7-point lec-groth16-gate pairing check. Keeps lec_groth16_gate.wasm (v1) untouched."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# 7-point Groth16 gate (constant-time VK pin, canonical decode, subgroup, pairing).
+lec-groth16-gate = { path = "../lec-groth16-gate" }
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = "0.4"

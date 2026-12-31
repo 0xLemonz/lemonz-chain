@@ -133,3 +133,98 @@ pub fn note_cm(
 ) -> Result<String, JsError> {
     crate::keys::note_cm(value_lem, owner_pk_hex, rho_hex, rcm_hex).map_err(to_js)
 }
+
+// ───────────────────────────── Phase 9B circuit v2 ─────────────────────────────
+// Additive exports; every v1 export above is unchanged.
+
+/// `"lec-shielded-prover-wasm/2 (K=2 v2, vk 0e246ab9…, pk 205fa4b3…)"`.
+#[wasm_bindgen]
+pub fn prover_version_v2() -> String {
+    crate::pk_store_v2::prover_version_v2()
+}
+
+/// Compile-time SHA-256 pin of the compressed K = 2 v2 proving key.
+#[wasm_bindgen]
+pub fn pk_sha256_pin_v2() -> String {
+    crate::pk_store_v2::pk_sha256_pin_v2()
+}
+
+/// Compile-time SHA-256 pin of the canonical uncompressed K = 2 v2 proving key.
+#[wasm_bindgen]
+pub fn pk_uncompressed_sha256_pin_v2() -> String {
+    crate::pk_store_v2::pk_uncompressed_sha256_pin_v2()
+}
+
+/// Compile-time SHA-256 pin of the embedded `vk2_v2_shielded.bin`.
+#[wasm_bindgen]
+pub fn vk2_sha256_pin_v2() -> String {
+    crate::pk_store_v2::vk2_sha256_pin_v2()
+}
+
+/// Exact compressed K = 2 v2 proving-key byte length (7,688,976).
+#[wasm_bindgen]
+pub fn pk_compressed_bytes_v2() -> u32 {
+    crate::pk_store_v2::pk_compressed_bytes_v2()
+}
+
+/// Exact uncompressed K = 2 v2 proving-key byte length (15,377,904).
+#[wasm_bindgen]
+pub fn pk_uncompressed_bytes_v2() -> u32 {
+    crate::pk_store_v2::pk_uncompressed_bytes_v2()
+}
+
+/// Hash the embedded `vk2_v2_shielded.bin` and compare with the pinned SHA-256.
+#[wasm_bindgen]
+pub fn verify_vk_pin_v2() -> Result<(), JsError> {
+    crate::pk_store_v2::verify_vk_pin_v2().map_err(to_js)
+}
+
+/// Blueprint §5.6 `prover_init_pk_v2(kind, pk_bytes, compressed)` → JSON
+/// `{"ok":true,"ms":…,"mode":"compressed"|"cache","bytes":…,"v":2}`.
+#[wasm_bindgen]
+pub fn prover_init_pk_v2(
+    kind: u8,
+    pk_bytes: &[u8],
+    compressed: bool,
+) -> Result<String, JsError> {
+    crate::pk_store_v2::prover_init_pk_v2(kind, pk_bytes, compressed).map_err(to_js)
+}
+
+/// Blueprint §5.6 `prover_pk_uncompressed_v2(kind)` → 15,377,904 B for the Cache API.
+#[wasm_bindgen]
+pub fn prover_pk_uncompressed_v2(kind: u8) -> Result<Vec<u8>, JsError> {
+    crate::pk_store_v2::prover_pk_uncompressed_v2(kind).map_err(to_js)
+}
+
+/// Blueprint §5.6 `prover_drop_pk_v2(kind)`.
+#[wasm_bindgen]
+pub fn prover_drop_pk_v2(kind: u8) {
+    crate::pk_store_v2::prover_drop_pk_v2(kind);
+}
+
+/// Prove a canonical K = 2 `LECW2` witness (2,667 B) → canonical 484-byte `LECS2`
+/// bundle (real CSPRNG v2 Groth16 proof, internally self-verified against `vk2_v2`).
+#[wasm_bindgen]
+pub fn prove_shielded_bundle_lecs2(witness_lecw2: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_shielded_bundle_lecs2(witness_lecw2).map_err(to_js)
+}
+
+/// Blueprint §5.6 alias of [`prove_shielded_bundle_lecs2`].
+#[wasm_bindgen]
+pub fn prove_lecs2(witness: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_lecs2(witness).map_err(to_js)
+}
+
+/// Local self-check of a `LECS2` K = 2 bundle against the embedded pinned `vk2_v2`
+/// + v2 policy (domain 5,505,026, ext recompute, Σvb signed == amount, fee 0).
+#[wasm_bindgen]
+pub fn verify_lecs2(bundle: &[u8]) -> bool {
+    crate::lecs2::verify_lecs2(bundle)
+}
+
+/// Blueprint §5.6 `derive_diversified_pk(nk_hex, d_hex)` → 32-byte LE hex of
+/// `pk_d = Poseidon1(TAG_DIV = 0x07, [nk, d_fr])` (`d_hex` = 11-byte diversifier).
+#[wasm_bindgen]
+pub fn derive_diversified_pk(nk_hex: &str, d_hex: &str) -> Result<String, JsError> {
+    crate::derive_diversified_pk(nk_hex, d_hex).map_err(to_js)
+}

@@ -29,6 +29,7 @@ pub mod circuit;
 pub mod merkle;
 pub mod poseidon;
 pub mod prover;
+pub mod v2;
 
 pub use circuit::{
     bundle_public_inputs, domain_id, public_inputs_len, testnet_domain_id, ActionWitness,
@@ -40,10 +41,10 @@ pub use merkle::{
     merkle_root_from_path, single_leaf_merkle_path, MERKLE_DEPTH,
 };
 pub use poseidon::{
-    compress, hash_cm, hash_imt_node, hash_ivk, hash_nf, mds_sha256, merkle_node,
-    params as poseidon_params, params_json, params_sha256, permute as poseidon_permute,
-    poseidon_hash_2, poseidon_hash_domain, DomainTag, PoseidonParams, ALPHA, CAPACITY, FULL_ROUNDS,
-    PARTIAL_ROUNDS, RATE, TOTAL_ROUNDS, WIDTH,
+    compress, hash_cm, hash_diversified_pk, hash_imt_node, hash_ivk, hash_nf, hash_owner_pk,
+    mds_sha256, merkle_node, params as poseidon_params, params_json, params_sha256,
+    permute as poseidon_permute, poseidon_hash_2, poseidon_hash_domain, DomainTag, PoseidonParams,
+    ALPHA, CAPACITY, FULL_ROUNDS, PARTIAL_ROUNDS, RATE, TAG_DIV, TAG_PK, TOTAL_ROUNDS, WIDTH,
 };
 pub use prover::{
     circuit_stats, deserialize_proof, deserialize_vk, dev_setup, dev_setup_seed, fr_to_le_bytes,

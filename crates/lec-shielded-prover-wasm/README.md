@@ -211,3 +211,33 @@ and `proof2_shielded.bin`, two fresh-CSPRNG proofs differ, forged anchor rejecte
 * Cold first run: fetch pk → check `bytes.length === pk_compressed_bytes()` and
   `crypto.subtle.digest('SHA-256') === pk_sha256_pin()` → `decompress_and_serialize_pk`
   (or `prover_init_pk(2, bytes, true)` + `prover_pk_uncompressed(2)`).
+
+---
+
+## Phase 9B circuit **v2** exports (additive; every v1 export unchanged)
+
+New v2 exports: `prover_version_v2`, `pk_sha256_pin_v2`, `pk_uncompressed_sha256_pin_v2`,
+`vk2_sha256_pin_v2`, `pk_compressed_bytes_v2`, `pk_uncompressed_bytes_v2`, `verify_vk_pin_v2`,
+`prover_init_pk_v2(kind, pk, compressed)`, `prover_pk_uncompressed_v2(kind)`, `prover_drop_pk_v2(kind)`,
+`prove_shielded_bundle_lecs2(lecw2)`, `prove_lecs2`, `verify_lecs2(bundle)`,
+`derive_diversified_pk(nk_hex, d_hex)`.
+
+Pins (embedded `vk2_v2` 584 B + compile-time PK pins):
+
+| artifact | bytes | SHA-256 |
+|---|---|---|
+| `vk2_v2_shielded.bin` | 584 | `0e246ab99253f8ee3a744965a3aba9e3b1fad00fef994dd307b539e1121ef6d4` |
+| `pk2_v2_shielded_compressed.bin` | 7,688,976 | `205fa4b3ce2272b5e8f3aa0fbdbce7574fb5ce1ad0fde7be2803441b3b36a457` |
+| `pk2_v2_shielded_uncompressed.bin` | 15,377,904 | `aba98ca24675b618b849484f774f599a06f972f4a2c4b48eb5ba694c92904e6e` |
+
+Tests: `tests/native.rs` (4 v1 tests, untouched) + `tests/native_v2.rs` (6 v2 tests).
+Node 22 V8 e2e (`scripts/e2e_wasm_prove_v2.mjs`, report in
+`research/lebridge-phase9b/WAVE2A-WASM-V2-E2E-REPORT.json`):
+
+* rebuilt `.wasm` **1,193,319 B** sha256 `fff6ab5e…04a8ebe58` (was 1,070,365 B v1-only)
+* cold `prover_init_pk_v2(compressed)` **14,643 ms**; uncompressed export 86 ms; warm init **66.8 ms**
+* `prove_shielded_bundle_lecs2` (Unshield, static branch): **7,146.5 ms** → 484 B `LECS2`,
+  `verify_lecs2 == true`; 2nd prove 6,641.4 ms differs; z→z 6,628.8 ms; diversified 6,659.4 ms
+* tampered proof/ext → `false`; `nk_B != nk_A` → `E-1113 UNSATISFIABLE` (58.5 ms);
+  witness errors `FEE_NONZERO` / `WITNESS_INVALID` / `VALUE_BALANCE`
+* wasm memory high-water after prove **142,344,192 B (≈135.7 MiB)** < 512 MiB cap

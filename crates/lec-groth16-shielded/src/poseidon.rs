@@ -153,6 +153,12 @@ pub enum DomainTag {
     Ivk = 0x04,
     /// `TAG_IMT = 0x05` — Nullifier Indexed Merkle Tree (reserved).
     Imt = 0x05,
+    /// `TAG_DIV = 0x07` — Phase 9B circuit **v2** diversified public key
+    /// `pk_d = Poseidon1(Div, [nk, d])` (`0x06` stays reserved/unused).
+    ///
+    /// NOT part of [`DomainTag::ALL`] on purpose: the five v1 tags (and therefore
+    /// `poseidon1_bn254.json` / `params_sha256`) stay byte-identical.
+    Div = 0x07,
 }
 
 impl DomainTag {
@@ -173,6 +179,7 @@ impl DomainTag {
             DomainTag::Merkle => "LEC_POSEIDON_BN254_MERKLE",
             DomainTag::Ivk => "LEC_POSEIDON_BN254_IVK",
             DomainTag::Imt => "LEC_POSEIDON_BN254_IMT",
+            DomainTag::Div => "LEC_POSEIDON_BN254_DIV_V2",
         }
     }
 
@@ -290,6 +297,28 @@ pub fn hash_ivk(nk: Fr, ak_x: Fr) -> Fr {
 /// nullifier indexed Merkle tree.
 pub fn hash_imt_node(left: Fr, right: Fr) -> Fr {
     compress(DomainTag::Imt, left, right)
+}
+
+/// Phase 9B v2 `TAG_PK`: the static ownership key tag **is** `DomainTag::Ivk = 0x04`
+/// (D-2) — `owner_pk = Poseidon1(TAG_PK, [nk])`, and because the sponge pads an odd
+/// block with `1`, `Poseidon1(0x04, [nk]) == Poseidon1(0x04, [nk, 1]) == hash_ivk(nk, 1)`.
+pub const TAG_PK: u64 = 0x04;
+/// Phase 9B v2 `TAG_DIV = 0x07` (`LEC_POSEIDON_BN254_DIV_V2`); `0x06` stays reserved.
+pub const TAG_DIV: u64 = 0x07;
+
+/// Static ownership key (v2 branch A / `zu2`): `owner_pk = Poseidon1(TAG_PK=0x04, [nk])`.
+///
+/// Byte-identical to [`hash_ivk`]`(nk, 1)` — the key the wallet has always derived for
+/// every note, so existing v1 notes satisfy the v2 ownership constraint unchanged.
+pub fn hash_owner_pk(nk: Fr) -> Fr {
+    poseidon_hash_domain(DomainTag::Ivk, &[nk])
+}
+
+/// One-time diversified public key (v2 branch B / `zuot1`):
+/// `pk_d = Poseidon1(TAG_DIV=0x07, [nk, d])` where `d = int_le(d_i)` for an 11-byte
+/// diversifier `d_i`.
+pub fn hash_diversified_pk(nk: Fr, d: Fr) -> Fr {
+    poseidon_hash_domain(DomainTag::Div, &[nk, d])
 }
 
 fn fr_le_bytes(v: &Fr) -> [u8; 32] {

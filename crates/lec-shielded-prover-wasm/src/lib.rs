@@ -54,8 +54,11 @@
 pub mod error;
 pub mod keys;
 pub mod lecs1;
+pub mod lecs2;
 pub mod pk_store;
+pub mod pk_store_v2;
 pub mod witness;
+pub mod witness_v2;
 
 pub use error::ProverError;
 pub use keys::{derive_shielded_keys, note_cm, SHIELDED_KEYS_INFO_LABEL};
@@ -65,6 +68,13 @@ pub use lecs1::{
     LECS1_MAGIC, LECS1_PROOF_BYTES, LECS1_PUBLIC_INPUTS_K2, LECS1_TRAILER_BYTES,
     LECS1_WIRE_VERSION,
 };
+pub use lecs2::{
+    check_lecs2_policy, compute_lecs2_txid, encode_lecs2, encode_lecs2_k2, parse_lecs2,
+    parse_lecs2_k2, spend_nullifiers, verify_lecs2, verify_lecs2_result, ParsedLecs2,
+    LECS2_ACTION_BYTES, LECS2_EXIT_META_BYTES, LECS2_HEADER_BYTES, LECS2_K2_BYTES, LECS2_K8_BYTES,
+    LECS2_MAGIC, LECS2_MAX_BUNDLE_BYTES, LECS2_MAX_SUPPLY_LEM, LECS2_PROOF_BYTES,
+    LECS2_PUBLIC_INPUTS_K2, LECS2_TRAILER_BYTES, LECS2_TXID_DOMAIN, LECS2_WIRE_VERSION,
+};
 pub use pk_store::{
     decompress_and_serialize_pk, load_pk_uncompressed_unchecked, pk_is_loaded, pk_sha256_pin,
     pk_uncompressed_sha256_pin, prover_drop_pk, prover_init_pk, prover_pk_uncompressed,
@@ -72,17 +82,34 @@ pub use pk_store::{
     PK2_SHA256, PK2_UNCOMPRESSED_BYTES, PK2_UNCOMPRESSED_SHA256, SHIELDED_DOMAIN_ID, VK2_BYTES,
     VK2_SHA256,
 };
+pub use pk_store_v2::{
+    load_pk_uncompressed_unchecked_v2, pk_compressed_bytes_v2, pk_is_loaded_v2, pk_sha256_pin_v2,
+    pk_uncompressed_bytes_v2, pk_uncompressed_sha256_pin_v2, prover_drop_pk_v2, prover_init_pk_v2,
+    prover_pk_uncompressed_v2, prover_version_v2, verify_vk_pin_v2, vk2_sha256_pin_v2,
+    ProverPkHandleV2, PK2_V2_BYTES, PK2_V2_SHA256, PK2_V2_UNCOMPRESSED_BYTES,
+    PK2_V2_UNCOMPRESSED_SHA256, SHIELDED_V2_DOMAIN_ID, VK2_V2_BYTES, VK2_V2_SHA256,
+};
 pub use witness::{
     encode_lecw1_k2, parse_lecw1_k2, wipe_action_witness, wipe_fr, ParsedWitness,
     LECW1_ACTION_BYTES, LECW1_HEADER_BYTES, LECW1_K2_BYTES, LECW1_KIND_K2, LECW1_MAGIC,
     LECW1_VERSION,
 };
+pub use witness_v2::{
+    encode_lecw2_k2, parse_lecw2_k2, wipe_action_witness_v2, ParsedWitnessV2,
+    LECW2_ACTION_BYTES, LECW2_HEADER_BYTES, LECW2_K2_BYTES, LECW2_KIND_K2, LECW2_MAGIC,
+    LECW2_VERSION,
+};
 
 use ark_bn254::Fr;
-use ark_ff::Zero;
+use ark_ff::{PrimeField, Zero};
+use lec_groth16_shielded::v2::circuit::{domain_id_v2, ExtWitness, ShieldedActionCircuitV2};
+use lec_groth16_shielded::v2::prover::{
+    ext_data_hash_for_bundle_v2, prove_bundle_v2, ACTION_KIND_SHIELDED_TRANSFER,
+    ACTION_KIND_UNSHIELD,
+};
 use lec_groth16_shielded::{
-    fr_to_le_bytes, prove_bundle, serialize_proof, testnet_domain_id, ProveError,
-    ShieldedActionCircuit,
+    fr_to_le_bytes, hash_diversified_pk, parse_public_input, prove_bundle, serialize_proof,
+    testnet_domain_id, ProveError, ShieldedActionCircuit,
 };
 use zeroize::Zeroize;
 
@@ -253,6 +280,172 @@ pub fn public_inputs_bytes(public_inputs: &[Fr]) -> Vec<u8> {
         out.extend_from_slice(&fr_to_le_bytes(input));
     }
     out
+}
+
+/// **Prove a canonical K = 2 `LECW2` witness** (2,667 B) into a **canonical 484-byte
+/// `LECS2` bundle** ready for `POST /v1/submit` (`Content-Type: application/lecs2` for
+/// z→z or `application/lecunshield2` for an exit / Unshield).
+///
+/// Steps (all fail-closed):
+/// 1. embedded `vk2_v2` pin + platform CSPRNG pre-flight;
+/// 2. copy the witness bytes into an owned buffer, parse the strict `LECW2` K = 2
+///    layout (`E-1113 WITNESS_INVALID / FEE_NONZERO / VALUE_BALANCE`) and zeroize;
+/// 3. derive `action_kind` (`amount > 0 ? 0x01 : 0x00`) and the canonical
+///    `ext_data_hash = SHA-256("LEC_EXT_DATA_V2" ‖ fields) & (2^253 − 1)`;
+/// 4. build `ShieldedActionCircuitV2::<2>` at `domain_id_v2()` (5,505,026);
+/// 5. prove with [`prove_bundle_v2`] (satisfaction-checked) and real CSPRNG randomness;
+/// 6. wipe all private witness fields (parsed copy + circuit copy);
+/// 7. encode `LECS2` ([`lecs2::encode_lecs2_k2`]) and self-verify it against the
+///    embedded pinned `vk2_v2` + v2 policy ([`lecs2::verify_lecs2`]).
+///
+/// Errors: `E-1109 PK_NOT_INITIALIZED`, `E-1109 VK_PIN_MISMATCH`,
+/// `E-1113 WITNESS_INVALID / FEE_NONZERO / VALUE_BALANCE / UNSATISFIABLE /
+/// RNG_UNAVAILABLE / PROOF_INVALID`.
+pub fn prove_shielded_bundle_lecs2(witness_lecw2: &[u8]) -> Result<Vec<u8>, ProverError> {
+    verify_vk_pin_v2()?;
+    preflight_csprng()?;
+
+    let mut raw = witness_lecw2.to_vec();
+    let parsed_result = witness_v2::parse_lecw2_k2(&raw);
+    raw.zeroize();
+    let mut parsed = parsed_result?;
+
+    let fee_lem = parsed.fee_lem;
+    let unshield_amount_lem = parsed.unshield_amount_lem;
+    let deadline_height = parsed.deadline_height;
+    let recipient_pkh_32 = parsed.recipient_pkh_32;
+    let action_kind = parsed.action_kind();
+    debug_assert_eq!(
+        action_kind,
+        if unshield_amount_lem > 0 {
+            ACTION_KIND_UNSHIELD
+        } else {
+            ACTION_KIND_SHIELDED_TRANSFER
+        }
+    );
+    let ext_data_hash = ext_data_hash_for_bundle_v2(
+        unshield_amount_lem,
+        fee_lem,
+        deadline_height,
+        &recipient_pkh_32,
+    );
+    let mut circuit = ShieldedActionCircuitV2::<2>::new(
+        domain_id_v2(),
+        parsed.actions.to_vec(),
+        ExtWitness::new(ext_data_hash),
+    );
+    // wipe the parsed copy now; the circuit owns its own copy (wiped after proving)
+    parsed.wipe();
+
+    let mut rng = OsCsprng;
+    let prove_result = pk_store_v2::with_pk2_v2(|pk| {
+        prove_bundle_v2::<2>(pk, &circuit, &mut rng).map_err(|e| match e {
+            ProveError::Unsatisfiable => ProverError::new(
+                "E-1113",
+                "UNSATISFIABLE",
+                "witness does not satisfy ShieldedActionCircuitV2<2> (constraint check failed)",
+            ),
+            ProveError::Synthesis(s) => {
+                ProverError::new("E-1113", "UNSATISFIABLE", format!("witness synthesis failed: {s}"))
+            }
+        })
+    });
+    let proof = prove_result?;
+    let public_inputs = circuit.public_inputs();
+    for action in circuit.actions.iter_mut() {
+        wipe_action_witness_v2(action);
+    }
+
+    let mut proof_bytes = serialize_proof(&proof);
+    if proof_bytes.len() != 128 {
+        return Err(ProverError::new(
+            "E-1113",
+            "UNSATISFIABLE",
+            format!("proof serialized to {} B, expected 128 B", proof_bytes.len()),
+        ));
+    }
+    let bundle_result = lecs2::encode_lecs2_k2(
+        fee_lem,
+        &proof_bytes,
+        &public_inputs,
+        &recipient_pkh_32,
+        unshield_amount_lem,
+        deadline_height,
+    );
+    proof_bytes.zeroize();
+    let bundle = bundle_result?;
+    if !lecs2::verify_lecs2(&bundle) {
+        return Err(ProverError::new(
+            "E-1113",
+            "PROOF_INVALID",
+            "generated LECS2 bundle failed the local self-check against the pinned vk2_v2",
+        ));
+    }
+    Ok(bundle)
+}
+
+/// Blueprint §5.6 alias of [`prove_shielded_bundle_lecs2`].
+pub fn prove_lecs2(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
+    prove_shielded_bundle_lecs2(witness)
+}
+
+fn decode_hex_arg(input: &str, what: &str) -> Result<Vec<u8>, ProverError> {
+    let s = input.trim();
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    hex::decode(s).map_err(|e| {
+        ProverError::new("E-1113", "WITNESS_INVALID", format!("{what}: invalid hex ({e})"))
+    })
+}
+
+/// `derive_diversified_pk(nk_hex, d_hex)` → 32-byte LE hex of
+/// `pk_d = Poseidon1(TAG_DIV = 0x07, [nk, d_fr])` (blueprint D-17 / §4.1).
+///
+/// * `nk_hex`: 32-byte canonical `Fr` LE hex (64 hex chars).
+/// * `d_hex`: the **11-byte** diversifier `d_i` (22 hex chars) → `d_fr = int_le(d_i)`;
+///   a 32-byte canonical `Fr` hex is also accepted verbatim. `d == 0` is rejected.
+pub fn derive_diversified_pk(nk_hex: &str, d_hex: &str) -> Result<String, ProverError> {
+    let nk_bytes = decode_hex_arg(nk_hex, "nk_hex")?;
+    if nk_bytes.len() != 32 {
+        return Err(ProverError::new(
+            "E-1113",
+            "WITNESS_INVALID",
+            format!("nk_hex: expected 32 bytes, got {}", nk_bytes.len()),
+        ));
+    }
+    let nk = parse_public_input(&nk_bytes).ok_or_else(|| {
+        ProverError::new("E-1113", "WITNESS_INVALID", "nk_hex: not a canonical BN254 Fr (< q)")
+    })?;
+    let d_bytes = decode_hex_arg(d_hex, "d_hex")?;
+    let d = match d_bytes.len() {
+        11 => {
+            let mut limbs = [0u64; 4];
+            for (i, b) in d_bytes.iter().enumerate() {
+                limbs[i / 8] |= (*b as u64) << (8 * (i % 8));
+            }
+            Fr::from_bigint(ark_ff::BigInteger256::new(limbs)).ok_or_else(|| {
+                ProverError::new("E-1113", "WITNESS_INVALID", "d_hex: invalid 11-byte diversifier")
+            })?
+        }
+        32 => parse_public_input(&d_bytes).ok_or_else(|| {
+            ProverError::new("E-1113", "WITNESS_INVALID", "d_hex: not a canonical BN254 Fr (< q)")
+        })?,
+        other => {
+            return Err(ProverError::new(
+                "E-1113",
+                "WITNESS_INVALID",
+                format!("d_hex: expected 11 bytes (22 hex) or 32 bytes (64 hex), got {other} bytes"),
+            ));
+        }
+    };
+    if d.is_zero() {
+        return Err(ProverError::new(
+            "E-1113",
+            "WITNESS_INVALID",
+            "d_hex: diversifier must be non-zero",
+        ));
+    }
+    let pk_d = hash_diversified_pk(nk, d);
+    Ok(hex::encode(fr_to_le_bytes(&pk_d)))
 }
 
 #[cfg(target_arch = "wasm32")]

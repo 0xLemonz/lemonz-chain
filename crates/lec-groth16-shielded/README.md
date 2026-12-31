@@ -286,3 +286,42 @@ The K=2 valid inputs (hex LE): `[0]` = `01005400…` (domain_id 0x540001), `[4]`
    K=8 cannot fit, ship desktop-only prover and state it.
 3. Testnet only: single-party setup (public toxic waste). Mainnet requires an MPC
    ceremony before any real value is shielded.
+
+---
+
+## Phase 9B circuit **v2** (`v2` module — additive, v1 untouched)
+
+`lec_groth16_shielded::v2` implements `ShieldedActionCircuitV2<K>` (blueprint
+`research/PHASE9B-CIRCUIT-V2-UNSHIELD-STEALTH-BLUEPRINT.md`):
+
+* **Ownership**: `owner_pk_in == Poseidon1(TAG_PK = 0x04, [nk])` (static, `== hash_ivk(nk,1)`)
+  **or** `== Poseidon1(TAG_DIV = 0x07, [nk, d])` (one-time diversified), selected by a private
+  `is_static` bit, on the **same single `nk` wire** as `nf = Poseidon1(Nf, [nk, rho, pos])`.
+* **`ext_data_hash` public input `4K + 1`**: `ext_pub·ext_pub == ext_sq` (`square_equals`,
+  one non-eliminable constraint) + 253-bit range check → `IC[4K+1] ≠ O`;
+  `ext_data_hash = int_le(SHA-256("LEC_EXT_DATA_V2" ‖ u8(1) ‖ u8(0x54) ‖ u8(action_kind) ‖
+  recipient_pkh_32 ‖ u64le(unshield_lem) ‖ u64le(fee_lem) ‖ u64le(deadline_height))) & ((1<<253)-1)`.
+* **H-2**: `(value_in ≠ 0) == ¬is_dummy` (non-dummy ⇒ `value_in > 0`, Merkle always active).
+* **`LECS2` wire** (`v2::lecs2`): K=2 **484 B** / K=8 **1,252 B**, `domain_id_v2 = 5,505,026`,
+  `txid = SHA-256("LECS2_TXID_V1" ‖ raw)`; policy: signed-64 `Σ vb == unshield_amount_lem`,
+  canonical exit / z→z tuple, testnet `fee == 0`, `ext_data_hash` recompute.
+* **`LECW2` witness** (`v2::witness`): K=2 **2,667 B** (header 65 B + 2 × 1,301 B).
+
+Measured (native release, `cargo run -p lec-groth16-shielded --release --offline --example export_shielded_v2`):
+
+| metric | v2 K=2 | v2 K=8 |
+|---|---|---|
+| constraints | **34,874** | **138,728** |
+| witness variables | 34,936 | 138,982 |
+| instance variables | 11 | 35 |
+| VK compressed | **584 B** `0e246ab9…1ef6d4` | **1,352 B** `1c84a90c…19dd1` |
+| PVK | 34,394 B | 35,162 B |
+| PK compressed | **7,688,976 B** `205fa4b3…36a457` | 30,631,632 B |
+| PK uncompressed | **15,377,904 B** `aba98ca2…904e6e` | 61,263,216 B |
+| native setup / prove / verify | 2,388 / 1,930 / 2.4 ms | 9,342 / 7,332 / 4.0 ms |
+
+Seeds: `DEV_SETUP_SEED_K2_V2 = 0x4C45_435F_5348_0202`, `DEV_SETUP_SEED_K8_V2 = 0x4C45_435F_5348_0208`
+(single-party testnet setup — NOT mainnet MPC ceremony). v1 seeds/keys/fixtures/pins are untouched.
+New v2 fixtures live beside the v1 ones as `*_v2_*` + `manifest_v2.json`;
+`research/params/proving_key/pk2_v2_shielded_compressed.bin` + `proving_key_pins_v2.json`.
+Tests: `tests/shielded_v2.rs` (32 tests) + the untouched v1 `tests/shielded.rs`.

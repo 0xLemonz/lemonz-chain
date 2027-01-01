@@ -183,9 +183,9 @@ describe('Portal sections', () => {
     expect(html).toContain('2.4 MB');
     expect(html).toContain('Self-signed testnet key');
     expect(html).toContain('GPG only · no Authenticode yet');
-    expect(html).toContain('f5cb2034a673');
-    expect(html).toContain('2afc35fdae43');
-    expect(html).toContain('Built from commit 4002411');
+    expect(html).toContain('a8a4bcd7c55a');
+    expect(html).toContain('eb6fb33b1770');
+    expect(html).toContain('Built from commit 471af30');
     expect(html).toContain('abc5104eefd2');
     expect(html).toContain('77a8a1c7d5dd');
     expect(html).toContain('data-testid="download-badge-android"');
@@ -197,12 +197,12 @@ describe('Portal sections', () => {
     expect(html).toContain('data-testid="download-web-explorer"');
     expect(html).toContain('data-testid="download-web-portal"');
     expect(html).toContain('22.0 MB');
-    expect(html).toContain('2c37246930c7');
-    expect(html).toContain('029d9acaaba8');
+    expect(html).toContain('33c6763b067d');
+    expect(html).toContain('f155357435a1');
     // The Portal's own zip cannot embed its own hash (hash cycle): it points to SHA256SUMS.txt.
     expect(html).toContain('data-testid="download-web-sha-note-portal"');
     expect(html).toContain('SHA-256 listed in signed SHA256SUMS.txt');
-    expect(html).toContain('Built from commit c15b66d');
+    expect(html).toContain('Built from commit 471af30');
     expect(html).toContain('data-testid="downloads-verification"');
     expect(html).toContain('data-testid="verify-file-gpg-pubkey"');
     expect(html).toContain('data-testid="verify-file-spki-pins"');
@@ -217,7 +217,7 @@ describe('Portal sections', () => {
     expect(html).toContain('lists all 9 release files');
     expect(html).not.toContain('BOOTSTRAP_SPKI_PINS is still pending');
     expect(html).toContain('BuildConfig.BOOTSTRAP_SPKI_PINS');
-    expect(html).toContain('f5cb2034a673');
+    expect(html).toContain('a8a4bcd7c55a');
     const faDownloads = renderToStaticMarkup(<DownloadsSection lang="fa" />);
     expect(faDownloads).toContain('data-testid="downloads-testnet-badge"');
     expect(faDownloads).toContain('Testnet — single-party setup');

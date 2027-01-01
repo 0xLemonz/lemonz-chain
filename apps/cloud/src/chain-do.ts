@@ -564,7 +564,8 @@ export const MASP_SCHEMA_STATEMENTS: readonly string[] = [
     kind TEXT NOT NULL,
     height INTEGER NOT NULL,
     raw BLOB NOT NULL CHECK(length(raw) <= 4096),
-    received_at INTEGER NOT NULL
+    received_at INTEGER NOT NULL,
+    signer_pk_hex TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS masp_txs_height ON masp_txs(height)`,
   `CREATE TABLE IF NOT EXISTS masp_pending (
@@ -1919,6 +1920,10 @@ export class ChainDO {
     // time (CREATE_ASSET: creator_ot_pk; MINT/RENOUNCE/TRANSFER: mint_authority_pk). Safe
     // idempotent migration for already-live Durable Objects.
     this.ensureColumn('masp_pending', 'signer_pk_hex', 'signer_pk_hex TEXT');
+    // Phase 24F (F-24E-05) — `masp_txs.signer_pk_hex`: the verified LECMA1 signer recorded
+    // with the mined item (NULL for LECS3/LECM3). Reorg requeue reads this first so its
+    // pending row carries the original signer instead of a guess from post-rollback state.
+    this.ensureColumn('masp_txs', 'signer_pk_hex', 'signer_pk_hex TEXT');
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`,
@@ -3274,6 +3279,10 @@ export class ChainDO {
     };
 
     for (const m of parsedMasp) {
+      // Phase 24F (F-24E-05) — the verified LECMA1 signer of this mined item (null for
+      // LECS3/LECM3). Persisted on `masp_txs` so a later reorg/requeue can re-queue the
+      // item with the exact signer it was signed with (never a post-rollback guess).
+      const maspTxSignerHex = m.kind === 'lecma1' ? (m.signerPkHex ?? null) : null;
       if (m.kind === 'lecs3') {
         const sb = m.lecs3;
         for (const nf of sb.spendNullifiers) insertNf(nf, m.txidHex);
@@ -3330,12 +3339,13 @@ export class ChainDO {
           }
         }
         this.sql.exec(
-          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
           m.txidHex,
           m.actionKind,
           ctx.height,
           toBlob(sb.raw),
           ctx.now,
+          maspTxSignerHex,
         );
         dropPending(m.txidHex, sb.outputCms);
       } else if (m.kind === 'lecm3') {
@@ -3360,11 +3370,12 @@ export class ChainDO {
         );
         poolFlow(m.txidHex, LEC_HEX, lm.poolIn, 'faucet_mint');
         this.sql.exec(
-          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'faucet_mint', ?2, ?3, ?4)`,
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'faucet_mint', ?2, ?3, ?4, ?5)`,
           m.txidHex,
           ctx.height,
           toBlob(lm.raw),
           ctx.now,
+          maspTxSignerHex,
         );
         dropPending(m.txidHex, lm.cmOut);
       } else {
@@ -3461,11 +3472,12 @@ export class ChainDO {
             poolFlow(m.txidHex, val.assetIdHex, body.initialSupply, 'create_mint');
           }
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'create', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'create', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
             ctx.now,
+            maspTxSignerHex,
           );
           dropPending(m.txidHex, [...fb.outputCms, ...(mint ? mint.cmOut : [])]);
         } else if (lm.op === LECMA1_OP_MINT) {
@@ -3534,11 +3546,12 @@ export class ChainDO {
           );
           poolFlow(m.txidHex, assetIdHex, body.amount, 'mint');
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'mint', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'mint', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
             ctx.now,
+            maspTxSignerHex,
           );
           dropPending(m.txidHex, mint.cmOut);
         } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
@@ -3560,11 +3573,12 @@ export class ChainDO {
           }
           this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'renounce_mint', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'renounce_mint', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
             ctx.now,
+            maspTxSignerHex,
           );
           dropPending(m.txidHex, []);
           evictStaleMaspAssetQueue(assetIdHex);
@@ -3600,11 +3614,12 @@ export class ChainDO {
             assetIdHex,
           );
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'transfer_owner', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'transfer_owner', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
             ctx.now,
+            maspTxSignerHex,
           );
           dropPending(m.txidHex, []);
           evictStaleMaspAssetQueue(assetIdHex);
@@ -8920,14 +8935,24 @@ export class ChainDO {
         );
       }
       const atFinalized = branchHashes[finalizedH - 1]!;
-      if (atFinalized !== meta.finalized_hash.toLowerCase()) {
+      // Phase 24F (F-24E-07) — the finalized checkpoint must match on BOTH the PoW header
+      // hash AND the canonical body_root. Header-only comparison let a branch with the same
+      // header but a different body at/below `finalizedH` pass silently (forkHeight <
+      // finalizedH, same pow hash, different block contents).
+      const localFinalizedBodyRoot = this.blockBodyRootHex(finalizedH).toLowerCase();
+      const branchFinalizedBodyRoot = (branchBodyRoots[finalizedH - 1] ?? '').toLowerCase();
+      const finalizedHashMismatch = atFinalized !== meta.finalized_hash.toLowerCase();
+      if (finalizedHashMismatch || branchFinalizedBodyRoot !== localFinalizedBodyRoot) {
         const override = opts.allowFinalizedOverride ?? null;
         const allowed =
           override !== null && override.peerFinalizedHeight > finalizedH && branch.length > finalizedH;
         if (!allowed) {
+          const detail = finalizedHashMismatch
+            ? `branch block ${finalizedH} ${atFinalized.slice(0, 16)}… != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}…`
+            : `branch block ${finalizedH} body_root ${branchFinalizedBodyRoot.slice(0, 16)}… != finalized checkpoint body_root ${localFinalizedBodyRoot.slice(0, 16)}…`;
           throw new LecError(
             'E-1105',
-            `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}… != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}… (fork at ${forkHeight} < finalized ${finalizedH})`,
+            `FINALIZED_REORG_REJECTED: ${detail} (fork at ${forkHeight} < finalized ${finalizedH})`,
           );
         }
         finalizedOverrideApplied = true;
@@ -9643,7 +9668,9 @@ export class ChainDO {
         pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length +
         this.verifiedPublicPendingCount(forkHeight) +
         this.getPendingShieldedHex(now).length +
-        this.getPendingMaspHex(now).length;
+        // Phase 24F (F-24E-06) — dry-run must be side-effect free: `readOnly: true`
+        // skips purge/evict writes while scanning the MASP pending queue.
+        this.getPendingMaspHex(now, MAX_MASP_PROOFS_PER_BLOCK, { readOnly: true }).length;
       // Phase 16F (BUG-A) — MASP v3 branch blocks (`masp_items`) are rejected earlier in
       // this dry-run (fail-closed E-1116 / E-1103), so `parsed`/`parsedPublic`/shielded/mint
       // counts below are the complete action set of any branch block that reaches here.
@@ -10328,9 +10355,9 @@ export class ChainDO {
       // Phase 14C — capture orphaned MASP v3 items (`masp_txs` above the fork) before
       // the rollback deletes those rows: includable ones are re-queued into
       // `masp_pending` below (mirror of the shielded-bundle requeue).
-      const orphanMaspRows = queryAll<{ txid_hex: string; raw: unknown }>(
+      const orphanMaspRows = queryAll<{ txid_hex: string; raw: unknown; signer_pk_hex: string | null }>(
         this.sql,
-        `SELECT txid_hex, raw FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        `SELECT txid_hex, raw, signer_pk_hex FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
         forkHeight,
       );
       // Phase 14C — roll back every MASP v3 table above the fork (pool undo restore /
@@ -10365,6 +10392,20 @@ export class ChainDO {
         ) {
           continue;
         }
+        // Phase 24F (F-24E-05) — prefer the signer recorded with the mined `masp_txs`
+        // row; fall back to the post-rollback derivation only for pre-migration rows
+        // whose `signer_pk_hex` is still NULL. And never requeue a LECMA1 op that needs
+        // mint authority when the signer it was signed with no longer matches the
+        // surviving chain's authority (it could never be included again).
+        const recordedSignerHex = r.signer_pk_hex ? String(r.signer_pk_hex).toLowerCase() : null;
+        const requeueSignerHex = recordedSignerHex ?? this.maspPendingSignerHex(item);
+        if (item.kind === 'lecma1' && item.lecma1.op !== LECMA1_OP_CREATE_ASSET) {
+          const assetIdHex = toHex((item.lecma1.body as { assetId: Uint8Array }).assetId);
+          const authorityHex = this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+          if (authorityHex === null || requeueSignerHex === null || requeueSignerHex !== authorityHex.toLowerCase()) {
+            continue;
+          }
+        }
         const pendingCount = Number(
           queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0,
         );
@@ -10375,7 +10416,7 @@ export class ChainDO {
           item.kind,
           toBlob(raw),
           now,
-          this.maspPendingSignerHex(item),
+          requeueSignerHex,
         );
         for (const cm of cms) {
           this.sql.exec(
@@ -12513,7 +12554,26 @@ export class ChainDO {
 
   async alarm(): Promise<void> {
     const now = this.nowSec();
-    await this.handleAlarm(now);
+    try {
+      await this.handleAlarm(now);
+    } catch (err) {
+      // Phase 24F (F-24E-08) — a thrown tick must never kill the 60 s alarm loop.
+      // `handleAlarm` arms the next tick before any heavy work; this only repairs the
+      // loop when it threw before that point (and never in the intentionally-disarmed
+      // `paused` state). The safety net itself never throws.
+      console.log(
+        JSON.stringify({ event: 'alarm_unexpected', reason: err instanceof Error ? err.message : String(err) }),
+      );
+      try {
+        const ledger = this.leases.ledger(now);
+        const existing = await this.ctx.storage.getAlarm();
+        if (ledger.state !== 'paused' && existing === null) {
+          await this.ctx.storage.setAlarm((now + 60) * 1000);
+        }
+      } catch {
+        /* the alarm safety net never throws */
+      }
+    }
   }
 
   /**
@@ -12535,6 +12595,12 @@ export class ChainDO {
     if (!rec.ok) {
       return { ran: false, archived: 0, reason: 'RING_FENCE_EXHAUSTED' };
     }
+    // Phase 24F (F-24E-08) — re-arm the next 60 s tick BEFORE any heavy work
+    // (`runPeerSync` can pull up to 5 blocks / a reorg). Previously `setAlarm` sat at
+    // the very end, so a throw or an invocation kill (CPU/timeout) mid-tick left the DO
+    // with no alarm at all and the loop silently dead. Paused / ring-fence-exhausted
+    // exits above still intentionally do not arm (ledger reset by the cron at 00:00 UTC).
+    await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
     let archived = 0;
     const sync = this.syncState();
     if (sync.halted === 0 && this.adapter) {
@@ -12612,8 +12678,6 @@ export class ChainDO {
     // (`BOOTSTRAP_PEERS` / `PEER_SYNC_URLS` / `PEERS_REGISTRY_URL` / stored peer cards)
     // is configured. Never throws into the alarm loop.
     await this.runPeerSync(nowSec);
-    // Re-arm the single alarm 60 s later (1 row write, included in the ring fence).
-    await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
     return { ran: true, archived, reason: sync.halted === 1 ? 'SYNC_HALTED' : 'OK' };
   }
 

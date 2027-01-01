@@ -8524,6 +8524,57 @@ async function persistWatchdog(rpc, snapshot) {
 }
 var WATCHDOG_DAILY_LIMITS = { ...DAILY_LIMITS };
 
+// src/https-only.ts
+var HTTPS_REDIRECT_HSTS = "max-age=31536000; includeSubDomains";
+var HTTPS_REQUIRED_BODY = {
+  ok: false,
+  error: {
+    lec_code: "E-0403",
+    name: "HTTPS_REQUIRED",
+    message: "HTTPS is required for non-GET requests"
+  }
+};
+function isLocalHostname(hostname) {
+  const h = hostname.trim().toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (h === "127.0.0.1" || h === "::1" || h === "[::1]") return true;
+  if (h === "local" || h.endsWith(".local")) return true;
+  return false;
+}
+function httpsEnforcementResponse(request) {
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (isLocalHostname(url.hostname)) return null;
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") {
+    const target = new URL(url.toString());
+    target.protocol = "https:";
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: target.toString(),
+        "Strict-Transport-Security": HTTPS_REDIRECT_HSTS,
+        "Cache-Control": "no-store"
+      }
+    });
+  }
+  return new Response(JSON.stringify(HTTPS_REQUIRED_BODY), {
+    status: 403,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "Strict-Transport-Security": HTTPS_REDIRECT_HSTS,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer"
+    }
+  });
+}
+
 // src/cbor.ts
 var MAX_DEPTH = 32;
 function encodeHead(major, n) {
@@ -10926,7 +10977,8 @@ var MASP_SCHEMA_STATEMENTS = [
     kind TEXT NOT NULL,
     height INTEGER NOT NULL,
     raw BLOB NOT NULL CHECK(length(raw) <= 4096),
-    received_at INTEGER NOT NULL
+    received_at INTEGER NOT NULL,
+    signer_pk_hex TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS masp_txs_height ON masp_txs(height)`,
   `CREATE TABLE IF NOT EXISTS masp_pending (
@@ -11721,6 +11773,7 @@ var ChainDO = class {
     this.ensureColumn("shielded_txs", "bundle_version", "bundle_version INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("shielded_pending", "bundle_version", "bundle_version INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("masp_pending", "signer_pk_hex", "signer_pk_hex TEXT");
+    this.ensureColumn("masp_txs", "signer_pk_hex", "signer_pk_hex TEXT");
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`
@@ -12881,6 +12934,7 @@ var ChainDO = class {
       }
     };
     for (const m of parsedMasp) {
+      const maspTxSignerHex = m.kind === "lecma1" ? m.signerPkHex ?? null : null;
       if (m.kind === "lecs3") {
         const sb = m.lecs3;
         for (const nf of sb.spendNullifiers) insertNf(nf, m.txidHex);
@@ -12935,12 +12989,13 @@ var ChainDO = class {
           }
         }
         this.sql.exec(
-          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
           m.txidHex,
           m.actionKind,
           ctx.height,
           toBlob(sb.raw),
-          ctx.now
+          ctx.now,
+          maspTxSignerHex
         );
         dropPending(m.txidHex, sb.outputCms);
       } else if (m.kind === "lecm3") {
@@ -12965,11 +13020,12 @@ var ChainDO = class {
         );
         poolFlow(m.txidHex, LEC_HEX, lm.poolIn, "faucet_mint");
         this.sql.exec(
-          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'faucet_mint', ?2, ?3, ?4)`,
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'faucet_mint', ?2, ?3, ?4, ?5)`,
           m.txidHex,
           ctx.height,
           toBlob(lm.raw),
-          ctx.now
+          ctx.now,
+          maspTxSignerHex
         );
         dropPending(m.txidHex, lm.cmOut);
       } else {
@@ -13058,11 +13114,12 @@ var ChainDO = class {
             poolFlow(m.txidHex, val.assetIdHex, body.initialSupply, "create_mint");
           }
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'create', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'create', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
-            ctx.now
+            ctx.now,
+            maspTxSignerHex
           );
           dropPending(m.txidHex, [...fb.outputCms, ...mint ? mint.cmOut : []]);
         } else if (lm.op === LECMA1_OP_MINT) {
@@ -13124,11 +13181,12 @@ var ChainDO = class {
           );
           poolFlow(m.txidHex, assetIdHex, body.amount, "mint");
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'mint', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'mint', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
-            ctx.now
+            ctx.now,
+            maspTxSignerHex
           );
           dropPending(m.txidHex, mint.cmOut);
         } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
@@ -13150,11 +13208,12 @@ var ChainDO = class {
           }
           this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'renounce_mint', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'renounce_mint', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
-            ctx.now
+            ctx.now,
+            maspTxSignerHex
           );
           dropPending(m.txidHex, []);
           evictStaleMaspAssetQueue(assetIdHex);
@@ -13188,11 +13247,12 @@ var ChainDO = class {
             assetIdHex
           );
           this.sql.exec(
-            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'transfer_owner', ?2, ?3, ?4)`,
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at, signer_pk_hex) VALUES (?1, 'transfer_owner', ?2, ?3, ?4, ?5)`,
             m.txidHex,
             ctx.height,
             toBlob(lm.raw),
-            ctx.now
+            ctx.now,
+            maspTxSignerHex
           );
           dropPending(m.txidHex, []);
           evictStaleMaspAssetQueue(assetIdHex);
@@ -17855,13 +17915,17 @@ var ChainDO = class {
         );
       }
       const atFinalized = branchHashes[finalizedH - 1];
-      if (atFinalized !== meta.finalized_hash.toLowerCase()) {
+      const localFinalizedBodyRoot = this.blockBodyRootHex(finalizedH).toLowerCase();
+      const branchFinalizedBodyRoot = (branchBodyRoots[finalizedH - 1] ?? "").toLowerCase();
+      const finalizedHashMismatch = atFinalized !== meta.finalized_hash.toLowerCase();
+      if (finalizedHashMismatch || branchFinalizedBodyRoot !== localFinalizedBodyRoot) {
         const override = opts.allowFinalizedOverride ?? null;
         const allowed = override !== null && override.peerFinalizedHeight > finalizedH && branch.length > finalizedH;
         if (!allowed) {
+          const detail = finalizedHashMismatch ? `branch block ${finalizedH} ${atFinalized.slice(0, 16)}\u2026 != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}\u2026` : `branch block ${finalizedH} body_root ${branchFinalizedBodyRoot.slice(0, 16)}\u2026 != finalized checkpoint body_root ${localFinalizedBodyRoot.slice(0, 16)}\u2026`;
           throw new LecError(
             "E-1105",
-            `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}\u2026 != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}\u2026 (fork at ${forkHeight} < finalized ${finalizedH})`
+            `FINALIZED_REORG_REJECTED: ${detail} (fork at ${forkHeight} < finalized ${finalizedH})`
           );
         }
         finalizedOverrideApplied = true;
@@ -18480,7 +18544,9 @@ var ChainDO = class {
           seenNf.add(hex);
         }
       }
-      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length + this.verifiedPublicPendingCount(forkHeight) + this.getPendingShieldedHex(now).length + this.getPendingMaspHex(now).length;
+      const verifiedPending = pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length + this.verifiedPublicPendingCount(forkHeight) + this.getPendingShieldedHex(now).length + // Phase 24F (F-24E-06) — dry-run must be side-effect free: `readOnly: true`
+      // skips purge/evict writes while scanning the MASP pending queue.
+      this.getPendingMaspHex(now, MAX_MASP_PROOFS_PER_BLOCK, { readOnly: true }).length;
       assertEmptyBlockAllowed({
         bundleCount: parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length,
         consecutiveEmptyBlocks: streak,
@@ -19096,7 +19162,7 @@ var ChainDO = class {
       rollbackShieldedState(this.sql, forkHeight);
       const orphanMaspRows = queryAll(
         this.sql,
-        `SELECT txid_hex, raw FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        `SELECT txid_hex, raw, signer_pk_hex FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
         forkHeight
       );
       this.rollbackMaspState(forkHeight);
@@ -19121,6 +19187,15 @@ var ChainDO = class {
         if (queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, item.txidHex) || queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, item.txidHex)) {
           continue;
         }
+        const recordedSignerHex = r.signer_pk_hex ? String(r.signer_pk_hex).toLowerCase() : null;
+        const requeueSignerHex = recordedSignerHex ?? this.maspPendingSignerHex(item);
+        if (item.kind === "lecma1" && item.lecma1.op !== LECMA1_OP_CREATE_ASSET) {
+          const assetIdHex = toHex(item.lecma1.body.assetId);
+          const authorityHex = this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+          if (authorityHex === null || requeueSignerHex === null || requeueSignerHex !== authorityHex.toLowerCase()) {
+            continue;
+          }
+        }
         const pendingCount = Number(
           queryOne(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0
         );
@@ -19131,7 +19206,7 @@ var ChainDO = class {
           item.kind,
           toBlob(raw),
           now,
-          this.maspPendingSignerHex(item)
+          requeueSignerHex
         );
         for (const cm of cms) {
           this.sql.exec(
@@ -21031,7 +21106,21 @@ var ChainDO = class {
   // ─────────── Safe alarm handler ───────────
   async alarm() {
     const now = this.nowSec();
-    await this.handleAlarm(now);
+    try {
+      await this.handleAlarm(now);
+    } catch (err) {
+      console.log(
+        JSON.stringify({ event: "alarm_unexpected", reason: err instanceof Error ? err.message : String(err) })
+      );
+      try {
+        const ledger = this.leases.ledger(now);
+        const existing = await this.ctx.storage.getAlarm();
+        if (ledger.state !== "paused" && existing === null) {
+          await this.ctx.storage.setAlarm((now + 60) * 1e3);
+        }
+      } catch {
+      }
+    }
   }
   /**
    * One alarm tick per 60 s. Ring-fenced write budget = 8 per block
@@ -21052,6 +21141,7 @@ var ChainDO = class {
     if (!rec.ok) {
       return { ran: false, archived: 0, reason: "RING_FENCE_EXHAUSTED" };
     }
+    await this.ctx.storage.setAlarm((nowSec + 60) * 1e3);
     let archived = 0;
     const sync = this.syncState();
     if (sync.halted === 0 && this.adapter) {
@@ -21120,7 +21210,6 @@ var ChainDO = class {
       }
     }
     await this.runPeerSync(nowSec);
-    await this.ctx.storage.setAlarm((nowSec + 60) * 1e3);
     return { ran: true, archived, reason: sync.halted === 1 ? "SYNC_HALTED" : "OK" };
   }
   // ─────────── Internal RPC (Worker ↔ DO) ───────────
@@ -25204,6 +25293,8 @@ async function handleRequestInner(request, env, ctx = {}) {
 }
 var STRICT_TRANSPORT_SECURITY = "max-age=31536000; includeSubDomains";
 async function handleRequest(request, env, ctx = {}) {
+  const httpsEnforced = httpsEnforcementResponse(request);
+  if (httpsEnforced) return httpsEnforced;
   const res = await handleRequestInner(request, env, ctx);
   try {
     if (new URL(request.url).protocol === "https:") {

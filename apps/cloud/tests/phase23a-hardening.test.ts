@@ -139,9 +139,10 @@ describe('Phase 23A — G-5 Strict-Transport-Security on HTTPS responses', () =>
     expect(preflight.headers.get('strict-transport-security')).toBe(HSTS);
   });
 
-  it('does not add HSTS to plain-HTTP requests (HSTS is TLS-only)', async () => {
+  it('does not add HSTS to local plain-HTTP requests (HSTS is TLS-only)', async () => {
     const { env } = await makeWorker();
-    const res = await worker.fetch(get('/v1/sync/status', 'http://lec.example.org'), env);
+    // Local hostnames bypass Phase 24F HTTPS enforcement; non-local http is 301/403 (phase24f tests).
+    const res = await worker.fetch(get('/v1/sync/status', 'http://127.0.0.1:8787'), env);
     expect(res.status).toBe(200);
     expect(res.headers.get('strict-transport-security')).toBeNull();
   });
@@ -155,7 +156,7 @@ describe('Phase 23A — G-5 Strict-Transport-Security on HTTPS responses', () =>
     const notFound = await handleMinerFetch(new Request('https://lec-miner.example.org/nope'), env);
     expect(notFound.status).toBe(404);
     expect(notFound.headers.get('strict-transport-security')).toBe(HSTS);
-    const http = await handleMinerFetch(new Request('http://lec-miner.example.org/status'), env);
+    const http = await handleMinerFetch(new Request('http://127.0.0.1:8787/status'), env);
     expect(http.status).toBe(200);
     expect(http.headers.get('strict-transport-security')).toBeNull();
   });

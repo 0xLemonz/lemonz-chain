@@ -238,6 +238,7 @@ import {
   parseFaucetClaimBody,
   validateFaucetAddress,
 } from './faucet';
+import { httpsEnforcementResponse } from './https-only';
 
 // ───────────────────────────── Environment / bindings ─────────────────────────────
 
@@ -4312,6 +4313,11 @@ async function handleRequestInner(request: Request, env: WorkerEnv, ctx: WorkerC
 export const STRICT_TRANSPORT_SECURITY = 'max-age=31536000; includeSubDomains';
 
 export async function handleRequest(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
+  // Phase 24F (F-02, @bob #903) — plain HTTP to a non-local host is never served:
+  // GET/HEAD → 301 to https (same path+query), every other method → 403 HTTPS_REQUIRED.
+  // Runs before any routing/quota/body work; local hostnames bypass unchanged.
+  const httpsEnforced = httpsEnforcementResponse(request);
+  if (httpsEnforced) return httpsEnforced;
   const res = await handleRequestInner(request, env, ctx);
   try {
     if (new URL(request.url).protocol === 'https:') {

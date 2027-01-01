@@ -40,6 +40,7 @@ import {
   type MinerTickResult,
 } from './cloud-miner';
 import { deriveMinerId } from './peer-card-signer';
+import { httpsEnforcementResponse } from './https-only';
 import type { SelectorPins } from './peer-selector';
 
 export { MinerDO } from './miner-do';
@@ -218,6 +219,11 @@ async function handleMinerFetchInner(request: Request, env: MinerEntryEnv): Prom
 export const MINER_STRICT_TRANSPORT_SECURITY = 'max-age=31536000; includeSubDomains';
 
 export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Promise<Response> {
+  // Phase 24F (F-02, @bob #903) — same HTTPS enforcement as the edge Worker: a plain
+  // HTTP GET/HEAD is 301'd to https (same path+query), other methods get 403
+  // HTTPS_REQUIRED; local hostnames (`localhost`, `127.0.0.1`, `[::1]`, `*.local`) bypass.
+  const httpsEnforced = httpsEnforcementResponse(request);
+  if (httpsEnforced) return httpsEnforced;
   const res = await handleMinerFetchInner(request, env);
   try {
     if (new URL(request.url).protocol === 'https:') {

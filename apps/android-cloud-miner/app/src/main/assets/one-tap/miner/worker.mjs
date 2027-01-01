@@ -3457,6 +3457,57 @@ function concatBytes2(a, b) {
   return out;
 }
 
+// src/https-only.ts
+var HTTPS_REDIRECT_HSTS = "max-age=31536000; includeSubDomains";
+var HTTPS_REQUIRED_BODY = {
+  ok: false,
+  error: {
+    lec_code: "E-0403",
+    name: "HTTPS_REQUIRED",
+    message: "HTTPS is required for non-GET requests"
+  }
+};
+function isLocalHostname(hostname) {
+  const h = hostname.trim().toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (h === "127.0.0.1" || h === "::1" || h === "[::1]") return true;
+  if (h === "local" || h.endsWith(".local")) return true;
+  return false;
+}
+function httpsEnforcementResponse(request) {
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (isLocalHostname(url.hostname)) return null;
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") {
+    const target = new URL(url.toString());
+    target.protocol = "https:";
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: target.toString(),
+        "Strict-Transport-Security": HTTPS_REDIRECT_HSTS,
+        "Cache-Control": "no-store"
+      }
+    });
+  }
+  return new Response(JSON.stringify(HTTPS_REQUIRED_BODY), {
+    status: 403,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "Strict-Transport-Security": HTTPS_REDIRECT_HSTS,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer"
+    }
+  });
+}
+
 // src/miner-do.ts
 var MINER_DO_DDL = `CREATE TABLE IF NOT EXISTS miner_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -3850,6 +3901,8 @@ async function handleMinerFetchInner(request, env) {
 }
 var MINER_STRICT_TRANSPORT_SECURITY = "max-age=31536000; includeSubDomains";
 async function handleMinerFetch(request, env) {
+  const httpsEnforced = httpsEnforcementResponse(request);
+  if (httpsEnforced) return httpsEnforced;
   const res = await handleMinerFetchInner(request, env);
   try {
     if (new URL(request.url).protocol === "https:") {

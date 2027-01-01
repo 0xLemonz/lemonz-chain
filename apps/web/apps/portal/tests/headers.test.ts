@@ -46,6 +46,29 @@ describe('portal public/_headers — no conflicting Cache-Control merge (#842)',
     expect(rule('/')!.lines).toContain('Cache-Control: no-store');
     expect(rule('/index.html')!.lines).toContain('Cache-Control: no-store');
     expect(rule('/assets/*')!.lines).toContain('Cache-Control: public, max-age=31536000, immutable');
-    expect(rule('/*.wasm')!.lines).toContain('Cache-Control: public, max-age=31536000, immutable');
+  });
+
+  it('F-03: `/assets/*.wasm` gets exactly ONE Cache-Control (wasm rule only sets Content-Type)', () => {
+    const wasm = rule('/*.wasm');
+    expect(wasm).toBeDefined();
+    expect(wasm!.lines).toContain('Content-Type: application/wasm');
+    expect(wasm!.lines.some((l) => /^Cache-Control:/i.test(l))).toBe(false);
+    // Cloudflare Pages comma-merges every matching rule: simulate /assets/x.wasm.
+    const glob = (pattern: string, p: string): boolean => {
+      const parts = pattern.split('*');
+      if (!p.startsWith(parts[0]!)) return false;
+      let idx = parts[0]!.length;
+      for (let k = 1; k < parts.length; k++) {
+        const part = parts[k]!;
+        if (k === parts.length - 1) return p.endsWith(part) && p.length - part.length >= idx;
+        const at = p.indexOf(part, idx);
+        if (at < 0) return false;
+        idx = at + part.length;
+      }
+      return idx === p.length;
+    };
+    const matched = rules.filter((r) => glob(r.pattern, '/assets/lec_wasm_bg-1234.wasm'));
+    const cacheValues = matched.flatMap((r) => r.lines.filter((l) => /^Cache-Control:/i.test(l)));
+    expect(cacheValues).toEqual(['Cache-Control: public, max-age=31536000, immutable']);
   });
 });

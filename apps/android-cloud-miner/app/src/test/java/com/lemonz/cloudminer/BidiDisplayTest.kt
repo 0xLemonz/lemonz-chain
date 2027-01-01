@@ -5,6 +5,7 @@ import com.lemonz.cloudminer.core.isAsciiToken
 import com.lemonz.cloudminer.core.ltrToken
 import com.lemonz.cloudminer.core.registryStateLabel
 import com.lemonz.cloudminer.core.maskedAddress
+import com.lemonz.cloudminer.core.needsStackedValue
 import com.lemonz.cloudminer.core.humanAgo
 import com.lemonz.cloudminer.core.persianDigits
 import com.lemonz.cloudminer.core.splitValueUnit
@@ -99,6 +100,24 @@ class BidiDisplayTest {
     fun persianDigitsConvertsOnlyAsciiDigits() {
         assertEquals("۲۰۲۷-۰۱-۰۱", persianDigits("2027-01-01"))
         assertEquals("LEC ۰", persianDigits("LEC 0"))
+    }
+
+    @Test
+    fun needsStackedValueDetectsWideTechnicalTokensOnly() {
+        // Wide technical tokens → stacked row (label above, full value below).
+        assertTrue(needsStackedValue("https://lec-node.lec-3606.workers.dev"))
+        assertTrue(needsStackedValue("https://lec-cloud-miner.lec-3606.workers.dev"))
+        assertTrue(needsStackedValue("97df1faa6d092a6451970496452258d4d802ba5c3e6cbcb2b81bc81d66f46611"))
+        assertTrue(needsStackedValue("lec-cloud-miner.lec-3606.workers.dev"))
+        assertTrue(needsStackedValue("E-0510 hostname-aware SPKI verification failed for host"))
+        // Short / spaced values keep the compact label-value row.
+        assertFalse(needsStackedValue("Android Keystore · AES-256-GCM"))
+        assertFalse(needsStackedValue("INTERNET + ACCESS_NETWORK_STATE"))
+        assertFalse(needsStackedValue("zu21qf2qrp…5j6gkm"))
+        assertFalse(needsStackedValue("2027-01-01 14:24 UTC"))
+        assertFalse(needsStackedValue("7"))
+        assertFalse(needsStackedValue("—"))
+        assertFalse(needsStackedValue(""))
     }
 
     @Test

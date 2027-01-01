@@ -1,6 +1,8 @@
 package com.lemonz.cloudminer.ui.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,18 +24,26 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lemonz.cloudminer.core.needsStackedValue
 import com.lemonz.cloudminer.ui.theme.CitrusColors
 import com.lemonz.cloudminer.ui.theme.CitrusShapes
 
 /**
- * Central label/value row — the A-03 fix (blueprint §2.4 / §3.5).
+ * Central label/value row — the A-03 fix (blueprint §2.4 / §3.5), upgraded in Phase 21E.
  *
- * The old `DotRow` was a bare SpaceBetween row without `fillMaxWidth()`,
- * `weight` or an LTR isolate, so label and value glued together in RTL («0 LECAccrued»,
- * «yespins match», «trueok»). This layout is now the single implementation:
+ * The old `DotRow` was a bare SpaceBetween row without `fillMaxWidth()`, `weight` or an
+ * LTR isolate, so label and value glued together in RTL («0 LECAccrued», «yespins match»,
+ * «trueok»). This layout is now the single implementation:
  *
- *  - `fillMaxWidth()` + `label.weight(1f)` (max 2 lines, ellipsis) + `Spacer(Modifier.width(12.dp))`
- *    + [TechValue] (LTR isolate, Monospace, tnum, `TextAlign.End`).
+ *  - **compact row** (short values): `fillMaxWidth()` + `label.weight(1f)` + `Spacer(12.dp)`
+ *    + [TechValue] (LTR isolate, Monospace, tnum, `TextAlign.End`). The value never takes
+ *    more than its own width, so the label keeps its whole text.
+ *  - **stacked row** (wide values — URLs, 64-char hashes, long tokens/text; see
+ *    [needsStackedValue], or forced with `stacked = true`): the label sits on its own
+ *    full-width line and the complete LTR value goes below (`maxLines = 2`,
+ *    `TextAlign.Start`). This is the Phase 21E fix for the deployment card where a long
+ *    URL/hash squeezed «Node URL» into «Nod / e …» and wrapped `https://` onto a line of
+ *    its own. The label is never broken or ellipsized.
  *
  * When [copyable] is true the value becomes a tappable copy target (copies [copyValue] or
  * the displayed value) with a small copy icon — used for hashes, URLs and addresses.
@@ -51,54 +61,111 @@ fun KeyValueRow(
     emphasis: Boolean = false,
     copyable: Boolean = false,
     copyValue: String? = null,
+    stacked: Boolean? = null,
 ) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-            color = CitrusColors.TextLow,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.width(12.dp))
-        if (copyable) {
-            val context = LocalContext.current
-            Row(
-                modifier = Modifier
-                    .clip(CitrusShapes.chip)
-                    .clickable(role = Role.Button) {
-                        copyPlainText(context, label, copyValue ?: value)
-                    }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+    val resolvedColor = if (emphasis) CitrusColors.Lemon else valueColor
+    val useStacked = stacked ?: needsStackedValue(value)
+    if (useStacked) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = label,
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = CitrusColors.TextLow,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (copyable) {
+                val context = LocalContext.current
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CitrusShapes.chip)
+                        .clickable(role = Role.Button) {
+                            copyPlainText(context, label, copyValue ?: value)
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TechValue(
+                        value = value,
+                        unit = unit,
+                        color = resolvedColor,
+                        modifier = Modifier.weight(1f),
+                        textAlign = TextAlign.Start,
+                        maxLines = 2,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Filled.ContentCopy,
+                        contentDescription = "کپی",
+                        tint = CitrusColors.Lemon,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            } else {
                 TechValue(
                     value = value,
                     unit = unit,
-                    color = if (emphasis) CitrusColors.Lemon else valueColor,
+                    color = resolvedColor,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Start,
+                    maxLines = 2,
+                )
+            }
+        }
+    } else {
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                color = CitrusColors.TextLow,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(12.dp))
+            if (copyable) {
+                val context = LocalContext.current
+                Row(
+                    modifier = Modifier
+                        .clip(CitrusShapes.chip)
+                        .clickable(role = Role.Button) {
+                            copyPlainText(context, label, copyValue ?: value)
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TechValue(
+                        value = value,
+                        unit = unit,
+                        color = resolvedColor,
+                        textAlign = TextAlign.End,
+                        maxLines = 2,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Filled.ContentCopy,
+                        contentDescription = "کپی",
+                        tint = CitrusColors.Lemon,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            } else {
+                TechValue(
+                    value = value,
+                    unit = unit,
+                    color = resolvedColor,
                     textAlign = TextAlign.End,
                     maxLines = 2,
                 )
-                Spacer(Modifier.width(6.dp))
-                Icon(
-                    imageVector = Icons.Filled.ContentCopy,
-                    contentDescription = "کپی",
-                    tint = CitrusColors.Lemon,
-                    modifier = Modifier.size(14.dp),
-                )
             }
-        } else {
-            TechValue(
-                value = value,
-                unit = unit,
-                color = if (emphasis) CitrusColors.Lemon else valueColor,
-                textAlign = TextAlign.End,
-                maxLines = 2,
-            )
         }
     }
 }

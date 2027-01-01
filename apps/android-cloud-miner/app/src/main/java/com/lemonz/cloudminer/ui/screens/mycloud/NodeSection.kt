@@ -263,7 +263,7 @@ fun NodeSection(
         if (node != null) {
             GlowAccordion(
                 title = "شبکه و اجماع",
-                subtitle = "chain_id · network_id · finality · quanto",
+                subtitle = "chain_id · network_id · finality · quorum",
                 badge = "Details",
             ) {
                 KeyValueRow("chain_id", node.chainId.ifBlank { "—" }, copyable = node.chainId.isNotBlank())

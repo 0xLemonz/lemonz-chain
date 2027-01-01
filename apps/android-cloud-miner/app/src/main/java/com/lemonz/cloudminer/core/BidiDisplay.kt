@@ -17,6 +17,22 @@ import java.time.format.DateTimeFormatter
  * never has to be rebuilt by Compose call sites.
  */
 
+/**
+ * Phase 21E — true when a KeyValueRow value is too wide to share one line with its label:
+ * a URL (`https://…`), a 64-char hash / long unbreakable technical token (≥24 chars with
+ * no whitespace) or long free text (≥40 chars). Those rows are rendered stacked (label on
+ * its own line, full LTR value below, copyable) so the label is never squeezed to
+ * «Nod / e …» and `https://` never wraps onto its own line.
+ */
+fun needsStackedValue(value: String): Boolean {
+    val v = value.trim()
+    if (v.isEmpty() || v == "—") return false
+    if (v.contains("://")) return true
+    if (v.length >= 40) return true
+    if (v.length >= 24 && v.none { it.isWhitespace() }) return true
+    return false
+}
+
 /** Number + Latin unit as ONE isolated token: `techValue("0", "LEC") == "\u20660 LEC\u2069"`. */
 fun techValue(value: String, unit: String? = null, ellipsis: Boolean = false): String {
     val safeValue = TextSanitizer.stripDangerousBidi(value)

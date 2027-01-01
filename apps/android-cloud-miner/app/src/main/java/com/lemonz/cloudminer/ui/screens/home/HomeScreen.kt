@@ -299,7 +299,6 @@ fun HomeScreen(
             HeroStatTile(
                 label = "ولیدیتورها",
                 value = node?.validatorCount?.toString() ?: "—",
-                unit = if (node != null) "validators" else null,
                 supporting = if (node != null) "همتایان: ${node.peersCount}" else "نقش بدون نود",
                 tone = CitrusColors.Cyan,
                 modifier = Modifier.weight(1f),

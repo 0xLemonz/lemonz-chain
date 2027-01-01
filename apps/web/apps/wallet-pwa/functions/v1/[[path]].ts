@@ -161,6 +161,7 @@ export const ALLOWED_GET_EXACT: readonly string[] = [
   '/v1/shielded/params',
   '/v1/shielded/v3/params',
   '/v1/shielded/leaves',
+  '/v1/masp/assets',
 ];
 const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
   /^\/v1\/headers\/\d+$/,

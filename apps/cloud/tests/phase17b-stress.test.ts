@@ -319,7 +319,7 @@ describe('Phase 17B — GET /v1/bundles/:height honest archive-unpublished summa
 // ═════════════════════════════ 2) MASP pending TTL / reservation GC ═════════════════════════════
 
 describe('Phase 17B — MASP mempool TTL purges verified rows + reservations (@jack #843 P1)', () => {
-  it('a verified LECMA1 CREATE expires after 3,600 s with its cm/nf reservations and can be resubmitted', async () => {
+  it('a verified LECMA1 CREATE expires after 72 h (259,200 s) with its cm/nf reservations and can be resubmitted', async () => {
     const node = await makeNode();
     seedAllAnchors(node);
     const sub = await submitV3(node, lecma1Create, LECMA1_MEDIA_TYPE);
@@ -328,13 +328,13 @@ describe('Phase 17B — MASP mempool TTL purges verified rows + reservations (@j
     expect(count(node.tdo.sql, 'masp_pending_cm')).toBeGreaterThan(0);
     expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBeGreaterThan(0);
 
-    // 3,500 s later the item is still queued (within TTL).
-    node.now.value += 3500;
+    // 71 h (255,600 s) later the item is still queued (within 72 h TTL).
+    node.now.value += 255600;
     expect(node.doObj.getPendingMaspHex().length).toBe(1);
     expect(count(node.tdo.sql, 'masp_pending')).toBe(1);
 
-    // Past the 3,600 s TTL the next write-path scan purges row + every reservation.
-    node.now.value += 200;
+    // Past the 72 h (259,200 s) TTL the next write-path scan purges row + every reservation.
+    node.now.value += 3700;
     expect(node.doObj.getPendingMaspHex()).toEqual([]);
     expect(count(node.tdo.sql, 'masp_pending')).toBe(0);
     expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(0);

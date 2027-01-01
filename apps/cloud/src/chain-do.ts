@@ -2401,7 +2401,7 @@ export class ChainDO {
    */
   private purgeExpiredMaspPending(now: number): void {
     this.sql.exec(`DELETE FROM masp_pending_cm WHERE expires_at <= ?1`, now);
-    const cutoff = now - 3600;
+    const cutoff = now - 259200;
     const stale = queryAll<{ txid_hex: string }>(
       this.sql,
       `SELECT txid_hex FROM masp_pending WHERE received_at < ?1`,
@@ -2889,7 +2889,7 @@ export class ChainDO {
            ON CONFLICT(cm) DO UPDATE SET ref = excluded.ref, expires_at = excluded.expires_at`,
           toBlob(cm),
           `masp:${item.txidHex}`,
-          now + 3600,
+          now + 259200,
         );
       }
       for (const nf of nullifiers) {
@@ -2898,7 +2898,7 @@ export class ChainDO {
            ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
           toBlob(nf),
           toBlob(item.txidBytes),
-          now + 3600,
+          now + 259200,
         );
       }
       this.dataWrites += 1 + cms.length + nullifiers.length;

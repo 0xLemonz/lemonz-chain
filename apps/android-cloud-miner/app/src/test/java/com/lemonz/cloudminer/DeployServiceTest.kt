@@ -45,6 +45,7 @@ class DeployServiceTest {
         var migrationAlreadyApplied: Boolean = false,
         var accountOwnedToken: Boolean = false,
         var getAccount403: Boolean = false,
+        var minerStatusBody: String? = null,
     ) {
         val sleeps = ArrayList<Long>()
         var createSubdomainCalls = 0
@@ -166,7 +167,13 @@ class DeployServiceTest {
                     )
                     url.endsWith("/status") -> CloudTestSupport.json(
                         200,
-                        "{\"ok\":true,\"regime\":\"cron\",\"hashes_per_invocation\":96,\"cpu_guard_ms\":6,\"pins_match\":true}",
+                        minerStatusBody ?: (
+                            "{\"ok\":true,\"regime\":\"cron\",\"hashes_per_invocation\":96,\"cpu_guard_ms\":6," +
+                                "\"pins_match\":true,\"pins_configured\":true,\"pins_error\":null," +
+                                "\"pins\":{\"chain_id\":\"lec-cloud-1\",\"network_id\":1," +
+                                "\"genesis_hash\":\"${CloudTestSupport.GENESIS}\"," +
+                                "\"pvk_sha256\":\"${CloudTestSupport.PVK}\",\"circuit_version\":3}}"
+                            ),
                     )
                     else -> CloudTestSupport.json(404, "{}")
                 }
@@ -783,5 +790,114 @@ class DeployServiceTest {
         )
         assertTrue(driveDeploy(h, m, ctx2))
         assertTrue(m.stage is CloudStage.LiveMonitorDashboard)
+    }
+
+    // ---- Phase 20: miner pin env alignment (EXPECTED_GENESIS_HASH) + precise E-0703 ----
+
+    @Test
+    fun minerUploadCarriesExpectedGenesisPinAndHashOnlyPayoutBindings() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val ctx = h.context(
+            CloudRole.MINER,
+            payoutAddress = v2StaticTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        val rec = runAll(h, plan, ctx)
+        assertTrue(rec.completed)
+        val uploadBody = CloudTestSupport.bodyText(
+            h.callsTo("/workers/scripts/lec-cloud-miner").first { it.method == "PUT" },
+        )
+        // cloud-miner.ts pinsFromEnv() reads EXPECTED_GENESIS_HASH (never a bare GENESIS_HASH).
+        assertTrue(uploadBody.contains("\"name\":\"EXPECTED_GENESIS_HASH\""))
+        assertTrue(uploadBody.contains(CloudTestSupport.GENESIS))
+        assertFalse(uploadBody.contains("\"name\":\"GENESIS_HASH\""))
+        assertTrue(uploadBody.contains("\"name\":\"EXPECTED_PVK_SHA256\""))
+        assertTrue(uploadBody.contains("\"name\":\"CIRCUIT_VERSION\""))
+        assertTrue(uploadBody.contains("\"name\":\"CHAIN_ID\""))
+        assertTrue(uploadBody.contains("\"name\":\"NETWORK_ID\""))
+        assertTrue(uploadBody.contains("\"name\":\"PAYOUT_ADDR_HASH\""))
+        assertTrue(uploadBody.contains("\"name\":\"MINER_PK\""))
+        // The raw address is still never uploaded (S-09).
+        assertFalse(uploadBody.contains(v2StaticTestnet))
+        // Make sure the placeholder replaced with real 64-hex digests (not left as ${...}).
+        assertFalse(uploadBody.contains("\${PAYOUT_ADDR_HASH}"))
+        assertFalse(uploadBody.contains("\${MINER_PK}"))
+    }
+
+    @Test
+    fun nodeUploadCarriesTestnetFaucetFlagAndSecretsProvisionValidatorsAndRateSecret() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.NODE, ArchiveChoice.PURE_CF)
+        val ctx = h.context(CloudRole.NODE)
+        val rec = runAll(h, plan, ctx)
+        assertTrue(rec.completed)
+        val uploadBody = CloudTestSupport.bodyText(
+            h.callsTo("/workers/scripts/lec-node").first { it.method == "PUT" },
+        )
+        assertTrue(uploadBody.contains("\"name\":\"TESTNET_FAUCET_ENABLED\""))
+        assertTrue(uploadBody.contains("\"text\":\"1\""))
+        val secretsJson = CloudTestSupport.parseJsonBody(h.callsTo("/secrets-bulk").single()) as JsonVal.Obj
+        val secretMap = secretsJson.fields["secrets"] as JsonVal.Obj
+        for (name in listOf("BOOTSTRAP_VALIDATOR_MASTER_SEED", "FAUCET_RATE_SECRET")) {
+            val entry = secretMap.fields[name] as? JsonVal.Obj
+            assertNotNull("node secret $name must be provisioned", entry)
+            assertEquals("secret_text", ((entry!!.fields["type"] as JsonVal.Str).value))
+            assertEquals(64, ((entry.fields["text"] as JsonVal.Str).value).length)
+        }
+        // Distinct secrets (domain separation: rate secret != any signing seed) and zeroized.
+        val rate = (secretMap.fields["FAUCET_RATE_SECRET"] as JsonVal.Obj).fields["text"] as JsonVal.Str
+        val master = (secretMap.fields["BOOTSTRAP_VALIDATOR_MASTER_SEED"] as JsonVal.Obj).fields["text"] as JsonVal.Str
+        val signing = (secretMap.fields["NODE_SIGNING_KEY"] as JsonVal.Obj).fields["text"] as JsonVal.Str
+        assertTrue(rate.value != master.value && rate.value != signing.value && master.value != signing.value)
+        assertTrue(ctx.validatorMasterSeed!!.all { it == 0.toByte() })
+        assertTrue(ctx.faucetRateSecret!!.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun minerMissingPinsAtVerifyFailsE0703NamingTheExactMissingBinding() {
+        val h = Harness(
+            minerStatusBody = "{\"ok\":true,\"regime\":\"cron\",\"pins\":null,\"pins_configured\":false," +
+                "\"pins_error\":\"EXPECTED_GENESIS_HASH (64-hex) is required\"}",
+        )
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val rec = runAll(h, plan, h.context(CloudRole.MINER))
+        assertFalse(rec.completed)
+        assertEquals(DeployStep.VERIFY, rec.failedStep)
+        val failed = rec.steps.last().state as StepState.FAILED
+        assertEquals(CloudErrorCodes.E_0703, failed.code)
+        assertFalse(failed.retryable)
+        assertTrue(failed.message.contains("EXPECTED_GENESIS_HASH"))
+        assertTrue(failed.message.contains("pins_configured=false"))
+        assertTrue(failed.message.contains("fail-closed"))
+    }
+
+    @Test
+    fun minerPinMismatchAtVerifyNamesFieldAndBothValues() {
+        val h = Harness(
+            minerStatusBody = "{\"ok\":true,\"regime\":\"cron\",\"pins_configured\":true,\"pins_match\":true," +
+                "\"pins\":{\"chain_id\":\"lec-cloud-1\",\"network_id\":1,\"genesis_hash\":\"${"ab".repeat(32)}\"," +
+                "\"pvk_sha256\":\"${CloudTestSupport.PVK}\",\"circuit_version\":3}}",
+        )
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val rec = runAll(h, plan, h.context(CloudRole.MINER))
+        assertEquals(DeployStep.VERIFY, rec.failedStep)
+        val failed = rec.steps.last().state as StepState.FAILED
+        assertEquals(CloudErrorCodes.E_0703, failed.code)
+        assertTrue(failed.message.contains("genesis_hash"))
+        assertTrue(failed.message.contains("abababababababab"))
+        assertTrue(failed.message.contains("1111111111111111"))
+
+        // Same for a pvk / circuit-version mismatch (each field named explicitly).
+        val h2 = Harness(
+            minerStatusBody = "{\"ok\":true,\"pins_configured\":true,\"pins_match\":true," +
+                "\"pins\":{\"genesis_hash\":\"${CloudTestSupport.GENESIS}\"," +
+                "\"pvk_sha256\":\"${"cd".repeat(32)}\",\"circuit_version\":2}}",
+        )
+        val rec2 = runAll(h2, plan, h2.context(CloudRole.MINER))
+        val failed2 = rec2.steps.last().state as StepState.FAILED
+        assertEquals(CloudErrorCodes.E_0703, failed2.code)
+        assertTrue(failed2.message.contains("pvk_sha256"))
+        assertTrue(failed2.message.contains("circuit_version miner=2 bundle=3"))
     }
 }

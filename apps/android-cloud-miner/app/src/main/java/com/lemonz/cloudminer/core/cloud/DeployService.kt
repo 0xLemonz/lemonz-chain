@@ -27,6 +27,10 @@ class DeployContext(
     val network: ShieldedAddressValidator.LecNetwork = ShieldedAddressValidator.LecNetwork.TESTNET,
     var nodeSecretSeed: ByteArray? = null,
     var minerSecretSeed: ByteArray? = null,
+    /** Phase 20: node-only bootstrap 5/7 validator master seed (secret_text) so the node finalizes. */
+    var validatorMasterSeed: ByteArray? = null,
+    /** Phase 20: separate faucet-voucher rate-limit HMAC secret (never the signing key). */
+    var faucetRateSecret: ByteArray? = null,
     var minerId: String? = null,
     var payoutAddrHash: String? = null,
     var minerPk: String? = null,
@@ -40,6 +44,8 @@ class DeployContext(
         supabaseServiceRoleKey?.fill('\u0000')
         nodeSecretSeed?.fill(0)
         minerSecretSeed?.fill(0)
+        validatorMasterSeed?.fill(0)
+        faucetRateSecret?.fill(0)
     }
 }
 
@@ -52,8 +58,9 @@ class DeployContext(
  * * Errors always map to `E-0701..E-0706` with a redacted message.
  * * `MIGRATE` hard-gates on every row of `lec_storage_contract_check()` returning
  *   `ok = true` (`E-0702`); `VERIFY` hard-gates on matching genesis/pvk pins (`E-0703`).
- * * `MINER_SECRET_SEED` / `NODE_KEY` / `SUPABASE_SERVICE_ROLE_KEY` only travel through
- *   `secrets-bulk` as `secret_text`; only hashes of the payout address are uploaded.
+ * * `MINER_SECRET_SEED` / `NODE_KEY` / `NODE_SIGNING_KEY` / `BOOTSTRAP_VALIDATOR_MASTER_SEED` /
+ *   `FAUCET_RATE_SECRET` / `SUPABASE_SERVICE_ROLE_KEY` only travel through `secrets-bulk` as
+ *   `secret_text`; only hashes of the payout address (`PAYOUT_ADDR_HASH`, `MINER_PK`) are uploaded.
  * * `ctx.close()` zeroizes tokens, seeds and the service_role key in `finally`.
  */
 class DeployService(
@@ -275,6 +282,12 @@ class DeployService(
     private fun ensureBundleDerived(ctx: DeployContext): StepState? {
         if (ctx.role.hasNode) {
             if (ctx.nodeSecretSeed == null) ctx.nodeSecretSeed = randomBytes(32)
+            // Phase 20 env alignment: the live `lec-edge` node signs 5/7 bootstrap QCs via
+            // BOOTSTRAP_VALIDATOR_MASTER_SEED; a one-tap node without it never finalizes
+            // (`no_validator_keys`, finalized_height stays 0). FAUCET_RATE_SECRET is the
+            // separate HMAC secret the faucet voucher rate-limit requires (E-1107 otherwise).
+            if (ctx.validatorMasterSeed == null) ctx.validatorMasterSeed = randomBytes(32)
+            if (ctx.faucetRateSecret == null) ctx.faucetRateSecret = randomBytes(32)
         }
         if (ctx.role.hasMiner) {
             val address = PayoutAddressRules.sanitize(ctx.payoutAddress?.trim().orEmpty())
@@ -439,6 +452,11 @@ class DeployService(
             secrets["NODE_KEY"] = Blake3.hex(seed)
             // Wave 5: auto-signed GET /v1/peers registry uses the same Ed25519 seed.
             secrets["NODE_SIGNING_KEY"] = Blake3.hex(seed)
+            // Phase 20: 5/7 bootstrap validators derived from this 32-byte master seed so
+            // the node's 15-minute cron can finalize mined blocks (no keys ⇒ no-op).
+            ctx.validatorMasterSeed?.let { secrets["BOOTSTRAP_VALIDATOR_MASTER_SEED"] = Blake3.hex(it) }
+            // Phase 20: separate HMAC secret for `POST /v1/faucet/voucher` IP/global caps.
+            ctx.faucetRateSecret?.let { secrets["FAUCET_RATE_SECRET"] = Blake3.hex(it) }
             ctx.supabaseServiceRoleKey?.let { secrets["SUPABASE_SERVICE_ROLE_KEY"] = String(it) }
             cf.patchSecretsBulk(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, secrets)
             secrets.clear()
@@ -545,16 +563,12 @@ class DeployService(
                 if (attempt > 0 && verifyPollIntervalMs > 0L) sleep(verifyPollIntervalMs)
                 try {
                     val m = CloudMonitor(probeTransport, clock).fetchMinerStatus(minerUrl)
-                    val minerPinMismatch =
-                        (m.genesisHash.isNotBlank() && !m.genesisHash.equals(bundle.genesisHash, ignoreCase = true)) ||
-                            (m.pvkSha256.isNotBlank() && !m.pvkSha256.equals(bundle.pvkSha256, ignoreCase = true)) ||
-                            (m.circuitVersion != 0 && m.circuitVersion != bundle.circuitVersion)
-                    if (!m.pinsMatch || minerPinMismatch) {
-                        return StepState.FAILED(
-                            CloudErrorCodes.E_0703,
-                            false,
-                            "miner pins do not match the bundle — fail-closed",
-                        )
+                    // Phase 20: never a vague "pins do not match" — name the exact missing
+                    // binding (EXPECTED_GENESIS_HASH / EXPECTED_PVK_SHA256 / CIRCUIT_VERSION)
+                    // or the mismatching field with both values.
+                    val diagnostic = minerPinDiagnostic(m)
+                    if (diagnostic != null) {
+                        return StepState.FAILED(CloudErrorCodes.E_0703, false, diagnostic)
                     }
                     if (m.ok) {
                         minerOk = true
@@ -577,6 +591,58 @@ class DeployService(
         return StepState.DONE(
             "pins verified · genesis ${bundle.genesisHash.take(12)}… · pvk ${bundle.pvkSha256.take(12)}…",
         )
+    }
+
+    /**
+     * Phase 20 — precise pin diagnosis for step VERIFY (`E-0703`).
+     *
+     * Returns null only when the miner `/status` reports configured pins that match the
+     * bundle; otherwise names the exact missing binding or the mismatching field (with
+     * both values, truncated to 16 hex chars). `pins_error` from the worker is surfaced
+     * when it says which env var it lacked.
+     */
+    private fun minerPinDiagnostic(m: MinerSnapshot): String? {
+        val missing = ArrayList<String>()
+        val mismatched = ArrayList<String>()
+        if (m.genesisHash.isBlank()) {
+            missing.add("EXPECTED_GENESIS_HASH")
+        } else if (!m.genesisHash.equals(bundle.genesisHash, ignoreCase = true)) {
+            mismatched.add("genesis_hash miner=${m.genesisHash.take(16)}… bundle=${bundle.genesisHash.take(16)}…")
+        }
+        if (m.pvkSha256.isBlank()) {
+            missing.add("EXPECTED_PVK_SHA256")
+        } else if (!m.pvkSha256.equals(bundle.pvkSha256, ignoreCase = true)) {
+            mismatched.add("pvk_sha256 miner=${m.pvkSha256.take(16)}… bundle=${bundle.pvkSha256.take(16)}…")
+        }
+        if (m.circuitVersion == 0) {
+            missing.add("CIRCUIT_VERSION")
+        } else if (m.circuitVersion != bundle.circuitVersion) {
+            mismatched.add("circuit_version miner=${m.circuitVersion} bundle=${bundle.circuitVersion}")
+        }
+        if (missing.isEmpty() && mismatched.isEmpty() && m.pinsConfigured && m.pinsMatch) return null
+        val parts = ArrayList<String>()
+        if (missing.isNotEmpty()) {
+            parts.add(
+                "miner pins not configured — missing binding(s): ${missing.joinToString(", ")} " +
+                    "(pins_configured=${m.pinsConfigured})",
+            )
+        }
+        if (mismatched.isNotEmpty()) {
+            parts.add("miner pin mismatch: ${mismatched.joinToString("; ")}")
+        }
+        if (parts.isEmpty()) {
+            // Values look right but the worker still reports pins_configured/pins_match=false.
+            val why = m.pinsError?.takeIf { it.isNotBlank() }
+            val whyText = if (why != null) {
+                " — $why"
+            } else {
+                " — set EXPECTED_GENESIS_HASH and EXPECTED_PVK_SHA256 to the bundle pins"
+            }
+            parts.add("miner reports pins_configured=${m.pinsConfigured} pins_match=${m.pinsMatch}$whyText")
+        } else if (!m.pinsError.isNullOrBlank() && missing.isNotEmpty()) {
+            parts.add("worker says: ${m.pinsError}")
+        }
+        return parts.joinToString(" · ") + " — fail-closed"
     }
 
     // ---- binding values -------------------------------------------------------------
@@ -606,7 +672,10 @@ class DeployService(
         val map = HashMap<String, String>()
         map["CHAIN_ID"] = bundle.chainId
         map["NETWORK_ID"] = bundle.networkId
-        map["GENESIS_HASH"] = bundle.genesisHash
+        // Phase 20 (E-0703 fix): `cloud-miner.ts` `pinsFromEnv()` reads EXPECTED_GENESIS_HASH
+        // (NOT GENESIS_HASH) — a GENESIS_HASH-only upload leaves pins_configured=false and
+        // every tick fails closed with MISSING_PINS.
+        map["EXPECTED_GENESIS_HASH"] = bundle.genesisHash
         map["EXPECTED_PVK_SHA256"] = bundle.pvkSha256
         map["CIRCUIT_VERSION"] = bundle.circuitVersion.toString()
         map["PAYOUT_ADDR_HASH"] = ctx.payoutAddrHash ?: ""

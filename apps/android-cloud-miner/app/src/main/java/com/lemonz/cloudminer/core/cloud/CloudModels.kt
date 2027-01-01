@@ -410,6 +410,8 @@ data class MinerSnapshot(
     val alarmBoost: Boolean = false,
     val cron: String = "",
     val pinsConfigured: Boolean = false,
+    /** Phase 20: worker-reported reason when `pins_configured=false` (e.g. EXPECTED_GENESIS_HASH missing). */
+    val pinsError: String? = null,
     val seedConfigured: Boolean = false,
     val payoutAddressConfigured: Boolean = false,
     val payoutIsPlaceholder: Boolean = true,

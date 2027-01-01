@@ -23,6 +23,9 @@ CIRCUIT_VERSION = "3"
 EXPECTED_GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
 EXPECTED_PVK_SHA256 = "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
 # Placeholder payout label — `/status` reports payout_is_placeholder: true until set.
+# One-tap Android deploys never upload this raw address (S-09): they send the two
+# SHA-256 identities PAYOUT_ADDR_HASH + MINER_PK instead, which `resolvePayoutIdentity()`
+# honours when MINER_PAYOUT_ADDRESS is absent/placeholder (same header fields either way).
 MINER_PAYOUT_ADDRESS = "cloud-miner"
 ALARM_BOOST = "1"
 PEERS_REGISTRY_URL = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"

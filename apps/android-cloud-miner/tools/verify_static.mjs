@@ -987,6 +987,70 @@ ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIM
   ok(bundledNodeWorker.includes("SHIELDED_ONLY_HEIGHT_IMMUTABLE") && bundledNodeWorker.includes("E-1116"), "bundled node worker carries current MASP v3 / Shielded-Only code");
   const bundledMinerWorker = read("app/src/main/assets/one-tap/miner/worker.mjs");
   ok(bundledMinerWorker.includes("MINER_SECRET_SEED") && bundledMinerWorker.includes("PEERS_REGISTRY_URL"), "bundled miner worker carries registry + seed handling");
+
+  // Phase 20 — env-var alignment (E-0703): the one-tap manifests must bind exactly what
+  // the bundled workers read. cloud-miner.ts `pinsFromEnv()` needs EXPECTED_GENESIS_HASH
+  // (a bare GENESIS_HASH leaves pins_configured=false → fail-closed E-0703 at step 7).
+  const minerBindingList = manifest.miner.bindings || [];
+  const minerBindingNames = new Set(minerBindingList.map((b) => b.name));
+  const expectedGenesis = minerBindingList.find((b) => b.name === "EXPECTED_GENESIS_HASH");
+  ok(
+    !!expectedGenesis && expectedGenesis.type === "plain_text" && expectedGenesis.text === manifest.genesis_hash,
+    "one-tap miner binding EXPECTED_GENESIS_HASH equals manifest genesis_hash",
+  );
+  ok(!minerBindingNames.has("GENESIS_HASH"), "one-tap miner has no dead bare GENESIS_HASH binding");
+  for (const key of [
+    "CHAIN_ID",
+    "NETWORK_ID",
+    "EXPECTED_GENESIS_HASH",
+    "EXPECTED_PVK_SHA256",
+    "CIRCUIT_VERSION",
+    "PAYOUT_ADDR_HASH",
+    "MINER_PK",
+    "MINER_ID",
+    "PEERS_JSON",
+    "PEERS_REGISTRY_URL",
+  ]) {
+    ok(minerBindingNames.has(key), `one-tap miner binding present: ${key}`);
+  }
+  ok(!minerBindingNames.has("MINER_PAYOUT_ADDRESS"), "one-tap miner never uploads a raw MINER_PAYOUT_ADDRESS binding (S-09)");
+  ok(
+    bundledMinerWorker.includes("EXPECTED_GENESIS_HASH") &&
+      bundledMinerWorker.includes("PAYOUT_ADDR_HASH") &&
+      bundledMinerWorker.includes("MINER_PK") &&
+      bundledMinerWorker.includes("pins_error") &&
+      bundledMinerWorker.includes("resolvePayoutIdentity"),
+    "bundled miner worker reads EXPECTED_GENESIS_HASH + hash-only payout + emits pins_error",
+  );
+  // Node: every [vars] key of the reference wrangler.toml must be bound by the one-tap bundle.
+  const wranglerToml = fs.readFileSync(path.join(PROJECT_ROOT, "..", "..", "apps", "cloud", "wrangler.toml"), "utf8");
+  const varsBlock = (wranglerToml.split(/^\[vars\]\s*$/m)[1] || "").split(/^\[/m)[0];
+  const wranglerVarKeys = [...varsBlock.matchAll(/^([A-Z][A-Z0-9_]+)\s*=/gm)].map((m) => m[1]);
+  ok(wranglerVarKeys.length >= 10, "wrangler.toml [vars] parsed for alignment check", `${wranglerVarKeys.length} keys`);
+  const nodeBindingNames = new Set(nodeBindingList.map((b) => b.name));
+  const missingNodeVars = wranglerVarKeys.filter((k) => !nodeBindingNames.has(k));
+  ok(missingNodeVars.length === 0, "one-tap node bindings cover every lec-node wrangler.toml [vars] key", missingNodeVars.join(","));
+  const faucetFlag = nodeBindingList.find((b) => b.name === "TESTNET_FAUCET_ENABLED");
+  ok(!!faucetFlag && faucetFlag.text === "1", "one-tap node binding TESTNET_FAUCET_ENABLED=1 (testnet faucet parity with wrangler.toml)");
+  const minerBindingFn = (() => {
+    const start = cloudSources.indexOf("private fun minerBindingValues");
+    if (start < 0) return "";
+    const end = cloudSources.indexOf("private fun ", start + 10);
+    return cloudSources.slice(start, end < 0 ? undefined : end);
+  })();
+  ok(
+    minerBindingFn.includes('map["EXPECTED_GENESIS_HASH"] = bundle.genesisHash') &&
+      !minerBindingFn.includes('map["GENESIS_HASH"] = bundle.genesisHash'),
+    "DeployService.minerBindingValues uploads EXPECTED_GENESIS_HASH (not a bare GENESIS_HASH)",
+  );
+  ok(
+    cloudSources.includes("BOOTSTRAP_VALIDATOR_MASTER_SEED") && cloudSources.includes("FAUCET_RATE_SECRET"),
+    "DeployService provisions node validator master seed + faucet rate secret (secret_text)",
+  );
+  ok(
+    cloudSources.includes("minerPinDiagnostic") && cloudSources.includes("pins_error") && cloudSources.includes("pins_configured"),
+    "stepVerify names the exact missing/mismatched pin binding (E-0703 diagnostics)",
+  );
   const releaseGate = read("tools/verify_release_gate.mjs");
   ok(releaseGate.includes("LEC_BOOTSTRAP_SPKI_PINS") && releaseGate.includes("pins.length >= 2"), "release gate requires >=2 build-time SPKI pins (leaf + backup)");
   for (const target of [manifest.node, manifest.miner]) {

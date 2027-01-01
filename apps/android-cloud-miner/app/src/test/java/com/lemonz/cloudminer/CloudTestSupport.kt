@@ -120,6 +120,7 @@ object CloudTestSupport {
                     textBinding("EXPECTED_PVK_SHA256", PVK),
                     textBinding("CIRCUIT_VERSION", "3"),
                     textBinding("SHIELDED_ONLY_HEIGHT", "30"),
+                    textBinding("TESTNET_FAUCET_ENABLED", "1"),
                     textBinding("CHAIN_DO_NAME", "\${CHAIN_DO_NAME}"),
                     textBinding("LEC_STORAGE", "\${LEC_STORAGE}"),
                     textBinding("NODE_PUBLIC_URL", "\${NODE_PUBLIC_URL}"),
@@ -131,7 +132,8 @@ object CloudTestSupport {
             val minerBindings = JsonVal.Arr(
                 listOf(
                     textBinding("CHAIN_ID", "lec-cloud-1"),
-                    textBinding("GENESIS_HASH", GENESIS),
+                    textBinding("NETWORK_ID", "1"),
+                    textBinding("EXPECTED_GENESIS_HASH", GENESIS),
                     textBinding("EXPECTED_PVK_SHA256", PVK),
                     textBinding("CIRCUIT_VERSION", "3"),
                     textBinding("PAYOUT_ADDR_HASH", "\${PAYOUT_ADDR_HASH}"),

@@ -126,6 +126,7 @@ function readWranglerVars() {
     "GENESIS_HASH",
     "CIRCUIT_VERSION",
     "SHIELDED_ONLY_HEIGHT",
+    "TESTNET_FAUCET_ENABLED",
     "PINNED_VK_2_B64",
     "PINNED_VK_2_SHA256",
     "PINNED_VK_8_B64",
@@ -221,6 +222,10 @@ function main() {
     // SHIELDED_ONLY_HEIGHT=30). Without this binding a fresh one-tap node would keep the
     // legacy public routes open forever instead of answering 410 E-1116 at height 30.
     { type: "plain_text", name: "SHIELDED_ONLY_HEIGHT", text: vars.SHIELDED_ONLY_HEIGHT },
+    // Phase 20: align the one-tap node with `wrangler.toml` — the testnet faucet is
+    // triple-locked in code (`TESTNET_FAUCET_ENABLED=1` + CHAIN_ID=lec-cloud-1 +
+    // NETWORK_ID=1) and stays disabled on any other chain/network.
+    { type: "plain_text", name: "TESTNET_FAUCET_ENABLED", text: vars.TESTNET_FAUCET_ENABLED },
     { type: "plain_text", name: "PQ_CAPABILITY_REQUIRED", text: "1" },
     { type: "plain_text", name: "LEC_STORAGE", text: "${LEC_STORAGE}" },
     { type: "plain_text", name: "PVK_SHA256", text: pvkSha256 },
@@ -239,9 +244,14 @@ function main() {
   const minerBindings = [
     { type: "plain_text", name: "CHAIN_ID", text: vars.CHAIN_ID },
     { type: "plain_text", name: "NETWORK_ID", text: vars.NETWORK_ID },
-    { type: "plain_text", name: "GENESIS_HASH", text: vars.GENESIS_HASH },
+    // Phase 20 (E-0703 fix): `cloud-miner.ts` `pinsFromEnv()` reads EXPECTED_GENESIS_HASH
+    // (NOT GENESIS_HASH) and fails closed with MISSING_PINS when it is absent. The old
+    // GENESIS_HASH-only binding left `pins: null` / `pins_configured: false` on /status.
+    { type: "plain_text", name: "EXPECTED_GENESIS_HASH", text: vars.GENESIS_HASH },
     { type: "plain_text", name: "EXPECTED_PVK_SHA256", text: pvkSha256 },
     { type: "plain_text", name: "CIRCUIT_VERSION", text: vars.CIRCUIT_VERSION },
+    // S-09: the raw `zu…` address never goes into Worker metadata — only its two
+    // SHA-256 identities, which `resolvePayoutIdentity()` hashes into the block header.
     { type: "plain_text", name: "PAYOUT_ADDR_HASH", text: "${PAYOUT_ADDR_HASH}" },
     { type: "plain_text", name: "MINER_PK", text: "${MINER_PK}" },
     { type: "plain_text", name: "MINER_ID", text: "${MINER_ID}" },

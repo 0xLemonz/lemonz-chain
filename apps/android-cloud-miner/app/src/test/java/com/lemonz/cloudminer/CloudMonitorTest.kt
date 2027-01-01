@@ -247,6 +247,30 @@ class CloudMonitorTest {
     }
 
     @Test
+    fun liveMinerPinsNullWithPinsErrorIsParsedAndFailsClosedAtPoll() {
+        // Live Phase 19 miner /status (before the Phase 20 fix): pins=null, pins_configured=false.
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                else -> CloudTestSupport.json(
+                    200,
+                    "{\"ok\":true,\"role\":\"cloud-miner\",\"mode\":\"cron-only\",\"pins\":null," +
+                        "\"pins_configured\":false,\"pins_error\":\"EXPECTED_GENESIS_HASH (64-hex) is required\"," +
+                        "\"seed_configured\":true,\"payout_address_configured\":false,\"payout_is_placeholder\":true}",
+                )
+            }
+        }
+        val m = monitor(fake).fetchMinerStatus(minerUrl)
+        assertFalse(m.pinsConfigured)
+        assertFalse(m.pinsMatch)
+        assertEquals("EXPECTED_GENESIS_HASH (64-hex) is required", m.pinsError)
+        val out = monitor(fake).poll(nodeUrl, minerUrl, pins, MonitorSnapshot(), minerEnabled = true)
+        assertEquals(CloudErrorCodes.E_0703, out.snapshot.errorCode)
+        assertTrue(out.snapshot.minerPaused)
+    }
+
+    @Test
     fun minerNestedPinsMismatchFailsClosed() {
         val fake = CloudTestSupport.FakeTransport { call ->
             when {

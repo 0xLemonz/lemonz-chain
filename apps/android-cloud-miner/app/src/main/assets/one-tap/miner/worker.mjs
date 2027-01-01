@@ -2824,6 +2824,12 @@ function deriveNonceBase(seed, height, prevHashHex, tickId, rng) {
 function tickIdFor(nowSec, periodSeconds = 60) {
   return Math.floor(nowSec / periodSeconds);
 }
+function headerIdentityHex(override, domain, address, label) {
+  if (override === void 0) return sha256(utf8Encode(`${domain}:${address}`));
+  const hex = override.trim().toLowerCase();
+  if (!isHexOfLength(hex, 32)) throw new MinerError("BAD_PAYOUT", `${label} must be a 32-byte hex digest`);
+  return fromHex(hex);
+}
 function buildCandidateHeader(work, opts) {
   const timestamp = BigInt(Math.max(opts.nowSec, work.timestamp + 1));
   if (timestamp > BigInt(opts.nowSec) + BigInt(MAX_FUTURE_DRIFT_SECONDS)) {
@@ -2844,8 +2850,8 @@ function buildCandidateHeader(work, opts) {
     nullifierTreeSize: BigInt(work.nullifier_tree_size),
     feeStep: BigInt(work.fee_step),
     circuitVersion: work.circuit_version,
-    minerPk: sha256(utf8Encode(`LEC_BYOC_MINER_PK:${opts.address}`)),
-    payoutAddrHash: sha256(utf8Encode(`LEC_BYOC_PAYOUT:${opts.address}`)),
+    minerPk: headerIdentityHex(opts.minerPkHex, "LEC_BYOC_MINER_PK", opts.address, "MINER_PK"),
+    payoutAddrHash: headerIdentityHex(opts.payoutAddrHashHex, "LEC_BYOC_PAYOUT", opts.address, "PAYOUT_ADDR_HASH"),
     target: BigInt(work.expected_target),
     nonce: 0n
   };
@@ -3007,7 +3013,12 @@ async function runMinerTick(deps) {
     lastHeight = work.height;
     let header;
     try {
-      header = buildCandidateHeader(work, { address: deps.payoutAddress, nowSec: deps.nowSec });
+      header = buildCandidateHeader(work, {
+        address: deps.payoutAddress,
+        nowSec: deps.nowSec,
+        ...deps.minerPkHex !== void 0 ? { minerPkHex: deps.minerPkHex } : {},
+        ...deps.payoutAddrHashHex !== void 0 ? { payoutAddrHashHex: deps.payoutAddrHashHex } : {}
+      });
     } catch (err) {
       log(JSON.stringify({ event: "miner_header_rejected", node_id: nodeId.slice(0, 8), reason: err instanceof Error ? err.message : String(err) }));
       excluded.add(nodeId);
@@ -3151,6 +3162,19 @@ async function runMinerTick(deps) {
     excluded: [...excluded],
     probesLog
   };
+}
+var PAYOUT_PLACEHOLDER_VALUES = /* @__PURE__ */ new Set(["", "cloud-miner"]);
+function resolvePayoutIdentity(env) {
+  const raw = (env.MINER_PAYOUT_ADDRESS ?? "").trim();
+  if (!PAYOUT_PLACEHOLDER_VALUES.has(raw)) {
+    return { address: raw, minerPkHex: null, payoutAddrHashHex: null, configured: true, placeholder: false };
+  }
+  const hash = (env.PAYOUT_ADDR_HASH ?? "").trim().toLowerCase();
+  const pk = (env.MINER_PK ?? "").trim().toLowerCase();
+  if (isHexOfLength(hash, 32) && isHexOfLength(pk, 32)) {
+    return { address: raw || "cloud-miner", minerPkHex: pk, payoutAddrHashHex: hash, configured: true, placeholder: false };
+  }
+  return { address: raw || "cloud-miner", minerPkHex: null, payoutAddrHashHex: null, configured: false, placeholder: true };
 }
 function parseSeedFromEnv(raw) {
   if (!raw) return null;
@@ -3610,12 +3634,15 @@ var MinerDO = class {
       });
       const minerId = this.env.MINER_ID && /^[0-9a-f]{16,32}$/.test(this.env.MINER_ID) ? this.env.MINER_ID : deriveMinerId(seed);
       const health = this.readHealth();
+      const payout = resolvePayoutIdentity(this.env);
       const res = await runMinerTick({
         pins,
         cards,
         minerId,
         seed,
-        payoutAddress: this.env.MINER_PAYOUT_ADDRESS ?? "cloud-miner",
+        payoutAddress: payout.address,
+        ...payout.minerPkHex !== null ? { minerPkHex: payout.minerPkHex } : {},
+        ...payout.payoutAddrHashHex !== null ? { payoutAddrHashHex: payout.payoutAddrHashHex } : {},
         nowSec,
         nowMs: () => this.nowMs(),
         ...this.env.FETCH ? { fetchImpl: this.env.FETCH } : {},
@@ -3692,7 +3719,6 @@ var MinerDO = class {
 };
 
 // src/miner-entry.ts
-var PAYOUT_PLACEHOLDER_VALUES = /* @__PURE__ */ new Set(["", "cloud-miner"]);
 function minerJson(status, body) {
   return new Response(JSON.stringify(body), {
     status,
@@ -3718,6 +3744,7 @@ function nowMsOf(env) {
 function buildMinerStatus(env) {
   let pins = null;
   let parsedPins = null;
+  let pinsError = null;
   try {
     const p = pinsFromEnv(env);
     parsedPins = p;
@@ -3728,9 +3755,10 @@ function buildMinerStatus(env) {
       pvk_sha256: p.pvkSha256,
       circuit_version: p.circuitVersion ?? 3
     };
-  } catch {
+  } catch (err) {
     pins = null;
     parsedPins = null;
+    pinsError = err instanceof Error ? err.message : String(err);
   }
   const eco = env.ECO === "1";
   const boost = env.ALARM_BOOST === "1" && Boolean(env.MINER_DO);
@@ -3740,8 +3768,7 @@ function buildMinerStatus(env) {
   const registry = minerRegistryStatus(env, nowSec, parsedPins);
   const active = selectCardsForStatus(env, nowSec, parsedPins);
   const health = inspectPeerCardsHealth(active.cards, nowSec, parsedPins);
-  const payoutAddress = env.MINER_PAYOUT_ADDRESS ?? "";
-  const payoutPlaceholder = PAYOUT_PLACEHOLDER_VALUES.has(payoutAddress.trim());
+  const payout = resolvePayoutIdentity(env);
   return {
     ok: true,
     role: "cloud-miner",
@@ -3750,9 +3777,10 @@ function buildMinerStatus(env) {
     cron: boost ? MINER_GUARD_CRON : eco ? ECO_CRON : MINER_CRON,
     pins,
     pins_configured: pins !== null,
+    pins_error: pinsError,
     seed_configured: Boolean(env.MINER_SECRET_SEED),
-    payout_address_configured: !payoutPlaceholder,
-    payout_is_placeholder: payoutPlaceholder,
+    payout_address_configured: payout.configured,
+    payout_is_placeholder: payout.placeholder,
     peers_json_cards: peersJsonCards,
     peers_registry_configured: registry.configured,
     registry_url_valid: registry.url_valid,
@@ -3851,12 +3879,15 @@ async function handleMinerScheduled(env) {
       ...env.FETCH ? { fetchImpl: env.FETCH } : {}
     });
     const minerId = env.MINER_ID && /^[0-9a-f]{16,32}$/.test(env.MINER_ID) ? env.MINER_ID : deriveMinerId(seed);
+    const payout = resolvePayoutIdentity(env);
     const res = await runMinerTick({
       pins,
       cards,
       minerId,
       seed,
-      payoutAddress: env.MINER_PAYOUT_ADDRESS ?? "cloud-miner",
+      payoutAddress: payout.address,
+      ...payout.minerPkHex !== null ? { minerPkHex: payout.minerPkHex } : {},
+      ...payout.payoutAddrHashHex !== null ? { payoutAddrHashHex: payout.payoutAddrHashHex } : {},
       nowSec,
       nowMs: () => nowMsOf(env),
       ...env.FETCH ? { fetchImpl: env.FETCH } : {}

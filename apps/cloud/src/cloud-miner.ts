@@ -419,6 +419,25 @@ export function tickIdFor(nowSec: number, periodSeconds = 60): number {
 export interface BuildHeaderOptions {
   address: string;
   nowSec: number;
+  /**
+   * One-tap deploys never upload the raw `zu…` payout address (S-09): they upload the
+   * two 32-byte SHA-256 identities instead (`MINER_PK` / `PAYOUT_ADDR_HASH`). When both
+   * are supplied they are used verbatim for the header's `minerPk` / `payoutAddrHash`.
+   */
+  minerPkHex?: string;
+  payoutAddrHashHex?: string;
+}
+
+function headerIdentityHex(
+  override: string | undefined,
+  domain: string,
+  address: string,
+  label: string,
+): Uint8Array {
+  if (override === undefined) return sha256(utf8Encode(`${domain}:${address}`));
+  const hex = override.trim().toLowerCase();
+  if (!isHexOfLength(hex, 32)) throw new MinerError('BAD_PAYOUT', `${label} must be a 32-byte hex digest`);
+  return fromHex(hex);
 }
 
 /** Build the canonical 316-byte header candidate from a validated work body. */
@@ -442,8 +461,8 @@ export function buildCandidateHeader(work: WorkInfo, opts: BuildHeaderOptions): 
     nullifierTreeSize: BigInt(work.nullifier_tree_size),
     feeStep: BigInt(work.fee_step),
     circuitVersion: work.circuit_version,
-    minerPk: sha256(utf8Encode(`LEC_BYOC_MINER_PK:${opts.address}`)),
-    payoutAddrHash: sha256(utf8Encode(`LEC_BYOC_PAYOUT:${opts.address}`)),
+    minerPk: headerIdentityHex(opts.minerPkHex, 'LEC_BYOC_MINER_PK', opts.address, 'MINER_PK'),
+    payoutAddrHash: headerIdentityHex(opts.payoutAddrHashHex, 'LEC_BYOC_PAYOUT', opts.address, 'PAYOUT_ADDR_HASH'),
     target: BigInt(work.expected_target),
     nonce: 0n,
   };
@@ -625,6 +644,9 @@ export interface MinerTickDeps {
   /** 32-byte `MINER_SECRET_SEED` or null (random nonce fallback). */
   seed: Uint8Array | null;
   payoutAddress: string;
+  /** Precomputed payout identities (one-tap deploy: `MINER_PK` + `PAYOUT_ADDR_HASH`). */
+  minerPkHex?: string;
+  payoutAddrHashHex?: string;
   nowSec: number;
   /** Monotonic ms clock (`performance.now()` in prod; injectable in tests). */
   nowMs: () => number;
@@ -717,7 +739,12 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
     lastHeight = work.height;
     let header: LightPowHeader;
     try {
-      header = buildCandidateHeader(work, { address: deps.payoutAddress, nowSec: deps.nowSec });
+      header = buildCandidateHeader(work, {
+        address: deps.payoutAddress,
+        nowSec: deps.nowSec,
+        ...(deps.minerPkHex !== undefined ? { minerPkHex: deps.minerPkHex } : {}),
+        ...(deps.payoutAddrHashHex !== undefined ? { payoutAddrHashHex: deps.payoutAddrHashHex } : {}),
+      });
     } catch (err) {
       log(JSON.stringify({ event: 'miner_header_rejected', node_id: nodeId.slice(0, 8), reason: err instanceof Error ? err.message : String(err) }));
       excluded.add(nodeId);
@@ -881,12 +908,52 @@ export interface MinerEnvLike {
   CHAIN_ID?: string;
   NETWORK_ID?: string;
   CIRCUIT_VERSION?: string;
+  /** Raw payout address (dev / reference `wrangler.miner.toml` configs only). */
   MINER_PAYOUT_ADDRESS?: string;
+  /** One-tap deploy: SHA-256 identities of the payout address (raw address never uploaded). */
+  PAYOUT_ADDR_HASH?: string;
+  /** One-tap deploy: sha256(`LEC_BYOC_MINER_PK:` + payout address). */
+  MINER_PK?: string;
   MINER_SECRET_SEED?: string;
   MINER_ID?: string;
   /** Wave 5: optional comma-separated 64-hex node_id pubkeys allowed from the registry. */
   PINNED_PUBKEYS?: string;
   FETCH?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+/** Payout labels that never count as a configured payout identity. */
+export const PAYOUT_PLACEHOLDER_VALUES: ReadonlySet<string> = new Set(['', 'cloud-miner']);
+
+export interface PayoutIdentity {
+  /** Address string hashed into the header (placeholder fallback when unconfigured). */
+  address: string;
+  /** Precomputed `MINER_PK` / `PAYOUT_ADDR_HASH` hex (one-tap deploy); null ⇒ hash `address`. */
+  minerPkHex: string | null;
+  payoutAddrHashHex: string | null;
+  configured: boolean;
+  placeholder: boolean;
+}
+
+/**
+ * Resolve the miner's payout identity from env.
+ *
+ * One-tap deploys never upload the raw `zu…` address (S-09): they send the two public
+ * SHA-256 identities (`MINER_PK`, `PAYOUT_ADDR_HASH`) as plain_text bindings. The raw
+ * `MINER_PAYOUT_ADDRESS` var (dev / reference wrangler configs) still wins when set to a
+ * non-placeholder value, and an empty/placeholder value keeps the honest
+ * `payout_is_placeholder: true` status until either form is configured.
+ */
+export function resolvePayoutIdentity(env: MinerEnvLike): PayoutIdentity {
+  const raw = (env.MINER_PAYOUT_ADDRESS ?? '').trim();
+  if (!PAYOUT_PLACEHOLDER_VALUES.has(raw)) {
+    return { address: raw, minerPkHex: null, payoutAddrHashHex: null, configured: true, placeholder: false };
+  }
+  const hash = (env.PAYOUT_ADDR_HASH ?? '').trim().toLowerCase();
+  const pk = (env.MINER_PK ?? '').trim().toLowerCase();
+  if (isHexOfLength(hash, 32) && isHexOfLength(pk, 32)) {
+    return { address: raw || 'cloud-miner', minerPkHex: pk, payoutAddrHashHex: hash, configured: true, placeholder: false };
+  }
+  return { address: raw || 'cloud-miner', minerPkHex: null, payoutAddrHashHex: null, configured: false, placeholder: true };
 }
 
 export function parseSeedFromEnv(raw: string | undefined): Uint8Array | null {

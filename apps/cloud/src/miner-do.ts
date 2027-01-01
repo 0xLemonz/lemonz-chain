@@ -20,6 +20,7 @@ import {
   ewmaUpdate,
   parseSeedFromEnv,
   pinsFromEnv,
+  resolvePayoutIdentity,
   resolvePeerCards,
   runMinerTick,
   type MinerEnvLike,
@@ -298,12 +299,15 @@ export class MinerDO {
           ? this.env.MINER_ID
           : deriveMinerId(seed);
       const health = this.readHealth();
+      const payout = resolvePayoutIdentity(this.env);
       const res = await runMinerTick({
         pins,
         cards,
         minerId,
         seed,
-        payoutAddress: this.env.MINER_PAYOUT_ADDRESS ?? 'cloud-miner',
+        payoutAddress: payout.address,
+        ...(payout.minerPkHex !== null ? { minerPkHex: payout.minerPkHex } : {}),
+        ...(payout.payoutAddrHashHex !== null ? { payoutAddrHashHex: payout.payoutAddrHashHex } : {}),
         nowSec,
         nowMs: () => this.nowMs(),
         ...(this.env.FETCH ? { fetchImpl: this.env.FETCH } : {}),

@@ -26,11 +26,13 @@ import {
 } from './types';
 import { utcDay } from './quota-lease';
 import {
+  PAYOUT_PLACEHOLDER_VALUES,
   inspectPeerCardsHealth,
   minerRegistryStatus,
   parsePeersJson,
   parseSeedFromEnv,
   pinsFromEnv,
+  resolvePayoutIdentity,
   resolvePeerCards,
   runMinerTick,
   selectCardsForStatus,
@@ -43,7 +45,7 @@ import type { SelectorPins } from './peer-selector';
 export { MinerDO } from './miner-do';
 
 /** Placeholder payout values that must never silently receive real rewards. */
-export const PAYOUT_PLACEHOLDER_VALUES: ReadonlySet<string> = new Set(['', 'cloud-miner']);
+export { PAYOUT_PLACEHOLDER_VALUES };
 
 export interface MinerDoStubLike {
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;
@@ -100,6 +102,7 @@ function nowMsOf(env: MinerEntryEnv): number {
 export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
   let pins: Record<string, unknown> | null = null;
   let parsedPins: SelectorPins | null = null;
+  let pinsError: string | null = null;
   try {
     const p = pinsFromEnv(env);
     parsedPins = p;
@@ -110,9 +113,12 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
       pvk_sha256: p.pvkSha256,
       circuit_version: p.circuitVersion ?? 3,
     };
-  } catch {
+  } catch (err) {
     pins = null;
     parsedPins = null;
+    // Name the exact missing/malformed binding (e.g. `EXPECTED_GENESIS_HASH (64-hex)
+    // is required`) so a deployer can see why `pins_configured` is false.
+    pinsError = err instanceof Error ? err.message : String(err);
   }
   const eco = env.ECO === '1';
   const boost = env.ALARM_BOOST === '1' && Boolean(env.MINER_DO);
@@ -122,8 +128,7 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
   const registry = minerRegistryStatus(env, nowSec, parsedPins);
   const active = selectCardsForStatus(env, nowSec, parsedPins);
   const health = inspectPeerCardsHealth(active.cards, nowSec, parsedPins);
-  const payoutAddress = env.MINER_PAYOUT_ADDRESS ?? '';
-  const payoutPlaceholder = PAYOUT_PLACEHOLDER_VALUES.has(payoutAddress.trim());
+  const payout = resolvePayoutIdentity(env);
   return {
     ok: true,
     role: 'cloud-miner',
@@ -132,9 +137,10 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
     cron: boost ? MINER_GUARD_CRON : eco ? ECO_CRON : MINER_CRON,
     pins,
     pins_configured: pins !== null,
+    pins_error: pinsError,
     seed_configured: Boolean(env.MINER_SECRET_SEED),
-    payout_address_configured: !payoutPlaceholder,
-    payout_is_placeholder: payoutPlaceholder,
+    payout_address_configured: payout.configured,
+    payout_is_placeholder: payout.placeholder,
     peers_json_cards: peersJsonCards,
     peers_registry_configured: registry.configured,
     registry_url_valid: registry.url_valid,
@@ -257,12 +263,15 @@ export async function handleMinerScheduled(env: MinerEntryEnv): Promise<MinerSch
     });
     const minerId =
       env.MINER_ID && /^[0-9a-f]{16,32}$/.test(env.MINER_ID) ? env.MINER_ID : deriveMinerId(seed);
+    const payout = resolvePayoutIdentity(env);
     const res = await runMinerTick({
       pins,
       cards,
       minerId,
       seed,
-      payoutAddress: env.MINER_PAYOUT_ADDRESS ?? 'cloud-miner',
+      payoutAddress: payout.address,
+      ...(payout.minerPkHex !== null ? { minerPkHex: payout.minerPkHex } : {}),
+      ...(payout.payoutAddrHashHex !== null ? { payoutAddrHashHex: payout.payoutAddrHashHex } : {}),
       nowSec,
       nowMs: () => nowMsOf(env),
       ...(env.FETCH ? { fetchImpl: env.FETCH } : {}),

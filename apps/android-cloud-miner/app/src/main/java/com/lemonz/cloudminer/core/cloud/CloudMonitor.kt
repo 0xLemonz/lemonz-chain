@@ -275,6 +275,7 @@ class CloudMonitor(
             alarmBoost = o.boolOrNull("alarm_boost") ?: false,
             cron = o.strOrNull("cron") ?: "",
             pinsConfigured = pinsConfigured ?: (pinsObj != null),
+            pinsError = o.strOrNull("pins_error"),
             seedConfigured = o.boolOrNull("seed_configured") ?: false,
             payoutAddressConfigured = o.boolOrNull("payout_address_configured") ?: false,
             payoutIsPlaceholder = o.boolOrNull("payout_is_placeholder") ?: true,

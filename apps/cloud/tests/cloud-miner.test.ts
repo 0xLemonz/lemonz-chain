@@ -27,7 +27,7 @@ import {
   MINER_NONCE_DOMAIN,
 } from '../src/types';
 import { blake3 } from '../src/blake3';
-import { fromHex, toHex, utf8Encode } from '../src/crypto';
+import { fromHex, sha256, toHex, utf8Encode } from '../src/crypto';
 import { u64ToLE } from '../src/light-pow';
 import {
   TEST_CHAIN,
@@ -177,6 +177,30 @@ describe('cloud-miner — work body & header', () => {
     // Parent timestamp > now + 90 ⇒ CLOCK_SKEW.
     const work3 = parseWorkBody(workBody(NOW, { timestamp: NOW + 200 }), undefined);
     expect(() => buildCandidateHeader(work3, { address: ADDRESS, nowSec: NOW })).toThrow(/CLOCK_SKEW/);
+  });
+
+  it('buildCandidateHeader uses precomputed MINER_PK / PAYOUT_ADDR_HASH verbatim (one-tap deploy uploads only hashes)', () => {
+    const work = parseWorkBody(workBody(NOW), NOW);
+    const minerPkHex = toHex(sha256(utf8Encode(`LEC_BYOC_MINER_PK:${ADDRESS}`)));
+    const payoutAddrHashHex = toHex(sha256(utf8Encode(`LEC_BYOC_PAYOUT:${ADDRESS}`)));
+    const derived = buildCandidateHeader(work, { address: ADDRESS, nowSec: NOW });
+    const hashed = buildCandidateHeader(work, {
+      address: 'cloud-miner',
+      nowSec: NOW,
+      minerPkHex,
+      payoutAddrHashHex,
+    });
+    expect(hashed.minerPk).toEqual(derived.minerPk);
+    expect(hashed.payoutAddrHash).toEqual(derived.payoutAddrHash);
+    // Header bytes are byte-identical to the raw-address path.
+    expect(encodeLightPowHeader(hashed)).toEqual(encodeLightPowHeader(derived));
+    // A malformed precomputed digest fails closed instead of silently hashing the placeholder.
+    expect(() =>
+      buildCandidateHeader(work, { address: 'cloud-miner', nowSec: NOW, minerPkHex: 'zz', payoutAddrHashHex }),
+    ).toThrow(/MINER_PK/);
+    expect(() =>
+      buildCandidateHeader(work, { address: 'cloud-miner', nowSec: NOW, minerPkHex, payoutAddrHashHex: 'ab' }),
+    ).toThrow(/PAYOUT_ADDR_HASH/);
   });
 });
 
@@ -484,6 +508,38 @@ describe('cloud-miner — runMinerTick orchestration', () => {
     expect(decodeLightPowHeader(parsed.headerBytes).nonce).toBe(BigInt(res.nonce!));
     // Reduction of the encoded wire round-trips identically.
     expect(toHex(encodeBlockWire(parsed.header, []))).toBe(toHex(p.wire!));
+  });
+
+  it('one-tap hash-only payout (MINER_PK + PAYOUT_ADDR_HASH) yields the same header identities as the raw address', async () => {
+    const card = await signCard({ now: win.nowSec });
+    const posted: Uint8Array[] = [];
+    const { fetchImpl } = makeFetch(async (url, init) => {
+      if (url.endsWith('/v1/work')) return jsonRes(win.work, { headers: okWorkHeaders() });
+      if (url.endsWith('/v1/block')) {
+        posted.push(new Uint8Array(init!.body as Uint8Array));
+        return jsonRes({ ok: true, status: 'accepted', height: 1 }, { status: 202, headers: okWorkHeaders() });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const minerPkHex = toHex(sha256(utf8Encode(`LEC_BYOC_MINER_PK:${ADDRESS}`)));
+    const payoutAddrHashHex = toHex(sha256(utf8Encode(`LEC_BYOC_PAYOUT:${ADDRESS}`)));
+    const res = await runMinerTick({
+      pins: PINS,
+      cards: [card],
+      minerId: MINER_ID,
+      seed: win.seed,
+      payoutAddress: 'cloud-miner',
+      minerPkHex,
+      payoutAddrHashHex,
+      nowSec: win.nowSec,
+      nowMs: () => 0,
+      fetchImpl,
+    });
+    expect(res.outcome).toBe('submitted');
+    expect(posted).toHaveLength(1);
+    const parsed = parseBlockWire(posted[0]!);
+    expect(toHex(parsed.header.minerPk)).toBe(minerPkHex);
+    expect(toHex(parsed.header.payoutAddrHash)).toBe(payoutAddrHashHex);
   });
 
   it('POST 503 ⇒ failover to the next node in the same tick (max 3 node attempts)', async () => {

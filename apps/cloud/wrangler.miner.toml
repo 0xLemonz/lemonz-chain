@@ -32,6 +32,9 @@ EXPECTED_GENESIS_HASH = "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7
 EXPECTED_PVK_SHA256 = "225f9bca647d531e8f7da436dcaeea4e4c58ae6edc4b1f9b8ecb243c826594b6"
 # NOTE: "cloud-miner" is a PLACEHOLDER payout label for local/dev — `/status`
 # reports `payout_is_placeholder: true` until you set a real payout address.
+# One-tap Android deploys never upload this raw address (S-09): they send the two
+# SHA-256 identities PAYOUT_ADDR_HASH + MINER_PK instead, which `resolvePayoutIdentity()`
+# honours when MINER_PAYOUT_ADDRESS is absent/placeholder (same header fields either way).
 MINER_PAYOUT_ADDRESS = "cloud-miner"
 # Wave 5: automatic self-signed PeerCard registry on the live edge (zero manual renewal).
 PEERS_REGISTRY_URL = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"

@@ -22,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "2bf25a57d51c9cea078054782e29ac9fd7d2b1008044c20c39632b1ac6234983",
-        "size": 1001916
+        "sha256": "ab21f9eb03a00d26e51e857424c9f9f02a2e866f86d8758f12aef069af31efed",
+        "size": 1001922
       },
       {
         "name": "node/gate.wasm",
@@ -82,6 +82,11 @@
         "type": "plain_text",
         "name": "SHIELDED_ONLY_HEIGHT",
         "text": "30"
+      },
+      {
+        "type": "plain_text",
+        "name": "TESTNET_FAUCET_ENABLED",
+        "text": "1"
       },
       {
         "type": "plain_text",
@@ -164,8 +169,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "ec486b86d7b71516739f1dba6ffdbf7e2508bc02193f62a9a9f9794efb9565c9",
-        "size": 152887
+        "sha256": "83ca7b68a823d5a75299760bb30c74d3b7567d22ef32fc7af7caab6da60b7049",
+        "size": 154591
       }
     ],
     "bindings": [
@@ -181,7 +186,7 @@
       },
       {
         "type": "plain_text",
-        "name": "GENESIS_HASH",
+        "name": "EXPECTED_GENESIS_HASH",
         "text": "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64"
       },
       {

@@ -76,6 +76,44 @@ describe('miner-entry — light /status probe & hardening headers', () => {
     expect(JSON.stringify(body)).not.toContain(SEED_HEX);
   });
 
+  it('missing EXPECTED_GENESIS_HASH ⇒ pins null + pins_error names the exact missing binding (not a vague failure)', async () => {
+    const env = baseEnv({ EXPECTED_GENESIS_HASH: undefined });
+    const res = await handleMinerFetch(new Request('https://x/status'), env);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.pins).toBeNull();
+    expect(body.pins_configured).toBe(false);
+    expect(String(body.pins_error)).toMatch(/EXPECTED_GENESIS_HASH/);
+    // Configured pins carry no error.
+    const okBody = buildMinerStatus(baseEnv()) as Record<string, unknown>;
+    expect(okBody.pins_error).toBeNull();
+  });
+
+  it('hash-only one-tap payout (PAYOUT_ADDR_HASH + MINER_PK, no raw address) reports payout_address_configured=true', async () => {
+    // No MINER_PAYOUT_ADDRESS: the raw address must never be uploaded by the one-tap deploy.
+    const env = baseEnv({
+      MINER_PAYOUT_ADDRESS: undefined,
+      PAYOUT_ADDR_HASH: 'ab'.repeat(32),
+      MINER_PK: 'cd'.repeat(32),
+    });
+    const s = buildMinerStatus(env) as Record<string, unknown>;
+    expect(s.payout_address_configured).toBe(true);
+    expect(s.payout_is_placeholder).toBe(false);
+    // Absent or placeholder (with no valid hash pair) stays honestly unconfigured.
+    const placeholder = buildMinerStatus(baseEnv({ MINER_PAYOUT_ADDRESS: 'cloud-miner' })) as Record<string, unknown>;
+    expect(placeholder.payout_address_configured).toBe(false);
+    expect(placeholder.payout_is_placeholder).toBe(true);
+    const partial = buildMinerStatus(baseEnv({ MINER_PAYOUT_ADDRESS: 'cloud-miner', PAYOUT_ADDR_HASH: 'ab'.repeat(32) })) as Record<
+      string,
+      unknown
+    >;
+    expect(partial.payout_address_configured).toBe(false);
+    expect(partial.payout_is_placeholder).toBe(true);
+    // A non-placeholder raw MINER_PAYOUT_ADDRESS (reference/dev wrangler config) still counts.
+    const raw = buildMinerStatus(baseEnv({ MINER_PAYOUT_ADDRESS: 'zu-dev-address' })) as Record<string, unknown>;
+    expect(raw.payout_address_configured).toBe(true);
+    expect(raw.payout_is_placeholder).toBe(false);
+  });
+
   it('OPTIONS ⇒ 405 (no CORS preflight), unknown route ⇒ 404, POST /status ⇒ 404', async () => {
     const env = baseEnv();
     const opt = await handleMinerFetch(new Request('https://x/status', { method: 'OPTIONS' }), env);

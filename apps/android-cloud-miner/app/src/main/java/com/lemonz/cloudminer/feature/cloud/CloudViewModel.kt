@@ -348,7 +348,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun runDeploy(planWizard: CloudStage.LiveDeployWizard) {
         val plan = planWizard.plan
         var ctx: DeployContext? = null
-        var currentIdx = plan.steps.indexOfFirst { idx ->
+        var currentIdx = plan.steps.indices.indexOfFirst { idx ->
             (machine.stage as? CloudStage.LiveDeployWizard)?.steps?.getOrNull(idx)?.state !is StepState.DONE
         }
         if (currentIdx < 0) currentIdx = 0

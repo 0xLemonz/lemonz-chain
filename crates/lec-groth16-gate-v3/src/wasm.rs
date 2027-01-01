@@ -15,8 +15,8 @@
 //! The v1/v2 gate bridges are not modified.
 
 use crate::{
-    verify_lecs3_bundle, verify_lecm3_bundle, ABI_VERSION, AUX_BYTES, CODE_BAD_ARGUMENT,
-    MAX_BUNDLE_BYTES,
+    verify_lecm3_bundle, verify_lecs3_bundle, verify_mint_note_bundle, ABI_VERSION, AUX_BYTES,
+    CODE_BAD_ARGUMENT, MAX_BUNDLE_BYTES,
 };
 use std::cell::RefCell;
 
@@ -138,6 +138,31 @@ pub extern "C" fn verify_lecm3(len: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn lec_gate_v3_verify_lecm3(len: u32) -> i32 {
     verify_lecm3(len)
+}
+
+/// `verify_mint_note(len)` — verify the `len`-byte (exactly 264 B) embedded `LECMA1`
+/// `MintNoteCircuit` bundle in the bridge buffer against the embedded pinned
+/// `vk_mint_v3` (public inputs `[domain_mint, asset_id, pool_in, ext, cm_out_0,
+/// cm_out_1]`; the `ext_mint(...)` binding / asset / supply policy is enforced by the
+/// cloud LECMA1 policy). Returns `0` on success or a negative stable error code.
+#[no_mangle]
+pub extern "C" fn verify_mint_note(len: u32) -> i32 {
+    BUFFERS.with(|cell| {
+        let b = cell.borrow();
+        if len as usize != b.bundle.len()
+            || b.bundle.is_empty()
+            || b.bundle.len() > MAX_BUNDLE_BYTES
+        {
+            return CODE_BAD_ARGUMENT;
+        }
+        verify_mint_note_bundle(&b.bundle)
+    })
+}
+
+/// `lec_gate_v3_verify_mint_note(len)` — alias of [`verify_mint_note`].
+#[no_mangle]
+pub extern "C" fn lec_gate_v3_verify_mint_note(len: u32) -> i32 {
+    verify_mint_note(len)
 }
 
 /// Expected public-input count of the pinned v3 circuit for `slot` (`0 → 10`,

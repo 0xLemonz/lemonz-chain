@@ -9,7 +9,8 @@
  * `crates/lec-groth16-shielded/src/v3/{ext,witness,lecs3,lecm3}.rs` and to
  * `crates/lec-groth16-gate-v3/src/lib.rs` (Phase 14B, pins:
  * `vk2_v3_sha256 03d137e3…f315`, `vk_mint_v3_sha256 66cb9bee…b30f`,
- * `lec_groth16_gate_v3.wasm a3d480b3…60ed`).
+ * `lec_groth16_gate_v3.wasm bc2ccad1…4149`, ABI 2: `verify_lecs3` / `verify_lecm3` /
+ * `verify_mint_note` for the embedded 264 B `MintNoteCircuit` bundle).
  *
  *   LECS3 (K = 2 only, 420 B):
  *     0..5    "LECS3"   5..6 wire_version = 1   6..7 bundle_kind = 2   7..8 flags = 0
@@ -92,7 +93,7 @@ export const VK2_V3_SHA256 = '03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a
 export const VK_MINT_V3_SHA256 = '66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f';
 export const VK2_V3_BYTES_LEN = 584;
 export const VK_MINT_V3_BYTES_LEN = 456;
-export const GATE_V3_WASM_SHA256 = 'a3d480b3fd524cf507cb8d215afc34376fac91441ac55956a2dbc355b0d860ed';
+export const GATE_V3_WASM_SHA256 = 'bc2ccad1e7b618e8b45042eaa445b994408ac986b4fc0b55bc180b5faf474149';
 
 export const FEE_BURN_LEM = 500_000_000n; // 5 LEC
 export const SHIELDED_FAUCET_DRIP_LEM = 1_000_000_000n; // 10 LEC
@@ -853,6 +854,205 @@ export async function signVoucherMessageV3(seed: Uint8Array, message: Uint8Array
   return new Uint8Array(sig);
 }
 
+// ───────────────────────────── embedded mint bundle (264 B) ─────────────────────────────
+
+/**
+ * Embedded `MintNoteCircuit` bundle inside `LECMA1` (blueprint §3.10, 264 B):
+ * `pool_in u64le(8) | proof(128) | cm_out_0[32] | cm_out_1[32] | asset_id[32] |
+ * ext_data_hash[32]`.
+ * Public inputs (6 words): `[domain_mint, le32ToFr(asset_id), pool_in, ext_data_hash,
+ * cm_out_0, cm_out_1]`.
+ */
+export interface ParsedMintNote {
+  raw: Uint8Array;
+  poolIn: bigint;
+  proof: Uint8Array;
+  cmOut: [Uint8Array, Uint8Array];
+  cmOutFr: [bigint, bigint];
+  assetId: Uint8Array;
+  assetIdFr: bigint;
+  extDataHash: bigint;
+  extDataHashBytes: Uint8Array;
+  /** `6 × 32 B` canonical public-input words. */
+  publicInputs: Uint8Array;
+}
+
+export function parseMintNoteBundle(bytes: Uint8Array): ParsedMintNote {
+  if (!(bytes instanceof Uint8Array)) throw new LecError('E-1103', 'MASP_V3_WIRE: embedded mint bundle must be bytes');
+  if (bytes.length !== LECMA1_EMBEDDED_MINT_BYTES) {
+    throw new LecError(
+      'E-1103',
+      `MASP_V3_WIRE: embedded mint bundle length ${bytes.length} B != ${LECMA1_EMBEDDED_MINT_BYTES} B`,
+    );
+  }
+  const poolIn = readU64LE(bytes, 0);
+  if (poolIn === 0n) {
+    throw new LecError('E-1103', 'MASP_V3_VALUE_BALANCE: embedded mint pool_in must be > 0');
+  }
+  if (poolIn > LECS3_MAX_SUPPLY_LEM) {
+    throw new LecError('E-1103', 'MASP_V3_VALUE_BALANCE: embedded mint pool_in exceeds MAX_SUPPLY_LEM');
+  }
+  const proof = bytes.slice(8, 136);
+  const cm0 = bytes.slice(136, 168);
+  const cm1 = bytes.slice(168, 200);
+  const cmOutFr: [bigint, bigint] = [
+    parseCanonicalFr(cm0, 'mint cm_out_0'),
+    parseCanonicalFr(cm1, 'mint cm_out_1'),
+  ];
+  const assetId = bytes.slice(200, 232);
+  const assetIdFr = parseCanonicalFr(assetId, 'mint asset_id');
+  const extDataHashBytes = bytes.slice(232, 264);
+  if ((extDataHashBytes[31]! & 0xe0) !== 0) {
+    throw new LecError('E-1103', 'MASP_V3_WIRE: NON_CANONICAL mint ext_data_hash must be < 2^253');
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, 'mint ext_data_hash');
+  const publicInputs = new Uint8Array(6 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_MINT_DOMAIN_ID)), 0);
+  publicInputs.set(assetId, 32); // boundary_asset_tag = le32ToFr(asset_id)
+  publicInputs.set(frToLe32(poolIn), 64);
+  publicInputs.set(extDataHashBytes, 96);
+  publicInputs.set(cm0, 128);
+  publicInputs.set(cm1, 160);
+  return {
+    raw: bytes,
+    poolIn,
+    proof,
+    cmOut: [cm0, cm1],
+    cmOutFr,
+    assetId,
+    assetIdFr,
+    extDataHash,
+    extDataHashBytes,
+    publicInputs,
+  };
+}
+
+export function encodeMintNoteBundle(args: {
+  poolIn: bigint;
+  proof: Uint8Array;
+  cmOut: [Uint8Array, Uint8Array];
+  assetId: Uint8Array;
+  extDataHash: bigint | Uint8Array;
+}): Uint8Array {
+  if (args.proof.length !== 128) throw new Error('proof must be 128 B');
+  if (args.cmOut[0].length !== 32 || args.cmOut[1].length !== 32) throw new Error('cm_out must be 32 B');
+  if (args.assetId.length !== 32) throw new Error('asset_id must be 32 B');
+  const ext = typeof args.extDataHash === 'bigint' ? frToLe32(args.extDataHash) : args.extDataHash.slice();
+  if (ext.length !== 32) throw new Error('ext_data_hash must be 32 B');
+  const out = new Uint8Array(LECMA1_EMBEDDED_MINT_BYTES);
+  writeU64LE(out, 0, args.poolIn);
+  out.set(args.proof, 8);
+  out.set(args.cmOut[0], 136);
+  out.set(args.cmOut[1], 168);
+  out.set(args.assetId, 200);
+  out.set(ext, 232);
+  return out;
+}
+
+/**
+ * `mint_body_digest = SHA-256("LEC_MASP_MINT_BODY_V3\0" ‖ chain_id_hash[8] ‖
+ * genesis_hash[32] ‖ network_id ‖ u64le(expiry) ‖ asset_id[32] ‖ u64le(amount))` — the
+ * `auth_digest` mixed into `ext_mint` for a `LECMA1 MINT` (op 2) bundle.
+ */
+export function lecma1MintBodyDigest(args: {
+  chainIdHash: Uint8Array;
+  genesisHash: Uint8Array;
+  networkId: number;
+  expiryHeight: bigint;
+  assetId: Uint8Array;
+  amount: bigint;
+}): Uint8Array {
+  if (args.chainIdHash.length !== 8) throw new Error('chain_id_hash must be 8 B');
+  if (args.genesisHash.length !== 32) throw new Error('genesis_hash must be 32 B');
+  if (args.assetId.length !== 32) throw new Error('asset_id must be 32 B');
+  return sha256(
+    concat([
+      ascii('LEC_MASP_MINT_BODY_V3\0'),
+      args.chainIdHash,
+      args.genesisHash,
+      Uint8Array.of(args.networkId & 0xff),
+      u64leBytes(args.expiryHeight),
+      args.assetId,
+      u64leBytes(args.amount),
+    ]),
+  );
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Cheap policy for the embedded mint bundle of `LECMA1 CREATE_ASSET` (`has_mint = 1`):
+ * `pool_in == initial_supply`, `asset_id == derived asset_id`,
+ * `ext_data_hash == ext_mint(genesis_hash, create_digest, asset_id, initial_supply)`.
+ */
+export function checkLecma1CreateMintPolicy(
+  parsed: ParsedMintNote,
+  args: { genesisHash: Uint8Array; createDigest: Uint8Array; assetId: Uint8Array; initialSupply: bigint },
+): void {
+  if (parsed.poolIn !== args.initialSupply) {
+    throw new LecError(
+      'E-1103',
+      `MASP_V3_VALUE_BALANCE: CREATE mint pool_in ${parsed.poolIn.toString()} != initial_supply ${args.initialSupply.toString()}`,
+    );
+  }
+  if (!sameBytes(parsed.assetId, args.assetId)) {
+    throw new LecError('E-1121', 'ASSET_ID_INVALID: CREATE mint bundle asset_id != derived asset_id');
+  }
+  const expectedExt = computeMintExtV3(args.genesisHash, args.createDigest, args.assetId, args.initialSupply);
+  if (parsed.extDataHash !== expectedExt) {
+    throw new LecError(
+      'E-1103',
+      'MASP_V3_EXT_DATA_MISMATCH: CREATE mint ext_data_hash != ext_mint(genesis, create_digest, asset_id, initial_supply)',
+    );
+  }
+}
+
+/**
+ * Cheap policy for the embedded mint bundle of `LECMA1 MINT` (op 2):
+ * `pool_in == amount`, `asset_id == body asset_id`, `ext_data_hash == ext_mint(genesis_hash,
+ * mint_body_digest, asset_id, amount)`.
+ */
+export function checkLecma1MintPolicy(
+  parsed: ParsedMintNote,
+  args: {
+    genesisHash: Uint8Array;
+    chainIdHash: Uint8Array;
+    networkId: number;
+    expiryHeight: bigint;
+    assetId: Uint8Array;
+    amount: bigint;
+  },
+): void {
+  if (parsed.poolIn !== args.amount) {
+    throw new LecError(
+      'E-1103',
+      `MASP_V3_VALUE_BALANCE: MINT pool_in ${parsed.poolIn.toString()} != amount ${args.amount.toString()}`,
+    );
+  }
+  if (!sameBytes(parsed.assetId, args.assetId)) {
+    throw new LecError('E-1121', 'ASSET_ID_INVALID: MINT bundle asset_id != body asset_id');
+  }
+  const authDigest = lecma1MintBodyDigest({
+    chainIdHash: args.chainIdHash,
+    genesisHash: args.genesisHash,
+    networkId: args.networkId,
+    expiryHeight: args.expiryHeight,
+    assetId: args.assetId,
+    amount: args.amount,
+  });
+  const expectedExt = computeMintExtV3(args.genesisHash, authDigest, args.assetId, args.amount);
+  if (parsed.extDataHash !== expectedExt) {
+    throw new LecError(
+      'E-1103',
+      'MASP_V3_EXT_DATA_MISMATCH: MINT ext_data_hash != ext_mint(genesis, mint_body_digest, asset_id, amount)',
+    );
+  }
+}
+
 // ───────────────────────────── LECMA1 envelope codec ─────────────────────────────
 
 export interface ParsedLecma1Create {
@@ -1329,10 +1529,11 @@ export interface GateV3WasmExports {
   lec_gate_v3_aux_alloc(len: number): number;
   lec_gate_v3_aux_ptr(): number;
   verify_lecm3(len: number): number;
+  verify_mint_note(len: number): number;
   lec_gate_v3_input_count(slot: number): number;
 }
 
-export const GATE_V3_ABI_VERSION = 1;
+export const GATE_V3_ABI_VERSION = 2;
 
 /** v3 gate policy codes layered on top of the shared v1 gate codes. */
 export const GATE_V3_POLICY_ERROR_CODES = {
@@ -1396,6 +1597,7 @@ export class ShieldedV3Verifier {
       'lec_gate_v3_aux_alloc',
       'lec_gate_v3_aux_ptr',
       'verify_lecm3',
+      'verify_mint_note',
       'lec_gate_v3_input_count',
     ] as const) {
       if (typeof (ex as unknown as Record<string, unknown>)[fn] !== 'function') {
@@ -1459,6 +1661,28 @@ export class ShieldedV3Verifier {
   verifyLecm3(parsed: ParsedLecm3, genesisHash: Uint8Array): ShieldedV3GateResult {
     return this.verifyLecm3Raw(parsed.raw, genesisHash);
   }
+
+  /**
+   * Raw `verify_mint_note(len)` on an embedded 264 B `LECMA1` mint bundle (canonical
+   * parse + 7-point Groth16 check against the embedded pinned `vk_mint_v3`). The
+   * `ext_mint(...)` binding and asset/supply policy are enforced by the caller.
+   */
+  verifyMintNoteRaw(raw: Uint8Array): ShieldedV3GateResult {
+    if (raw.length === 0 || raw.length > LECMA1_EMBEDDED_MINT_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: 'BadArgument' };
+    }
+    this.wasmVerifyCalls += 1;
+    const ptr = this.exports.lec_gate_v3_alloc(raw.length) >>> 0;
+    if (ptr === 0) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: 'BadArgument' };
+    new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    const code = this.exports.verify_mint_note(raw.length);
+    return { ok: code === 0, code, tag: gateV3ErrorTag(code) };
+  }
+
+  /** Verify a parsed embedded mint bundle through the wasm gate (`verify_mint_note`). */
+  verifyMintNote(parsed: ParsedMintNote): ShieldedV3GateResult {
+    return this.verifyMintNoteRaw(parsed.raw);
+  }
 }
 
 /** Map a gate-v3 failure to the canonical fail-closed `LecError`. */
@@ -1503,6 +1727,7 @@ export function shieldedV3ParamsStatic() {
       lecma1_max_bytes: LECMA1_MAX_BYTES,
       lecs3_public_inputs: 10,
       lecm3_public_inputs: 6,
+      mint_bundle_bytes: LECMA1_EMBEDDED_MINT_BYTES,
       lecs3_magic: LECS3_MAGIC,
       lecm3_magic: LECM3_MAGIC,
       lecma1_magic: LECMA1_MAGIC,
@@ -1524,8 +1749,8 @@ export function shieldedV3ParamsStatic() {
     shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM.toString(),
     max_masp_assets: MAX_MASP_ASSETS,
     ext_transfer_null_hash: EXT_TRANSFER_NULL_HEX,
-    /** Phase 14B gate-v3 wasm has no generic embedded-mint verifier ⇒ fail-closed. */
-    lecma1_mint_bundle_verifier: false,
+    /** ABI 2 gate-v3 wasm exposes `verify_mint_note` (embedded 264 B `MintNoteCircuit` bundle). */
+    lecma1_mint_bundle_verifier: true,
     poseidon_tags: {
       cm_v3: POSEIDON_TAG_CM_V3,
       asset_v3: POSEIDON_TAG_ASSET_V3,

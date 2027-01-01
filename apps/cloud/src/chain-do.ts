@@ -256,6 +256,8 @@ import {
   checkLecm3FaucetPolicy,
   checkLecs3FeeBurnPolicy,
   checkLecs3StandalonePolicy,
+  checkLecma1CreateMintPolicy,
+  checkLecma1MintPolicy,
   classifyLecs3,
   computeLecm3Txid,
   computeLecs3Txid,
@@ -266,13 +268,17 @@ import {
   parseLecma1,
   parseLecm3,
   parseLecs3,
+  parseMintNoteBundle,
   shieldedV3ParamsStatic,
   validateLecma1Create,
+  verifyLecma1Signature,
   type Lecma1CreateValidation,
   type ParsedLecma1,
   type ParsedLecma1Create,
+  type ParsedLecma1Mint,
   type ParsedLecm3,
   type ParsedLecs3,
+  type ParsedMintNote,
 } from './shielded-v3';
 
 // ───────────────────────────── ChainDO structural types ─────────────────────────────
@@ -1355,7 +1361,23 @@ export type ParsedMaspItem =
       lecma1: ParsedLecma1;
       feeBundle?: ParsedLecs3;
       create?: Lecma1CreateValidation;
+      /** Embedded 264 B `MintNoteCircuit` bundle (CREATE has_mint=1 or MINT op 2). */
+      mint?: ParsedMintNote;
     };
+
+/**
+ * Phase 14F — Groth16 v3 proof weight of one parsed MASP v3 item. A `LECMA1 CREATE_ASSET`
+ * with `has_mint = 1` carries TWO proofs (fee-burn `LECS3` + embedded `MintNoteCircuit`);
+ * `LECMA1 MINT` carries one; `RENOUNCE_MINT` / `TRANSFER_OWNER` carry none.
+ */
+function maspItemProofWeight(item: ParsedMaspItem): number {
+  if (item.kind === 'lecs3' || item.kind === 'lecm3') return 1;
+  if (item.kind === 'lecma1') {
+    if (item.lecma1.op === LECMA1_OP_CREATE_ASSET) return item.mint ? 2 : 1;
+    if (item.lecma1.op === LECMA1_OP_MINT) return 1;
+  }
+  return 0;
+}
 
 export interface BlockCandidateInput {
   height: number;
@@ -2307,21 +2329,64 @@ export class ChainDO {
       const txidBytes = lecma1.txid;
       const txidHex = toHex(txidBytes);
       if (lecma1.op === LECMA1_OP_MINT) {
-        throw new LecError(
-          'E-1114',
-          'MINT_BUNDLE_VERIFIER_UNAVAILABLE: embedded MintNoteCircuit verification is not exposed by lec_groth16_gate_v3.wasm (Phase 14B) — MINT is fail-closed',
-          { httpStatus: 501 },
-        );
+        // Phase 14F — embedded MintNoteCircuit verification is wired (gate-v3 ABI 2
+        // `verify_mint_note`); cheap consensus policy runs here BEFORE the edge gate.
+        const body = lecma1.body as ParsedLecma1Mint;
+        const assetIdHex = toHex(body.assetId);
+        const asset = this.maspAssetRow(assetIdHex);
+        if (!asset) {
+          throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}… is not a registered MASP asset`);
+        }
+        if (asset.mint_authority_pk === null) {
+          throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+        }
+        if (body.amount <= 0n) {
+          throw new LecError('E-1103', 'AMOUNT_INVALID: MINT amount must be > 0');
+        }
+        if (body.amount > ASSET_MAX_SUPPLY_BASE) {
+          throw new LecError(
+            'E-1103',
+            `SUPPLY_INVALID: MINT amount exceeds ASSET_MAX_SUPPLY_BASE (${ASSET_MAX_SUPPLY_BASE.toString()})`,
+          );
+        }
+        const mint = parseMintNoteBundle(body.mintBundle);
+        checkLecma1MintPolicy(mint, {
+          genesisHash: fromHex(meta.genesis_hash),
+          chainIdHash: lecma1.chainIdHash,
+          networkId: lecma1.networkId,
+          expiryHeight: lecma1.expiryHeight,
+          assetId: body.assetId,
+          amount: body.amount,
+        });
+        const supply = BigInt(asset.total_supply_u64);
+        const maxSupply = BigInt(asset.max_supply_u64);
+        if (supply + body.amount > maxSupply) {
+          throw new LecError(
+            'E-1103',
+            `MAX_SUPPLY_EXCEEDED: total_supply ${supply.toString()} + amount ${body.amount.toString()} > max_supply ${maxSupply.toString()}`,
+          );
+        }
+        if (supply + body.amount > ASSET_MAX_SUPPLY_BASE) {
+          throw new LecError('E-1103', 'MAX_SUPPLY_EXCEEDED: total supply would exceed ASSET_MAX_SUPPLY_BASE');
+        }
+        this.assertMaspSpendFresh([], [...mint.cmOut], txidHex, opts.now);
+        return { kind: 'lecma1', txidHex, txidBytes, lecma1, mint };
       }
       if (lecma1.op === LECMA1_OP_CREATE_ASSET) {
         const body = lecma1.body as ParsedLecma1Create;
         const val = validateLecma1Create(lecma1);
+        let mint: ParsedMintNote | undefined;
         if (body.hasMint) {
-          throw new LecError(
-            'E-1114',
-            'MINT_BUNDLE_VERIFIER_UNAVAILABLE: embedded MintNoteCircuit verification is not exposed by lec_groth16_gate_v3.wasm (Phase 14B) — create-with-initial-supply is fail-closed',
-            { httpStatus: 501 },
-          );
+          if (!body.mintBundle) {
+            throw new LecError('E-1103', 'MASP_V3_WIRE: has_mint = 1 requires a 264 B mint bundle');
+          }
+          mint = parseMintNoteBundle(body.mintBundle);
+          checkLecma1CreateMintPolicy(mint, {
+            genesisHash: fromHex(meta.genesis_hash),
+            createDigest: val.createDigest,
+            assetId: val.assetId,
+            initialSupply: body.initialSupply,
+          });
         }
         if (this.maspAssetCount() >= MAX_MASP_ASSETS) {
           throw new LecError('E-1120', `ASSET_CAP_REACHED: MAX_MASP_ASSETS = ${MAX_MASP_ASSETS}`, { httpStatus: 429 });
@@ -2381,8 +2446,13 @@ export class ChainDO {
             { httpStatus: 409 },
           );
         }
-        this.assertMaspSpendFresh(feeBundle.spendNullifiers, feeBundle.outputCms, txidHex, opts.now);
-        return { kind: 'lecma1', txidHex, txidBytes, lecma1, feeBundle, create: val };
+        this.assertMaspSpendFresh(
+          feeBundle.spendNullifiers,
+          mint ? [...feeBundle.outputCms, ...mint.cmOut] : feeBundle.outputCms,
+          txidHex,
+          opts.now,
+        );
+        return { kind: 'lecma1', txidHex, txidBytes, lecma1, feeBundle, create: val, ...(mint ? { mint } : {}) };
       }
       // RENOUNCE_MINT / TRANSFER_OWNER
       const assetIdHex = toHex((lecma1.body as { assetId: Uint8Array }).assetId);
@@ -2577,6 +2647,7 @@ export class ChainDO {
       const needsSig =
         item.kind === 'lecma1' &&
         (item.lecma1.op === LECMA1_OP_CREATE_ASSET ||
+          item.lecma1.op === LECMA1_OP_MINT ||
           item.lecma1.op === LECMA1_OP_RENOUNCE_MINT ||
           item.lecma1.op === LECMA1_OP_TRANSFER_OWNER);
       if (needsSig && opts.sigVerified !== true) {
@@ -2612,8 +2683,11 @@ export class ChainDO {
           ? item.lecs3.outputCms
           : item.kind === 'lecm3'
             ? [...item.lecm3.cmOut]
-            : item.kind === 'lecma1' && item.feeBundle
-              ? item.feeBundle.outputCms
+            : item.kind === 'lecma1'
+              ? [
+                  ...(item.feeBundle ? item.feeBundle.outputCms : []),
+                  ...(item.mint ? [...item.mint.cmOut] : []),
+                ]
               : [];
       for (const cm of cms) {
         this.sql.exec(
@@ -2806,6 +2880,8 @@ export class ChainDO {
           const body = lm.body as ParsedLecma1Create;
           const val = m.create!;
           const fb = m.feeBundle!;
+          const mint = m.mint;
+          const initialSupply = body.hasMint ? Number(body.initialSupply) : 0;
           for (const nf of fb.spendNullifiers) insertNf(nf, m.txidHex);
           // 1) 5 LEC fee burn (native LEC, atomic with the create).
           this.sql.exec(
@@ -2819,12 +2895,13 @@ export class ChainDO {
             ctx.now,
           );
           poolFlow(m.txidHex, LEC_HEX, -FEE_BURN_LEM, 'create_fee');
-          // 2) asset registry + value pool rows.
+          // 2) asset registry + value pool rows (initial_supply lands straight in the pool
+          //    only through a verified embedded MintNoteCircuit bundle).
           this.sql.exec(
             `INSERT INTO masp_assets (asset_id_hex, asset_tag_hex, name, symbol, symbol_lc, decimals, max_supply_u64,
                initial_supply_u64, total_supply_u64, minted_total_u64, burned_total_u64, description, icon_mime, icon_sha256,
                mint_authority_pk, metadata_mutable, creator_ot_pk, creation_salt, metadata_hash, created_height, create_digest, txid, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
             val.assetIdHex,
             val.assetTagHex,
             val.name,
@@ -2832,6 +2909,9 @@ export class ChainDO {
             val.symbol.toLowerCase(),
             body.decimals,
             Number(body.maxSupply),
+            initialSupply,
+            initialSupply,
+            initialSupply,
             val.description,
             body.iconMime === 1 ? 'image/png' : body.iconMime === 2 ? 'image/webp' : '',
             body.iconMime === 0 ? null : val.iconSha256Hex,
@@ -2847,13 +2927,28 @@ export class ChainDO {
           );
           this.sql.exec(
             `INSERT INTO masp_value_pools (asset_id_hex, asset_tag_hex, kind, shielded_supply, max_supply, total_shielded_in, total_unshielded_out, updated_height)
-             VALUES (?1, ?2, 'token', 0, ?3, 0, 0, ?4)`,
+             VALUES (?1, ?2, 'token', ?3, ?4, ?5, 0, ?6)`,
             val.assetIdHex,
             val.assetTagHex,
+            initialSupply,
             Number(body.maxSupply),
+            initialSupply,
             ctx.height,
           );
           snapshotPoolUndo(val.assetIdHex, true);
+          if (mint) {
+            this.sql.exec(
+              `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'create', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              val.assetIdHex,
+              initialSupply,
+              ctx.now,
+            );
+            poolFlow(m.txidHex, val.assetIdHex, body.initialSupply, 'create_mint');
+          }
           this.sql.exec(
             `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'create', ?2, ?3, ?4)`,
             m.txidHex,
@@ -2861,7 +2956,47 @@ export class ChainDO {
             toBlob(lm.raw),
             ctx.now,
           );
-          dropPending(m.txidHex, fb.outputCms);
+          dropPending(m.txidHex, [...fb.outputCms, ...(mint ? mint.cmOut : [])]);
+        } else if (lm.op === LECMA1_OP_MINT) {
+          const body = lm.body as ParsedLecma1Mint;
+          const mint = m.mint!;
+          const assetIdHex = toHex(body.assetId);
+          const pool = this.maspPoolRow(assetIdHex);
+          if (!pool) {
+            throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: value pool for ${assetIdHex.slice(0, 16)}… is missing`);
+          }
+          snapshotPoolUndo(assetIdHex, false);
+          this.sql.exec(
+            `UPDATE masp_value_pools SET shielded_supply = shielded_supply + ?1, total_shielded_in = total_shielded_in + ?1, updated_height = ?2
+             WHERE asset_id_hex = ?3`,
+            Number(body.amount),
+            ctx.height,
+            assetIdHex,
+          );
+          this.sql.exec(
+            `UPDATE masp_assets SET total_supply_u64 = total_supply_u64 + ?1, minted_total_u64 = minted_total_u64 + ?1 WHERE asset_id_hex = ?2`,
+            Number(body.amount),
+            assetIdHex,
+          );
+          this.sql.exec(
+            `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'mint', NULL, ?6)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(ctx.blockHashBytes),
+            assetIdHex,
+            Number(body.amount),
+            ctx.now,
+          );
+          poolFlow(m.txidHex, assetIdHex, body.amount, 'mint');
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'mint', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now,
+          );
+          dropPending(m.txidHex, mint.cmOut);
         } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
           const assetIdHex = toHex((lm.body as { assetId: Uint8Array }).assetId);
           this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
@@ -2938,6 +3073,21 @@ export class ChainDO {
     this.sql.exec(`DELETE FROM masp_mints WHERE height > ?1`, forkHeight);
     this.sql.exec(`DELETE FROM masp_voucher_nonces WHERE height > ?1`, forkHeight);
     this.sql.exec(`DELETE FROM masp_txs WHERE height > ?1`, forkHeight);
+    // Recompute asset supply counters from the surviving mint/burn journal: `LECMA1 MINT`
+    // bumps `masp_assets.total_supply_u64` / `minted_total_u64` and has no per-asset undo
+    // row (the pool undo restores `masp_value_pools`). Runs after the orphan mints/burns
+    // above are deleted, so a reorg restores `total_supply` byte-exactly.
+    this.sql.exec(
+      `UPDATE masp_assets SET
+         minted_total_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_mints
+           WHERE masp_mints.asset_id_hex = masp_assets.asset_id_hex AND kind IN ('create','mint')), 0),
+         burned_total_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_burns
+           WHERE masp_burns.asset_id_hex = masp_assets.asset_id_hex AND kind = 'burn'), 0),
+         total_supply_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_mints
+           WHERE masp_mints.asset_id_hex = masp_assets.asset_id_hex AND kind IN ('create','mint')), 0)
+           - COALESCE((SELECT SUM(amount_lem) FROM masp_burns
+           WHERE masp_burns.asset_id_hex = masp_assets.asset_id_hex AND kind = 'burn'), 0)`,
+    );
   }
 
   /** Purge the legacy mempool the first time a block at/after `SHIELDED_ONLY_HEIGHT` is admitted. */
@@ -5832,7 +5982,10 @@ export class ChainDO {
     }
     return {
       nfs: item.feeBundle ? [...item.feeBundle.spendNullifiers] : [],
-      cms: item.feeBundle ? [...item.feeBundle.outputCms] : [],
+      cms: [
+        ...(item.feeBundle ? [...item.feeBundle.outputCms] : []),
+        ...(item.mint ? [...item.mint.cmOut] : []),
+      ],
     };
   }
 
@@ -5877,6 +6030,7 @@ export class ChainDO {
     const out: string[] = [];
     const chosenNfs = new Set<string>();
     const chosenCms = new Set<string>();
+    let chosenProofWeight = 0;
     for (const r of rows) {
       if (out.length >= maxCount) break;
       const raw = toBytes(r.raw);
@@ -5888,6 +6042,10 @@ export class ChainDO {
         continue;
       }
       if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+      // Phase 14F — never offer a combination whose Groth16 proof weight exceeds the
+      // block budget (e.g. CREATE has_mint=1 = 2 proofs + any other proof).
+      const weight = maspItemProofWeight(item);
+      if (chosenProofWeight + weight > maxCount) continue;
       if (
         queryOne<{ txid_hex: string }>(
           this.sql,
@@ -5901,6 +6059,7 @@ export class ChainDO {
       if (nfs.some((nf) => chosenNfs.has(toHex(nf))) || cms.some((cm) => chosenCms.has(toHex(cm)))) continue;
       for (const nf of nfs) chosenNfs.add(toHex(nf));
       for (const cm of cms) chosenCms.add(toHex(cm));
+      chosenProofWeight += weight;
       out.push(toHex(raw));
     }
     return out;
@@ -6095,6 +6254,15 @@ export class ChainDO {
         throw new LecError('E-1103', `PROOF_NOT_VERIFIED: MASP v3 item ${i} has no edge gate-v3 attestation`);
       }
       parsedMasp.push(this.parseMaspItem(mi.bytes, { atHeight: candidate.height, now }));
+    }
+    // Phase 14F — block-level Groth16 v3 proof budget (≤ 2 proofs): an embedded
+    // `MintNoteCircuit` proof (CREATE has_mint=1 / MINT) counts as its own proof.
+    const maspProofWeight = parsedMasp.reduce((sum, it) => sum + maspItemProofWeight(it), 0);
+    if (maspProofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        'E-1115',
+        `BLOCK_CPU_BUDGET: block carries ${maspProofWeight} MASP v3 Groth16 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+      );
     }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError('E-1103', 'block hash/prevHash must be 32-byte hex');
@@ -6900,9 +7068,21 @@ export class ChainDO {
           for (let i = 0; i < 2; i++) {
             maspLeafRecords.push({ cm: m.lecm3.cmOut[i]!, cmFr: m.lecm3.cmOutFr[i]!, source: 'mint_v3', txid: m.txidBytes });
           }
-        } else if (m.kind === 'lecma1' && m.feeBundle) {
-          for (const a of m.feeBundle.actions) {
-            maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: 'masp_tx', txid: m.txidBytes });
+        } else if (m.kind === 'lecma1') {
+          if (m.feeBundle) {
+            for (const a of m.feeBundle.actions) {
+              maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: 'masp_tx', txid: m.txidBytes });
+            }
+          }
+          if (m.mint) {
+            for (let i = 0; i < 2; i++) {
+              maspLeafRecords.push({
+                cm: m.mint.cmOut[i]!,
+                cmFr: m.mint.cmOutFr[i]!,
+                source: 'mint_v3',
+                txid: m.txidBytes,
+              });
+            }
           }
         }
       }
@@ -10896,6 +11076,41 @@ export class ChainDO {
           });
           if (!verifiedQc.ok) {
             throw new LecError('E-1103', `QC_INVALID: ${verifiedQc.reason ?? 'quorum not met'} (${verifiedQc.count}/${verifiedQc.required})`);
+          }
+        }
+        // Phase 14F — defense in depth: re-verify the LECMA1 Ed25519 authority signature
+        // of every MASP v3 item at admission time against the CURRENT on-chain state
+        // (`mint_authority_pk` for MINT/RENOUNCE/TRANSFER, `creator_ot_pk` for CREATE).
+        // Catches a stale pending MINT whose authority was renounced/transferred before
+        // the block was mined, and any miner-supplied LECMA1 that never passed the edge.
+        for (let i = 0; i < (c.masp_items ?? []).length; i++) {
+          const mi = c.masp_items![i]!;
+          if (typeof mi?.bytes_hex !== 'string') continue; // admitBlock rejects malformed below
+          let rawItem: Uint8Array;
+          try {
+            rawItem = fromHex(mi.bytes_hex);
+          } catch {
+            continue;
+          }
+          if (!hasLecma1Magic(rawItem)) continue;
+          const lm = parseLecma1(rawItem);
+          let signerPk: Uint8Array;
+          if (lm.op === LECMA1_OP_CREATE_ASSET) {
+            signerPk = (lm.body as ParsedLecma1Create).creatorOtPk;
+          } else {
+            const assetIdHex = toHex((lm.body as { assetId: Uint8Array }).assetId);
+            const asset = this.maspAssetRow(assetIdHex);
+            if (!asset) {
+              throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: masp_items[${i}] asset_id ${assetIdHex.slice(0, 16)}… is not registered`);
+            }
+            if (asset.mint_authority_pk === null) {
+              throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+            }
+            signerPk = fromHex(asset.mint_authority_pk);
+          }
+          const sig = await verifyLecma1Signature(lm, signerPk);
+          if (!sig.ok) {
+            throw new LecError('E-1103', `PROOF_INVALID: LECMA1 masp_items[${i}] ${sig.reason ?? 'authority signature invalid'}`);
           }
         }
         const result = this.admitBlock(

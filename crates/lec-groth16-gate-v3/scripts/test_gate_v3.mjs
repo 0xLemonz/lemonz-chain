@@ -46,11 +46,13 @@ const hexToBytes = (h) => Uint8Array.from(Buffer.from(h, 'hex'));
 check('zero_imports', imports.length === 0, JSON.stringify(imports));
 check('has_verify_lecs3', typeof ex.verify_lecs3 === 'function');
 check('has_verify_lecm3', typeof ex.verify_lecm3 === 'function');
+check('has_verify_mint_note', typeof ex.verify_mint_note === 'function');
 check('has_alias_lecs3', typeof ex.lec_gate_v3_verify_lecs3 === 'function');
 check('has_alias_lecm3', typeof ex.lec_gate_v3_verify_lecm3 === 'function');
+check('has_alias_mint_note', typeof ex.lec_gate_v3_verify_mint_note === 'function');
 check('has_alloc', typeof ex.lec_gate_v3_alloc === 'function');
 check('has_aux_alloc', typeof ex.lec_gate_v3_aux_alloc === 'function');
-check('abi_version_1', ex.lec_gate_v3_abi_version() === 1, String(ex.lec_gate_v3_abi_version()));
+check('abi_version_2', ex.lec_gate_v3_abi_version() === 2, String(ex.lec_gate_v3_abi_version()));
 check('input_count_slot0_10', ex.lec_gate_v3_input_count(0) === 10);
 check('input_count_slot1_6', ex.lec_gate_v3_input_count(1) === 6);
 check('input_count_bad', ex.lec_gate_v3_input_count(2) < 0);
@@ -196,6 +198,56 @@ for (const [label, mutate, expected] of [
   else check(`lecm3_${label}`, code === expected, String(code));
 }
 check('lecm3_truncated', verifyLecm3(lecm3.slice(0, 387), genesis) === -26);
+
+// ── embedded 264-byte LECMA1 mint bundle (MintNoteCircuit) ─────────────────────
+const verifyMintNote = (bundle) => {
+  if (!loadBundle(bundle)) return -14;
+  return ex.verify_mint_note(bundle.length);
+};
+const mintInputs = fixture('inputs_mint_v3_token.bin');
+const mintNote = new Uint8Array(264);
+mintNote.set(mintInputs.subarray(2 * 32, 2 * 32 + 8), 0); // pool_in u64le
+mintNote.set(fixture('proof_mint_v3_token.bin'), 8);
+mintNote.set(mintInputs.subarray(4 * 32, 5 * 32), 136); // cm_out_0
+mintNote.set(mintInputs.subarray(5 * 32, 6 * 32), 168); // cm_out_1
+mintNote.set(mintInputs.subarray(1 * 32, 2 * 32), 200); // asset_id
+mintNote.set(mintInputs.subarray(3 * 32, 4 * 32), 232); // ext_data_hash
+check('valid_mint_note_token', verifyMintNote(mintNote) === 0, String(verifyMintNote(mintNote)));
+check('mint_note_alias_ok', (() => { loadBundle(mintNote); return ex.lec_gate_v3_verify_mint_note(264) === 0; })());
+for (const pos of [0, 7, 8, 20, 70, 135, 136, 150, 167, 168, 199, 200, 220, 231, 232, 263]) {
+  const b = mintNote.slice();
+  b[pos] ^= 0x01;
+  const code = verifyMintNote(b);
+  check(`mint_note_flip_${pos}_rejected`, code < 0, String(code));
+}
+{
+  const b = mintNote.slice();
+  b.fill(0, 136, 168);
+  check('mint_note_zero_cm_rejected', verifyMintNote(b) < 0, String(verifyMintNote(b)));
+}
+{
+  const b = mintNote.slice();
+  const qLeMint = Uint8Array.from(Buffer.from('30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001', 'hex').reverse());
+  b.set(qLeMint, 136);
+  check('mint_note_non_canonical_cm', verifyMintNote(b) === -25, String(verifyMintNote(b)));
+}
+{
+  const b = mintNote.slice();
+  b[232 + 31] |= 0x20;
+  check('mint_note_ext_overflow_253', verifyMintNote(b) === -25, String(verifyMintNote(b)));
+}
+{
+  const b = mintNote.slice();
+  b.fill(0, 0, 8);
+  check('mint_note_pool_in_zero', verifyMintNote(b) === -22, String(verifyMintNote(b)));
+}
+check('mint_note_oversize_arg', verifyMintNote(new Uint8Array(265)) === -14);
+check('mint_note_truncated', verifyMintNote(mintNote.slice(0, 263)) === -26);
+check('mint_note_cross_proof_faucet', (() => {
+  const b = mintNote.slice();
+  b.set(fixture('proof_mint_v3_faucet.bin'), 8);
+  return verifyMintNote(b) === -12;
+})());
 check('alloc_bad_len_0', ex.lec_gate_v3_alloc(0) === 0);
 check('alloc_bad_len_513', ex.lec_gate_v3_alloc(513) === 0);
 check('aux_bad_len', ex.lec_gate_v3_aux_alloc(31) === 0);
@@ -215,8 +267,10 @@ const timeMs = (fn, iters) => {
 // warm the gate once (lazy embedded VK init + pairing precompute)
 check('warmup_lecs3', verifyLecs3(good) === 0);
 check('warmup_lecm3', verifyLecm3(lecm3, genesis) === 0);
+check('warmup_mint_note', verifyMintNote(mintNote) === 0);
 report.timings_ms.verify_lecs3 = timeMs(() => verifyLecs3(good), 40);
 report.timings_ms.verify_lecm3 = timeMs(() => verifyLecm3(lecm3, genesis), 40);
+report.timings_ms.verify_mint_note = timeMs(() => verifyMintNote(mintNote), 40);
 report.timings_ms.verify_lecs3_burn = timeMs(() => verifyLecs3(fixture('lecs3_k2_burn_sample.bin')), 20);
 
 report.failed_checks = failed;

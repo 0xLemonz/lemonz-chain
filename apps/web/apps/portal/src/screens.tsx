@@ -310,7 +310,7 @@ export const MASP_V3_PINS = {
   mintDomainId: 5_505_028,
   vk2V3Sha256: '03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315',
   vkMintV3Sha256: '66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f',
-  gateV3WasmSha256: 'a3d480b3fd524cf507cb8d215afc34376fac91441ac55956a2dbc355b0d860ed',
+  gateV3WasmSha256: 'bc2ccad1e7b618e8b45042eaa445b994408ac986b4fc0b55bc180b5faf474149',
   setupLabel: 'single-party testnet setup (NOT mainnet MPC ceremony)',
   lecs3Bytes: 420,
   lecm3Bytes: 388,

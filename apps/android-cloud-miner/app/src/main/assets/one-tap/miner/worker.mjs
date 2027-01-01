@@ -13,6 +13,7 @@ var BUNDLE_8_MAX_MEMO = 4096;
 var BUNDLE_2_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_2 * ACTION_V1_WIRE + BUNDLE_2_MAX_MEMO;
 var BUNDLE_8_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_8 * ACTION_V1_WIRE + BUNDLE_8_MAX_MEMO;
 var MAX_TX_BODY_BYTES = 32768;
+var MAX_MASP_PROOFS_PER_BLOCK = 2;
 var MAX_BLOCK_BYTES = 65536;
 var MAX_ACTION_WEIGHT = 8;
 var MAX_BUNDLES_PER_BLOCK = 2;
@@ -24,6 +25,7 @@ var PUBLIC_BLOCK_MAX_TXS = 8;
 var LECBLK2_MAGIC = "LECBLK2";
 var LECBLK3_MAGIC = "LECBLK3";
 var LECBLK4_MAGIC = "LECBLK4";
+var LECBLK5_MAGIC = "LECBLK5";
 var MAX_SUPPLY_LEM = 21000000n * 100000000n;
 var REQUESTS_LIMIT = 1e5;
 var ROWS_READ_LIMIT = 5e6;
@@ -46,7 +48,7 @@ var ALARM_BOOST_MAX_PER_DAY = 2880;
 var MINER_GUARD_CRON = "*/15 * * * *";
 var MAX_PROBES = 3;
 var PROBE_TIMEOUT_MS = 3e3;
-var MAX_WORK_RESPONSE_BYTES = 16 * 1024;
+var MAX_WORK_RESPONSE_BYTES = 32 * 1024;
 var PEER_SELECT_NOISE_WEIGHT = 0.35;
 var PEER_SELECT_EWMA_WEIGHT = 0.25;
 var LEASE_RATIO_BOTH_BOOST = 0.59;
@@ -77,7 +79,17 @@ var ERROR_HTTP_STATUS = {
   "E-1112": 413,
   "E-1113": 500,
   "E-1114": 503,
-  "E-1115": 409
+  "E-1115": 409,
+  "E-1116": 410,
+  "E-1117": 409,
+  "E-1118": 409,
+  "E-1119": 409,
+  "E-1120": 429,
+  "E-1121": 400,
+  "E-1122": 403,
+  "E-1123": 410,
+  "E-1124": 400,
+  "E-1125": 409
 };
 var ERROR_NAME = {
   "E-0404": "NOT_FOUND",
@@ -95,7 +107,17 @@ var ERROR_NAME = {
   "E-1112": "BUNDLE_WEIGHT_EXCEEDED",
   "E-1113": "ARCHIVE_CONFLICT",
   "E-1114": "VERIFIER_UNAVAILABLE",
-  "E-1115": "TURNSTILE_VIOLATION"
+  "E-1115": "TURNSTILE_VIOLATION",
+  "E-1116": "SHIELDED_ONLY_CHAIN",
+  "E-1117": "BATCH_FULL",
+  "E-1118": "BATCH_NOT_READY",
+  "E-1119": "BATCH_EXPIRED",
+  "E-1120": "ASSET_CAP_REACHED",
+  "E-1121": "ASSET_ID_INVALID",
+  "E-1122": "MINT_NOT_AUTHORIZED",
+  "E-1123": "LEGACY_SOURCE_FORBIDDEN",
+  "E-1124": "V3_NOT_ACTIVE",
+  "E-1125": "TURNSTILE_UNDERFLOW"
 };
 var LecError = class extends Error {
   lecCode;
@@ -998,6 +1020,484 @@ function parseShieldedMintRecord(bytes) {
   };
 }
 
+// src/tokens.ts
+var LECTK1_OP_CREATE = 1;
+var LECTK1_OP_MINT = 2;
+var LECTK1_OP_BURN = 3;
+var LECTK1_OP_TRANSFER = 4;
+var LECTK1_OP_FREEZE = 5;
+var LECTK1_OP_UNFREEZE = 6;
+var LECTK1_OP_UPDATE_METADATA = 7;
+var LECTK1_OP_LOCK_METADATA = 8;
+var LECTK1_OP_TRANSFER_OWNERSHIP = 9;
+var LECTK1_OP_RENOUNCE_AUTHORITY = 10;
+var LECTK1_SUBMIT_MAX_BYTES = 40 * 1024;
+var LEC_ASSET_ID_HEX = "00".repeat(32);
+var DEAD_PKH_HEX = "00".repeat(20);
+var MAX_ICON_STORE_BYTES = 4 * 1024 * 1024;
+var LECTK1_FLAG_METADATA_MUTABLE = 1 << 0;
+var LECTK1_FLAG_OFFICIAL_TESTNET = 1 << 1;
+var LECTK1_FLAG_FREEZABLE = 1 << 3;
+var LECTK1_OP_DOMAINS = {
+  [LECTK1_OP_CREATE]: "LEC_ASSET_CREATE_V1\0",
+  [LECTK1_OP_MINT]: "LEC_ASSET_MINT_V1\0",
+  [LECTK1_OP_BURN]: "LEC_ASSET_BURN_V1\0",
+  [LECTK1_OP_TRANSFER]: "LEC_ASSET_TRANSFER_V1\0",
+  [LECTK1_OP_FREEZE]: "LEC_ASSET_FREEZE_V1\0",
+  [LECTK1_OP_UNFREEZE]: "LEC_ASSET_FREEZE_V1\0",
+  [LECTK1_OP_UPDATE_METADATA]: "LEC_ASSET_META_V1\0",
+  [LECTK1_OP_LOCK_METADATA]: "LEC_ASSET_META_V1\0",
+  [LECTK1_OP_TRANSFER_OWNERSHIP]: "LEC_ASSET_OWNER_V1\0",
+  [LECTK1_OP_RENOUNCE_AUTHORITY]: "LEC_ASSET_RENOUNCE_V1\0"
+};
+var MAX_SAFE_BIGINT2 = BigInt(Number.MAX_SAFE_INTEGER);
+var utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+
+// src/shielded-v3.ts
+var SHIELDED_V3_CHAIN_ID = 84;
+var SHIELDED_V3_DOMAIN_ID = SHIELDED_V3_CHAIN_ID * 65536 + 3;
+var SHIELDED_V3_MINT_DOMAIN_ID = SHIELDED_V3_CHAIN_ID * 65536 + 4;
+var SHIELDED_V3_WIRE_VERSION = 1;
+var SHIELDED_V3_BUNDLE_KIND = 2;
+var LECS3_MAGIC = "LECS3";
+var LECM3_MAGIC = "LECM3";
+var LECMA1_MAGIC = "LECMA1";
+var LECS3_K2_BYTES = 420;
+var LECM3_BYTES = 388;
+var LECS3_MAX_BUNDLE_BYTES = 512;
+var LECM3_MAX_BUNDLE_BYTES = 512;
+var LECMA1_MAX_BYTES = 4096;
+var LECMA1_EMBEDDED_MINT_BYTES = 264;
+var LECS3_MAX_SUPPLY_LEM = 21000000n * 100000000n;
+var MAX_MASP_PROOFS_PER_BLOCK2 = 2;
+var ACTION_KIND_BURN = 1;
+var EXT_DATA_DOMAIN_V3 = "LEC_EXT_DATA_V3";
+var EXT_DATA_HASH_MASK2 = (1n << 253n) - 1n;
+var LECMA1_TXID_DOMAIN = "LEC_MASP_TXID_V1\0";
+var LECMA1_VERSION = 1;
+var LECMA1_OP_CREATE_ASSET = 1;
+var LECMA1_OP_MINT = 2;
+var LECMA1_OP_RENOUNCE_MINT = 3;
+var LECMA1_OP_TRANSFER_OWNER = 4;
+var LECMA1_OP_DOMAIN = {
+  [LECMA1_OP_CREATE_ASSET]: "LEC_MASP_CREATE_V3\0",
+  [LECMA1_OP_MINT]: "LEC_MASP_MINT_V3\0",
+  [LECMA1_OP_RENOUNCE_MINT]: "LEC_MASP_RENOUNCE_V3\0",
+  [LECMA1_OP_TRANSFER_OWNER]: "LEC_MASP_OWNER_V3\0"
+};
+var LECMA1_OP_NAMES = {
+  [LECMA1_OP_CREATE_ASSET]: "CREATE_ASSET",
+  [LECMA1_OP_MINT]: "MINT",
+  [LECMA1_OP_RENOUNCE_MINT]: "RENOUNCE_MINT",
+  [LECMA1_OP_TRANSFER_OWNER]: "TRANSFER_OWNER"
+};
+function readU64LE4(bytes, off) {
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
+  return v;
+}
+function writeU64LE(out, off, v) {
+  let x = v;
+  for (let i = 0; i < 8; i++) {
+    out[off + i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+}
+function readU32LE3(bytes, off) {
+  return (bytes[off] | bytes[off + 1] << 8 | bytes[off + 2] << 16 | bytes[off + 3] << 24) >>> 0;
+}
+function readU16LE(bytes, off) {
+  return bytes[off] | bytes[off + 1] << 8;
+}
+function u64leBytes(v) {
+  const out = new Uint8Array(8);
+  writeU64LE(out, 0, v);
+  return out;
+}
+function leBytesToBigIntUnsigned(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) v = v << 8n | BigInt(bytes[i]);
+  return v;
+}
+function concat(parts) {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+function ascii(s) {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 255;
+  return out;
+}
+function hasMagic(bytes, magic) {
+  if (bytes.length < magic.length) return false;
+  for (let i = 0; i < magic.length; i++) if (bytes[i] !== magic.charCodeAt(i)) return false;
+  return true;
+}
+function hasLecs3Magic(bytes) {
+  return hasMagic(bytes, LECS3_MAGIC);
+}
+function hasLecm3Magic(bytes) {
+  return hasMagic(bytes, LECM3_MAGIC);
+}
+function hasLecma1Magic(bytes) {
+  return hasMagic(bytes, LECMA1_MAGIC);
+}
+function parseCanonicalFr(bytes, label) {
+  const v = le32ToFrCanonical(bytes);
+  if (v === null) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: ${label} is not a canonical BN254 Fr element (< q required)`);
+  }
+  return v;
+}
+function extDataPreimageV3(args) {
+  if (args.assetId.length !== 32) throw new Error("asset_id must be 32 B");
+  const fee = args.feeLem ?? 0n;
+  for (const v of [args.poolOut, fee, args.deadlineHeight]) {
+    if (v < 0n || v > 0xffffffffffffffffn) throw new Error("u64 out of range");
+  }
+  const out = new Uint8Array(15 + 3 + 32 + 8 + 8 + 8);
+  out.set(ascii(EXT_DATA_DOMAIN_V3), 0);
+  out[15] = 1;
+  out[16] = SHIELDED_V3_CHAIN_ID;
+  out[17] = args.actionKind & 255;
+  out.set(args.assetId, 18);
+  out.set(u64leBytes(args.poolOut), 50);
+  out.set(u64leBytes(fee), 58);
+  out.set(u64leBytes(args.deadlineHeight), 66);
+  return out;
+}
+function computeExtDataHashV3(args) {
+  return leBytesToBigIntUnsigned(sha256(extDataPreimageV3(args))) & EXT_DATA_HASH_MASK2;
+}
+function computeBurnExtHashV3(assetId, poolOut, deadlineHeight) {
+  return computeExtDataHashV3({
+    actionKind: ACTION_KIND_BURN,
+    assetId,
+    poolOut,
+    deadlineHeight
+  });
+}
+function domainPrefixed(domain, bodies) {
+  return concat([ascii(domain), ...bodies]);
+}
+function sha256Domain(domain, bodies) {
+  return sha256(domainPrefixed(domain, bodies));
+}
+function parseLecs3(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "MASP_V3_WIRE: bundle must be bytes");
+  if (bytes.length > LECS3_MAX_BUNDLE_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECS3 bundle ${bytes.length} B exceeds ${LECS3_MAX_BUNDLE_BYTES} B`);
+  }
+  if (bytes.length !== LECS3_K2_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECS3 bundle length ${bytes.length} B != ${LECS3_K2_BYTES} B (WIRE_LEN_INVALID)`);
+  }
+  if (!hasLecs3Magic(bytes)) throw new LecError("E-1103", "MASP_V3_WIRE: invalid magic, expected LECS3");
+  const wireVersion = bytes[5];
+  if (wireVersion !== SHIELDED_V3_WIRE_VERSION) {
+    throw new LecError("E-1109", `MASP_V3_WIRE: wire version ${wireVersion} != supported ${SHIELDED_V3_WIRE_VERSION}`);
+  }
+  if (bytes[6] !== SHIELDED_V3_BUNDLE_KIND) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: bundle kind ${bytes[6]} != 2 (K=2 only in v3)`);
+  }
+  if (bytes[7] !== 0) throw new LecError("E-1103", `MASP_V3_WIRE: reserved flags byte must be 0, got ${bytes[7]}`);
+  const declared = readU32LE3(bytes, 416);
+  if (declared !== LECS3_K2_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: total_len trailer ${declared} != ${LECS3_K2_BYTES}`);
+  }
+  const feeLem = readU64LE4(bytes, 8);
+  const proof = bytes.slice(16, 144);
+  const actions = [];
+  const spendNullifiers = [];
+  const outputCms = [];
+  for (let i = 0; i < 2; i++) {
+    const off = 144 + i * 96;
+    const anchor = bytes.slice(off, off + 32);
+    const nf = bytes.slice(off + 32, off + 64);
+    const cmOut = bytes.slice(off + 64, off + 96);
+    const anchorFr = parseCanonicalFr(anchor, `action[${i}].anchor`);
+    const nfFr = parseCanonicalFr(nf, `action[${i}].nf`);
+    const cmOutFr = parseCanonicalFr(cmOut, `action[${i}].cm_out`);
+    const isDummy = nfFr === 0n;
+    actions[i] = { anchor, nf, cmOut, anchorFr, nfFr, cmOutFr, isDummy };
+    if (!isDummy) spendNullifiers.push(nf);
+    outputCms.push(cmOut);
+  }
+  const assetId = bytes.slice(336, 368);
+  const assetIdFr = parseCanonicalFr(assetId, "asset_id");
+  const poolOut = readU64LE4(bytes, 368);
+  const deadlineHeight = readU64LE4(bytes, 376);
+  const extDataHashBytes = bytes.slice(384, 416);
+  if ((extDataHashBytes[31] & 224) !== 0) {
+    throw new LecError("E-1103", "MASP_V3_WIRE: NON_CANONICAL ext_data_hash must be < 2^253 (top 3 bits of byte 31 zero)");
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, "ext_data_hash");
+  const publicInputs = new Uint8Array(10 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_DOMAIN_ID)), 0);
+  for (let i = 0; i < 2; i++) {
+    const a = actions[i];
+    publicInputs.set(a.anchor, (1 + 3 * i) * 32);
+    publicInputs.set(a.nf, (2 + 3 * i) * 32);
+    publicInputs.set(a.cmOut, (3 + 3 * i) * 32);
+  }
+  const burnExt = computeBurnExtHashV3(assetId, poolOut, deadlineHeight);
+  if (poolOut === 0n) {
+    publicInputs.set(new Uint8Array(32), 7 * 32);
+  } else if (extDataHash === burnExt) {
+    publicInputs.set(assetId, 7 * 32);
+  } else {
+    publicInputs.set(new Uint8Array(32), 7 * 32);
+  }
+  publicInputs.set(frToLe32(poolOut), 8 * 32);
+  publicInputs.set(extDataHashBytes, 9 * 32);
+  return {
+    version: 3,
+    raw: bytes,
+    wireVersion,
+    bundleKind: 2,
+    feeLem,
+    proof,
+    actions,
+    assetId,
+    assetIdFr,
+    poolOut,
+    deadlineHeight,
+    extDataHash,
+    extDataHashBytes,
+    spendNullifiers,
+    outputCms,
+    publicInputs
+  };
+}
+function parseLecm3(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "MASP_V3_WIRE: bundle must be bytes");
+  if (bytes.length > LECM3_MAX_BUNDLE_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECM3 bundle ${bytes.length} B exceeds ${LECM3_MAX_BUNDLE_BYTES} B`);
+  }
+  if (bytes.length !== LECM3_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 bundle length ${bytes.length} B != ${LECM3_BYTES} B`);
+  }
+  if (!hasLecm3Magic(bytes)) throw new LecError("E-1103", "MASP_V3_WIRE: invalid magic, expected LECM3");
+  if (bytes[5] !== SHIELDED_V3_WIRE_VERSION) {
+    throw new LecError("E-1109", `MASP_V3_WIRE: LECM3 wire version ${bytes[5]} != ${SHIELDED_V3_WIRE_VERSION}`);
+  }
+  if (bytes[6] !== SHIELDED_V3_BUNDLE_KIND) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 bundle kind ${bytes[6]} != 2`);
+  }
+  if (bytes[7] !== 0) throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 reserved flags must be 0, got ${bytes[7]}`);
+  const declared = readU32LE3(bytes, 384);
+  if (declared !== LECM3_BYTES) throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 total_len ${declared} != ${LECM3_BYTES}`);
+  const poolIn = readU64LE4(bytes, 8);
+  const proof = bytes.slice(16, 144);
+  const cm0 = bytes.slice(144, 176);
+  const cm1 = bytes.slice(176, 208);
+  const cmOutFr = [
+    parseCanonicalFr(cm0, "cm_out_0"),
+    parseCanonicalFr(cm1, "cm_out_1")
+  ];
+  const assetId = bytes.slice(208, 240);
+  parseCanonicalFr(assetId, "asset_id");
+  const extDataHashBytes = bytes.slice(240, 272);
+  if ((extDataHashBytes[31] & 224) !== 0) {
+    throw new LecError("E-1103", "MASP_V3_WIRE: NON_CANONICAL LECM3 ext_data_hash must be < 2^253");
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, "ext_data_hash");
+  const nonce = readU64LE4(bytes, 272);
+  const expiryHeight = readU64LE4(bytes, 280);
+  const faucetPk = bytes.slice(288, 320);
+  const voucherSig = bytes.slice(320, 384);
+  const publicInputs = new Uint8Array(6 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_MINT_DOMAIN_ID)), 0);
+  publicInputs.set(new Uint8Array(32), 32);
+  publicInputs.set(frToLe32(poolIn), 64);
+  publicInputs.set(extDataHashBytes, 96);
+  publicInputs.set(cm0, 128);
+  publicInputs.set(cm1, 160);
+  return {
+    version: 3,
+    raw: bytes,
+    wireVersion: 1,
+    bundleKind: 2,
+    poolIn,
+    proof,
+    cmOut: [cm0, cm1],
+    cmOutFr,
+    assetId,
+    extDataHash,
+    extDataHashBytes,
+    nonce,
+    expiryHeight,
+    faucetPk,
+    voucherSig,
+    publicInputs
+  };
+}
+var LECMA1_HEADER_BYTES = 58;
+var LECMA1_SIG_BYTES = 64;
+var LECMA1_TRAILER_BYTES = 4;
+function parseLecma1(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECMA1_WIRE: tx must be bytes");
+  if (bytes.length > LECMA1_MAX_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECMA1 tx ${bytes.length} B exceeds ${LECMA1_MAX_BYTES} B`);
+  }
+  const minLen = LECMA1_HEADER_BYTES + LECMA1_SIG_BYTES + LECMA1_TRAILER_BYTES;
+  if (bytes.length < minLen) throw new LecError("E-1103", `LECMA1_WIRE: tx truncated (${bytes.length} B < ${minLen} B)`);
+  if (!hasLecma1Magic(bytes)) throw new LecError("E-1103", "LECMA1_WIRE: invalid magic, expected LECMA1");
+  const version = bytes[6];
+  if (version !== LECMA1_VERSION) throw new LecError("E-1109", `LECMA1_WIRE: version ${version} != ${LECMA1_VERSION}`);
+  const op = bytes[7];
+  if (!LECMA1_OP_DOMAIN[op]) throw new LecError("E-1103", `LECMA1_WIRE: unknown op ${op}`);
+  if (bytes[8] !== 0) throw new LecError("E-1103", `LECMA1_WIRE: reserved byte must be 0, got ${bytes[8]}`);
+  const declared = readU32LE3(bytes, bytes.length - 4);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `LECMA1_WIRE: total_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  const chainIdHash = bytes.slice(9, 17);
+  const genesisHash = bytes.slice(17, 49);
+  const networkId = bytes[49];
+  const expiryHeight = readU64LE4(bytes, 50);
+  const canonicalEnd = bytes.length - LECMA1_SIG_BYTES - LECMA1_TRAILER_BYTES;
+  const canonicalBytes = bytes.slice(0, canonicalEnd);
+  const signature = bytes.slice(canonicalEnd, canonicalEnd + LECMA1_SIG_BYTES);
+  let cursor = LECMA1_HEADER_BYTES;
+  const bodyEnd = canonicalEnd;
+  const need = (n, label) => {
+    if (cursor + n > bodyEnd) throw new LecError("E-1103", `LECMA1_WIRE: op body truncated at ${label}`);
+  };
+  let body;
+  if (op === LECMA1_OP_CREATE_ASSET) {
+    need(32 + 32 + 8, "creator");
+    const creatorOtPk = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const creationSalt = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const nonce = readU64LE4(bytes, cursor);
+    cursor += 8;
+    need(1, "name_len");
+    const nameLen = bytes[cursor++];
+    need(nameLen, "name");
+    const nameBytes = bytes.slice(cursor, cursor + nameLen);
+    cursor += nameLen;
+    need(1, "symbol_len");
+    const symbolLen = bytes[cursor++];
+    need(symbolLen, "symbol");
+    const symbolBytes = bytes.slice(cursor, cursor + symbolLen);
+    cursor += symbolLen;
+    need(1 + 1 + 8 + 8, "decimals/flags/supplies");
+    const decimals = bytes[cursor++];
+    const flags = bytes[cursor++];
+    const initialSupply = readU64LE4(bytes, cursor);
+    cursor += 8;
+    const maxSupply = readU64LE4(bytes, cursor);
+    cursor += 8;
+    need(1 + 32, "icon");
+    const iconMime = bytes[cursor++];
+    const iconSha256 = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    need(2, "desc_len");
+    const descLen = readU16LE(bytes, cursor);
+    cursor += 2;
+    need(descLen, "description");
+    const descriptionBytes = bytes.slice(cursor, cursor + descLen);
+    cursor += descLen;
+    need(4, "fee_bundle_len");
+    const feeLen = readU32LE3(bytes, cursor);
+    cursor += 4;
+    if (feeLen !== LECS3_K2_BYTES) {
+      throw new LecError("E-1103", `LECMA1_WIRE: fee_bundle_len ${feeLen} != ${LECS3_K2_BYTES}`);
+    }
+    need(feeLen, "fee_bundle");
+    const feeBundle = bytes.slice(cursor, cursor + feeLen);
+    cursor += feeLen;
+    need(1, "has_mint");
+    const hasMint = bytes[cursor++] !== 0;
+    let mintBundle = null;
+    if (hasMint) {
+      need(4, "mint_bundle_len");
+      const mLen = readU32LE3(bytes, cursor);
+      cursor += 4;
+      if (mLen !== LECMA1_EMBEDDED_MINT_BYTES) {
+        throw new LecError("E-1103", `LECMA1_WIRE: mint_bundle_len ${mLen} != ${LECMA1_EMBEDDED_MINT_BYTES}`);
+      }
+      need(mLen, "mint_bundle");
+      mintBundle = bytes.slice(cursor, cursor + mLen);
+      cursor += mLen;
+    }
+    body = {
+      creatorOtPk,
+      creationSalt,
+      nonce,
+      nameBytes,
+      symbolBytes,
+      decimals,
+      flags,
+      initialSupply,
+      maxSupply,
+      iconMime,
+      iconSha256,
+      descriptionBytes,
+      feeBundle,
+      hasMint,
+      mintBundle
+    };
+  } else if (op === LECMA1_OP_MINT) {
+    need(32 + 8, "mint body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const amount = readU64LE4(bytes, cursor);
+    cursor += 8;
+    need(4, "mint_bundle_len");
+    const mLen = readU32LE3(bytes, cursor);
+    cursor += 4;
+    if (mLen !== LECMA1_EMBEDDED_MINT_BYTES) {
+      throw new LecError("E-1103", `LECMA1_WIRE: mint_bundle_len ${mLen} != ${LECMA1_EMBEDDED_MINT_BYTES}`);
+    }
+    need(mLen, "mint_bundle");
+    const mintBundle = bytes.slice(cursor, cursor + mLen);
+    cursor += mLen;
+    body = { assetId, amount, mintBundle };
+  } else if (op === LECMA1_OP_RENOUNCE_MINT) {
+    need(32, "renounce body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    body = { assetId };
+  } else {
+    need(64, "transfer_owner body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const newOwnerPk = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    body = { assetId, newOwnerPk };
+  }
+  if (cursor !== bodyEnd) {
+    throw new LecError("E-1103", `LECMA1_WIRE: ${bodyEnd - cursor} trailing byte(s) after the op body`);
+  }
+  const opDomain = LECMA1_OP_DOMAIN[op];
+  const signingDigest = sha256Domain(opDomain, [canonicalBytes]);
+  const txid = sha256Domain(LECMA1_TXID_DOMAIN, [ascii(opDomain), canonicalBytes]);
+  return {
+    version,
+    op,
+    opName: LECMA1_OP_NAMES[op],
+    chainIdHash,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    body,
+    signature,
+    canonicalBytes,
+    signingDigest,
+    txid,
+    raw: bytes
+  };
+}
+
 // src/light-pow.ts
 var CLOUD_HEADER_BYTES = 316;
 var CLOUD_HEADER_PREFIX_BYTES = 308;
@@ -1019,13 +1519,13 @@ function isU8(v) {
 function isU16(v) {
   return Number.isInteger(v) && v >= 0 && v <= 65535;
 }
-function writeU64LE(dv, off, v) {
+function writeU64LE2(dv, off, v) {
   dv.setUint32(off, Number(v & 0xffffffffn), true);
   dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
 }
 function u64ToLE(v) {
   const out = new Uint8Array(8);
-  writeU64LE(new DataView(out.buffer), 0, v);
+  writeU64LE2(new DataView(out.buffer), 0, v);
   return out;
 }
 function assertBytes32(v, name) {
@@ -1055,11 +1555,11 @@ function encodeLightPowHeader(h) {
   let o = 0;
   out[o++] = h.version;
   out[o++] = h.networkId;
-  writeU64LE(dv, o, h.height);
+  writeU64LE2(dv, o, h.height);
   o += 8;
   out.set(h.prevHash, o);
   o += 32;
-  writeU64LE(dv, o, h.timestamp);
+  writeU64LE2(dv, o, h.timestamp);
   o += 8;
   out.set(h.noteRoot, o);
   o += 32;
@@ -1071,11 +1571,11 @@ function encodeLightPowHeader(h) {
   o += 32;
   out.set(h.validatorSetRoot, o);
   o += 32;
-  writeU64LE(dv, o, h.noteTreeSize);
+  writeU64LE2(dv, o, h.noteTreeSize);
   o += 8;
-  writeU64LE(dv, o, h.nullifierTreeSize);
+  writeU64LE2(dv, o, h.nullifierTreeSize);
   o += 8;
-  writeU64LE(dv, o, h.feeStep);
+  writeU64LE2(dv, o, h.feeStep);
   o += 8;
   dv.setUint16(o, h.circuitVersion, true);
   o += 2;
@@ -1083,9 +1583,9 @@ function encodeLightPowHeader(h) {
   o += 32;
   out.set(h.payoutAddrHash, o);
   o += 32;
-  writeU64LE(dv, o, h.target);
+  writeU64LE2(dv, o, h.target);
   o += 8;
-  writeU64LE(dv, o, h.nonce);
+  writeU64LE2(dv, o, h.nonce);
   o += 8;
   if (o !== CLOUD_HEADER_BYTES) throw new Error(`header encoder drift: ${o} != ${CLOUD_HEADER_BYTES}`);
   return out;
@@ -1119,15 +1619,18 @@ function bytesToBigIntBE(bytes) {
 }
 var BODY_ROOT_DOMAIN = "LEC_BODY_ROOT_V1";
 var BODY_ROOT_DOMAIN_V2 = "LEC_BODY_ROOT_V2";
+var BODY_ROOT_DOMAIN_V3 = "LEC_BODY_ROOT_V3";
 function u32le(n) {
   if (!Number.isInteger(n) || n < 0 || n > 4294967295) throw new Error(`u32le: out of range ${n}`);
   const out = new Uint8Array(4);
   new DataView(out.buffer).setUint32(0, n, true);
   return out;
 }
-function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
+function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = [], maspItems = []) {
+  const hasMasp = maspItems.length > 0;
   const hasMints = shieldedMints.length > 0;
-  const h = new Blake3Hasher().update(utf8Encode(hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN));
+  const domain = hasMasp ? BODY_ROOT_DOMAIN_V3 : hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN;
+  const h = new Blake3Hasher().update(utf8Encode(domain));
   const writeSection = (items) => {
     h.update(u32le(items.length));
     for (const item of items) {
@@ -1139,18 +1642,64 @@ function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shielded
   writeSection(bundles);
   writeSection(publicTxs);
   writeSection(shieldedBundles);
-  if (hasMints) writeSection(shieldedMints);
+  if (hasMasp) {
+    writeSection(shieldedMints);
+    writeSection(maspItems);
+  } else if (hasMints) {
+    writeSection(shieldedMints);
+  }
   return h.finalize(32);
 }
-function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
-  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints));
+function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = [], maspItems = []) {
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints, maspItems));
 }
 var EMPTY_BODY_ROOT_HEX = computeBodyRootHex([], [], []);
 var MAGIC_BYTES = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V4 = Array.from(LECBLK4_MAGIC, (c) => c.charCodeAt(0));
-function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
+var MAGIC_BYTES_V5 = Array.from(LECBLK5_MAGIC, (c) => c.charCodeAt(0));
+function encodeBlockWire(header, bundles, publicTxs = [], shieldedBundles = [], shieldedMints = [], maspItems = []) {
+  if (maspItems.length > 0) {
+    if (bundles.length > 0 || publicTxs.length > 0 || shieldedBundles.length > 0 || shieldedMints.length > 0) {
+      throw new LecError("E-1103", "BLOCK_WIRE: LECBLK5 carries MASP v3 items only (no legacy sections)");
+    }
+    if (maspItems.length > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        "E-1115",
+        `BLOCK_CPU_BUDGET: block carries ${maspItems.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`
+      );
+    }
+    for (const it of maspItems) {
+      if (it.length > LECMA1_MAX_BYTES) {
+        throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: masp item is ${it.length} B > ${LECMA1_MAX_BYTES} B`);
+      }
+      if (hasLecs3Magic(it)) parseLecs3(it);
+      else if (hasLecm3Magic(it)) parseLecm3(it);
+      else if (hasLecma1Magic(it)) parseLecma1(it);
+      else throw new LecError("E-1103", "BLOCK_WIRE: masp item has an unknown magic");
+    }
+    const headerBytes5 = encodeLightPowHeader(header);
+    let total5 = CLOUD_BLOCK_MIN_BYTES;
+    for (const it of maspItems) total5 += 4 + it.length;
+    if (total5 > MAX_BLOCK_BYTES) {
+      throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: block is ${total5} B > ${MAX_BLOCK_BYTES} B`);
+    }
+    const out5 = new Uint8Array(total5);
+    out5.set(MAGIC_BYTES_V5, 0);
+    out5.set(headerBytes5, CLOUD_BLOCK_MAGIC_BYTES);
+    let o5 = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
+    out5[o5++] = maspItems.length;
+    const dv5 = new DataView(out5.buffer);
+    for (const it of maspItems) {
+      dv5.setUint32(o5, it.length, true);
+      o5 += 4;
+      out5.set(it, o5);
+      o5 += it.length;
+    }
+    dv5.setUint32(o5, total5, true);
+    return out5;
+  }
   if (bundles.length > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
       "E-1112",
@@ -2168,6 +2717,34 @@ function parseWorkBody(body, nowSec, pins) {
       if (out.length > 0) pendingShieldedMints = out;
     }
   }
+  let pendingMasp;
+  if (pend !== null && typeof pend === "object" && !Array.isArray(pend)) {
+    const arr = pend.masp_hex;
+    if (Array.isArray(arr)) {
+      const out = [];
+      for (const item of arr.slice(0, 16)) {
+        if (out.length >= MAX_MASP_PROOFS_PER_BLOCK2) break;
+        if (typeof item !== "string" || item.length < 2 || item.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        if (item.length / 2 > LECMA1_MAX_BYTES) continue;
+        let bytes;
+        try {
+          bytes = fromHex(item);
+        } catch {
+          continue;
+        }
+        try {
+          if (hasLecs3Magic(bytes)) parseLecs3(bytes);
+          else if (hasLecm3Magic(bytes)) parseLecm3(bytes);
+          else if (hasLecma1Magic(bytes)) parseLecma1(bytes);
+          else continue;
+        } catch {
+          continue;
+        }
+        out.push(bytes);
+      }
+      if (out.length > 0) pendingMasp = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -2191,7 +2768,8 @@ function parseWorkBody(body, nowSec, pins) {
     ...tip_target !== void 0 ? { tip_target } : {},
     ...pendingPublic ? { pendingPublic } : {},
     ...pendingShielded ? { pendingShielded } : {},
-    ...pendingShieldedMints ? { pendingShieldedMints } : {}
+    ...pendingShieldedMints ? { pendingShieldedMints } : {},
+    ...pendingMasp ? { pendingMasp } : {}
   };
 }
 function concatBytes(...parts) {
@@ -2467,7 +3045,8 @@ async function runMinerTick(deps) {
       };
     }
     const minedHeader = { ...header, nonce: solve.nonce };
-    const wire = encodeBlockWire(
+    const pendingMasp = work.pendingMasp ?? [];
+    const wire = pendingMasp.length > 0 ? encodeBlockWire(minedHeader, [], [], [], [], pendingMasp) : encodeBlockWire(
       minedHeader,
       [],
       work.pendingPublic ?? [],

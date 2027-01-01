@@ -22,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "f4ed44f9e9bd320ef1839b37f0607a4f62c3e060b200a220b70353ea64cc8f3a",
-        "size": 845180
+        "sha256": "f31df79b2acb3f4c654f7bc4498ab4691212dc2c7cfbf8433869b6ea2d47256e",
+        "size": 977856
       },
       {
         "name": "node/gate.wasm",
@@ -38,6 +38,13 @@
         "content_type": "application/wasm",
         "sha256": "0e4420a6e169860d4c220e6589798537df1f3521b247d64b9b986a6e9d2d61b7",
         "size": 406072
+      },
+      {
+        "name": "node/gate_v3.wasm",
+        "part": "gate_v3.wasm",
+        "content_type": "application/wasm",
+        "sha256": "bc2ccad1e7b618e8b45042eaa445b994408ac986b4fc0b55bc180b5faf474149",
+        "size": 409550
       }
     ],
     "bindings": [
@@ -152,8 +159,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "9251d8c0d774b801db1cdde1d846d85dcc015aa1809eee23b38880d27bd34070",
-        "size": 131379
+        "sha256": "b29eba0374e5f188b84fec75097f80e9317ce299274a621043347c5082ba4a79",
+        "size": 152340
       }
     ],
     "bindings": [

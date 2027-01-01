@@ -150,11 +150,16 @@ function main() {
   esbuildBundle(
     path.join(CLOUD, "src", "entry.ts"),
     tmpNode,
-    ["--external:../wasm/lec_groth16_gate.wasm", "--external:../wasm/lec_groth16_gate_v2.wasm"],
+    [
+      "--external:../wasm/lec_groth16_gate.wasm",
+      "--external:../wasm/lec_groth16_gate_v2.wasm",
+      "--external:../wasm/lec_groth16_gate_v3.wasm",
+    ],
   );
   let nodeJs = fs.readFileSync(tmpNode, "utf8");
   nodeJs = nodeJs.replaceAll("../wasm/lec_groth16_gate.wasm", "./gate.wasm");
   nodeJs = nodeJs.replaceAll("../wasm/lec_groth16_gate_v2.wasm", "./gate_v2.wasm");
+  nodeJs = nodeJs.replaceAll("../wasm/lec_groth16_gate_v3.wasm", "./gate_v3.wasm");
   const nodeJsPath = path.join(ASSETS, "node", "worker.mjs");
   fs.writeFileSync(nodeJsPath, nodeJs);
   const gateSrc = path.join(CLOUD, "wasm", "lec_groth16_gate.wasm");
@@ -163,6 +168,9 @@ function main() {
   const gateV2Src = path.join(CLOUD, "wasm", "lec_groth16_gate_v2.wasm");
   const gateV2Dst = path.join(ASSETS, "node", "gate_v2.wasm");
   fs.copyFileSync(gateV2Src, gateV2Dst);
+  const gateV3Src = path.join(CLOUD, "wasm", "lec_groth16_gate_v3.wasm");
+  const gateV3Dst = path.join(ASSETS, "node", "gate_v3.wasm");
+  fs.copyFileSync(gateV3Src, gateV3Dst);
 
   // ---- miner bundle: miner-entry.ts when present (Wave 2A), else worker.ts ------
   const minerEntry = path.join(CLOUD, "src", "miner-entry.ts");
@@ -262,6 +270,7 @@ function main() {
         fileEntry("node/worker.mjs", "worker.mjs", "application/javascript+module"),
         fileEntry("node/gate.wasm", "gate.wasm", "application/wasm"),
         fileEntry("node/gate_v2.wasm", "gate_v2.wasm", "application/wasm"),
+        fileEntry("node/gate_v3.wasm", "gate_v3.wasm", "application/wasm"),
       ],
       bindings: nodeBindings,
       migrations: { new_tag: "v1", new_sqlite_classes: ["ChainDO"] },

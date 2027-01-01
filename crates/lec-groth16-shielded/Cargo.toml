@@ -36,3 +36,7 @@ path = "examples/export_shielded_v2.rs"
 [[example]]
 name = "export_shielded_v3"
 path = "examples/export_shielded_v3.rs"
+
+[[example]]
+name = "prove_mint_note_fixture"
+path = "examples/prove_mint_note_fixture.rs"

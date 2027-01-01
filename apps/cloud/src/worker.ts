@@ -159,6 +159,7 @@ import {
   LECMA1_MEDIA_TYPE,
   LECMA1_MAX_BYTES,
   LECMA1_OP_CREATE_ASSET,
+  LECMA1_OP_MINT,
   LECM3_MAGIC,
   LECM3_MEDIA_TYPE,
   LECM3_MEDIA_TYPE_ALIAS,
@@ -175,6 +176,7 @@ import {
   parseLecma1,
   parseLecm3,
   parseLecs3,
+  parseMintNoteBundle,
   shieldedV3GateError,
   signVoucherMessageV3,
   verifyLecm3VoucherSignature,
@@ -183,6 +185,7 @@ import {
   type ParsedLecma1,
   type ParsedLecm3,
   type ParsedLecs3,
+  type ParsedMintNote,
 } from './shielded-v3';
 import {
   MAX_SHIELDED_FAUCET_BODY_BYTES,
@@ -2501,6 +2504,19 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         if (hasLecs3Magic(buf)) lecs3 = parseLecs3(buf);
         else if (hasLecm3Magic(buf)) lecm3 = parseLecm3(buf);
         else lecma1 = parseLecma1(buf);
+        // Phase 14F — embedded 264 B `MintNoteCircuit` bundle of `LECMA1 MINT` (op 2) or
+        // `LECMA1 CREATE_ASSET` with `has_mint = 1`: strict canonical parse BEFORE any
+        // DO/gate work (length, canonical Fr, ext < 2^253, 0 < pool_in <= MAX_SUPPLY).
+        let mintNote: ParsedMintNote | null = null;
+        if (lecma1) {
+          const body = lecma1.body as { hasMint?: boolean; mintBundle?: Uint8Array | null };
+          if (lecma1.op === LECMA1_OP_MINT || (lecma1.op === LECMA1_OP_CREATE_ASSET && body.hasMint === true)) {
+            if (!body.mintBundle) {
+              throw new LecError('E-1103', 'MASP_V3_WIRE: LECMA1 mint op requires a 264 B embedded mint bundle');
+            }
+            mintNote = parseMintNoteBundle(body.mintBundle);
+          }
+        }
         // 1) cheap DO pre-check BEFORE any gate work (anchors, nullifiers, cm, deadline,
         //    voucher nonce, asset registry/cap, V3_NOT_ACTIVE).
         const pre3 = await doRpc(env, '/internal/masp/precheck', {
@@ -2549,7 +2565,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         // 3) real gate-v3 wasm verification (pinned vk2_v3 / vk_mint_v3).
         let gate3: { ok: boolean; code: number; tag: string } = { ok: true, code: 0, tag: 'no_proof' };
         const feeBundle = lecma1 && lecma1.op === LECMA1_OP_CREATE_ASSET ? parseLecs3((lecma1.body as { feeBundle: Uint8Array }).feeBundle) : null;
-        if (lecs3 || lecm3 || feeBundle) {
+        if (lecs3 || lecm3 || feeBundle || mintNote) {
           const srv3 = await resolveShieldedV3Verifier(env);
           if (srv3.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv3.message}`);
           if (srv3.kind === 'none') {
@@ -2557,8 +2573,18 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           }
           if (lecs3) gate3 = srv3.verifier.verifyLecs3(lecs3);
           else if (lecm3) gate3 = srv3.verifier.verifyLecm3(lecm3, fromHex(chainGenesisHex));
-          else if (feeBundle) gate3 = srv3.verifier.verifyLecs3(feeBundle);
           if (!gate3.ok) throw shieldedV3GateError(gate3);
+          // `LECMA1 CREATE_ASSET` carries the fee-burn `LECS3` proof; `has_mint = 1` adds
+          // the embedded `MintNoteCircuit` proof (both must verify). `LECMA1 MINT` carries
+          // only the embedded `MintNoteCircuit` proof.
+          if (feeBundle) {
+            const g = srv3.verifier.verifyLecs3(feeBundle);
+            if (!g.ok) throw shieldedV3GateError(g);
+          }
+          if (mintNote) {
+            const g = srv3.verifier.verifyMintNote(mintNote);
+            if (!g.ok) throw shieldedV3GateError(g);
+          }
         }
         }
         // 4) enqueue in ChainDO (pending reservations + idempotent txid).
@@ -3244,22 +3270,56 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume('rows_written', 4);
-      // Phase 14C — every MASP v3 item in a `LECBLK5` block is re-verified at the edge
+      // Phase 14C/14F — every MASP v3 item in a `LECBLK5` block is re-verified at the edge
       // through the real `lec_groth16_gate_v3.wasm` (pinned vk2_v3 / vk_mint_v3); a miner's
-      // word is never trusted.
+      // word is never trusted. Groth16 proof budget: ≤ MAX_MASP_PROOFS_PER_BLOCK (2) proofs
+      // per block, where `LECMA1 CREATE_ASSET has_mint=1` weights 2 (fee + embedded mint).
       if (maspRaw.length > 0) {
         let srv3: Awaited<ReturnType<typeof resolveShieldedV3Verifier>> | null = null;
+        let proofWeight = 0;
         for (let i = 0; i < maspRaw.length; i++) {
           const item = maspRaw[i]!;
           if (hasLecma1Magic(item)) {
             const lm = parseLecma1(item);
-            if (lm.op !== LECMA1_OP_CREATE_ASSET) continue; // RENOUNCE/TRANSFER carry no proof
+            if (lm.op === LECMA1_OP_CREATE_ASSET) {
+              const body = lm.body as { feeBundle: Uint8Array; hasMint: boolean; mintBundle: Uint8Array | null };
+              proofWeight += body.hasMint ? 2 : 1;
+            } else if (lm.op === LECMA1_OP_MINT) {
+              proofWeight += 1;
+            }
+          } else if (hasLecs3Magic(item) || hasLecm3Magic(item)) {
+            proofWeight += 1;
+          } else {
+            throw new LecError('E-1103', `BLOCK_WIRE: MASP v3 item ${i} has an unknown magic`);
+          }
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+            throw new LecError(
+              'E-1115',
+              `BLOCK_CPU_BUDGET: block carries ${proofWeight} MASP v3 Groth16 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`,
+            );
+          }
+          if (hasLecma1Magic(item)) {
+            const lm = parseLecma1(item);
+            if (lm.op !== LECMA1_OP_CREATE_ASSET && lm.op !== LECMA1_OP_MINT) continue; // RENOUNCE/TRANSFER carry no proof
             if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
             if (srv3.kind === 'failed') throw new LecError('E-1114', `VERIFIER_UNAVAILABLE: ${srv3.message}`);
             if (srv3.kind === 'none') throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured');
-            const feeBundle = parseLecs3((lm.body as { feeBundle: Uint8Array }).feeBundle);
-            const g = srv3.verifier.verifyLecs3(feeBundle);
-            if (!g.ok) throw shieldedV3GateError(g);
+            if (lm.op === LECMA1_OP_CREATE_ASSET) {
+              const body = lm.body as { feeBundle: Uint8Array; hasMint: boolean; mintBundle: Uint8Array | null };
+              const feeBundle = parseLecs3(body.feeBundle);
+              const g = srv3.verifier.verifyLecs3(feeBundle);
+              if (!g.ok) throw shieldedV3GateError(g);
+              if (body.hasMint) {
+                if (!body.mintBundle) throw new LecError('E-1103', 'MASP_V3_WIRE: has_mint = 1 requires a 264 B mint bundle');
+                const g3 = srv3.verifier.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+                if (!g3.ok) throw shieldedV3GateError(g3);
+              }
+            } else {
+              // LECMA1 MINT (op 2): embedded 264 B MintNoteCircuit bundle.
+              const body = lm.body as { mintBundle: Uint8Array };
+              const g3 = srv3.verifier.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+              if (!g3.ok) throw shieldedV3GateError(g3);
+            }
             continue;
           }
           if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
@@ -3447,6 +3507,15 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           throw new LecError('E-1103', `INVALID_BODY: branch[${bi}] must be an object`);
         }
         const itemObj = item as Record<string, unknown>;
+        // Phase 14C/14F — peer-branch blocks carrying MASP v3 items (`LECBLK5`) stay
+        // fail-closed at the edge (mirrors `syncBranch`): use `POST /v1/block`.
+        const rawBranchMasp = itemObj.masp_items;
+        if (rawBranchMasp !== undefined && (!Array.isArray(rawBranchMasp) || rawBranchMasp.length > 0)) {
+          throw new LecError(
+            'E-1103',
+            `SYNC_BRANCH: branch block ${bi + 1} carries MASP v3 items (LECBLK5) — peer-branch sync for v3 items is disabled; use POST /v1/block`,
+          );
+        }
         const rawShielded = itemObj.shielded_bundles ?? [];
         if (!Array.isArray(rawShielded)) {
           throw new LecError('E-1103', `SYNC_BRANCH: branch block ${bi + 1} shielded_bundles must be an array`);

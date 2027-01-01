@@ -1,6 +1,7 @@
 // src/entry.ts
 import gateWasm from "./gate.wasm";
 import gateV2Wasm from "./gate_v2.wasm";
+import gateV3Wasm from "./gate_v3.wasm";
 
 // src/types.ts
 var ACTION_V1_WIRE = 1529;
@@ -28,6 +29,7 @@ var BUNDLE_8_MAX_MEMO = 4096;
 var BUNDLE_2_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_2 * ACTION_V1_WIRE + BUNDLE_2_MAX_MEMO;
 var BUNDLE_8_MAX_BYTES = BUNDLE_OVERHEAD_BYTES + BUNDLE_KIND_8 * ACTION_V1_WIRE + BUNDLE_8_MAX_MEMO;
 var MAX_TX_BODY_BYTES = 32768;
+var MAX_MASP_PROOFS_PER_BLOCK = 2;
 var MAX_BLOCK_BYTES = 65536;
 var MAX_PUBLIC_INPUTS_2 = 23;
 var MAX_PUBLIC_INPUTS_8 = 71;
@@ -80,6 +82,7 @@ var PUBLIC_BLOCK_MAX_TXS = 8;
 var LECBLK2_MAGIC = "LECBLK2";
 var LECBLK3_MAGIC = "LECBLK3";
 var LECBLK4_MAGIC = "LECBLK4";
+var LECBLK5_MAGIC = "LECBLK5";
 var PUBLIC_UTXO_ROOT_DOMAIN = "LEC_PUBLIC_UTXO_ROOT_V1\0";
 var LECT1_SIGHASH_DOMAIN = "LECT1_SIGN_V1\0";
 var LECT1_TXID_DOMAIN = "LECT1_TXID_V1\0";
@@ -103,7 +106,7 @@ var SOLO_MAX_CLIENTS_HARD = 32;
 var SOLO_MIN_INTERVAL_S = 60;
 var SOLO_MAX_INTERVAL_S = 3600;
 var SOLO_SHARE_RATIO = 0.1;
-var MAX_WORK_RESPONSE_BYTES = 16 * 1024;
+var MAX_WORK_RESPONSE_BYTES = 32 * 1024;
 var WORK_CACHE_TTL_SECONDS = 2;
 var WORK_ROWS_READ_COST = 65;
 var WORK_CLIENT_BURST = 2;
@@ -207,7 +210,17 @@ var ERROR_HTTP_STATUS = {
   "E-1112": 413,
   "E-1113": 500,
   "E-1114": 503,
-  "E-1115": 409
+  "E-1115": 409,
+  "E-1116": 410,
+  "E-1117": 409,
+  "E-1118": 409,
+  "E-1119": 409,
+  "E-1120": 429,
+  "E-1121": 400,
+  "E-1122": 403,
+  "E-1123": 410,
+  "E-1124": 400,
+  "E-1125": 409
 };
 var ERROR_NAME = {
   "E-0404": "NOT_FOUND",
@@ -225,7 +238,17 @@ var ERROR_NAME = {
   "E-1112": "BUNDLE_WEIGHT_EXCEEDED",
   "E-1113": "ARCHIVE_CONFLICT",
   "E-1114": "VERIFIER_UNAVAILABLE",
-  "E-1115": "TURNSTILE_VIOLATION"
+  "E-1115": "TURNSTILE_VIOLATION",
+  "E-1116": "SHIELDED_ONLY_CHAIN",
+  "E-1117": "BATCH_FULL",
+  "E-1118": "BATCH_NOT_READY",
+  "E-1119": "BATCH_EXPIRED",
+  "E-1120": "ASSET_CAP_REACHED",
+  "E-1121": "ASSET_ID_INVALID",
+  "E-1122": "MINT_NOT_AUTHORIZED",
+  "E-1123": "LEGACY_SOURCE_FORBIDDEN",
+  "E-1124": "V3_NOT_ACTIVE",
+  "E-1125": "TURNSTILE_UNDERFLOW"
 };
 var LecError = class extends Error {
   lecCode;
@@ -5750,6 +5773,1062 @@ function parseShieldedMintBody(raw) {
   return { cmHex: hex, cm, cmFr };
 }
 
+// src/shielded-v3.ts
+var SHIELDED_V3_CIRCUIT_VERSION = 3;
+var SHIELDED_V3_CHAIN_ID = 84;
+var SHIELDED_V3_DOMAIN_ID = SHIELDED_V3_CHAIN_ID * 65536 + 3;
+var SHIELDED_V3_MINT_DOMAIN_ID = SHIELDED_V3_CHAIN_ID * 65536 + 4;
+var SHIELDED_V3_WIRE_VERSION = 1;
+var SHIELDED_V3_BUNDLE_KIND = 2;
+var SHIELDED_V3_SETUP_LABEL = "single-party testnet setup (NOT mainnet MPC ceremony)";
+var LECS3_MAGIC = "LECS3";
+var LECM3_MAGIC = "LECM3";
+var LECMA1_MAGIC = "LECMA1";
+var LECS3_K2_BYTES = 420;
+var LECM3_BYTES = 388;
+var LECS3_MAX_BUNDLE_BYTES = 512;
+var LECM3_MAX_BUNDLE_BYTES = 512;
+var LECMA1_MAX_BYTES = 4096;
+var LECMA1_EMBEDDED_MINT_BYTES = 264;
+var LECS3_MEDIA_TYPE = "application/lecs3";
+var LECM3_MEDIA_TYPE = "application/lecm3";
+var LECM3_MEDIA_TYPE_ALIAS = "application/lecmint3";
+var LECMA1_MEDIA_TYPE = "application/lecma1";
+var VK2_V3_SHA256 = "03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315";
+var VK_MINT_V3_SHA256 = "66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f";
+var GATE_V3_WASM_SHA256 = "bc2ccad1e7b618e8b45042eaa445b994408ac986b4fc0b55bc180b5faf474149";
+var FEE_BURN_LEM = 500000000n;
+var SHIELDED_FAUCET_DRIP_LEM2 = 1000000000n;
+var LECS3_MAX_SUPPLY_LEM = 21000000n * 100000000n;
+var MAX_MASP_ASSETS = MAX_ASSETS;
+var MAX_MASP_PROOFS_PER_BLOCK2 = 2;
+var MAX_MASP_ITEM_BYTES = LECMA1_MAX_BYTES;
+var ACTION_KIND_TRANSFER = 0;
+var ACTION_KIND_BURN = 1;
+var EXT_DATA_DOMAIN_V3 = "LEC_EXT_DATA_V3";
+var FEE_BURN_DOMAIN_V3 = "LEC_MASP_FEE_V3";
+var MINT_DOMAIN_V3 = "LEC_MINT_V3";
+var FAUCET_VOUCHER_DOMAIN_V3 = "LEC_FAUCET_VOUCHER_V3";
+var FAUCET_VOUCHER_SIGN_DOMAIN_V3 = "LEC_FAUCET_VOUCHER_SIGN_V3\0";
+var EXT_DATA_HASH_MASK2 = (1n << 253n) - 1n;
+var LECS3_TXID_DOMAIN = "LECS3_TXID_V1";
+var LECM3_TXID_DOMAIN = "LECM3_TXID_V1";
+var LECMA1_TXID_DOMAIN = "LEC_MASP_TXID_V1\0";
+var POSEIDON_TAG_CM_V3 = 17;
+var POSEIDON_TAG_ASSET_V3 = 18;
+var POSEIDON_TAG_LP_V3 = 19;
+var POSEIDON_TAG_POS_V3 = 20;
+var LECMA1_VERSION = 1;
+var LECMA1_OP_CREATE_ASSET = 1;
+var LECMA1_OP_MINT = 2;
+var LECMA1_OP_RENOUNCE_MINT = 3;
+var LECMA1_OP_TRANSFER_OWNER = 4;
+var LECMA1_OP_DOMAIN = {
+  [LECMA1_OP_CREATE_ASSET]: "LEC_MASP_CREATE_V3\0",
+  [LECMA1_OP_MINT]: "LEC_MASP_MINT_V3\0",
+  [LECMA1_OP_RENOUNCE_MINT]: "LEC_MASP_RENOUNCE_V3\0",
+  [LECMA1_OP_TRANSFER_OWNER]: "LEC_MASP_OWNER_V3\0"
+};
+var LECMA1_OP_NAMES = {
+  [LECMA1_OP_CREATE_ASSET]: "CREATE_ASSET",
+  [LECMA1_OP_MINT]: "MINT",
+  [LECMA1_OP_RENOUNCE_MINT]: "RENOUNCE_MINT",
+  [LECMA1_OP_TRANSFER_OWNER]: "TRANSFER_OWNER"
+};
+var EXT_TRANSFER_NULL_HEX = "a2ea8d746addc4f8d5c9223f58db927952466f0b873a2059ff961b42b8114714";
+function readU64LE6(bytes, off) {
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(bytes[off + i]);
+  return v;
+}
+function writeU64LE4(out, off, v) {
+  let x = v;
+  for (let i = 0; i < 8; i++) {
+    out[off + i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+}
+function readU32LE4(bytes, off) {
+  return (bytes[off] | bytes[off + 1] << 8 | bytes[off + 2] << 16 | bytes[off + 3] << 24) >>> 0;
+}
+function readU16LE2(bytes, off) {
+  return bytes[off] | bytes[off + 1] << 8;
+}
+function u64leBytes2(v) {
+  const out = new Uint8Array(8);
+  writeU64LE4(out, 0, v);
+  return out;
+}
+function leBytesToBigIntUnsigned2(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) v = v << 8n | BigInt(bytes[i]);
+  return v;
+}
+function concat(parts) {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+function ascii(s) {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 255;
+  return out;
+}
+function hasMagic(bytes, magic) {
+  if (bytes.length < magic.length) return false;
+  for (let i = 0; i < magic.length; i++) if (bytes[i] !== magic.charCodeAt(i)) return false;
+  return true;
+}
+function hasLecs3Magic(bytes) {
+  return hasMagic(bytes, LECS3_MAGIC);
+}
+function hasLecm3Magic(bytes) {
+  return hasMagic(bytes, LECM3_MAGIC);
+}
+function hasLecma1Magic(bytes) {
+  return hasMagic(bytes, LECMA1_MAGIC);
+}
+function isZero322(b) {
+  for (let i = 0; i < 32; i++) if (b[i] !== 0) return false;
+  return true;
+}
+function parseCanonicalFr(bytes, label) {
+  const v = le32ToFrCanonical(bytes);
+  if (v === null) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: ${label} is not a canonical BN254 Fr element (< q required)`);
+  }
+  return v;
+}
+function extDataPreimageV3(args) {
+  if (args.assetId.length !== 32) throw new Error("asset_id must be 32 B");
+  const fee = args.feeLem ?? 0n;
+  for (const v of [args.poolOut, fee, args.deadlineHeight]) {
+    if (v < 0n || v > 0xffffffffffffffffn) throw new Error("u64 out of range");
+  }
+  const out = new Uint8Array(15 + 3 + 32 + 8 + 8 + 8);
+  out.set(ascii(EXT_DATA_DOMAIN_V3), 0);
+  out[15] = 1;
+  out[16] = SHIELDED_V3_CHAIN_ID;
+  out[17] = args.actionKind & 255;
+  out.set(args.assetId, 18);
+  out.set(u64leBytes2(args.poolOut), 50);
+  out.set(u64leBytes2(fee), 58);
+  out.set(u64leBytes2(args.deadlineHeight), 66);
+  return out;
+}
+function computeExtDataHashV3(args) {
+  return leBytesToBigIntUnsigned2(sha256(extDataPreimageV3(args))) & EXT_DATA_HASH_MASK2;
+}
+function extHashTransferNullV3() {
+  return computeExtDataHashV3({
+    actionKind: ACTION_KIND_TRANSFER,
+    assetId: new Uint8Array(32),
+    poolOut: 0n,
+    deadlineHeight: 0n
+  });
+}
+function computeBurnExtHashV3(assetId, poolOut, deadlineHeight) {
+  return computeExtDataHashV3({
+    actionKind: ACTION_KIND_BURN,
+    assetId,
+    poolOut,
+    deadlineHeight
+  });
+}
+function feeExtPreimageV3(createDigest, assetId, iconSha256) {
+  if (createDigest.length !== 32 || assetId.length !== 32 || iconSha256.length !== 32) {
+    throw new Error("feeExt inputs must be 32 B");
+  }
+  return concat([ascii(FEE_BURN_DOMAIN_V3), createDigest, assetId, iconSha256]);
+}
+function computeFeeExtV3(createDigest, assetId, iconSha256) {
+  return leBytesToBigIntUnsigned2(sha256(feeExtPreimageV3(createDigest, assetId, iconSha256))) & EXT_DATA_HASH_MASK2;
+}
+function mintExtPreimageV3(genesisHash, authDigest, assetId, poolIn) {
+  if (genesisHash.length !== 32 || authDigest.length !== 32 || assetId.length !== 32) {
+    throw new Error("ext_mint inputs must be 32 B");
+  }
+  return concat([
+    ascii(MINT_DOMAIN_V3),
+    Uint8Array.of(1, SHIELDED_V3_CHAIN_ID, SHIELDED_V3_CHAIN_ID),
+    genesisHash,
+    authDigest,
+    assetId,
+    u64leBytes2(poolIn)
+  ]);
+}
+function computeMintExtV3(genesisHash, authDigest, assetId, poolIn) {
+  return leBytesToBigIntUnsigned2(sha256(mintExtPreimageV3(genesisHash, authDigest, assetId, poolIn))) & EXT_DATA_HASH_MASK2;
+}
+function voucherDigestPreimageV3(genesisHash, nonce, valueLem, expiryHeight) {
+  if (genesisHash.length !== 32) throw new Error("genesis hash must be 32 B");
+  return concat([
+    ascii(FAUCET_VOUCHER_DOMAIN_V3),
+    Uint8Array.of(1, SHIELDED_V3_CHAIN_ID, SHIELDED_V3_CHAIN_ID),
+    genesisHash,
+    u64leBytes2(nonce),
+    u64leBytes2(valueLem),
+    u64leBytes2(expiryHeight)
+  ]);
+}
+function computeVoucherDigestV3(genesisHash, nonce, valueLem, expiryHeight) {
+  return sha256(voucherDigestPreimageV3(genesisHash, nonce, valueLem, expiryHeight));
+}
+function voucherSignMessageV3(voucherDigest) {
+  if (voucherDigest.length !== 32) throw new Error("voucher_digest must be 32 B");
+  return sha256(concat([ascii(FAUCET_VOUCHER_SIGN_DOMAIN_V3), voucherDigest]));
+}
+function mask253Fr(bytes) {
+  if (bytes.length !== 32) throw new Error("mask253Fr expects 32 B");
+  const masked = bytes.slice();
+  masked[31] = masked[31] & 31;
+  return leBytesToBigIntUnsigned2(masked);
+}
+function deriveAssetTagV3(creatorOtPk, creationSalt, metadataHash) {
+  const tag = poseidonHashDomain(BigInt(POSEIDON_TAG_ASSET_V3), [
+    mask253Fr(creatorOtPk),
+    mask253Fr(creationSalt),
+    mask253Fr(metadataHash)
+  ]);
+  return tag;
+}
+function assetIdFromTag(tag) {
+  return frToLe32(tag);
+}
+function domainPrefixed(domain, bodies) {
+  return concat([ascii(domain), ...bodies]);
+}
+function sha256Domain(domain, bodies) {
+  return sha256(domainPrefixed(domain, bodies));
+}
+function computeLecs3Txid(raw) {
+  return sha256Domain(LECS3_TXID_DOMAIN, [raw]);
+}
+function computeLecm3Txid(raw) {
+  return sha256Domain(LECM3_TXID_DOMAIN, [raw]);
+}
+function parseLecs3(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "MASP_V3_WIRE: bundle must be bytes");
+  if (bytes.length > LECS3_MAX_BUNDLE_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECS3 bundle ${bytes.length} B exceeds ${LECS3_MAX_BUNDLE_BYTES} B`);
+  }
+  if (bytes.length !== LECS3_K2_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECS3 bundle length ${bytes.length} B != ${LECS3_K2_BYTES} B (WIRE_LEN_INVALID)`);
+  }
+  if (!hasLecs3Magic(bytes)) throw new LecError("E-1103", "MASP_V3_WIRE: invalid magic, expected LECS3");
+  const wireVersion = bytes[5];
+  if (wireVersion !== SHIELDED_V3_WIRE_VERSION) {
+    throw new LecError("E-1109", `MASP_V3_WIRE: wire version ${wireVersion} != supported ${SHIELDED_V3_WIRE_VERSION}`);
+  }
+  if (bytes[6] !== SHIELDED_V3_BUNDLE_KIND) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: bundle kind ${bytes[6]} != 2 (K=2 only in v3)`);
+  }
+  if (bytes[7] !== 0) throw new LecError("E-1103", `MASP_V3_WIRE: reserved flags byte must be 0, got ${bytes[7]}`);
+  const declared = readU32LE4(bytes, 416);
+  if (declared !== LECS3_K2_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: total_len trailer ${declared} != ${LECS3_K2_BYTES}`);
+  }
+  const feeLem = readU64LE6(bytes, 8);
+  const proof = bytes.slice(16, 144);
+  const actions = [];
+  const spendNullifiers = [];
+  const outputCms = [];
+  for (let i = 0; i < 2; i++) {
+    const off = 144 + i * 96;
+    const anchor = bytes.slice(off, off + 32);
+    const nf = bytes.slice(off + 32, off + 64);
+    const cmOut = bytes.slice(off + 64, off + 96);
+    const anchorFr = parseCanonicalFr(anchor, `action[${i}].anchor`);
+    const nfFr = parseCanonicalFr(nf, `action[${i}].nf`);
+    const cmOutFr = parseCanonicalFr(cmOut, `action[${i}].cm_out`);
+    const isDummy = nfFr === 0n;
+    actions[i] = { anchor, nf, cmOut, anchorFr, nfFr, cmOutFr, isDummy };
+    if (!isDummy) spendNullifiers.push(nf);
+    outputCms.push(cmOut);
+  }
+  const assetId = bytes.slice(336, 368);
+  const assetIdFr = parseCanonicalFr(assetId, "asset_id");
+  const poolOut = readU64LE6(bytes, 368);
+  const deadlineHeight = readU64LE6(bytes, 376);
+  const extDataHashBytes = bytes.slice(384, 416);
+  if ((extDataHashBytes[31] & 224) !== 0) {
+    throw new LecError("E-1103", "MASP_V3_WIRE: NON_CANONICAL ext_data_hash must be < 2^253 (top 3 bits of byte 31 zero)");
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, "ext_data_hash");
+  const publicInputs = new Uint8Array(10 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_DOMAIN_ID)), 0);
+  for (let i = 0; i < 2; i++) {
+    const a = actions[i];
+    publicInputs.set(a.anchor, (1 + 3 * i) * 32);
+    publicInputs.set(a.nf, (2 + 3 * i) * 32);
+    publicInputs.set(a.cmOut, (3 + 3 * i) * 32);
+  }
+  const burnExt = computeBurnExtHashV3(assetId, poolOut, deadlineHeight);
+  if (poolOut === 0n) {
+    publicInputs.set(new Uint8Array(32), 7 * 32);
+  } else if (extDataHash === burnExt) {
+    publicInputs.set(assetId, 7 * 32);
+  } else {
+    publicInputs.set(new Uint8Array(32), 7 * 32);
+  }
+  publicInputs.set(frToLe32(poolOut), 8 * 32);
+  publicInputs.set(extDataHashBytes, 9 * 32);
+  return {
+    version: 3,
+    raw: bytes,
+    wireVersion,
+    bundleKind: 2,
+    feeLem,
+    proof,
+    actions,
+    assetId,
+    assetIdFr,
+    poolOut,
+    deadlineHeight,
+    extDataHash,
+    extDataHashBytes,
+    spendNullifiers,
+    outputCms,
+    publicInputs
+  };
+}
+function classifyLecs3(parsed) {
+  if (parsed.feeLem !== 0n) {
+    throw new LecError("E-1103", `MASP_V3_FEE_NONZERO: testnet LECS3 fee_lem must be 0, got ${parsed.feeLem.toString()}`);
+  }
+  if (parsed.poolOut === 0n) {
+    if (!isZero322(parsed.assetId)) {
+      throw new LecError("E-1121", "ASSET_ID_INVALID: TRANSFER requires asset_id = 0^32 (asset is hidden)");
+    }
+    if (parsed.deadlineHeight !== 0n) {
+      throw new LecError("E-1103", "MASP_V3_DEADLINE_INVALID: TRANSFER requires deadline_height = 0");
+    }
+    if (parsed.extDataHash !== extHashTransferNullV3()) {
+      throw new LecError("E-1103", "MASP_V3_EXT_DATA_MISMATCH: TRANSFER ext_data_hash != constant null hash");
+    }
+    return { kind: "transfer" };
+  }
+  if (parsed.poolOut > LECS3_MAX_SUPPLY_LEM) {
+    throw new LecError("E-1103", "MASP_V3_VALUE_BALANCE: pool_out exceeds MAX_SUPPLY_LEM");
+  }
+  const burnExt = computeBurnExtHashV3(parsed.assetId, parsed.poolOut, parsed.deadlineHeight);
+  if (parsed.extDataHash === burnExt) return { kind: "burn" };
+  if (parsed.poolOut === FEE_BURN_LEM && isZero322(parsed.assetId)) {
+    return { kind: "fee_burn_shape" };
+  }
+  throw new LecError("E-1103", "MASP_V3_EXT_DATA_MISMATCH: ext_data_hash does not bind (kind, asset_id, pool_out, deadline)");
+}
+function checkLecs3FeeBurnPolicy(parsed, args) {
+  if (parsed.feeLem !== 0n) {
+    throw new LecError("E-1103", "MASP_V3_FEE_NONZERO: FEE_BURN fee_lem must be 0");
+  }
+  if (parsed.poolOut !== FEE_BURN_LEM) {
+    throw new LecError("E-1103", `MASP_V3_VALUE_BALANCE: FEE_BURN pool_out ${parsed.poolOut.toString()} != ${FEE_BURN_LEM.toString()}`);
+  }
+  if (!isZero322(parsed.assetId)) {
+    throw new LecError("E-1121", "ASSET_ID_INVALID: FEE_BURN asset_id must be 0^32 (native LEC)");
+  }
+  const expected = computeFeeExtV3(args.createDigest, args.createdAssetId, args.iconSha256);
+  if (parsed.extDataHash !== expected) {
+    throw new LecError(
+      "E-1103",
+      "MASP_V3_EXT_DATA_MISMATCH: FEE_BURN ext_data_hash != feeExt(create_digest, created_asset_id, icon_sha256) (dangling fee)"
+    );
+  }
+}
+function parseLecm3(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "MASP_V3_WIRE: bundle must be bytes");
+  if (bytes.length > LECM3_MAX_BUNDLE_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECM3 bundle ${bytes.length} B exceeds ${LECM3_MAX_BUNDLE_BYTES} B`);
+  }
+  if (bytes.length !== LECM3_BYTES) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 bundle length ${bytes.length} B != ${LECM3_BYTES} B`);
+  }
+  if (!hasLecm3Magic(bytes)) throw new LecError("E-1103", "MASP_V3_WIRE: invalid magic, expected LECM3");
+  if (bytes[5] !== SHIELDED_V3_WIRE_VERSION) {
+    throw new LecError("E-1109", `MASP_V3_WIRE: LECM3 wire version ${bytes[5]} != ${SHIELDED_V3_WIRE_VERSION}`);
+  }
+  if (bytes[6] !== SHIELDED_V3_BUNDLE_KIND) {
+    throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 bundle kind ${bytes[6]} != 2`);
+  }
+  if (bytes[7] !== 0) throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 reserved flags must be 0, got ${bytes[7]}`);
+  const declared = readU32LE4(bytes, 384);
+  if (declared !== LECM3_BYTES) throw new LecError("E-1103", `MASP_V3_WIRE: LECM3 total_len ${declared} != ${LECM3_BYTES}`);
+  const poolIn = readU64LE6(bytes, 8);
+  const proof = bytes.slice(16, 144);
+  const cm0 = bytes.slice(144, 176);
+  const cm1 = bytes.slice(176, 208);
+  const cmOutFr = [
+    parseCanonicalFr(cm0, "cm_out_0"),
+    parseCanonicalFr(cm1, "cm_out_1")
+  ];
+  const assetId = bytes.slice(208, 240);
+  parseCanonicalFr(assetId, "asset_id");
+  const extDataHashBytes = bytes.slice(240, 272);
+  if ((extDataHashBytes[31] & 224) !== 0) {
+    throw new LecError("E-1103", "MASP_V3_WIRE: NON_CANONICAL LECM3 ext_data_hash must be < 2^253");
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, "ext_data_hash");
+  const nonce = readU64LE6(bytes, 272);
+  const expiryHeight = readU64LE6(bytes, 280);
+  const faucetPk = bytes.slice(288, 320);
+  const voucherSig = bytes.slice(320, 384);
+  const publicInputs = new Uint8Array(6 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_MINT_DOMAIN_ID)), 0);
+  publicInputs.set(new Uint8Array(32), 32);
+  publicInputs.set(frToLe32(poolIn), 64);
+  publicInputs.set(extDataHashBytes, 96);
+  publicInputs.set(cm0, 128);
+  publicInputs.set(cm1, 160);
+  return {
+    version: 3,
+    raw: bytes,
+    wireVersion: 1,
+    bundleKind: 2,
+    poolIn,
+    proof,
+    cmOut: [cm0, cm1],
+    cmOutFr,
+    assetId,
+    extDataHash,
+    extDataHashBytes,
+    nonce,
+    expiryHeight,
+    faucetPk,
+    voucherSig,
+    publicInputs
+  };
+}
+function checkLecm3FaucetPolicy(parsed, genesisHash) {
+  if (!isZero322(parsed.assetId)) {
+    throw new LecError("E-1121", "ASSET_ID_INVALID: LECM3 faucet mint asset_id must be 0^32 (native LEC)");
+  }
+  if (parsed.poolIn !== SHIELDED_FAUCET_DRIP_LEM2) {
+    throw new LecError(
+      "E-1103",
+      `MASP_V3_VALUE_BALANCE: LECM3 pool_in ${parsed.poolIn.toString()} != drip ${SHIELDED_FAUCET_DRIP_LEM2.toString()}`
+    );
+  }
+  let pkZero = true;
+  for (let i = 0; i < 32; i++) if (parsed.faucetPk[i] !== 0) pkZero = false;
+  if (pkZero) throw new LecError("E-1103", "MASP_V3_WIRE: LECM3 faucet_pk must be non-zero");
+  const vd = computeVoucherDigestV3(genesisHash, parsed.nonce, parsed.poolIn, parsed.expiryHeight);
+  const expectedExt = computeMintExtV3(genesisHash, vd, parsed.assetId, parsed.poolIn);
+  if (parsed.extDataHash !== expectedExt) {
+    throw new LecError("E-1103", "MASP_V3_EXT_DATA_MISMATCH: LECM3 ext_data_hash != ext_mint(genesis, voucher_digest, 0, pool_in)");
+  }
+}
+function isLecm3Expired(parsed, height) {
+  if (parsed.expiryHeight === 0n) return false;
+  return BigInt(height) > parsed.expiryHeight;
+}
+async function verifyLecm3VoucherSignature(parsed, args) {
+  const expectedPkHex = args.operatorPubkeyHex.toLowerCase();
+  if (toHex(parsed.faucetPk) !== expectedPkHex) {
+    return { ok: false, reason: "faucet_pk does not match the pinned operator pubkey" };
+  }
+  const strict = ed25519StrictCheck(parsed.faucetPk, parsed.voucherSig);
+  if (!strict.ok) return { ok: false, reason: strict.reason ?? "non-canonical Ed25519 voucher signature" };
+  const vd = computeVoucherDigestV3(args.genesisHash, parsed.nonce, parsed.poolIn, parsed.expiryHeight);
+  const msg = voucherSignMessageV3(vd);
+  const ok = await verifyEd25519(parsed.faucetPk, parsed.voucherSig, msg);
+  return ok ? { ok: true } : { ok: false, reason: "voucher Ed25519 signature invalid" };
+}
+async function signVoucherMessageV3(seed, message) {
+  if (seed.length !== 32) throw new Error("Ed25519 seed must be 32 bytes");
+  const pkcs8 = new Uint8Array(16 + 32);
+  pkcs8.set([48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32], 0);
+  pkcs8.set(seed, 16);
+  const key = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, key, message);
+  return new Uint8Array(sig);
+}
+function parseMintNoteBundle(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "MASP_V3_WIRE: embedded mint bundle must be bytes");
+  if (bytes.length !== LECMA1_EMBEDDED_MINT_BYTES) {
+    throw new LecError(
+      "E-1103",
+      `MASP_V3_WIRE: embedded mint bundle length ${bytes.length} B != ${LECMA1_EMBEDDED_MINT_BYTES} B`
+    );
+  }
+  const poolIn = readU64LE6(bytes, 0);
+  if (poolIn === 0n) {
+    throw new LecError("E-1103", "MASP_V3_VALUE_BALANCE: embedded mint pool_in must be > 0");
+  }
+  if (poolIn > LECS3_MAX_SUPPLY_LEM) {
+    throw new LecError("E-1103", "MASP_V3_VALUE_BALANCE: embedded mint pool_in exceeds MAX_SUPPLY_LEM");
+  }
+  const proof = bytes.slice(8, 136);
+  const cm0 = bytes.slice(136, 168);
+  const cm1 = bytes.slice(168, 200);
+  const cmOutFr = [
+    parseCanonicalFr(cm0, "mint cm_out_0"),
+    parseCanonicalFr(cm1, "mint cm_out_1")
+  ];
+  const assetId = bytes.slice(200, 232);
+  const assetIdFr = parseCanonicalFr(assetId, "mint asset_id");
+  const extDataHashBytes = bytes.slice(232, 264);
+  if ((extDataHashBytes[31] & 224) !== 0) {
+    throw new LecError("E-1103", "MASP_V3_WIRE: NON_CANONICAL mint ext_data_hash must be < 2^253");
+  }
+  const extDataHash = parseCanonicalFr(extDataHashBytes, "mint ext_data_hash");
+  const publicInputs = new Uint8Array(6 * 32);
+  publicInputs.set(frToLe32(BigInt(SHIELDED_V3_MINT_DOMAIN_ID)), 0);
+  publicInputs.set(assetId, 32);
+  publicInputs.set(frToLe32(poolIn), 64);
+  publicInputs.set(extDataHashBytes, 96);
+  publicInputs.set(cm0, 128);
+  publicInputs.set(cm1, 160);
+  return {
+    raw: bytes,
+    poolIn,
+    proof,
+    cmOut: [cm0, cm1],
+    cmOutFr,
+    assetId,
+    assetIdFr,
+    extDataHash,
+    extDataHashBytes,
+    publicInputs
+  };
+}
+function lecma1MintBodyDigest(args) {
+  if (args.chainIdHash.length !== 8) throw new Error("chain_id_hash must be 8 B");
+  if (args.genesisHash.length !== 32) throw new Error("genesis_hash must be 32 B");
+  if (args.assetId.length !== 32) throw new Error("asset_id must be 32 B");
+  return sha256(
+    concat([
+      ascii("LEC_MASP_MINT_BODY_V3\0"),
+      args.chainIdHash,
+      args.genesisHash,
+      Uint8Array.of(args.networkId & 255),
+      u64leBytes2(args.expiryHeight),
+      args.assetId,
+      u64leBytes2(args.amount)
+    ])
+  );
+}
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function checkLecma1CreateMintPolicy(parsed, args) {
+  if (parsed.poolIn !== args.initialSupply) {
+    throw new LecError(
+      "E-1103",
+      `MASP_V3_VALUE_BALANCE: CREATE mint pool_in ${parsed.poolIn.toString()} != initial_supply ${args.initialSupply.toString()}`
+    );
+  }
+  if (!sameBytes(parsed.assetId, args.assetId)) {
+    throw new LecError("E-1121", "ASSET_ID_INVALID: CREATE mint bundle asset_id != derived asset_id");
+  }
+  const expectedExt = computeMintExtV3(args.genesisHash, args.createDigest, args.assetId, args.initialSupply);
+  if (parsed.extDataHash !== expectedExt) {
+    throw new LecError(
+      "E-1103",
+      "MASP_V3_EXT_DATA_MISMATCH: CREATE mint ext_data_hash != ext_mint(genesis, create_digest, asset_id, initial_supply)"
+    );
+  }
+}
+function checkLecma1MintPolicy(parsed, args) {
+  if (parsed.poolIn !== args.amount) {
+    throw new LecError(
+      "E-1103",
+      `MASP_V3_VALUE_BALANCE: MINT pool_in ${parsed.poolIn.toString()} != amount ${args.amount.toString()}`
+    );
+  }
+  if (!sameBytes(parsed.assetId, args.assetId)) {
+    throw new LecError("E-1121", "ASSET_ID_INVALID: MINT bundle asset_id != body asset_id");
+  }
+  const authDigest = lecma1MintBodyDigest({
+    chainIdHash: args.chainIdHash,
+    genesisHash: args.genesisHash,
+    networkId: args.networkId,
+    expiryHeight: args.expiryHeight,
+    assetId: args.assetId,
+    amount: args.amount
+  });
+  const expectedExt = computeMintExtV3(args.genesisHash, authDigest, args.assetId, args.amount);
+  if (parsed.extDataHash !== expectedExt) {
+    throw new LecError(
+      "E-1103",
+      "MASP_V3_EXT_DATA_MISMATCH: MINT ext_data_hash != ext_mint(genesis, mint_body_digest, asset_id, amount)"
+    );
+  }
+}
+var LECMA1_HEADER_BYTES = 58;
+var LECMA1_SIG_BYTES = 64;
+var LECMA1_TRAILER_BYTES = 4;
+function parseLecma1(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECMA1_WIRE: tx must be bytes");
+  if (bytes.length > LECMA1_MAX_BYTES) {
+    throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: LECMA1 tx ${bytes.length} B exceeds ${LECMA1_MAX_BYTES} B`);
+  }
+  const minLen = LECMA1_HEADER_BYTES + LECMA1_SIG_BYTES + LECMA1_TRAILER_BYTES;
+  if (bytes.length < minLen) throw new LecError("E-1103", `LECMA1_WIRE: tx truncated (${bytes.length} B < ${minLen} B)`);
+  if (!hasLecma1Magic(bytes)) throw new LecError("E-1103", "LECMA1_WIRE: invalid magic, expected LECMA1");
+  const version = bytes[6];
+  if (version !== LECMA1_VERSION) throw new LecError("E-1109", `LECMA1_WIRE: version ${version} != ${LECMA1_VERSION}`);
+  const op = bytes[7];
+  if (!LECMA1_OP_DOMAIN[op]) throw new LecError("E-1103", `LECMA1_WIRE: unknown op ${op}`);
+  if (bytes[8] !== 0) throw new LecError("E-1103", `LECMA1_WIRE: reserved byte must be 0, got ${bytes[8]}`);
+  const declared = readU32LE4(bytes, bytes.length - 4);
+  if (declared !== bytes.length) {
+    throw new LecError("E-1103", `LECMA1_WIRE: total_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  const chainIdHash = bytes.slice(9, 17);
+  const genesisHash = bytes.slice(17, 49);
+  const networkId = bytes[49];
+  const expiryHeight = readU64LE6(bytes, 50);
+  const canonicalEnd = bytes.length - LECMA1_SIG_BYTES - LECMA1_TRAILER_BYTES;
+  const canonicalBytes = bytes.slice(0, canonicalEnd);
+  const signature = bytes.slice(canonicalEnd, canonicalEnd + LECMA1_SIG_BYTES);
+  let cursor = LECMA1_HEADER_BYTES;
+  const bodyEnd = canonicalEnd;
+  const need = (n, label) => {
+    if (cursor + n > bodyEnd) throw new LecError("E-1103", `LECMA1_WIRE: op body truncated at ${label}`);
+  };
+  let body;
+  if (op === LECMA1_OP_CREATE_ASSET) {
+    need(32 + 32 + 8, "creator");
+    const creatorOtPk = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const creationSalt = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const nonce = readU64LE6(bytes, cursor);
+    cursor += 8;
+    need(1, "name_len");
+    const nameLen = bytes[cursor++];
+    need(nameLen, "name");
+    const nameBytes = bytes.slice(cursor, cursor + nameLen);
+    cursor += nameLen;
+    need(1, "symbol_len");
+    const symbolLen = bytes[cursor++];
+    need(symbolLen, "symbol");
+    const symbolBytes = bytes.slice(cursor, cursor + symbolLen);
+    cursor += symbolLen;
+    need(1 + 1 + 8 + 8, "decimals/flags/supplies");
+    const decimals = bytes[cursor++];
+    const flags = bytes[cursor++];
+    const initialSupply = readU64LE6(bytes, cursor);
+    cursor += 8;
+    const maxSupply = readU64LE6(bytes, cursor);
+    cursor += 8;
+    need(1 + 32, "icon");
+    const iconMime = bytes[cursor++];
+    const iconSha256 = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    need(2, "desc_len");
+    const descLen = readU16LE2(bytes, cursor);
+    cursor += 2;
+    need(descLen, "description");
+    const descriptionBytes = bytes.slice(cursor, cursor + descLen);
+    cursor += descLen;
+    need(4, "fee_bundle_len");
+    const feeLen = readU32LE4(bytes, cursor);
+    cursor += 4;
+    if (feeLen !== LECS3_K2_BYTES) {
+      throw new LecError("E-1103", `LECMA1_WIRE: fee_bundle_len ${feeLen} != ${LECS3_K2_BYTES}`);
+    }
+    need(feeLen, "fee_bundle");
+    const feeBundle = bytes.slice(cursor, cursor + feeLen);
+    cursor += feeLen;
+    need(1, "has_mint");
+    const hasMint = bytes[cursor++] !== 0;
+    let mintBundle = null;
+    if (hasMint) {
+      need(4, "mint_bundle_len");
+      const mLen = readU32LE4(bytes, cursor);
+      cursor += 4;
+      if (mLen !== LECMA1_EMBEDDED_MINT_BYTES) {
+        throw new LecError("E-1103", `LECMA1_WIRE: mint_bundle_len ${mLen} != ${LECMA1_EMBEDDED_MINT_BYTES}`);
+      }
+      need(mLen, "mint_bundle");
+      mintBundle = bytes.slice(cursor, cursor + mLen);
+      cursor += mLen;
+    }
+    body = {
+      creatorOtPk,
+      creationSalt,
+      nonce,
+      nameBytes,
+      symbolBytes,
+      decimals,
+      flags,
+      initialSupply,
+      maxSupply,
+      iconMime,
+      iconSha256,
+      descriptionBytes,
+      feeBundle,
+      hasMint,
+      mintBundle
+    };
+  } else if (op === LECMA1_OP_MINT) {
+    need(32 + 8, "mint body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const amount = readU64LE6(bytes, cursor);
+    cursor += 8;
+    need(4, "mint_bundle_len");
+    const mLen = readU32LE4(bytes, cursor);
+    cursor += 4;
+    if (mLen !== LECMA1_EMBEDDED_MINT_BYTES) {
+      throw new LecError("E-1103", `LECMA1_WIRE: mint_bundle_len ${mLen} != ${LECMA1_EMBEDDED_MINT_BYTES}`);
+    }
+    need(mLen, "mint_bundle");
+    const mintBundle = bytes.slice(cursor, cursor + mLen);
+    cursor += mLen;
+    body = { assetId, amount, mintBundle };
+  } else if (op === LECMA1_OP_RENOUNCE_MINT) {
+    need(32, "renounce body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    body = { assetId };
+  } else {
+    need(64, "transfer_owner body");
+    const assetId = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    const newOwnerPk = bytes.slice(cursor, cursor + 32);
+    cursor += 32;
+    body = { assetId, newOwnerPk };
+  }
+  if (cursor !== bodyEnd) {
+    throw new LecError("E-1103", `LECMA1_WIRE: ${bodyEnd - cursor} trailing byte(s) after the op body`);
+  }
+  const opDomain = LECMA1_OP_DOMAIN[op];
+  const signingDigest = sha256Domain(opDomain, [canonicalBytes]);
+  const txid = sha256Domain(LECMA1_TXID_DOMAIN, [ascii(opDomain), canonicalBytes]);
+  return {
+    version,
+    op,
+    opName: LECMA1_OP_NAMES[op],
+    chainIdHash,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    body,
+    signature,
+    canonicalBytes,
+    signingDigest,
+    txid,
+    raw: bytes
+  };
+}
+function lecma1CreateDigest(args) {
+  const parts = [
+    ascii(LECMA1_OP_DOMAIN[LECMA1_OP_CREATE_ASSET]),
+    args.chainIdHash,
+    args.genesisHash,
+    Uint8Array.of(args.networkId & 255),
+    u64leBytes2(args.expiryHeight),
+    u64leBytes2(args.nonce),
+    args.creatorOtPk,
+    args.creationSalt,
+    Uint8Array.of(args.decimals & 255, args.flags & 255),
+    u64leBytes2(args.initialSupply),
+    u64leBytes2(args.maxSupply),
+    Uint8Array.of(args.iconMime & 255),
+    args.iconSha256,
+    Uint8Array.of(args.nameBytes.length & 255),
+    args.nameBytes,
+    Uint8Array.of(args.symbolBytes.length & 255),
+    args.symbolBytes,
+    Uint8Array.of(args.descriptionBytes.length & 255, args.descriptionBytes.length >>> 8 & 255),
+    args.descriptionBytes
+  ];
+  return sha256(concat(parts));
+}
+function validateLecma1Create(parsed) {
+  if (parsed.op !== LECMA1_OP_CREATE_ASSET) throw new Error("validateLecma1Create: not a CREATE_ASSET");
+  const b = parsed.body;
+  const name = validateAssetNameBytes(b.nameBytes);
+  const symbol = validateAssetSymbolBytes(b.symbolBytes, false);
+  if (OFFICIAL_DEMO_SYMBOLS.has(symbol) || RESERVED_SYMBOLS.has(symbol)) {
+    throw new LecError("E-1103", `SYMBOL_RESERVED: symbol ${symbol} is reserved for the pinned testnet operator key`);
+  }
+  const description = validateAssetDescriptionBytes(b.descriptionBytes);
+  if (b.decimals > 9) throw new LecError("E-1103", `DECIMALS_INVALID: decimals ${b.decimals} must be 0..9`);
+  if ((b.flags & ~1) !== 0) throw new LecError("E-1103", `FLAGS_INVALID: only bit0 (metadata_mutable) is defined, got 0x${b.flags.toString(16)}`);
+  if (b.maxSupply <= 0n) throw new LecError("E-1103", "SUPPLY_INVALID: max_supply must be > 0");
+  if (b.maxSupply > ASSET_MAX_SUPPLY_BASE) {
+    throw new LecError("E-1103", `SUPPLY_INVALID: max_supply exceeds ASSET_MAX_SUPPLY_BASE (${ASSET_MAX_SUPPLY_BASE.toString()})`);
+  }
+  if (b.initialSupply > b.maxSupply) throw new LecError("E-1103", "SUPPLY_INVALID: initial_supply > max_supply");
+  if (!b.hasMint && b.initialSupply !== 0n) {
+    throw new LecError("E-1103", "SUPPLY_INVALID: initial_supply > 0 requires a mint bundle (has_mint = 1)");
+  }
+  if (b.hasMint && b.initialSupply === 0n) {
+    throw new LecError("E-1103", "SUPPLY_INVALID: has_mint = 1 requires initial_supply > 0");
+  }
+  if (b.iconMime !== 0 && b.iconMime !== 1 && b.iconMime !== 2) {
+    throw new LecError("E-1103", `ICON_MIME_INVALID: icon_mime ${b.iconMime} must be 0 (none), 1 (png) or 2 (webp)`);
+  }
+  const iconShaZero = isZero322(b.iconSha256);
+  if (b.iconMime === 0 && !iconShaZero) {
+    throw new LecError("E-1103", "ICON_INVALID: icon_mime = 0 requires icon_sha256 = 0^32");
+  }
+  if (b.iconMime !== 0 && iconShaZero) {
+    throw new LecError("E-1103", "ICON_INVALID: icon_mime != 0 requires a non-zero icon_sha256");
+  }
+  const iconSha256Hex = toHex(b.iconSha256);
+  const metadataHashHex = computeAssetMetadataHash({
+    name,
+    description,
+    iconSha256Hex: b.iconMime === 0 ? null : iconSha256Hex,
+    iconMimeCode: b.iconMime
+  });
+  const metadataHash = fromHex(metadataHashHex);
+  const assetTag = deriveAssetTagV3(b.creatorOtPk, b.creationSalt, metadataHash);
+  if (assetTag === 0n || assetTag >= BN254_FR_MODULUS) {
+    throw new LecError("E-1121", "ASSET_ID_INVALID: derived asset_id_fr is 0 (reserved for native LEC); re-roll creation_salt");
+  }
+  const assetId = assetIdFromTag(assetTag);
+  const createDigest = lecma1CreateDigest({
+    chainIdHash: parsed.chainIdHash,
+    genesisHash: parsed.genesisHash,
+    networkId: parsed.networkId,
+    expiryHeight: parsed.expiryHeight,
+    creatorOtPk: b.creatorOtPk,
+    creationSalt: b.creationSalt,
+    nonce: b.nonce,
+    decimals: b.decimals,
+    flags: b.flags,
+    initialSupply: b.initialSupply,
+    maxSupply: b.maxSupply,
+    iconMime: b.iconMime,
+    iconSha256: b.iconSha256,
+    nameBytes: b.nameBytes,
+    symbolBytes: b.symbolBytes,
+    descriptionBytes: b.descriptionBytes
+  });
+  return {
+    name,
+    symbol,
+    description,
+    metadataHash,
+    metadataHashHex,
+    assetTag,
+    assetId,
+    assetIdHex: toHex(assetId),
+    assetTagHex: toHex(assetId),
+    createDigest,
+    iconSha256Hex
+  };
+}
+async function verifyLecma1Signature(parsed, signerPk) {
+  const strict = ed25519StrictCheck(signerPk, parsed.signature);
+  if (!strict.ok) return { ok: false, reason: strict.reason ?? "non-canonical Ed25519 signature" };
+  const ok = await verifyEd25519(signerPk, parsed.signature, parsed.signingDigest);
+  return ok ? { ok: true } : { ok: false, reason: "LECMA1 Ed25519 signature invalid" };
+}
+var GATE_V3_ABI_VERSION = 2;
+var GATE_V3_POLICY_ERROR_CODES = {
+  DomainId: -20,
+  ExtDataMismatch: -21,
+  ValueBalance: -22,
+  FeeNonzero: -23,
+  AssetIdInvalid: -24,
+  NonCanonical: -25,
+  WitnessInvalid: -26,
+  DeadlineInvalid: -27
+};
+function gateV3ErrorTag(code) {
+  for (const [name, value] of Object.entries(GATE_ERROR_CODES)) if (value === code) return name;
+  for (const [name, value] of Object.entries(GATE_V3_POLICY_ERROR_CODES)) if (value === code) return name;
+  return "UnknownError";
+}
+var ShieldedV3Verifier = class _ShieldedV3Verifier {
+  constructor(exports) {
+    this.exports = exports;
+  }
+  /** Count of wasm verify invocations (gate-order adversarial tests). */
+  wasmVerifyCalls = 0;
+  static async create(source) {
+    let mod;
+    if (typeof WebAssembly.Module === "function" && source instanceof WebAssembly.Module) {
+      mod = source;
+    } else if (source instanceof Uint8Array) {
+      mod = await WebAssembly.compile(source);
+    } else if (source instanceof ArrayBuffer) {
+      mod = await WebAssembly.compile(source);
+    } else {
+      throw new Error("lec-groth16-gate-v3 wasm: unsupported source");
+    }
+    if (WebAssembly.Module.imports(mod).length !== 0) {
+      throw new Error("lec-groth16-gate-v3 wasm: expected zero imports");
+    }
+    const instance = await WebAssembly.instantiate(mod, {});
+    const ex = instance.exports;
+    if (!(ex.memory instanceof WebAssembly.Memory)) {
+      throw new Error("lec-groth16-gate-v3 wasm: missing exported memory");
+    }
+    for (const fn of [
+      "lec_gate_v3_abi_version",
+      "lec_gate_v3_alloc",
+      "lec_gate_v3_ptr",
+      "verify_lecs3",
+      "lec_gate_v3_aux_alloc",
+      "lec_gate_v3_aux_ptr",
+      "verify_lecm3",
+      "verify_mint_note",
+      "lec_gate_v3_input_count"
+    ]) {
+      if (typeof ex[fn] !== "function") {
+        throw new Error(`lec-groth16-gate-v3 wasm: missing export ${fn}`);
+      }
+    }
+    if (ex.lec_gate_v3_abi_version() !== GATE_V3_ABI_VERSION) {
+      throw new Error(
+        `lec-groth16-gate-v3 wasm: ABI ${ex.lec_gate_v3_abi_version()} != ${GATE_V3_ABI_VERSION}`
+      );
+    }
+    return new _ShieldedV3Verifier(ex);
+  }
+  /** Expected public-input count for a gate-v3 circuit slot (`0 → 10`, `1 → 6`). */
+  inputCount(slot) {
+    return this.exports.lec_gate_v3_input_count(slot);
+  }
+  /** Raw `verify_lecs3(len)` on the exact 420 B bundle (parse + v3 policy + pairing). */
+  verifyLecs3Raw(raw) {
+    if (raw.length === 0 || raw.length > LECS3_MAX_BUNDLE_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    }
+    this.wasmVerifyCalls += 1;
+    const ptr = this.exports.lec_gate_v3_alloc(raw.length) >>> 0;
+    if (ptr === 0) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    const code = this.exports.verify_lecs3(raw.length);
+    return { ok: code === 0, code, tag: gateV3ErrorTag(code) };
+  }
+  /**
+   * Raw `verify_lecm3(len)` on the exact 388 B faucet mint bundle, after writing the
+   * 32-byte `genesis_hash` through `lec_gate_v3_aux_alloc(32)` (no aux ⇒ `-14`).
+   */
+  verifyLecm3Raw(raw, genesisHash) {
+    if (raw.length === 0 || raw.length > LECM3_MAX_BUNDLE_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    }
+    if (genesisHash.length !== 32) {
+      return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    }
+    this.wasmVerifyCalls += 1;
+    const aux = this.exports.lec_gate_v3_aux_alloc(32) >>> 0;
+    if (aux === 0) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    new Uint8Array(this.exports.memory.buffer, aux, 32).set(genesisHash);
+    const ptr = this.exports.lec_gate_v3_alloc(raw.length) >>> 0;
+    if (ptr === 0) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    const code = this.exports.verify_lecm3(raw.length);
+    return { ok: code === 0, code, tag: gateV3ErrorTag(code) };
+  }
+  /** Verify a parsed `LECS3` bundle through the wasm gate (parse + policy + pairing). */
+  verifyLecs3(parsed) {
+    return this.verifyLecs3Raw(parsed.raw);
+  }
+  /** Verify a parsed `LECM3` bundle through the wasm gate against the chain genesis hash. */
+  verifyLecm3(parsed, genesisHash) {
+    return this.verifyLecm3Raw(parsed.raw, genesisHash);
+  }
+  /**
+   * Raw `verify_mint_note(len)` on an embedded 264 B `LECMA1` mint bundle (canonical
+   * parse + 7-point Groth16 check against the embedded pinned `vk_mint_v3`). The
+   * `ext_mint(...)` binding and asset/supply policy are enforced by the caller.
+   */
+  verifyMintNoteRaw(raw) {
+    if (raw.length === 0 || raw.length > LECMA1_EMBEDDED_MINT_BYTES) {
+      return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    }
+    this.wasmVerifyCalls += 1;
+    const ptr = this.exports.lec_gate_v3_alloc(raw.length) >>> 0;
+    if (ptr === 0) return { ok: false, code: GATE_ERROR_CODES.BadArgument, tag: "BadArgument" };
+    new Uint8Array(this.exports.memory.buffer, ptr, raw.length).set(raw);
+    const code = this.exports.verify_mint_note(raw.length);
+    return { ok: code === 0, code, tag: gateV3ErrorTag(code) };
+  }
+  /** Verify a parsed embedded mint bundle through the wasm gate (`verify_mint_note`). */
+  verifyMintNote(parsed) {
+    return this.verifyMintNoteRaw(parsed.raw);
+  }
+};
+function shieldedV3GateError(result) {
+  if (result.code === GATE_ERROR_CODES.NotInitialized || result.code === GATE_ERROR_CODES.BadArgument) {
+    return new LecError("E-1114", `VERIFIER_UNAVAILABLE: gate-v3 error ${result.tag}`);
+  }
+  if (result.code === GATE_ERROR_CODES.TooManyPublicInputs || result.code === GATE_ERROR_CODES.PublicInputCountMismatch || result.code === GATE_ERROR_CODES.PvkHashMismatch) {
+    return new LecError("E-1109", `MASP_V3_GATE: ${result.tag} (code ${result.code})`);
+  }
+  if (result.code === GATE_V3_POLICY_ERROR_CODES.AssetIdInvalid) {
+    return new LecError("E-1121", `ASSET_ID_INVALID: gate-v3 rejected (${result.tag})`);
+  }
+  return new LecError("E-1103", `PROOF_INVALID: gate-v3 rejected the MASP v3 item (${result.tag}, code ${result.code})`);
+}
+function shieldedV3ParamsStatic() {
+  return {
+    masp_v3_enabled: true,
+    circuit_version_v3: SHIELDED_V3_CIRCUIT_VERSION,
+    vk2_v3_sha256: VK2_V3_SHA256,
+    vk_mint_v3_sha256: VK_MINT_V3_SHA256,
+    gate_v3_wasm_sha256: GATE_V3_WASM_SHA256,
+    shielded_v3_setup_label: SHIELDED_V3_SETUP_LABEL,
+    shielded_v3_domain_id: SHIELDED_V3_DOMAIN_ID,
+    shielded_v3_mint_domain_id: SHIELDED_V3_MINT_DOMAIN_ID,
+    shielded_v3_chain_id: SHIELDED_V3_CHAIN_ID,
+    v3_domain_ids: {
+      v3: SHIELDED_V3_DOMAIN_ID,
+      mint: SHIELDED_V3_MINT_DOMAIN_ID
+    },
+    v3_wire: {
+      lecs3_bytes: LECS3_K2_BYTES,
+      lecm3_bytes: LECM3_BYTES,
+      lecma1_max_bytes: LECMA1_MAX_BYTES,
+      lecs3_public_inputs: 10,
+      lecm3_public_inputs: 6,
+      mint_bundle_bytes: LECMA1_EMBEDDED_MINT_BYTES,
+      lecs3_magic: LECS3_MAGIC,
+      lecm3_magic: LECM3_MAGIC,
+      lecma1_magic: LECMA1_MAGIC
+    },
+    v3_media: {
+      lecs3: LECS3_MEDIA_TYPE,
+      lecm3: LECM3_MEDIA_TYPE,
+      lecm3_alias: LECM3_MEDIA_TYPE_ALIAS,
+      lecma1: LECMA1_MEDIA_TYPE
+    },
+    v3_caps: {
+      lecs3: LECS3_MAX_BUNDLE_BYTES,
+      lecm3: LECM3_MAX_BUNDLE_BYTES,
+      lecma1: LECMA1_MAX_BYTES,
+      icon: MAX_ICON_BYTES,
+      max_masp_proofs_per_block: MAX_MASP_PROOFS_PER_BLOCK2
+    },
+    fee_burn_lem: FEE_BURN_LEM.toString(),
+    shielded_faucet_drip_lem: SHIELDED_FAUCET_DRIP_LEM2.toString(),
+    max_masp_assets: MAX_MASP_ASSETS,
+    ext_transfer_null_hash: EXT_TRANSFER_NULL_HEX,
+    /** ABI 2 gate-v3 wasm exposes `verify_mint_note` (embedded 264 B `MintNoteCircuit` bundle). */
+    lecma1_mint_bundle_verifier: true,
+    poseidon_tags: {
+      cm_v3: POSEIDON_TAG_CM_V3,
+      asset_v3: POSEIDON_TAG_ASSET_V3,
+      lp_v3: POSEIDON_TAG_LP_V3,
+      pos_v3: POSEIDON_TAG_POS_V3
+    },
+    txid_domains: {
+      lecs3: LECS3_TXID_DOMAIN,
+      lecm3: LECM3_TXID_DOMAIN,
+      lecma1: LECMA1_TXID_DOMAIN
+    }
+  };
+}
+
 // src/light-pow.ts
 var CLOUD_HEADER_BYTES = 316;
 var CLOUD_HEADER_PREFIX_BYTES = 308;
@@ -5780,18 +6859,18 @@ function isU8(v) {
 function isU16(v) {
   return Number.isInteger(v) && v >= 0 && v <= 65535;
 }
-function writeU64LE4(dv, off, v) {
+function writeU64LE5(dv, off, v) {
   dv.setUint32(off, Number(v & 0xffffffffn), true);
   dv.setUint32(off + 4, Number(v >> 32n & 0xffffffffn), true);
 }
-function readU64LE6(dv, off) {
+function readU64LE7(dv, off) {
   const lo = BigInt(dv.getUint32(off, true));
   const hi = BigInt(dv.getUint32(off + 4, true));
   return lo | hi << 32n;
 }
 function u64ToLE(v) {
   const out = new Uint8Array(8);
-  writeU64LE4(new DataView(out.buffer), 0, v);
+  writeU64LE5(new DataView(out.buffer), 0, v);
   return out;
 }
 function assertBytes32(v, name) {
@@ -5821,11 +6900,11 @@ function encodeLightPowHeader(h) {
   let o = 0;
   out[o++] = h.version;
   out[o++] = h.networkId;
-  writeU64LE4(dv, o, h.height);
+  writeU64LE5(dv, o, h.height);
   o += 8;
   out.set(h.prevHash, o);
   o += 32;
-  writeU64LE4(dv, o, h.timestamp);
+  writeU64LE5(dv, o, h.timestamp);
   o += 8;
   out.set(h.noteRoot, o);
   o += 32;
@@ -5837,11 +6916,11 @@ function encodeLightPowHeader(h) {
   o += 32;
   out.set(h.validatorSetRoot, o);
   o += 32;
-  writeU64LE4(dv, o, h.noteTreeSize);
+  writeU64LE5(dv, o, h.noteTreeSize);
   o += 8;
-  writeU64LE4(dv, o, h.nullifierTreeSize);
+  writeU64LE5(dv, o, h.nullifierTreeSize);
   o += 8;
-  writeU64LE4(dv, o, h.feeStep);
+  writeU64LE5(dv, o, h.feeStep);
   o += 8;
   dv.setUint16(o, h.circuitVersion, true);
   o += 2;
@@ -5849,9 +6928,9 @@ function encodeLightPowHeader(h) {
   o += 32;
   out.set(h.payoutAddrHash, o);
   o += 32;
-  writeU64LE4(dv, o, h.target);
+  writeU64LE5(dv, o, h.target);
   o += 8;
-  writeU64LE4(dv, o, h.nonce);
+  writeU64LE5(dv, o, h.nonce);
   o += 8;
   if (o !== CLOUD_HEADER_BYTES) throw new Error(`header encoder drift: ${o} != ${CLOUD_HEADER_BYTES}`);
   return out;
@@ -5870,11 +6949,11 @@ function decodeLightPowHeader(bytes) {
     throw new LecError("E-1103", `CANONICAL_HEADER: unsupported version ${version} (expected ${CLOUD_HEADER_VERSION})`);
   }
   const networkId = bytes[o++];
-  const height = readU64LE6(dv, o);
+  const height = readU64LE7(dv, o);
   o += 8;
   const prevHash = bytes.slice(o, o + 32);
   o += 32;
-  const timestamp = readU64LE6(dv, o);
+  const timestamp = readU64LE7(dv, o);
   o += 8;
   const noteRoot = bytes.slice(o, o + 32);
   o += 32;
@@ -5886,11 +6965,11 @@ function decodeLightPowHeader(bytes) {
   o += 32;
   const validatorSetRoot = bytes.slice(o, o + 32);
   o += 32;
-  const noteTreeSize = readU64LE6(dv, o);
+  const noteTreeSize = readU64LE7(dv, o);
   o += 8;
-  const nullifierTreeSize = readU64LE6(dv, o);
+  const nullifierTreeSize = readU64LE7(dv, o);
   o += 8;
-  const feeStep = readU64LE6(dv, o);
+  const feeStep = readU64LE7(dv, o);
   o += 8;
   const circuitVersion = dv.getUint16(o, true);
   o += 2;
@@ -5898,9 +6977,9 @@ function decodeLightPowHeader(bytes) {
   o += 32;
   const payoutAddrHash = bytes.slice(o, o + 32);
   o += 32;
-  const target = readU64LE6(dv, o);
+  const target = readU64LE7(dv, o);
   o += 8;
-  const nonce = readU64LE6(dv, o);
+  const nonce = readU64LE7(dv, o);
   o += 8;
   if (o !== CLOUD_HEADER_BYTES) throw new LecError("E-1103", "CANONICAL_HEADER: decode drift");
   return {
@@ -6041,6 +7120,7 @@ function chooseForkTip(candidates) {
 }
 var BODY_ROOT_DOMAIN = "LEC_BODY_ROOT_V1";
 var BODY_ROOT_DOMAIN_V2 = "LEC_BODY_ROOT_V2";
+var BODY_ROOT_DOMAIN_V3 = "LEC_BODY_ROOT_V3";
 var BLOCK_ID_DOMAIN = "LEC_BLOCK_ID_V1";
 function u32le(n) {
   if (!Number.isInteger(n) || n < 0 || n > 4294967295) throw new Error(`u32le: out of range ${n}`);
@@ -6048,9 +7128,11 @@ function u32le(n) {
   new DataView(out.buffer).setUint32(0, n, true);
   return out;
 }
-function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
+function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = [], maspItems = []) {
+  const hasMasp = maspItems.length > 0;
   const hasMints = shieldedMints.length > 0;
-  const h = new Blake3Hasher().update(utf8Encode(hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN));
+  const domain = hasMasp ? BODY_ROOT_DOMAIN_V3 : hasMints ? BODY_ROOT_DOMAIN_V2 : BODY_ROOT_DOMAIN;
+  const h = new Blake3Hasher().update(utf8Encode(domain));
   const writeSection = (items) => {
     h.update(u32le(items.length));
     for (const item of items) {
@@ -6062,11 +7144,16 @@ function computeBodyRoot(bundles, publicTxs = [], shieldedBundles = [], shielded
   writeSection(bundles);
   writeSection(publicTxs);
   writeSection(shieldedBundles);
-  if (hasMints) writeSection(shieldedMints);
+  if (hasMasp) {
+    writeSection(shieldedMints);
+    writeSection(maspItems);
+  } else if (hasMints) {
+    writeSection(shieldedMints);
+  }
   return h.finalize(32);
 }
-function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = []) {
-  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints));
+function computeBodyRootHex(bundles, publicTxs = [], shieldedBundles = [], shieldedMints = [], maspItems = []) {
+  return toHex(computeBodyRoot(bundles, publicTxs, shieldedBundles, shieldedMints, maspItems));
 }
 var EMPTY_BODY_ROOT_HEX = computeBodyRootHex([], [], []);
 function computeBlockIdHex(powHashHex, bodyRootHex) {
@@ -6132,6 +7219,7 @@ var MAGIC_BYTES2 = Array.from(CLOUD_BLOCK_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V2 = Array.from(LECBLK2_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V3 = Array.from(LECBLK3_MAGIC, (c) => c.charCodeAt(0));
 var MAGIC_BYTES_V4 = Array.from(LECBLK4_MAGIC, (c) => c.charCodeAt(0));
+var MAGIC_BYTES_V5 = Array.from(LECBLK5_MAGIC, (c) => c.charCodeAt(0));
 function magicMatches(bytes, magic) {
   for (let i = 0; i < magic.length; i++) {
     if (bytes[i] !== magic[i]) return false;
@@ -6146,7 +7234,9 @@ function parseBlockWire(bytes) {
     throw new LecError("E-1103", `BLOCK_WIRE: block truncated (${bytes.length} B < ${CLOUD_BLOCK_MIN_BYTES} B)`);
   }
   let wireVersion;
-  if (magicMatches(bytes, MAGIC_BYTES_V4)) {
+  if (magicMatches(bytes, MAGIC_BYTES_V5)) {
+    wireVersion = 5;
+  } else if (magicMatches(bytes, MAGIC_BYTES_V4)) {
     wireVersion = 4;
   } else if (magicMatches(bytes, MAGIC_BYTES_V3)) {
     wireVersion = 3;
@@ -6155,12 +7245,12 @@ function parseBlockWire(bytes) {
   } else if (magicMatches(bytes, MAGIC_BYTES2)) {
     wireVersion = 1;
   } else {
-    throw new LecError("E-1103", "BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2, LECBLK3 or LECBLK4");
+    throw new LecError("E-1103", "BLOCK_WIRE: invalid magic, expected LECBLK1, LECBLK2, LECBLK3, LECBLK4 or LECBLK5");
   }
   const headerBytes = bytes.slice(CLOUD_BLOCK_MAGIC_BYTES, CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES);
   const header = decodeLightPowHeader(headerBytes);
   const countOff = CLOUD_BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
-  const bundleCount = bytes[countOff];
+  const bundleCount = wireVersion === 5 ? 0 : bytes[countOff];
   if (bundleCount > MAX_BUNDLES_PER_BLOCK) {
     throw new LecError(
       "E-1112",
@@ -6172,6 +7262,55 @@ function parseBlockWire(bytes) {
   const declared = dv.getUint32(trailerOff, true);
   if (declared !== bytes.length) {
     throw new LecError("E-1103", `BLOCK_WIRE: block_len trailer ${declared} != byte length ${bytes.length}`);
+  }
+  if (wireVersion === 5) {
+    let c = countOff;
+    if (c + 1 > trailerOff) throw new LecError("E-1103", "BLOCK_WIRE: missing masp_count in LECBLK5 body");
+    const maspCount = bytes[c++];
+    if (maspCount === 0) {
+      throw new LecError("E-1103", "BLOCK_WIRE: non-canonical LECBLK5 with zero masp items (encode empty blocks as LECBLK1)");
+    }
+    if (maspCount > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        "E-1115",
+        `BLOCK_CPU_BUDGET: block carries ${maspCount} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`
+      );
+    }
+    const maspItems = [];
+    for (let i = 0; i < maspCount; i++) {
+      if (c + 4 > trailerOff) throw new LecError("E-1103", `BLOCK_WIRE: truncated masp item length at index ${i}`);
+      const len = dv.getUint32(c, true);
+      c += 4;
+      if (len > LECMA1_MAX_BYTES) {
+        throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: masp item ${i} is ${len} B > ${LECMA1_MAX_BYTES} B`);
+      }
+      if (len === 0 || c + len > trailerOff) {
+        throw new LecError("E-1103", `BLOCK_WIRE: masp item ${i} length ${len} overruns the block body`);
+      }
+      const item = bytes.slice(c, c + len);
+      c += len;
+      if (hasLecs3Magic(item)) parseLecs3(item);
+      else if (hasLecm3Magic(item)) parseLecm3(item);
+      else if (hasLecma1Magic(item)) parseLecma1(item);
+      else throw new LecError("E-1103", `BLOCK_WIRE: masp item ${i} has an unknown magic`);
+      maspItems.push(item);
+    }
+    if (c !== trailerOff) {
+      throw new LecError("E-1103", `BLOCK_WIRE: ${trailerOff - c} trailing byte(s) before the LECBLK5 trailer`);
+    }
+    return {
+      header,
+      headerBytes,
+      bundles: [],
+      publicTxs: [],
+      shieldedBundles: [],
+      shieldedMints: [],
+      maspItems,
+      maspProofCount: maspCount,
+      shieldedWeight: 0,
+      wireVersion: 5,
+      totalBytes: bytes.length
+    };
   }
   let cursor = countOff + 1;
   const bundles = [];
@@ -6311,6 +7450,8 @@ function parseBlockWire(bytes) {
     publicTxs,
     shieldedBundles,
     shieldedMints,
+    maspItems: [],
+    maspProofCount: 0,
     shieldedWeight,
     wireVersion,
     totalBytes: bytes.length
@@ -7122,7 +8263,7 @@ function encodeHead(major, n) {
     lo & 255
   );
 }
-function concat(parts) {
+function concat2(parts) {
   let total = 0;
   for (const p of parts) total += p.length;
   const out = new Uint8Array(total);
@@ -7144,14 +8285,14 @@ function encodeInner(value, depth) {
     return encodeHead(1, -1 - value);
   }
   if (value instanceof Uint8Array) {
-    return concat([encodeHead(2, value.length), value]);
+    return concat2([encodeHead(2, value.length), value]);
   }
   if (typeof value === "string") {
     const bytes = utf8Encode(value);
-    return concat([encodeHead(3, bytes.length), bytes]);
+    return concat2([encodeHead(3, bytes.length), bytes]);
   }
   if (Array.isArray(value)) {
-    return concat([encodeHead(4, value.length), ...value.map((v) => encodeInner(v, depth + 1))]);
+    return concat2([encodeHead(4, value.length), ...value.map((v) => encodeInner(v, depth + 1))]);
   }
   if (typeof value === "object") {
     const entries = Object.entries(value).filter(([, v]) => v !== void 0);
@@ -7166,7 +8307,7 @@ function encodeInner(value, depth) {
       }
       return 0;
     });
-    return concat([encodeHead(5, encoded.length), ...encoded.flatMap((e) => [e.keyBytes, e.valueBytes])]);
+    return concat2([encodeHead(5, encoded.length), ...encoded.flatMap((e) => [e.keyBytes, e.valueBytes])]);
   }
   throw new Error("cbor: unsupported value");
 }
@@ -9245,13 +10386,25 @@ function recordNctSubtree(sql, sub, height, blockHashHex) {
     blockHashHex
   );
 }
+var NCT_LEAF_SOURCES = [
+  "mint",
+  "shielded_tx",
+  "shield",
+  "masp_tx",
+  "mint_v3",
+  "swap_lp",
+  "coinbase_shielded"
+];
+function isNctLeafSource(v) {
+  return typeof v === "string" && NCT_LEAF_SOURCES.includes(v);
+}
 function recordNctLeaf(sql, leaf) {
   if (!Number.isSafeInteger(leaf.leafIndex) || leaf.leafIndex < 0 || leaf.leafIndex >= NCT_MAX_LEAVES) {
     throw new RangeError(`recordNctLeaf: bad leafIndex ${String(leaf.leafIndex)}`);
   }
   if (leaf.cm.length !== 32) throw new RangeError("recordNctLeaf: cm must be 32 bytes");
   if (leaf.txid.length !== 32) throw new RangeError("recordNctLeaf: txid must be 32 bytes");
-  if (leaf.source !== "mint" && leaf.source !== "shielded_tx" && leaf.source !== "shield") {
+  if (!isNctLeafSource(leaf.source)) {
     throw new RangeError("recordNctLeaf: bad source");
   }
   sql.exec(
@@ -9275,7 +10428,7 @@ function listNctLeaves(sql, from, limit) {
     leaf_index: Number(r.leaf_index),
     cm_hex: toHex(toBytes(r.cm)),
     height: Number(r.height),
-    source: r.source === "mint" ? "mint" : r.source === "shield" ? "shield" : "shielded_tx",
+    source: isNctLeafSource(r.source) ? r.source : "shielded_tx",
     txid_hex: toHex(toBytes(r.txid))
   }));
 }
@@ -9285,9 +10438,7 @@ function countNctLeavesBySource(sql) {
     sql,
     `SELECT source, COUNT(*) AS c FROM nct_leaves GROUP BY source`
   )) {
-    if (r.source === "mint" || r.source === "shielded_tx" || r.source === "shield") {
-      out[r.source] = Number(r.c);
-    }
+    if (isNctLeafSource(r.source) && Number(r.c) > 0) out[r.source] = Number(r.c);
   }
   return out;
 }
@@ -9389,6 +10540,109 @@ function noteRootMatchesHeader(noteTreeSize, stateNoteRoot, headerNoteRoot) {
   }
   return header === state;
 }
+var MASP_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS masp_value_pools (
+    asset_id_hex TEXT PRIMARY KEY CHECK(length(asset_id_hex) = 64),
+    asset_tag_hex TEXT NOT NULL UNIQUE CHECK(length(asset_tag_hex) = 64),
+    kind TEXT NOT NULL CHECK(kind IN ('token','lp')),
+    shielded_supply INTEGER NOT NULL CHECK(shielded_supply >= 0),
+    max_supply INTEGER NOT NULL CHECK(max_supply >= 0),
+    total_shielded_in INTEGER NOT NULL DEFAULT 0 CHECK(total_shielded_in >= 0),
+    total_unshielded_out INTEGER NOT NULL DEFAULT 0 CHECK(total_unshielded_out >= 0),
+    updated_height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pool_undo (
+    height INTEGER NOT NULL,
+    asset_id_hex TEXT NOT NULL,
+    created_in_block INTEGER NOT NULL DEFAULT 0 CHECK(created_in_block IN (0,1)),
+    prev_shielded_supply INTEGER,
+    prev_total_shielded_in INTEGER,
+    prev_total_unshielded_out INTEGER,
+    prev_updated_height INTEGER,
+    PRIMARY KEY(height, asset_id_hex)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pool_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    height INTEGER NOT NULL,
+    txid_hex TEXT NOT NULL,
+    asset_id_hex TEXT NOT NULL,
+    delta INTEGER NOT NULL,
+    kind TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_pool_flows_asset ON masp_pool_flows(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_assets (
+    asset_id_hex TEXT PRIMARY KEY CHECK(length(asset_id_hex) = 64),
+    asset_tag_hex TEXT NOT NULL UNIQUE CHECK(length(asset_tag_hex) = 64),
+    name TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    symbol_lc TEXT NOT NULL UNIQUE,
+    decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 9),
+    max_supply_u64 INTEGER NOT NULL CHECK(max_supply_u64 > 0),
+    initial_supply_u64 INTEGER NOT NULL DEFAULT 0,
+    total_supply_u64 INTEGER NOT NULL DEFAULT 0 CHECK(total_supply_u64 >= 0),
+    minted_total_u64 INTEGER NOT NULL DEFAULT 0,
+    burned_total_u64 INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    icon_mime TEXT NOT NULL DEFAULT '',
+    icon_sha256 TEXT,
+    mint_authority_pk TEXT,
+    metadata_mutable INTEGER NOT NULL DEFAULT 0 CHECK(metadata_mutable IN (0,1)),
+    creator_ot_pk TEXT NOT NULL CHECK(length(creator_ot_pk) = 64),
+    creation_salt TEXT NOT NULL CHECK(length(creation_salt) = 64),
+    metadata_hash TEXT NOT NULL CHECK(length(metadata_hash) = 64),
+    created_height INTEGER NOT NULL,
+    create_digest TEXT NOT NULL CHECK(length(create_digest) = 64),
+    txid TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_voucher_nonces (
+    nonce TEXT PRIMARY KEY,
+    txid_hex TEXT NOT NULL,
+    height INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_mints (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    asset_id_hex TEXT NOT NULL CHECK(length(asset_id_hex) = 64),
+    amount_lem INTEGER NOT NULL CHECK(amount_lem > 0),
+    kind TEXT NOT NULL CHECK(kind IN ('faucet','create','mint','coinbase')),
+    nonce TEXT,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_mints_asset ON masp_mints(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_burns (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    asset_id_hex TEXT NOT NULL CHECK(length(asset_id_hex) = 64),
+    amount_lem INTEGER NOT NULL CHECK(amount_lem > 0),
+    kind TEXT NOT NULL CHECK(kind IN ('burn','fee')),
+    create_txid_hex TEXT,
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_burns_asset ON masp_burns(asset_id_hex)`,
+  `CREATE TABLE IF NOT EXISTS masp_txs (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    kind TEXT NOT NULL,
+    height INTEGER NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 4096),
+    received_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS masp_txs_height ON masp_txs(height)`,
+  `CREATE TABLE IF NOT EXISTS masp_pending (
+    txid_hex TEXT PRIMARY KEY CHECK(length(txid_hex) = 64),
+    kind TEXT NOT NULL,
+    raw BLOB NOT NULL CHECK(length(raw) <= 4096),
+    received_at INTEGER NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1))
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS masp_pending_cm (
+    cm BLOB PRIMARY KEY CHECK(length(cm) = 32),
+    ref TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID`
+];
 var CHAIN_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS chain_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -9678,7 +10932,9 @@ var CHAIN_SCHEMA_STATEMENTS = [
   ) WITHOUT ROWID`,
   // ── Phase 10 Wave 2A — LECTK1 token factory + LECAMM1 AMM tables (additive) ──
   ...TOKEN_SCHEMA_STATEMENTS,
-  ...AMM_SCHEMA_STATEMENTS
+  ...AMM_SCHEMA_STATEMENTS,
+  // ── Phase 14C — MASP v3 (Shielded-Only) tables ──
+  ...MASP_SCHEMA_STATEMENTS
 ];
 function metaToCborObject(m) {
   return {
@@ -9727,7 +10983,8 @@ function metaToCborObject(m) {
     value_pools_v2: m.value_pools_v2 === true,
     value_pools_v3: m.value_pools_v3 === true,
     amm_lec_reserve_lem: m.amm_lec_reserve_lem ?? "0",
-    total_burned_lem: m.total_burned_lem ?? "0"
+    total_burned_lem: m.total_burned_lem ?? "0",
+    shielded_only_height: m.shielded_only_height ?? 0
   };
 }
 function cborStrOpt(o, k, dflt) {
@@ -9755,6 +11012,10 @@ function cborBool(o, k) {
 function cborBoolOpt(o, k, dflt) {
   const v = o[k];
   return typeof v === "boolean" ? v : dflt;
+}
+function cborNumOpt(o, k, dflt) {
+  const v = o[k];
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : dflt;
 }
 function decodeChainMeta(bytes) {
   const v = cborDecode(bytes);
@@ -9819,7 +11080,8 @@ function decodeChainMeta(bytes) {
     value_pools_v2: cborBoolOpt(o, "value_pools_v2", false),
     value_pools_v3: cborBoolOpt(o, "value_pools_v3", false),
     amm_lec_reserve_lem: cborStrOpt(o, "amm_lec_reserve_lem", "0"),
-    total_burned_lem: cborStrOpt(o, "total_burned_lem", "0")
+    total_burned_lem: cborStrOpt(o, "total_burned_lem", "0"),
+    shielded_only_height: cborNumOpt(o, "shielded_only_height", 0)
   };
 }
 function computeValuePoolsRootV2(utxoSetRootHex, transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut) {
@@ -9983,6 +11245,14 @@ function applyValidatorSetTransition(meta, transition, qc, opts = {}) {
   if (opts.nowSec !== void 0) next.quota_day = utcDay(opts.nowSec);
   return next;
 }
+function maspItemProofWeight(item) {
+  if (item.kind === "lecs3" || item.kind === "lecm3") return 1;
+  if (item.kind === "lecma1") {
+    if (item.lecma1.op === LECMA1_OP_CREATE_ASSET) return item.mint ? 2 : 1;
+    if (item.lecma1.op === LECMA1_OP_MINT) return 1;
+  }
+  return 0;
+}
 function cumulativeFromBytes(v) {
   const hex = toHex(toBytes(v));
   if (hex === "") return "0";
@@ -10044,6 +11314,7 @@ var ChainDO = class {
   init() {
     execStatements(this.sql, CHAIN_SCHEMA_STATEMENTS);
     this.migrateNctLeavesForShield();
+    this.migrateNctLeavesForMasp();
     this.ensureColumn("blocks", "body_root", "body_root TEXT");
     this.ensureColumn("blocks", "block_id", "block_id BLOB");
     this.ensureColumn("shielded_txs", "bundle_version", "bundle_version INTEGER NOT NULL DEFAULT 1");
@@ -10056,6 +11327,40 @@ var ChainDO = class {
     if (!existing) {
       const meta = defaultGenesisMeta(this.env, this.nowSec());
       this.writeMeta(meta);
+    }
+    this.applyShieldedOnlyHeightFromEnv();
+  }
+  /** Parse `SHIELDED_ONLY_HEIGHT` (`undefined` / `''` / `'0'` ⇒ disabled). */
+  parseShieldedOnlyHeightEnv() {
+    const raw = this.env.SHIELDED_ONLY_HEIGHT;
+    if (raw === void 0 || raw.trim() === "" || raw.trim() === "0") return null;
+    if (!/^\d{1,10}$/.test(raw.trim())) {
+      throw new LecError("E-1103", `SHIELDED_ONLY_HEIGHT_INVALID: must be a non-negative integer, got ${JSON.stringify(raw)}`);
+    }
+    const h = Number(raw.trim());
+    if (!Number.isSafeInteger(h) || h <= 0) {
+      throw new LecError("E-1103", `SHIELDED_ONLY_HEIGHT_INVALID: must be a positive integer, got ${raw}`);
+    }
+    return h;
+  }
+  applyShieldedOnlyHeightFromEnv() {
+    const envH = this.parseShieldedOnlyHeightEnv();
+    if (envH === null) return;
+    const meta = this.readMeta();
+    const current = meta.shielded_only_height ?? 0;
+    if (current === 0) {
+      if (envH <= meta.finalized_height) {
+        throw new LecError(
+          "E-1103",
+          `CUTOVER_HEIGHT_NOT_FINAL: SHIELDED_ONLY_HEIGHT ${envH} must exceed finalized_height ${meta.finalized_height}`
+        );
+      }
+      this.writeMeta({ ...meta, shielded_only_height: envH });
+    } else if (current !== envH) {
+      throw new LecError(
+        "E-1103",
+        `SHIELDED_ONLY_HEIGHT_IMMUTABLE: chain_meta.shielded_only_height=${current} conflicts with env ${envH}`
+      );
     }
   }
   /**
@@ -10094,6 +11399,64 @@ var ChainDO = class {
       this.sql.exec(`ALTER TABLE nct_leaves_v2 RENAME TO nct_leaves`);
       this.sql.exec(`CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`);
       this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+    });
+  }
+  /**
+   * Phase 14C (D-16 / `#782`) — atomic `nct_leaves` CHECK migration to the full MASP v3
+   * source vocabulary. Idempotent (no-op once the DDL already contains `'masp_tx'`).
+   * Rebuilds inside one `transactionSync`: `CREATE new → INSERT SELECT → DROP → RENAME →
+   * recreate indexes (incl. UNIQUE(cm))`, then asserts every pre-migration row
+   * (`leaf_index`, `cm`, `height`, `source`, `txid`) survived bit-for-bit.
+   */
+  migrateNctLeavesForMasp() {
+    const row = queryOne(
+      this.sql,
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nct_leaves'`
+    );
+    if (!row) return;
+    const ddl = String(row.sql ?? "");
+    if (ddl.includes("'masp_tx'")) {
+      this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+      return;
+    }
+    const snapshot = () => {
+      const rows = queryAll(
+        this.sql,
+        `SELECT leaf_index, cm, height, source, txid FROM nct_leaves ORDER BY leaf_index ASC`
+      );
+      return rows.map(
+        (r) => `${Number(r.leaf_index)}:${toHex(toBytes(r.cm))}:${Number(r.height)}:${String(r.source)}:${toHex(toBytes(r.txid))}`
+      ).join("|");
+    };
+    this.ctx.storage.transactionSync(() => {
+      const before = snapshot();
+      const beforeRoot = queryOne(this.sql, `SELECT note_root FROM nct_frontier WHERE id = 1`);
+      void beforeRoot;
+      this.sql.exec(
+        `CREATE TABLE IF NOT EXISTS nct_leaves_masp (
+          leaf_index INTEGER PRIMARY KEY,
+          cm BLOB NOT NULL CHECK(length(cm) = 32),
+          height INTEGER NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield','masp_tx','mint_v3','swap_lp','coinbase_shielded')),
+          txid BLOB NOT NULL CHECK(length(txid) = 32)
+        ) WITHOUT ROWID`
+      );
+      this.sql.exec(
+        `INSERT INTO nct_leaves_masp (leaf_index, cm, height, source, txid)
+         SELECT leaf_index, cm, height, source, txid FROM nct_leaves`
+      );
+      this.sql.exec(`DROP TABLE nct_leaves`);
+      this.sql.exec(`ALTER TABLE nct_leaves_masp RENAME TO nct_leaves`);
+      this.sql.exec(`CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`);
+      this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nct_leaves_cm_unique ON nct_leaves(cm)`);
+      const after = snapshot();
+      if (after !== before) {
+        throw new Error("nct_leaves migration corrupted rows (pre/post snapshot mismatch)");
+      }
+      const rootAfter = queryOne(this.sql, `SELECT note_root FROM nct_frontier WHERE id = 1`);
+      if ((beforeRoot?.note_root ?? null) !== (rootAfter?.note_root ?? null)) {
+        throw new Error("nct_leaves migration changed nct_frontier.note_root");
+      }
     });
   }
   readMeta() {
@@ -10273,6 +11636,968 @@ var ChainDO = class {
   shieldedPoolSupplyLem() {
     return this.shieldedFaucetMintedLem() + this.shieldedInLem() - this.unshieldedOutLem();
   }
+  // ─────────── Phase 14C — MASP v3 accounting, cutover & Shielded-Only views ───────────
+  /** `SHIELDED_ONLY_HEIGHT` stored in `chain_meta` (`0` = cutover not scheduled). */
+  shieldedOnlyHeight() {
+    return this.readMeta().shielded_only_height ?? 0;
+  }
+  /** True when `nextHeight` is at/after the cutover (`H > 0`). */
+  isShieldedOnlyNextHeight(nextHeight) {
+    const h = this.shieldedOnlyHeight();
+    return h > 0 && nextHeight >= h;
+  }
+  /** True once the canonical tip has reached `H`. */
+  isShieldedOnlyActive() {
+    const m = this.readMeta();
+    const h = m.shielded_only_height ?? 0;
+    return h > 0 && m.tip_height >= h;
+  }
+  /** True when MASP v3 items may be admitted at `height` (`H` unset ⇒ v3 enabled for dev/tests; `H > 0` ⇒ only `>= H`). */
+  isMaspV3ActiveAt(height) {
+    const h = this.shieldedOnlyHeight();
+    return h === 0 ? true : height >= h;
+  }
+  /** Cheap cutover snapshot for the edge `410 E-1116` gate (`/internal/cutover`). */
+  getCutoverView() {
+    const m = this.readMeta();
+    const h = m.shielded_only_height ?? 0;
+    return {
+      tip_height: m.tip_height,
+      finalized_height: m.finalized_height,
+      shielded_only_height: h,
+      shielded_only_active: h > 0 && m.tip_height >= h,
+      next_block_cutover: h > 0 && m.tip_height + 1 >= h,
+      masp_v3_active: this.isMaspV3ActiveAt(m.tip_height + 1)
+    };
+  }
+  /** Σ LEC minted through MASP v3 (`LECM3` faucet vouchers + `LECMA1` create-mint). */
+  maspMintLem() {
+    const row = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(amount_lem), 0) AS t FROM masp_mints WHERE asset_id_hex = ?1`,
+      "00".repeat(32)
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+  /** Σ LEC burned through MASP v3 (`LECS3 BURN` + `LECMA1` 5 LEC fee burn). */
+  maspBurnLem() {
+    const row = queryOne(
+      this.sql,
+      `SELECT COALESCE(SUM(amount_lem), 0) AS t FROM masp_burns WHERE asset_id_hex = ?1`,
+      "00".repeat(32)
+    );
+    return BigInt(Number(row?.t ?? 0));
+  }
+  /** Honest LEC pool supply: legacy v1/v2 pool + MASP v3 mints − MASP v3 burns (transfers conserve). */
+  maspLecPoolLem() {
+    return this.shieldedPoolSupplyLem() + this.maspMintLem() - this.maspBurnLem();
+  }
+  /**
+   * Mahdi's locked `Q-8` decision (`#11021` / `#11026`): once Shielded-Only is active, every
+   * remaining historical public UTXO is **permanently burned / unspendable** (zero sweep
+   * into the shielded pool). Before activation this is `0`.
+   */
+  burnedPublicSupplyLem() {
+    return this.isShieldedOnlyActive() ? this.publicUtxoSupplyLem() : 0n;
+  }
+  /** Active (spendable) public supply: `0` once Shielded-Only is active. */
+  activePublicSupplyLem() {
+    return this.isShieldedOnlyActive() ? 0n : this.publicUtxoSupplyLem();
+  }
+  maspAssetCount() {
+    return Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM masp_assets`)?.c ?? 0);
+  }
+  maspAssetRow(assetIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT asset_id_hex, asset_tag_hex, name, symbol, decimals, max_supply_u64, initial_supply_u64,
+              total_supply_u64, minted_total_u64, burned_total_u64, icon_sha256, icon_mime, mint_authority_pk,
+              metadata_mutable, creator_ot_pk, creation_salt, metadata_hash, created_height, create_digest, txid
+         FROM masp_assets WHERE asset_id_hex = ?1`,
+      assetIdHex.toLowerCase()
+    );
+    if (!r) return null;
+    return {
+      asset_id_hex: String(r.asset_id_hex),
+      asset_tag_hex: String(r.asset_tag_hex),
+      name: String(r.name),
+      symbol: String(r.symbol),
+      decimals: Number(r.decimals),
+      max_supply_u64: Number(r.max_supply_u64),
+      initial_supply_u64: Number(r.initial_supply_u64),
+      total_supply_u64: Number(r.total_supply_u64),
+      minted_total_u64: Number(r.minted_total_u64),
+      burned_total_u64: Number(r.burned_total_u64),
+      icon_sha256: r.icon_sha256 === null || r.icon_sha256 === void 0 ? null : String(r.icon_sha256),
+      icon_mime: String(r.icon_mime),
+      mint_authority_pk: r.mint_authority_pk === null || r.mint_authority_pk === void 0 ? null : String(r.mint_authority_pk),
+      metadata_mutable: Number(r.metadata_mutable),
+      creator_ot_pk: String(r.creator_ot_pk),
+      creation_salt: String(r.creation_salt),
+      metadata_hash: String(r.metadata_hash),
+      created_height: Number(r.created_height),
+      create_digest: String(r.create_digest),
+      txid: String(r.txid)
+    };
+  }
+  maspPoolRow(assetIdHex) {
+    const r = queryOne(
+      this.sql,
+      `SELECT asset_id_hex, asset_tag_hex, kind, shielded_supply, max_supply, total_shielded_in, total_unshielded_out, updated_height
+         FROM masp_value_pools WHERE asset_id_hex = ?1`,
+      assetIdHex.toLowerCase()
+    );
+    if (!r) return null;
+    return {
+      asset_id_hex: String(r.asset_id_hex),
+      asset_tag_hex: String(r.asset_tag_hex),
+      kind: String(r.kind),
+      shielded_supply: Number(r.shielded_supply),
+      max_supply: Number(r.max_supply),
+      total_shielded_in: Number(r.total_shielded_in),
+      total_unshielded_out: Number(r.total_unshielded_out),
+      updated_height: Number(r.updated_height)
+    };
+  }
+  /**
+   * Phase 14C — public asset registry view (`GET /v1/masp/assets`): ONLY the public
+   * anti-inflation turnstile metadata of registered MASP v3 assets. Never returns the
+   * creator key (`creator_ot_pk`), the mint authority pubkey (`mint_authority_pk`),
+   * creation salt, metadata hash, icon, txid inputs or any note/amount detail.
+   * `pending_count` is the aggregate number of verified MASP v3 items waiting in the
+   * mempool (count only — no asset id, txid or owner).
+   */
+  listMaspAssets() {
+    const now = this.nowSec();
+    const rows = queryAll(
+      this.sql,
+      `SELECT asset_id_hex, name, symbol, decimals, max_supply_u64, total_supply_u64,
+              mint_authority_pk, created_height, txid
+         FROM masp_assets ORDER BY created_height ASC, asset_id_hex ASC LIMIT ?1`,
+      MAX_MASP_ASSETS
+    );
+    const pendingCount = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0
+    );
+    return {
+      ok: true,
+      assets: rows.map((r) => ({
+        asset_id: String(r.asset_id_hex).toLowerCase(),
+        symbol: String(r.symbol),
+        name: String(r.name),
+        decimals: Number(r.decimals),
+        total_supply: String(r.total_supply_u64),
+        max_supply: String(r.max_supply_u64),
+        mint_enabled: r.mint_authority_pk !== null && r.mint_authority_pk !== void 0,
+        created_height: Number(r.created_height),
+        txid: String(r.txid).toLowerCase()
+      })),
+      count: rows.length,
+      pending_count: pendingCount,
+      ts: now
+    };
+  }
+  /** Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending). */
+  purgeExpiredMaspPending(now) {
+    this.sql.exec(`DELETE FROM masp_pending_cm WHERE expires_at <= ?1`, now);
+    this.sql.exec(
+      `DELETE FROM masp_pending WHERE verified = 0 AND received_at < ?1`,
+      now - 3600
+    );
+  }
+  /**
+   * Validate one MASP v3 item against chain state (cheap pre-gate checks: anchors,
+   * nullifiers, commitments, deadline, asset registry, voucher nonce, asset cap).
+   */
+  parseMaspItem(bytes, opts) {
+    const meta = this.readMeta();
+    if (hasLecs3Magic(bytes)) {
+      const lecs3 = parseLecs3(bytes);
+      const c = classifyLecs3(lecs3);
+      if (c.kind === "fee_burn_shape") {
+        throw new LecError(
+          "E-1103",
+          "FEE_BURN_REQUIRES_CREATE: a 5 LEC FEE_BURN is only valid inside an atomic LECMA1 CREATE_ASSET"
+        );
+      }
+      for (const a of lecs3.actions) {
+        const anchorHex = toHex(a.anchor);
+        if (!isValidAnchor(this.sql, anchorHex)) {
+          throw new LecError(
+            "E-1105",
+            `BAD_ANCHOR: anchor ${anchorHex.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+            { httpStatus: 422 }
+          );
+        }
+      }
+      if (lecs3.deadlineHeight !== 0n && BigInt(opts.atHeight) > lecs3.deadlineHeight) {
+        throw new LecError(
+          "E-1103",
+          `DEADLINE_EXPIRED: LECS3 deadline_height ${lecs3.deadlineHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 }
+        );
+      }
+      if (c.kind === "burn") {
+        if (lecs3.assetIdFr === 0n) {
+          const lecPool = this.maspLecPoolLem();
+          if (lecs3.poolOut > lecPool) {
+            throw new LecError(
+              "E-1125",
+              `TURNSTILE_UNDERFLOW: LEC burn ${lecs3.poolOut.toString()} exceeds LEC pool ${lecPool.toString()}`,
+              { httpStatus: 409 }
+            );
+          }
+        } else {
+          const assetIdHex = toHex(lecs3.assetId);
+          const asset = this.maspAssetRow(assetIdHex);
+          if (!asset) {
+            throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}\u2026 is not a registered MASP asset`);
+          }
+          const pool = this.maspPoolRow(assetIdHex);
+          const supply = pool ? BigInt(pool.shielded_supply) : 0n;
+          if (lecs3.poolOut > supply) {
+            throw new LecError(
+              "E-1125",
+              `TURNSTILE_UNDERFLOW: burn ${lecs3.poolOut.toString()} exceeds token pool supply ${supply.toString()}`,
+              { httpStatus: 409 }
+            );
+          }
+        }
+      }
+      const txidBytes = computeLecs3Txid(bytes);
+      const txidHex = toHex(txidBytes);
+      this.assertMaspSpendFresh(lecs3.spendNullifiers, lecs3.outputCms, txidHex, opts.now);
+      return { kind: "lecs3", txidHex, txidBytes, lecs3, actionKind: c.kind };
+    }
+    if (hasLecm3Magic(bytes)) {
+      const lecm3 = parseLecm3(bytes);
+      checkLecm3FaucetPolicy(lecm3, fromHex(meta.genesis_hash));
+      if (isLecm3Expired(lecm3, opts.atHeight)) {
+        throw new LecError(
+          "E-1103",
+          `DEADLINE_EXPIRED: LECM3 expiry_height ${lecm3.expiryHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 }
+        );
+      }
+      const nonceKey = lecm3.nonce.toString();
+      if (queryOne(this.sql, `SELECT nonce FROM masp_voucher_nonces WHERE nonce = ?1`, nonceKey)) {
+        throw new LecError("E-1104", `DUPLICATE_MINT: faucet voucher nonce ${nonceKey} was already used`, { httpStatus: 409 });
+      }
+      const txidBytes = computeLecm3Txid(bytes);
+      const txidHex = toHex(txidBytes);
+      this.assertMaspSpendFresh([], [...lecm3.cmOut], txidHex, opts.now);
+      return { kind: "lecm3", txidHex, txidBytes, lecm3 };
+    }
+    if (hasLecma1Magic(bytes)) {
+      const lecma1 = parseLecma1(bytes);
+      if (toHex(lecma1.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+        throw new LecError("E-1103", "GENESIS_MISMATCH: LECMA1 genesis_hash does not match this chain");
+      }
+      if (toHex(lecma1.chainIdHash) !== toHex(chainIdHashOf(meta.chain_id))) {
+        throw new LecError("E-1103", "CHAIN_ID_MISMATCH: LECMA1 chain_id_hash does not match this chain");
+      }
+      if (lecma1.networkId !== 84) {
+        throw new LecError("E-1103", `LECMA1_WIRE: network_id ${lecma1.networkId} != 0x54`);
+      }
+      if (lecma1.expiryHeight !== 0n && BigInt(opts.atHeight) > lecma1.expiryHeight) {
+        throw new LecError(
+          "E-1103",
+          `DEADLINE_EXPIRED: LECMA1 expiry_height ${lecma1.expiryHeight.toString()} < height ${opts.atHeight}`,
+          { httpStatus: 400 }
+        );
+      }
+      const txidBytes = lecma1.txid;
+      const txidHex = toHex(txidBytes);
+      if (lecma1.op === LECMA1_OP_MINT) {
+        const body = lecma1.body;
+        const assetIdHex2 = toHex(body.assetId);
+        const asset2 = this.maspAssetRow(assetIdHex2);
+        if (!asset2) {
+          throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex2.slice(0, 16)}\u2026 is not a registered MASP asset`);
+        }
+        if (asset2.mint_authority_pk === null) {
+          throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+        }
+        if (body.amount <= 0n) {
+          throw new LecError("E-1103", "AMOUNT_INVALID: MINT amount must be > 0");
+        }
+        if (body.amount > ASSET_MAX_SUPPLY_BASE) {
+          throw new LecError(
+            "E-1103",
+            `SUPPLY_INVALID: MINT amount exceeds ASSET_MAX_SUPPLY_BASE (${ASSET_MAX_SUPPLY_BASE.toString()})`
+          );
+        }
+        const mint = parseMintNoteBundle(body.mintBundle);
+        checkLecma1MintPolicy(mint, {
+          genesisHash: fromHex(meta.genesis_hash),
+          chainIdHash: lecma1.chainIdHash,
+          networkId: lecma1.networkId,
+          expiryHeight: lecma1.expiryHeight,
+          assetId: body.assetId,
+          amount: body.amount
+        });
+        const supply = BigInt(asset2.total_supply_u64);
+        const maxSupply = BigInt(asset2.max_supply_u64);
+        if (supply + body.amount > maxSupply) {
+          throw new LecError(
+            "E-1103",
+            `MAX_SUPPLY_EXCEEDED: total_supply ${supply.toString()} + amount ${body.amount.toString()} > max_supply ${maxSupply.toString()}`
+          );
+        }
+        if (supply + body.amount > ASSET_MAX_SUPPLY_BASE) {
+          throw new LecError("E-1103", "MAX_SUPPLY_EXCEEDED: total supply would exceed ASSET_MAX_SUPPLY_BASE");
+        }
+        this.assertMaspSpendFresh([], [...mint.cmOut], txidHex, opts.now);
+        return { kind: "lecma1", txidHex, txidBytes, lecma1, mint };
+      }
+      if (lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        const body = lecma1.body;
+        const val = validateLecma1Create(lecma1);
+        let mint;
+        if (body.hasMint) {
+          if (!body.mintBundle) {
+            throw new LecError("E-1103", "MASP_V3_WIRE: has_mint = 1 requires a 264 B mint bundle");
+          }
+          mint = parseMintNoteBundle(body.mintBundle);
+          checkLecma1CreateMintPolicy(mint, {
+            genesisHash: fromHex(meta.genesis_hash),
+            createDigest: val.createDigest,
+            assetId: val.assetId,
+            initialSupply: body.initialSupply
+          });
+        }
+        if (this.maspAssetCount() >= MAX_MASP_ASSETS) {
+          throw new LecError("E-1120", `ASSET_CAP_REACHED: MAX_MASP_ASSETS = ${MAX_MASP_ASSETS}`, { httpStatus: 429 });
+        }
+        if (this.maspAssetRow(val.assetIdHex) || this.maspPoolRow(val.assetIdHex)) {
+          throw new LecError("E-1121", `ASSET_ID_INVALID: asset_id ${val.assetIdHex.slice(0, 16)}\u2026 already exists`);
+        }
+        if (queryOne(
+          this.sql,
+          `SELECT asset_id_hex FROM masp_assets WHERE symbol_lc = ?1`,
+          val.symbol.toLowerCase()
+        )) {
+          throw new LecError("E-1103", `SYMBOL_TAKEN: symbol ${val.symbol} is already registered`);
+        }
+        if (body.iconMime !== 0) {
+          const ic = queryOne(
+            this.sql,
+            `SELECT sha256 FROM asset_icons WHERE sha256 = ?1`,
+            toBlob(fromHex(val.iconSha256Hex))
+          );
+          if (!ic) {
+            throw new LecError(
+              "E-1103",
+              `ICON_NOT_UPLOADED: icon_sha256 ${val.iconSha256Hex.slice(0, 16)}\u2026 has not been uploaded via POST /v1/masp/icon`
+            );
+          }
+        }
+        const feeBundle = parseLecs3(body.feeBundle);
+        checkLecs3FeeBurnPolicy(feeBundle, {
+          createDigest: val.createDigest,
+          createdAssetId: val.assetId,
+          iconSha256: body.iconSha256
+        });
+        for (const a of feeBundle.actions) {
+          const anchorHex = toHex(a.anchor);
+          if (!isValidAnchor(this.sql, anchorHex)) {
+            throw new LecError(
+              "E-1105",
+              `BAD_ANCHOR: fee bundle anchor ${anchorHex.slice(0, 16)}\u2026 is not a canonical BNCT root in valid_anchors history`,
+              { httpStatus: 422 }
+            );
+          }
+        }
+        if (feeBundle.deadlineHeight !== 0n && BigInt(opts.atHeight) > feeBundle.deadlineHeight) {
+          throw new LecError(
+            "E-1103",
+            `DEADLINE_EXPIRED: fee bundle deadline_height ${feeBundle.deadlineHeight.toString()} < height ${opts.atHeight}`,
+            { httpStatus: 400 }
+          );
+        }
+        if (FEE_BURN_LEM > this.maspLecPoolLem()) {
+          throw new LecError(
+            "E-1125",
+            `TURNSTILE_UNDERFLOW: 5 LEC fee burn exceeds LEC pool ${this.maspLecPoolLem().toString()}`,
+            { httpStatus: 409 }
+          );
+        }
+        this.assertMaspSpendFresh(
+          feeBundle.spendNullifiers,
+          mint ? [...feeBundle.outputCms, ...mint.cmOut] : feeBundle.outputCms,
+          txidHex,
+          opts.now
+        );
+        return { kind: "lecma1", txidHex, txidBytes, lecma1, feeBundle, create: val, ...mint ? { mint } : {} };
+      }
+      const assetIdHex = toHex(lecma1.body.assetId);
+      const asset = this.maspAssetRow(assetIdHex);
+      if (!asset) {
+        throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}\u2026 is not a registered MASP asset`);
+      }
+      if (asset.mint_authority_pk === null) {
+        throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+      }
+      return { kind: "lecma1", txidHex, txidBytes, lecma1 };
+    }
+    throw new LecError("E-1103", "MASP_V3_WIRE: unknown magic (expected LECS3, LECM3 or LECMA1)");
+  }
+  /** Nullifier + commitment freshness for a MASP v3 item (pre-gate, fail-closed). */
+  assertMaspSpendFresh(nullifiers, cms, txidHex, now) {
+    const seenNf = /* @__PURE__ */ new Set();
+    for (const nf of nullifiers) {
+      const hex = toHex(nf);
+      if (seenNf.has(hex)) {
+        throw new LecError("E-1104", "NULLIFIER_SPENT: duplicate nullifier inside one MASP v3 item", { httpStatus: 409 });
+      }
+      seenNf.add(hex);
+      if (queryOne(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf))) {
+        throw new LecError("E-1104", "NULLIFIER_SPENT: nullifier already spent on chain", { httpStatus: 409 });
+      }
+      const reserved = queryOne(
+        this.sql,
+        `SELECT txid, expires_at FROM pending_shielded_nullifiers WHERE nf = ?1`,
+        toBlob(nf)
+      );
+      if (reserved && Number(reserved.expires_at) > now && toHex(toBytes(reserved.txid)) !== txidHex) {
+        throw new LecError("E-1104", "NULLIFIER_SPENT: nullifier reserved by a pending transaction", {
+          httpStatus: 409
+        });
+      }
+    }
+    const seenCm = /* @__PURE__ */ new Set();
+    for (const cm of cms) {
+      const hex = toHex(cm);
+      if (seenCm.has(hex)) {
+        throw new LecError("E-1104", "DUPLICATE_CM: commitment repeats inside one MASP v3 item", { httpStatus: 409 });
+      }
+      seenCm.add(hex);
+      if (nctLeafExists(this.sql, cm)) {
+        throw new LecError("E-1104", `DUPLICATE_CM: commitment ${hex.slice(0, 16)}\u2026 is already an NCT leaf`, { httpStatus: 409 });
+      }
+      const reserved = queryOne(
+        this.sql,
+        `SELECT ref, expires_at FROM masp_pending_cm WHERE cm = ?1`,
+        toBlob(cm)
+      );
+      if (reserved && Number(reserved.expires_at) > now && String(reserved.ref) !== `masp:${txidHex}`) {
+        throw new LecError("E-1104", `DUPLICATE_CM: commitment ${hex.slice(0, 16)}\u2026 is reserved by pending MASP flow`, {
+          httpStatus: 409
+        });
+      }
+    }
+  }
+  /** Cheap txid of any MASP v3 item from its magic (structural parse for LECMA1). */
+  maspTxidHexOf(bytes) {
+    if (hasLecs3Magic(bytes)) return toHex(computeLecs3Txid(bytes));
+    if (hasLecm3Magic(bytes)) return toHex(computeLecm3Txid(bytes));
+    if (hasLecma1Magic(bytes)) {
+      try {
+        return toHex(parseLecma1(bytes).txid);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  /**
+   * Phase 14C — edge pre-check RPC for a MASP v3 item (`POST /internal/masp/precheck`):
+   * cheap state-only validation BEFORE any Groth16 gate work. Returns the signer pubkey
+   * the edge must verify the `LECMA1` Ed25519 signature against (`creator_ot_pk` for
+   * CREATE_ASSET, current `mint_authority_pk` for RENOUNCE/TRANSFER). Already-mined or
+   * pending items short-circuit as `duplicate: true` (idempotent-quiet resubmission).
+   */
+  precheckMaspItem(bytes) {
+    const meta = this.readMeta();
+    const now = this.nowSec();
+    const nextHeight = meta.tip_height + 1;
+    if (!this.isMaspV3ActiveAt(nextHeight)) {
+      throw new LecError(
+        "E-1124",
+        `V3_NOT_ACTIVE: MASP v3 items activate at SHIELDED_ONLY_HEIGHT ${meta.shielded_only_height} (next height ${nextHeight})`
+      );
+    }
+    const txidFast = this.maspTxidHexOf(bytes);
+    if (txidFast !== null) {
+      const dupMined = queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, txidFast) !== null;
+      const dupPending = queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, txidFast) !== null;
+      if (dupMined || dupPending) {
+        const kind = hasLecs3Magic(bytes) ? "lecs3" : hasLecm3Magic(bytes) ? "lecm3" : hasLecma1Magic(bytes) ? "lecma1" : "unknown";
+        return {
+          ok: true,
+          tip_height: meta.tip_height,
+          txid: txidFast,
+          kind,
+          action_kind: "duplicate",
+          signer_pk_hex: null,
+          duplicate: true
+        };
+      }
+    }
+    const item = this.parseMaspItem(bytes, { atHeight: nextHeight, now });
+    let signerPkHex = null;
+    let actionKind = item.kind;
+    if (item.kind === "lecs3") actionKind = item.actionKind;
+    if (item.kind === "lecma1") {
+      actionKind = item.lecma1.opName;
+      if (item.lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        signerPkHex = toHex(item.lecma1.body.creatorOtPk);
+      } else {
+        const assetIdHex = toHex(item.lecma1.body.assetId);
+        signerPkHex = this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+      }
+    }
+    return {
+      ok: true,
+      tip_height: meta.tip_height,
+      txid: item.txidHex,
+      kind: item.kind,
+      action_kind: actionKind,
+      signer_pk_hex: signerPkHex
+    };
+  }
+  /**
+   * Phase 14C — enqueue one proof-verified MASP v3 item (`POST /internal/submit-masp`).
+   * Mirrors `submitShieldedV2Bundle`: cheap policy + pending reservations (`masp_pending`,
+   * `masp_pending_cm`, `pending_shielded_nullifiers`), idempotent on duplicate txid.
+   */
+  submitMaspItem(bytes, opts = {}) {
+    if (opts.verified !== true) {
+      throw new LecError("E-1103", "PROOF_NOT_VERIFIED: MASP v3 item requires edge gate-v3 verification");
+    }
+    const now = opts.nowSec ?? this.nowSec();
+    return this.ctx.storage.transactionSync(() => {
+      this.purgeExpiredMaspPending(now);
+      const meta = this.readMeta();
+      const nextHeight = meta.tip_height + 1;
+      if (!this.isMaspV3ActiveAt(nextHeight)) {
+        throw new LecError(
+          "E-1124",
+          `V3_NOT_ACTIVE: MASP v3 items activate at SHIELDED_ONLY_HEIGHT ${meta.shielded_only_height} (next height ${nextHeight})`
+        );
+      }
+      const txidFast = this.maspTxidHexOf(bytes);
+      if (txidFast !== null) {
+        const dupMined = queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, txidFast);
+        const dupPending = queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, txidFast);
+        if (dupMined || dupPending) {
+          const kind = hasLecs3Magic(bytes) ? "lecs3" : hasLecm3Magic(bytes) ? "lecm3" : "lecma1";
+          return { ok: true, txid: txidFast, state: "accepted", kind, masp: true, duplicate: true, tx_kind: "duplicate" };
+        }
+      }
+      const item = this.parseMaspItem(bytes, { atHeight: nextHeight, now });
+      let txKind = item.kind;
+      if (item.kind === "lecs3") txKind = item.actionKind;
+      if (item.kind === "lecma1") txKind = item.lecma1.opName;
+      const needsSig = item.kind === "lecma1" && (item.lecma1.op === LECMA1_OP_CREATE_ASSET || item.lecma1.op === LECMA1_OP_MINT || item.lecma1.op === LECMA1_OP_RENOUNCE_MINT || item.lecma1.op === LECMA1_OP_TRANSFER_OWNER);
+      if (needsSig && opts.sigVerified !== true) {
+        throw new LecError("E-1103", "SIG_NOT_VERIFIED: LECMA1 requires edge Ed25519 verification");
+      }
+      const duplicate = queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, item.txidHex) !== null || queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, item.txidHex) !== null;
+      if (duplicate) {
+        return { ok: true, txid: item.txidHex, state: "accepted", kind: item.kind, masp: true, duplicate: true, tx_kind: txKind };
+      }
+      const pendingCount = Number(
+        queryOne(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0
+      );
+      if (pendingCount >= 256) {
+        throw new LecError("E-1107", "NODE_PAUSED: MASP v3 mempool full (256 pending items)");
+      }
+      this.sql.exec(
+        `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+        item.txidHex,
+        item.kind,
+        toBlob(bytes),
+        now
+      );
+      const nullifiers = item.kind === "lecs3" ? item.lecs3.spendNullifiers : item.kind === "lecma1" && item.feeBundle ? item.feeBundle.spendNullifiers : [];
+      const cms = item.kind === "lecs3" ? item.lecs3.outputCms : item.kind === "lecm3" ? [...item.lecm3.cmOut] : item.kind === "lecma1" ? [
+        ...item.feeBundle ? item.feeBundle.outputCms : [],
+        ...item.mint ? [...item.mint.cmOut] : []
+      ] : [];
+      for (const cm of cms) {
+        this.sql.exec(
+          `INSERT INTO masp_pending_cm (cm, ref, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(cm) DO UPDATE SET ref = excluded.ref, expires_at = excluded.expires_at`,
+          toBlob(cm),
+          `masp:${item.txidHex}`,
+          now + 3600
+        );
+      }
+      for (const nf of nullifiers) {
+        this.sql.exec(
+          `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+          toBlob(nf),
+          toBlob(item.txidBytes),
+          now + 3600
+        );
+      }
+      this.dataWrites += 1 + cms.length + nullifiers.length;
+      return { ok: true, txid: item.txidHex, state: "accepted", kind: item.kind, masp: true, tx_kind: txKind };
+    });
+  }
+  /**
+   * Phase 14C — apply parsed MASP v3 items inside the block's single `transactionSync`:
+   * nullifiers (`shielded_nullifiers`), LECM3 faucet voucher nonces + `masp_mints`, LECMA1
+   * CREATE_ASSET (asset registry row, `masp_value_pools` row, 5 LEC fee burn, undo rows),
+   * `LECS3 BURN` token accounting, `RENOUNCE_MINT`/`TRANSFER_OWNER`, `masp_txs` archive.
+   * Leaf appends (NCT + `nct_leaves`) happen in `admitBlock` in canonical wire order.
+   */
+  applyMaspItems(parsedMasp, ctx) {
+    const LEC_HEX = "00".repeat(32);
+    let nfCount = 0;
+    const insertNf = (nf, txidHex) => {
+      this.sql.exec(
+        `INSERT INTO shielded_nullifiers (nf, height, block_hash, leaf_index) VALUES (?1, ?2, ?3, ?4)`,
+        toBlob(nf),
+        ctx.height,
+        toBlob(ctx.blockHashBytes),
+        ctx.nextNfIndex.v++
+      );
+      nfCount += 1;
+      const holder = queryOne(
+        this.sql,
+        `SELECT txid FROM pending_shielded_nullifiers WHERE nf = ?1`,
+        toBlob(nf)
+      );
+      if (holder) {
+        const holderTxid = toBytes(holder.txid);
+        if (toHex(holderTxid) !== txidHex) {
+          this.evictPendingHolder(holderTxid);
+        }
+      }
+      this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
+    };
+    const poolFlow = (txidHex, assetIdHex, delta, kind) => {
+      this.sql.exec(
+        `INSERT INTO masp_pool_flows (height, txid_hex, asset_id_hex, delta, kind) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        ctx.height,
+        txidHex,
+        assetIdHex,
+        Number(delta),
+        kind
+      );
+    };
+    const snapshotPoolUndo = (assetIdHex, createdInBlock) => {
+      const cur = this.maspPoolRow(assetIdHex);
+      this.sql.exec(
+        `INSERT INTO masp_pool_undo (height, asset_id_hex, created_in_block, prev_shielded_supply, prev_total_shielded_in, prev_total_unshielded_out, prev_updated_height)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(height, asset_id_hex) DO NOTHING`,
+        ctx.height,
+        assetIdHex,
+        createdInBlock ? 1 : 0,
+        cur ? cur.shielded_supply : null,
+        cur ? cur.total_shielded_in : null,
+        cur ? cur.total_unshielded_out : null,
+        cur ? cur.updated_height : null
+      );
+    };
+    const dropPending = (txidHex, cms) => {
+      this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, txidHex);
+      for (const cm of cms) {
+        ctx.removedPendingCms.add(toHex(cm));
+        this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1 AND ref = ?2`, toBlob(cm), `masp:${txidHex}`);
+      }
+    };
+    for (const m of parsedMasp) {
+      if (m.kind === "lecs3") {
+        const sb = m.lecs3;
+        for (const nf of sb.spendNullifiers) insertNf(nf, m.txidHex);
+        if (sb.poolOut > 0n) {
+          const assetIdHex = toHex(sb.assetId);
+          if (assetIdHex === LEC_HEX) {
+            this.sql.exec(
+              `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'burn', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              LEC_HEX,
+              Number(sb.poolOut),
+              ctx.now
+            );
+            poolFlow(m.txidHex, LEC_HEX, -sb.poolOut, "burn");
+          } else {
+            snapshotPoolUndo(assetIdHex, false);
+            const pool = this.maspPoolRow(assetIdHex);
+            const supply = pool ? BigInt(pool.shielded_supply) : 0n;
+            if (sb.poolOut > supply) {
+              throw new LecError("E-1125", `TURNSTILE_UNDERFLOW: burn ${sb.poolOut.toString()} exceeds token pool supply ${supply.toString()}`, { httpStatus: 409 });
+            }
+            this.sql.exec(
+              `UPDATE masp_value_pools SET shielded_supply = shielded_supply - ?1, total_unshielded_out = total_unshielded_out + ?1, updated_height = ?2
+               WHERE asset_id_hex = ?3`,
+              Number(sb.poolOut),
+              ctx.height,
+              assetIdHex
+            );
+            this.sql.exec(
+              `UPDATE masp_assets SET total_supply_u64 = total_supply_u64 - ?1, burned_total_u64 = burned_total_u64 + ?1 WHERE asset_id_hex = ?2`,
+              Number(sb.poolOut),
+              assetIdHex
+            );
+            this.sql.exec(
+              `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'burn', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              assetIdHex,
+              Number(sb.poolOut),
+              ctx.now
+            );
+            poolFlow(m.txidHex, assetIdHex, -sb.poolOut, "burn");
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+          m.txidHex,
+          m.actionKind,
+          ctx.height,
+          toBlob(sb.raw),
+          ctx.now
+        );
+        dropPending(m.txidHex, sb.outputCms);
+      } else if (m.kind === "lecm3") {
+        const lm = m.lecm3;
+        const nonceKey = lm.nonce.toString();
+        this.sql.exec(
+          `INSERT INTO masp_voucher_nonces (nonce, txid_hex, height) VALUES (?1, ?2, ?3)`,
+          nonceKey,
+          m.txidHex,
+          ctx.height
+        );
+        this.sql.exec(
+          `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, 'faucet', ?6, ?7)`,
+          m.txidHex,
+          ctx.height,
+          toBlob(ctx.blockHashBytes),
+          LEC_HEX,
+          Number(lm.poolIn),
+          nonceKey,
+          ctx.now
+        );
+        poolFlow(m.txidHex, LEC_HEX, lm.poolIn, "faucet_mint");
+        this.sql.exec(
+          `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'faucet_mint', ?2, ?3, ?4)`,
+          m.txidHex,
+          ctx.height,
+          toBlob(lm.raw),
+          ctx.now
+        );
+        dropPending(m.txidHex, lm.cmOut);
+      } else {
+        const lm = m.lecma1;
+        if (lm.op === LECMA1_OP_CREATE_ASSET) {
+          const body = lm.body;
+          const val = m.create;
+          const fb = m.feeBundle;
+          const mint = m.mint;
+          const initialSupply = body.hasMint ? Number(body.initialSupply) : 0;
+          for (const nf of fb.spendNullifiers) insertNf(nf, m.txidHex);
+          this.sql.exec(
+            `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'fee', ?1, ?6)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(ctx.blockHashBytes),
+            LEC_HEX,
+            Number(FEE_BURN_LEM),
+            ctx.now
+          );
+          poolFlow(m.txidHex, LEC_HEX, -FEE_BURN_LEM, "create_fee");
+          this.sql.exec(
+            `INSERT INTO masp_assets (asset_id_hex, asset_tag_hex, name, symbol, symbol_lc, decimals, max_supply_u64,
+               initial_supply_u64, total_supply_u64, minted_total_u64, burned_total_u64, description, icon_mime, icon_sha256,
+               mint_authority_pk, metadata_mutable, creator_ot_pk, creation_salt, metadata_hash, created_height, create_digest, txid, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
+            val.assetIdHex,
+            val.assetTagHex,
+            val.name,
+            val.symbol,
+            val.symbol.toLowerCase(),
+            body.decimals,
+            Number(body.maxSupply),
+            initialSupply,
+            initialSupply,
+            initialSupply,
+            val.description,
+            body.iconMime === 1 ? "image/png" : body.iconMime === 2 ? "image/webp" : "",
+            body.iconMime === 0 ? null : val.iconSha256Hex,
+            toHex(body.creatorOtPk),
+            body.flags & 1,
+            toHex(body.creatorOtPk),
+            toHex(body.creationSalt),
+            val.metadataHashHex,
+            ctx.height,
+            toHex(val.createDigest),
+            m.txidHex,
+            ctx.now
+          );
+          this.sql.exec(
+            `INSERT INTO masp_value_pools (asset_id_hex, asset_tag_hex, kind, shielded_supply, max_supply, total_shielded_in, total_unshielded_out, updated_height)
+             VALUES (?1, ?2, 'token', ?3, ?4, ?5, 0, ?6)`,
+            val.assetIdHex,
+            val.assetTagHex,
+            initialSupply,
+            Number(body.maxSupply),
+            initialSupply,
+            ctx.height
+          );
+          snapshotPoolUndo(val.assetIdHex, true);
+          if (mint) {
+            this.sql.exec(
+              `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'create', NULL, ?6)`,
+              m.txidHex,
+              ctx.height,
+              toBlob(ctx.blockHashBytes),
+              val.assetIdHex,
+              initialSupply,
+              ctx.now
+            );
+            poolFlow(m.txidHex, val.assetIdHex, body.initialSupply, "create_mint");
+          }
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'create', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now
+          );
+          dropPending(m.txidHex, [...fb.outputCms, ...mint ? mint.cmOut : []]);
+        } else if (lm.op === LECMA1_OP_MINT) {
+          const body = lm.body;
+          const mint = m.mint;
+          const assetIdHex = toHex(body.assetId);
+          const pool = this.maspPoolRow(assetIdHex);
+          if (!pool) {
+            throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: value pool for ${assetIdHex.slice(0, 16)}\u2026 is missing`);
+          }
+          snapshotPoolUndo(assetIdHex, false);
+          this.sql.exec(
+            `UPDATE masp_value_pools SET shielded_supply = shielded_supply + ?1, total_shielded_in = total_shielded_in + ?1, updated_height = ?2
+             WHERE asset_id_hex = ?3`,
+            Number(body.amount),
+            ctx.height,
+            assetIdHex
+          );
+          this.sql.exec(
+            `UPDATE masp_assets SET total_supply_u64 = total_supply_u64 + ?1, minted_total_u64 = minted_total_u64 + ?1 WHERE asset_id_hex = ?2`,
+            Number(body.amount),
+            assetIdHex
+          );
+          this.sql.exec(
+            `INSERT INTO masp_mints (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, nonce, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'mint', NULL, ?6)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(ctx.blockHashBytes),
+            assetIdHex,
+            Number(body.amount),
+            ctx.now
+          );
+          poolFlow(m.txidHex, assetIdHex, body.amount, "mint");
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'mint', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now
+          );
+          dropPending(m.txidHex, mint.cmOut);
+        } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
+          const assetIdHex = toHex(lm.body.assetId);
+          this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'renounce_mint', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now
+          );
+          dropPending(m.txidHex, []);
+        } else if (lm.op === LECMA1_OP_TRANSFER_OWNER) {
+          const b = lm.body;
+          this.sql.exec(
+            `UPDATE masp_assets SET mint_authority_pk = ?1 WHERE asset_id_hex = ?2`,
+            toHex(b.newOwnerPk),
+            toHex(b.assetId)
+          );
+          this.sql.exec(
+            `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'transfer_owner', ?2, ?3, ?4)`,
+            m.txidHex,
+            ctx.height,
+            toBlob(lm.raw),
+            ctx.now
+          );
+          dropPending(m.txidHex, []);
+        }
+      }
+    }
+    return { nfCount };
+  }
+  /**
+   * Phase 14C — reorg unwind of every MASP v3 table above `forkHeight` (descending restore
+   * from `masp_pool_undo`, delete created assets, mint/burn/nonce/tx rows). Called inside
+   * the `syncBranch` unwind transaction AFTER `rollbackShieldedState` (nullifiers/leaves).
+   */
+  rollbackMaspState(forkHeight) {
+    const undos = queryAll(
+      this.sql,
+      `SELECT height, asset_id_hex, created_in_block, prev_shielded_supply, prev_total_shielded_in, prev_total_unshielded_out, prev_updated_height
+         FROM masp_pool_undo WHERE height > ?1 ORDER BY height DESC, asset_id_hex ASC`,
+      forkHeight
+    );
+    for (const u of undos) {
+      if (Number(u.created_in_block) === 1) {
+        this.sql.exec(`DELETE FROM masp_value_pools WHERE asset_id_hex = ?1`, u.asset_id_hex);
+        this.sql.exec(`DELETE FROM masp_assets WHERE asset_id_hex = ?1`, u.asset_id_hex);
+      } else if (u.prev_shielded_supply !== null) {
+        this.sql.exec(
+          `UPDATE masp_value_pools SET shielded_supply = ?1, total_shielded_in = ?2, total_unshielded_out = ?3, updated_height = ?4 WHERE asset_id_hex = ?5`,
+          Number(u.prev_shielded_supply),
+          Number(u.prev_total_shielded_in ?? 0),
+          Number(u.prev_total_unshielded_out ?? 0),
+          Number(u.prev_updated_height ?? forkHeight),
+          u.asset_id_hex
+        );
+      }
+    }
+    this.sql.exec(`DELETE FROM masp_assets WHERE created_height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_value_pools WHERE asset_id_hex NOT IN (SELECT asset_id_hex FROM masp_assets)`);
+    this.sql.exec(`DELETE FROM masp_pool_undo WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_pool_flows WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_burns WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_mints WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_voucher_nonces WHERE height > ?1`, forkHeight);
+    this.sql.exec(`DELETE FROM masp_txs WHERE height > ?1`, forkHeight);
+    this.sql.exec(
+      `UPDATE masp_assets SET
+         minted_total_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_mints
+           WHERE masp_mints.asset_id_hex = masp_assets.asset_id_hex AND kind IN ('create','mint')), 0),
+         burned_total_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_burns
+           WHERE masp_burns.asset_id_hex = masp_assets.asset_id_hex AND kind = 'burn'), 0),
+         total_supply_u64 = COALESCE((SELECT SUM(amount_lem) FROM masp_mints
+           WHERE masp_mints.asset_id_hex = masp_assets.asset_id_hex AND kind IN ('create','mint')), 0)
+           - COALESCE((SELECT SUM(amount_lem) FROM masp_burns
+           WHERE masp_burns.asset_id_hex = masp_assets.asset_id_hex AND kind = 'burn'), 0)`
+    );
+  }
+  /** Purge the legacy mempool the first time a block at/after `SHIELDED_ONLY_HEIGHT` is admitted. */
+  purgeLegacyMempoolForShieldedOnly() {
+    this.sql.exec(`DELETE FROM pending_public_txs`);
+    this.sql.exec(`DELETE FROM pending_public_inputs`);
+    this.sql.exec(`DELETE FROM shielded_mints_pending`);
+    this.sql.exec(`DELETE FROM shielded_pending`);
+    this.sql.exec(`DELETE FROM pending_cm`);
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers`);
+    this.sql.exec(`DELETE FROM pending_txs`);
+    this.sql.exec(`DELETE FROM pending_nullifiers`);
+  }
   /**
    * Phase 9 Wave 2A (D-15 / Jack #740) — `value_pools_root` V2 composite commitment:
    * `SHA-256("LEC_VALUE_POOLS_V2\0" || utxo_set_root[32] || u64le(transparent) ||
@@ -10296,10 +12621,10 @@ var ChainDO = class {
     );
     return BigInt(Number(row?.t ?? 0));
   }
-  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`) + Phase 9B v2 unshield exit fees. */
+  /** Phase 10 Wave 2A — Σ burned token creation fees (`asset_fees`) + Phase 9B v2 unshield exit fees + MASP v3 burns. */
   totalBurnedLem() {
     const row = queryOne(this.sql, `SELECT COALESCE(SUM(fee_lem), 0) AS t FROM asset_fees`);
-    return BigInt(Number(row?.t ?? 0)) + this.unshieldFeesBurnedLem();
+    return BigInt(Number(row?.t ?? 0)) + this.unshieldFeesBurnedLem() + this.maspBurnLem();
   }
   /** Phase 10 Wave 2A (D-13) — V3 `value_pools_root` (active from the first token/AMM block). */
   valuePoolsRootV3Hex(utxoSetRootHex, transparentSupply, shieldedPool, totalShieldedIn, totalUnshieldedOut, ammLecReserve, totalBurned) {
@@ -10326,10 +12651,12 @@ var ChainDO = class {
     const shieldedFaucetMinted = this.shieldedFaucetMintedLem();
     const shieldIn = this.shieldedInLem();
     const unshieldOut = this.unshieldedOutLem();
-    const pool = shieldedFaucetMinted + shieldIn - unshieldOut;
+    const maspMint = this.maspMintLem();
+    const maspBurn = this.maspBurnLem();
+    const pool = shieldedFaucetMinted + shieldIn - unshieldOut + maspMint - maspBurn;
     const ammLecReserve = this.ammLecReserveLem();
     const totalBurned = this.totalBurnedLem();
-    const trackedIssuance = faucetMinted + shieldedFaucetMinted;
+    const trackedIssuance = faucetMinted + shieldedFaucetMinted + maspMint;
     const publicPlusShielded = publicSupply + pool + ammLecReserve + totalBurned;
     const violation = pool < 0n;
     const ok = !violation && publicPlusShielded === trackedIssuance;
@@ -12060,6 +14387,7 @@ var ChainDO = class {
     const now = this.nowSec();
     const pw = this.getPowWindow(maxCount);
     const shieldedHex = this.getPendingShieldedHex(now);
+    const maspHex = this.getPendingMaspHex(now);
     return {
       ...pw,
       pvk_sha256: m.pvk_sha256,
@@ -12070,12 +14398,15 @@ var ChainDO = class {
       note_tree_size: m.note_tree_size,
       nullifier_tree_size: m.nullifier_tree_size,
       // Phase 8 Wave 2A: verified pending LECT1 txs the next block should pack.
+      // Phase 14C: `masp_hex` carries verified MASP v3 items (LECS3/LECM3/LECMA1) for LECBLK5.
       pending: {
         public_hex: this.getPendingPublicHex(8),
         public_count: this.verifiedPublicPendingCount(m.tip_height),
         shielded_hex: shieldedHex,
         shielded_count: shieldedHex.length,
-        shielded_mints_hex: this.getPendingShieldedMintsHex()
+        shielded_mints_hex: this.getPendingShieldedMintsHex(),
+        masp_hex: maspHex,
+        masp_count: maspHex.length
       }
     };
   }
@@ -12330,6 +14661,20 @@ var ChainDO = class {
       unshield_pending_count: this.unshieldPendingCount(),
       unshield_fee_burned_lem: this.unshieldFeesBurnedLem().toString(),
       total_burned_lem: ts.total_burned_lem.toString(),
+      // Phase 14C — MASP v3 / Shielded-Only cutover (honest accounting).
+      masp_v3_enabled: true,
+      vk2_v3_sha256: VK2_V3_SHA256,
+      vk_mint_v3_sha256: VK_MINT_V3_SHA256,
+      shielded_only_height: m.shielded_only_height ?? 0,
+      shielded_only_active: this.isShieldedOnlyActive(),
+      burned_public_supply_lem: this.burnedPublicSupplyLem().toString(),
+      active_public_supply_lem: this.activePublicSupplyLem().toString(),
+      masp_lec_pool_lem: this.maspLecPoolLem().toString(),
+      masp_asset_count: this.maspAssetCount(),
+      masp_pending_count: count(`masp_pending WHERE verified = 1`),
+      masp_pending_includable: this.getPendingMaspHex(now).length,
+      masp_tx_count: count("masp_txs"),
+      masp_leaf_count: (leafBySource.masp_tx ?? 0) + (leafBySource.mint_v3 ?? 0) + (leafBySource.swap_lp ?? 0) + (leafBySource.coinbase_shielded ?? 0),
       ts: now
     };
   }
@@ -12861,6 +15206,92 @@ var ChainDO = class {
     }
     return out;
   }
+  /** Spend nullifiers + output commitments of one parsed MASP v3 item. */
+  maspItemNullifiersAndCms(item) {
+    if (item.kind === "lecs3") {
+      return { nfs: [...item.lecs3.spendNullifiers], cms: [...item.lecs3.outputCms] };
+    }
+    if (item.kind === "lecm3") {
+      return { nfs: [], cms: [...item.lecm3.cmOut] };
+    }
+    return {
+      nfs: item.feeBundle ? [...item.feeBundle.spendNullifiers] : [],
+      cms: [
+        ...item.feeBundle ? [...item.feeBundle.outputCms] : [],
+        ...item.mint ? [...item.mint.cmOut] : []
+      ]
+    };
+  }
+  /**
+   * Phase 14C — drop one pending flow that lost a reservation race: delete the pending
+   * row plus every reservation it still holds (`masp_pending_cm`,
+   * `pending_shielded_nullifiers`, legacy `pending_cm`, `shielded_pending`). Keeps the
+   * pending tables free of stale rows that could never be included again.
+   */
+  evictPendingHolder(holderTxid) {
+    const hex = toHex(holderTxid);
+    this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, hex);
+    this.sql.exec(`DELETE FROM masp_pending_cm WHERE ref = ?1`, `masp:${hex}`);
+    this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(holderTxid));
+    this.sql.exec(`DELETE FROM pending_cm WHERE ref = ?1`, `stx:${hex}`);
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, toBlob(holderTxid));
+  }
+  /**
+   * Phase 14C — verified, currently-includable MASP v3 items for `GET /v1/work` →
+   * `pending.masp_hex` (oldest first, ≤ `MAX_MASP_PROOFS_PER_BLOCK = 2`, ≤ 4,096 B each).
+   *
+   * Mirrors `getPendingShieldedHex`: every offered item is re-validated against chain
+   * state at the next block height (`parseMaspItem`: canonical anchors, unspent
+   * nullifiers, fresh commitments, deadline, asset registry/supply, voucher nonces) so
+   * a `LECBLK5` block built purely from this list passes `admitBlock`. Stale rows
+   * (spent nullifier, reorged anchor, expired deadline, already mined, taken symbol,
+   * reservation conflict) are skipped, never offered; two selected items never share a
+   * nullifier or commitment (an in-block PK collision would roll back the whole block).
+   */
+  getPendingMaspHex(nowSec, limit = MAX_MASP_PROOFS_PER_BLOCK) {
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    const nextHeight = meta.tip_height + 1;
+    if (!this.isMaspV3ActiveAt(nextHeight)) return [];
+    const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
+    const rows = queryAll(
+      this.sql,
+      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT ?1`,
+      Math.max(maxCount * 8, 16)
+    );
+    const out = [];
+    const chosenNfs = /* @__PURE__ */ new Set();
+    const chosenCms = /* @__PURE__ */ new Set();
+    let chosenProofWeight = 0;
+    for (const r of rows) {
+      if (out.length >= maxCount) break;
+      const raw = toBytes(r.raw);
+      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+      let item;
+      try {
+        item = this.parseMaspItem(raw, { atHeight: nextHeight, now });
+      } catch {
+        continue;
+      }
+      if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+      const weight = maspItemProofWeight(item);
+      if (chosenProofWeight + weight > maxCount) continue;
+      if (queryOne(
+        this.sql,
+        `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`,
+        item.txidHex
+      )) {
+        continue;
+      }
+      const { nfs, cms } = this.maspItemNullifiersAndCms(item);
+      if (nfs.some((nf) => chosenNfs.has(toHex(nf))) || cms.some((cm) => chosenCms.has(toHex(cm)))) continue;
+      for (const nf of nfs) chosenNfs.add(toHex(nf));
+      for (const cm of cms) chosenCms.add(toHex(cm));
+      chosenProofWeight += weight;
+      out.push(toHex(raw));
+    }
+    return out;
+  }
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
   markBundleVerified(txidHex) {
     if (!isHexOfLength(txidHex, 32)) throw new LecError("E-1103", "txid must be 32-byte hex");
@@ -13011,6 +15442,34 @@ var ChainDO = class {
         parsedMints.push(rec);
       }
     }
+    const maspInputs = candidate.maspItems ?? [];
+    if (maspInputs.length > 0 && !this.isMaspV3ActiveAt(candidate.height)) {
+      throw new LecError(
+        "E-1124",
+        `V3_NOT_ACTIVE: block ${candidate.height} carries MASP v3 items before SHIELDED_ONLY_HEIGHT ${this.shieldedOnlyHeight()}`
+      );
+    }
+    if (maspInputs.length > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        "E-1115",
+        `BLOCK_CPU_BUDGET: block carries ${maspInputs.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`
+      );
+    }
+    const parsedMasp = [];
+    for (let i = 0; i < maspInputs.length; i++) {
+      const mi = maspInputs[i];
+      if (!mi.proofVerified) {
+        throw new LecError("E-1103", `PROOF_NOT_VERIFIED: MASP v3 item ${i} has no edge gate-v3 attestation`);
+      }
+      parsedMasp.push(this.parseMaspItem(mi.bytes, { atHeight: candidate.height, now }));
+    }
+    const maspProofWeight = parsedMasp.reduce((sum, it) => sum + maspItemProofWeight(it), 0);
+    if (maspProofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+      throw new LecError(
+        "E-1115",
+        `BLOCK_CPU_BUDGET: block carries ${maspProofWeight} MASP v3 Groth16 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK}`
+      );
+    }
     if (!isHexOfLength(candidate.hash, 32) || !isHexOfLength(candidate.prevHash, 32)) {
       throw new LecError("E-1103", "block hash/prevHash must be 32-byte hex");
     }
@@ -13018,7 +15477,8 @@ var ChainDO = class {
       candidate.bundles.map((b) => b.bytes),
       (candidate.publicTxs ?? []).map((p) => p.bytes),
       (candidate.shieldedBundles ?? []).map((s) => s.bytes),
-      (candidate.shieldedMints ?? []).map((m) => m.bytes)
+      (candidate.shieldedMints ?? []).map((m) => m.bytes),
+      (candidate.maspItems ?? []).map((m) => m.bytes)
     );
     if (candidate.bodyRoot !== void 0) {
       if (typeof candidate.bodyRoot !== "string" || !/^[0-9a-f]{64}$/i.test(candidate.bodyRoot)) {
@@ -13123,6 +15583,15 @@ var ChainDO = class {
         if (queryOne(this.sql, `SELECT cm FROM shield_txs WHERE cm = ?1`, toBlob(cm))) {
           throw new LecError("E-1104", `DUPLICATE_CM: commitment ${hex.slice(0, 16)}\u2026 was already used by a shield tx`, { httpStatus: 409 });
         }
+      }
+    }
+    if (this.isShieldedOnlyNextHeight(candidate.height)) {
+      if (parsed.length > 0 || parsedPublic.length > 0 || shieldedItems.length > 0 || parsedMints.length > 0 || parsedShieldTxs.length > 0) {
+        throw new LecError(
+          "E-1123",
+          `LEGACY_SOURCE_FORBIDDEN: block ${candidate.height} >= SHIELDED_ONLY_HEIGHT ${this.shieldedOnlyHeight()} carries legacy sections`,
+          { httpStatus: 410 }
+        );
       }
     }
     if (candidate.height !== meta.tip_height + 1) {
@@ -13326,6 +15795,31 @@ var ChainDO = class {
           throw new LecError("E-1104", `DUPLICATE_CM: commitment ${rec.cmHex.slice(0, 16)}\u2026 is already an NCT leaf`, {
             httpStatus: 409
           });
+        }
+      }
+    }
+    if (parsedMasp.length > 0) {
+      const nfSeen = /* @__PURE__ */ new Set();
+      const cmSeen = /* @__PURE__ */ new Set();
+      for (const it of shieldedItems) for (const a of it.sb.actions) cmSeen.add(toHex(a.cmOut));
+      for (const rec of parsedMints) cmSeen.add(rec.cmHex);
+      for (const st of parsedShieldTxs) cmSeen.add(toHex(st.tx.cmOut));
+      for (const m of parsedMasp) {
+        const nfs = m.kind === "lecs3" ? m.lecs3.spendNullifiers : m.kind === "lecma1" && m.feeBundle ? m.feeBundle.spendNullifiers : [];
+        for (const nf of nfs) {
+          const h = toHex(nf);
+          if (nfSeen.has(h)) {
+            throw new LecError("E-1104", "NULLIFIER_SPENT: duplicate nullifier across MASP v3 items in one block", { httpStatus: 409 });
+          }
+          nfSeen.add(h);
+        }
+        const cms = m.kind === "lecs3" ? m.lecs3.outputCms : m.kind === "lecm3" ? [...m.lecm3.cmOut] : m.kind === "lecma1" && m.feeBundle ? m.feeBundle.outputCms : [];
+        for (const cm of cms) {
+          const h = toHex(cm);
+          if (cmSeen.has(h)) {
+            throw new LecError("E-1104", `DUPLICATE_CM: commitment ${h.slice(0, 16)}\u2026 repeats inside one block`, { httpStatus: 409 });
+          }
+          cmSeen.add(h);
         }
       }
     }
@@ -13632,6 +16126,9 @@ var ChainDO = class {
         `DELETE FROM pending_public_inputs WHERE expires_at <= ?1 OR txid NOT IN (SELECT txid FROM pending_public_txs)`,
         now
       );
+      if (this.isShieldedOnlyNextHeight(candidate.height) && candidate.height === this.shieldedOnlyHeight()) {
+        this.purgeLegacyMempoolForShieldedOnly();
+      }
       let leafIndex = nextMeta.nullifier_tree_size;
       const txids = [];
       for (const b of parsed) {
@@ -13666,11 +16163,41 @@ var ChainDO = class {
       for (const it of shieldedItems) for (const a of it.sb.actions) leavesToAppend.push(a.cmOutFr);
       for (const rec of parsedMints) leavesToAppend.push(rec.cmFr);
       for (const st of parsedShieldTxs) leavesToAppend.push(le32ToFrCanonical(st.tx.cmOut));
+      const maspLeafRecords = [];
+      for (const m of parsedMasp) {
+        if (m.kind === "lecs3") {
+          for (const a of m.lecs3.actions) {
+            maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: "masp_tx", txid: m.txidBytes });
+          }
+        } else if (m.kind === "lecm3") {
+          for (let i = 0; i < 2; i++) {
+            maspLeafRecords.push({ cm: m.lecm3.cmOut[i], cmFr: m.lecm3.cmOutFr[i], source: "mint_v3", txid: m.txidBytes });
+          }
+        } else if (m.kind === "lecma1") {
+          if (m.feeBundle) {
+            for (const a of m.feeBundle.actions) {
+              maspLeafRecords.push({ cm: a.cmOut, cmFr: a.cmOutFr, source: "masp_tx", txid: m.txidBytes });
+            }
+          }
+          if (m.mint) {
+            for (let i = 0; i < 2; i++) {
+              maspLeafRecords.push({
+                cm: m.mint.cmOut[i],
+                cmFr: m.mint.cmOutFr[i],
+                source: "mint_v3",
+                txid: m.txidBytes
+              });
+            }
+          }
+        }
+      }
+      for (const r of maspLeafRecords) leavesToAppend.push(r.cmFr);
       {
         const admittedCms = /* @__PURE__ */ new Set();
         for (const it of shieldedItems) for (const a of it.sb.actions) admittedCms.add(toHex(a.cmOut));
         for (const rec of parsedMints) admittedCms.add(rec.cmHex);
         for (const st of parsedShieldTxs) admittedCms.add(toHex(st.tx.cmOut));
+        for (const r of maspLeafRecords) admittedCms.add(toHex(r.cm));
         this.evictPendingCmConflicts(admittedCms);
       }
       if (leavesToAppend.length > 0) {
@@ -13712,6 +16239,15 @@ var ChainDO = class {
             height: candidate.height,
             source: "shield",
             txid: st.txid
+          });
+        }
+        for (const r of maspLeafRecords) {
+          recordNctLeaf(this.sql, {
+            leafIndex: leafPos++,
+            cm: r.cm,
+            height: candidate.height,
+            source: r.source,
+            txid: r.txid
           });
         }
         const addedNfBytes = [];
@@ -13756,7 +16292,7 @@ var ChainDO = class {
             if (holder) {
               const holderTxid = toBytes(holder.txid);
               if (toHex(holderTxid) !== sbTxidHex) {
-                this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(holderTxid));
+                this.evictPendingHolder(holderTxid);
               }
             }
             this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(a.nf));
@@ -13847,6 +16383,36 @@ var ChainDO = class {
           mintIdx += 1;
         }
         recordValidAnchor(this.sql, shieldedRootHex, candidate.height, appended.state.treeSize);
+      }
+      if (parsedMasp.length > 0) {
+        const nfRef = { v: leafIndex };
+        const removedCms = /* @__PURE__ */ new Set();
+        this.applyMaspItems(parsedMasp, {
+          height: candidate.height,
+          now,
+          blockHashBytes,
+          nextNfIndex: nfRef,
+          removedPendingCms: removedCms
+        });
+        leafIndex = nfRef.v;
+        const admittedMaspCms = /* @__PURE__ */ new Set();
+        for (const r of maspLeafRecords) admittedMaspCms.add(toHex(r.cm));
+        const leftoverCmRows = queryAll(
+          this.sql,
+          `SELECT cm, ref FROM masp_pending_cm`
+        );
+        for (const r of leftoverCmRows) {
+          if (!admittedMaspCms.has(toHex(toBytes(r.cm)))) continue;
+          const ref = String(r.ref);
+          if (ref.startsWith("masp:")) {
+            const holderHex = ref.slice("masp:".length);
+            if (isHexOfLength(holderHex, 32)) this.evictPendingHolder(fromHex(holderHex));
+          }
+        }
+        for (const r of maspLeafRecords) {
+          this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1`, toBlob(r.cm));
+        }
+        this.dataWrites += 4 + parsedMasp.length * 3;
       }
       if (publicUndoCreated.length > 0 || publicUndoSpent.length > 0) {
         this.sql.exec(
@@ -14031,7 +16597,7 @@ var ChainDO = class {
       },
       window,
       mempool: {
-        verified_pending: Number(pending?.c ?? 0) + this.verifiedPublicPendingCount(m.tip_height) + this.getPendingShieldedHex(this.nowSec()).length,
+        verified_pending: Number(pending?.c ?? 0) + this.verifiedPublicPendingCount(m.tip_height) + this.getPendingShieldedHex(this.nowSec()).length + this.getPendingMaspHex(this.nowSec()).length,
         oldest_received_at: pending?.oldest !== null && pending?.oldest !== void 0 ? Number(pending.oldest) : null
       },
       consecutive_empty_blocks: consecutiveEmpty
@@ -14390,6 +16956,13 @@ var ChainDO = class {
           }
           mintBytes.push(rawMint);
         }
+      }
+      const rawMaspIn = item.masp_items;
+      if (rawMaspIn !== void 0 && (!Array.isArray(rawMaspIn) || rawMaspIn.length > 0)) {
+        throw new LecError(
+          "E-1103",
+          `SYNC_BRANCH: branch block ${i + 1} carries MASP v3 items (LECBLK5) \u2014 peer-branch sync for v3 items is not enabled in Phase 14C; use POST /v1/block`
+        );
       }
       const bodyRoot = computeBodyRootHex(bundleBytes, publicBytes, shieldedBytes, mintBytes);
       if (item.body_root !== void 0) {
@@ -15204,6 +17777,7 @@ var ChainDO = class {
     const orphanedTipHashes = [];
     let requeuedTxs = 0;
     let requeuedShielded = 0;
+    let requeuedMasp = 0;
     let shieldRequeued = 0;
     let shieldRequeueDropped = 0;
     this.ctx.storage.transactionSync(() => {
@@ -15673,11 +18247,65 @@ var ChainDO = class {
       this.sql.exec(`DELETE FROM shielded_minted WHERE height > ?1`, forkHeight);
       this.purgeExpiredPendingCm(now);
       rollbackShieldedState(this.sql, forkHeight);
+      const orphanMaspRows = queryAll(
+        this.sql,
+        `SELECT txid_hex, raw FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        forkHeight
+      );
+      this.rollbackMaspState(forkHeight);
       forkMeta.public_utxo_supply_lem = this.publicUtxoSupplyLem().toString();
       forkMeta.faucet_minted_lem = this.faucetMintedLem().toString();
       forkMeta.shielded_pool_supply_lem = this.shieldedPoolSupplyLem().toString();
       forkMeta.total_burned_lem = this.totalBurnedLem().toString();
       this.replaceMeta(forkMeta);
+      for (const r of orphanMaspRows) {
+        const raw = toBytes(r.raw);
+        if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+        let item;
+        try {
+          item = this.parseMaspItem(raw, { atHeight: forkHeight + 1, now });
+        } catch {
+          continue;
+        }
+        if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+        const { nfs, cms } = this.maspItemNullifiersAndCms(item);
+        if (nfs.some((nf) => simShieldedNf.has(toHex(nf)))) continue;
+        if (cms.some((cm) => simLeafCms.has(toHex(cm)) || simShieldedMintCms.has(toHex(cm)))) continue;
+        if (queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, item.txidHex) || queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, item.txidHex)) {
+          continue;
+        }
+        const pendingCount = Number(
+          queryOne(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0
+        );
+        if (pendingCount >= 256) break;
+        this.sql.exec(
+          `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+          item.txidHex,
+          item.kind,
+          toBlob(raw),
+          now
+        );
+        for (const cm of cms) {
+          this.sql.exec(
+            `INSERT INTO masp_pending_cm (cm, ref, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(cm) DO UPDATE SET ref = excluded.ref, expires_at = excluded.expires_at`,
+            toBlob(cm),
+            `masp:${item.txidHex}`,
+            now + 3600
+          );
+        }
+        for (const nf of nfs) {
+          this.sql.exec(
+            `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            toBlob(nf),
+            toBlob(item.txidBytes),
+            now + 3600
+          );
+        }
+        requeuedMasp += 1;
+        this.dataWrites += 1 + cms.length + nfs.length;
+      }
     });
     let appliedBlocks = 0;
     for (const p of plan) {
@@ -15722,7 +18350,42 @@ var ChainDO = class {
     }
     this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf IN (SELECT nf FROM shielded_nullifiers)`);
     this.sql.exec(`DELETE FROM shielded_pending WHERE txid IN (SELECT txid FROM shielded_txs)`);
+    const maspPendingAfter = queryAll(
+      this.sql,
+      `SELECT txid_hex, raw FROM masp_pending`
+    );
+    for (const r of maspPendingAfter) {
+      const hex = String(r.txid_hex).toLowerCase();
+      if (!isHexOfLength(hex, 32)) {
+        this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, r.txid_hex);
+        continue;
+      }
+      if (queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, hex)) {
+        this.evictPendingHolder(fromHex(hex));
+        continue;
+      }
+      let nfs;
+      let cms;
+      try {
+        const item = this.parseMaspItem(toBytes(r.raw), {
+          atHeight: this.readMeta().tip_height + 1,
+          now
+        });
+        const parsed = this.maspItemNullifiersAndCms(item);
+        nfs = parsed.nfs;
+        cms = parsed.cms;
+      } catch {
+        this.evictPendingHolder(fromHex(hex));
+        continue;
+      }
+      const spent = nfs.some(
+        (nf) => queryOne(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf)) !== null
+      );
+      const leaf = cms.some((cm) => nctLeafExists(this.sql, cm));
+      if (spent || leaf) this.evictPendingHolder(fromHex(hex));
+    }
     requeuedTxs += requeuedShielded;
+    requeuedTxs += requeuedMasp;
     const after = this.readMeta();
     const afterBodyRoot = this.blockBodyRootHex(after.tip_height);
     return {
@@ -16685,6 +19348,24 @@ var ChainDO = class {
           shielded_mint_label: SHIELDED_MINT_LABEL
         });
       }
+      if (request.method === "GET" && path === "/internal/shielded/v3/params") {
+        const m = this.readMeta();
+        const h = m.shielded_only_height ?? 0;
+        return jsonResponse({
+          ...shieldedV3ParamsStatic(),
+          ok: true,
+          tip_height: m.tip_height,
+          finalized_height: m.finalized_height,
+          shielded_only_height: h,
+          shielded_only_active: h > 0 && m.tip_height >= h,
+          masp_v3_active: this.isMaspV3ActiveAt(m.tip_height + 1),
+          masp_asset_count: this.maspAssetCount(),
+          masp_asset_cap: MAX_MASP_ASSETS
+        });
+      }
+      if (request.method === "GET" && path === "/internal/cutover") {
+        return jsonResponse(this.getCutoverView());
+      }
       if (request.method === "GET" && path === "/internal/shielded/leaves") {
         const fromRaw = Number(url.searchParams.get("from") ?? "0");
         const limitRaw = Number(url.searchParams.get("limit") ?? String(SHIELDED_LEAVES_DEFAULT_LIMIT));
@@ -16752,6 +19433,26 @@ var ChainDO = class {
         const res = this.precheckShieldedV2Bundle(fromHex(body.bytes_hex));
         return jsonResponse(res, 200);
       }
+      if (request.method === "POST" && path === "/internal/masp/precheck") {
+        const body = await request.json();
+        if (typeof body.bytes_hex !== "string") {
+          throw new LecError("E-1103", "bytes_hex required");
+        }
+        const res = this.precheckMaspItem(fromHex(body.bytes_hex));
+        return jsonResponse(res, 200);
+      }
+      if (request.method === "POST" && path === "/internal/submit-masp") {
+        const body = await request.json();
+        if (typeof body.bytes_hex !== "string") {
+          throw new LecError("E-1103", "bytes_hex required");
+        }
+        const res = this.submitMaspItem(fromHex(body.bytes_hex), {
+          verified: body.verified === true,
+          sigVerified: body.sig_verified === true,
+          nowSec: body.nowSec
+        });
+        return jsonResponse(res, 202);
+      }
       if (request.method === "POST" && path === "/internal/submit") {
         const body = await request.json();
         if (typeof body.bundle_hex !== "string") {
@@ -16801,6 +19502,9 @@ var ChainDO = class {
       if (request.method === "GET" && path === "/internal/work") {
         const count = Number(url.searchParams.get("count") ?? LWMA1_N + 1);
         return jsonResponse(this.getWorkView(Number.isFinite(count) ? count : LWMA1_N + 1));
+      }
+      if (request.method === "GET" && path === "/internal/masp/assets") {
+        return jsonResponse(this.listMaspAssets());
       }
       if (request.method === "GET" && path === "/internal/watchdog") {
         return jsonResponse({ ok: true, watchdog: this.getWatchdog() });
@@ -16974,6 +19678,36 @@ var ChainDO = class {
             throw new LecError("E-1103", `QC_INVALID: ${verifiedQc.reason ?? "quorum not met"} (${verifiedQc.count}/${verifiedQc.required})`);
           }
         }
+        for (let i = 0; i < (c.masp_items ?? []).length; i++) {
+          const mi = c.masp_items[i];
+          if (typeof mi?.bytes_hex !== "string") continue;
+          let rawItem;
+          try {
+            rawItem = fromHex(mi.bytes_hex);
+          } catch {
+            continue;
+          }
+          if (!hasLecma1Magic(rawItem)) continue;
+          const lm = parseLecma1(rawItem);
+          let signerPk;
+          if (lm.op === LECMA1_OP_CREATE_ASSET) {
+            signerPk = lm.body.creatorOtPk;
+          } else {
+            const assetIdHex = toHex(lm.body.assetId);
+            const asset = this.maspAssetRow(assetIdHex);
+            if (!asset) {
+              throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: masp_items[${i}] asset_id ${assetIdHex.slice(0, 16)}\u2026 is not registered`);
+            }
+            if (asset.mint_authority_pk === null) {
+              throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+            }
+            signerPk = fromHex(asset.mint_authority_pk);
+          }
+          const sig = await verifyLecma1Signature(lm, signerPk);
+          if (!sig.ok) {
+            throw new LecError("E-1103", `PROOF_INVALID: LECMA1 masp_items[${i}] ${sig.reason ?? "authority signature invalid"}`);
+          }
+        }
         const result = this.admitBlock(
           {
             height: c.height,
@@ -16987,6 +19721,31 @@ var ChainDO = class {
             publicTxs,
             shieldedBundles,
             shieldedMints,
+            maspItems: (() => {
+              const raw = c.masp_items ?? [];
+              if (!Array.isArray(raw) || raw.length > MAX_MASP_PROOFS_PER_BLOCK) {
+                throw new LecError(
+                  "E-1115",
+                  `BLOCK_CPU_BUDGET: block carries ${Array.isArray(raw) ? raw.length : "invalid"} MASP v3 items > budget ${MAX_MASP_PROOFS_PER_BLOCK}`
+                );
+              }
+              return raw.map((mi, idx) => {
+                if (typeof mi?.bytes_hex !== "string") {
+                  throw new LecError("E-1103", `MASP_V3_INVALID: masp_items[${idx}].bytes_hex required`);
+                }
+                const rawItem = fromHex(mi.bytes_hex);
+                const expectedTxid = hasLecs3Magic(rawItem) ? toHex(computeLecs3Txid(rawItem)) : hasLecm3Magic(rawItem) ? toHex(computeLecm3Txid(rawItem)) : hasLecma1Magic(rawItem) ? toHex(parseLecma1(rawItem).txid) : null;
+                const localVerified = expectedTxid !== null && (queryOne(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1 AND verified = 1`, expectedTxid) !== null || queryOne(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, expectedTxid) !== null);
+                const proofVerified = mi.proof_verified === true || localVerified;
+                if (!proofVerified) {
+                  throw new LecError(
+                    "E-1103",
+                    `MASP_V3_NOT_VERIFIED: block masp item ${idx} never passed the edge gate-v3 wasm (not in masp_pending)`
+                  );
+                }
+                return { bytes: rawItem, proofVerified: true, sigVerified: mi.sig_verified === true || localVerified };
+              });
+            })(),
             bodyRoot: c.body_root,
             faucetOperatorPubkey,
             qc: c.qc ?? null,
@@ -17392,7 +20151,8 @@ function defaultGenesisMeta(env, nowSec) {
     validator_transition: null,
     quota_day: utcDay(nowSec),
     public_utxo_supply_lem: "0",
-    faucet_minted_lem: "0"
+    faucet_minted_lem: "0",
+    shielded_only_height: 0
   };
 }
 
@@ -17406,6 +20166,24 @@ var SUBMIT_ALLOWED_CONTENT_TYPES = [
   "application/lecs2",
   "application/lecunshield2",
   // Phase 10 Wave 2A — token factory (`LECTK1`) and AMM (`LECAMM1`) public txs.
+  "application/lectk1",
+  "application/lecamm1",
+  "application/lecb1",
+  "application/lec-action-bundle",
+  "application/octet-stream",
+  // Phase 14C — MASP v3 media types (strict media ↔ magic, 413 before body/magic).
+  "application/lecs3",
+  "application/lecm3",
+  "application/lecmint3",
+  "application/lecma1"
+];
+var LEGACY_SUBMIT_MEDIA_TYPES = [
+  "application/lecs1",
+  "application/lect1",
+  "application/lecshield1",
+  "application/lecs2",
+  "application/lecunshield2",
+  "application/lecunshield1",
   "application/lectk1",
   "application/lecamm1",
   "application/lecb1",
@@ -17522,6 +20300,30 @@ async function doRpc(env, path, init = {}) {
   }
   return { status: res.status, body };
 }
+var cutoverCache = /* @__PURE__ */ new Map();
+var CUTOVER_CACHE_TTL_MS = 5e3;
+async function assertLegacyEndpointOpen(env, what) {
+  const key = isolateKeyOf(env);
+  const nowMs = Date.now();
+  let c = cutoverCache.get(key);
+  if (!c || nowMs - c.atMs > CUTOVER_CACHE_TTL_MS) {
+    const r = await doRpc(env, "/internal/cutover");
+    if (r.status !== 200) throw mapDoError(r);
+    const body = r.body ?? {};
+    c = {
+      atMs: nowMs,
+      next: body.next_block_cutover === true,
+      height: body.shielded_only_height ?? 0
+    };
+    cutoverCache.set(key, c);
+  }
+  if (c.next) {
+    throw new LecError(
+      "E-1116",
+      `SHIELDED_ONLY_CHAIN: ${what} is permanently closed at/after SHIELDED_ONLY_HEIGHT ${c.height} \u2014 use the private MASP v3 endpoints`
+    );
+  }
+}
 function quotaClientFor(env) {
   const key = isolateKeyOf(env);
   currentQuotaEnvs.set(key, env);
@@ -17600,6 +20402,7 @@ function bucketsFor(env) {
 var MINER_ID_RE = /^[0-9a-f]{16,32}$/;
 var isolateGateWasm = null;
 var isolateGateV2Wasm = null;
+var isolateGateV3Wasm = null;
 var verifierCache = /* @__PURE__ */ new Map();
 var VERIFIER_CACHE_MAX_ENTRIES = 16;
 var wasmModuleIds = /* @__PURE__ */ new WeakMap();
@@ -17635,6 +20438,10 @@ function injectGateWasm(env, mod) {
 }
 function injectGateV2Wasm(env, mod) {
   isolateGateV2Wasm = mod;
+  return env;
+}
+function injectGateV3Wasm(env, mod) {
+  isolateGateV3Wasm = mod;
   return env;
 }
 function keysFromEnvVars(env) {
@@ -17756,6 +20563,36 @@ function resolveShieldedV2Verifier(env) {
       if (oldest !== void 0) shieldedV2VerifierCache.delete(oldest);
     }
     shieldedV2VerifierCache.set(key, cached);
+  }
+  return cached;
+}
+var shieldedV3VerifierCache = /* @__PURE__ */ new Map();
+function shieldedV3VerifierCacheKey(env) {
+  const mod = env.GATE_V3_WASM_MODULE ?? isolateGateV3Wasm ?? null;
+  if (!mod) return null;
+  return `${isolateKeyOf(env)}|mod=${wasmModuleId(mod)}|shielded-v3`;
+}
+function resolveShieldedV3Verifier(env) {
+  const mod = env.GATE_V3_WASM_MODULE ?? isolateGateV3Wasm ?? null;
+  if (!mod) return Promise.resolve({ kind: "none" });
+  const key = shieldedV3VerifierCacheKey(env);
+  let cached = shieldedV3VerifierCache.get(key);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const verifier = await ShieldedV3Verifier.create(mod);
+        return { kind: "wasm", verifier };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (env.LOGGER) env.LOGGER.log(JSON.stringify({ event: "shielded_v3_verifier_unavailable", message }));
+        return { kind: "failed", message };
+      }
+    })();
+    if (shieldedV3VerifierCache.size >= VERIFIER_CACHE_MAX_ENTRIES) {
+      const oldest = shieldedV3VerifierCache.keys().next().value;
+      if (oldest !== void 0) shieldedV3VerifierCache.delete(oldest);
+    }
+    shieldedV3VerifierCache.set(key, cached);
   }
   return cached;
 }
@@ -17912,7 +20749,13 @@ function fromCache(hit, ctx, request) {
   }
   return new Response(hit.body, { status: hit.status, headers: h });
 }
-var PUBLIC_CORS_GET_PATHS = ["/health", "/v1/tip", "/v1/status", "/v1/peers"];
+var PUBLIC_CORS_GET_PATHS = [
+  "/health",
+  "/v1/tip",
+  "/v1/status",
+  "/v1/peers",
+  "/v1/masp/assets"
+];
 function isPublicCorsGet(method, path) {
   return method.toUpperCase() === "GET" && PUBLIC_CORS_GET_PATHS.includes(path);
 }
@@ -18077,7 +20920,7 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/public/account" || path === "/v1/tokens" || path === "/v1/pools" || path === "/v1/pools/quote" || /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) || /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) || /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) || /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/shielded" || path === "/v1/tokens/icon" || path === "/v1/checkpoint" || path === "/v1/sync");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/v3/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/masp/assets" || path === "/v1/public/account" || path === "/v1/tokens" || path === "/v1/pools" || path === "/v1/pools/quote" || /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) || /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) || /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) || /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/voucher" || path === "/v1/faucet/shielded" || path === "/v1/tokens/icon" || path === "/v1/checkpoint" || path === "/v1/sync");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
@@ -18086,7 +20929,7 @@ async function handleRequest(request, env, ctx = {}) {
       const err = new LecError("E-0404", `unknown route ${method} ${path}`);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
-    if ((path === "/v1/faucet" || path === "/v1/faucet/balance" || path === "/v1/faucet/shielded") && !isFaucetEnabled(env)) {
+    if ((path === "/v1/faucet" || path === "/v1/faucet/balance" || path === "/v1/faucet/shielded" || path === "/v1/faucet/voucher") && !isFaucetEnabled(env)) {
       const err = new LecError("E-0404", FAUCET_DISABLED_MESSAGE);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
@@ -18146,6 +20989,11 @@ async function handleRequest(request, env, ctx = {}) {
     }
     quota.consume("requests", 1);
     headerCtx = baseCtx();
+    const legacyGatedGet = (path === "/v1/public/account" || path === "/v1/faucet/balance") && method === "GET";
+    const legacyGatedPost = (path === "/v1/faucet" || path === "/v1/faucet/shielded") && method === "POST";
+    if (legacyGatedGet || legacyGatedPost) {
+      await assertLegacyEndpointOpen(env, `${method} ${path}`);
+    }
     if (method === "GET" && path === "/v1/tip") {
       const readLease = await quota.acquire("rows_read");
       if (!readLease.ok) {
@@ -18265,6 +21113,18 @@ async function handleRequest(request, env, ctx = {}) {
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
+    if (method === "GET" && path === "/v1/shielded/v3/params") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, "/internal/shielded/v3/params");
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
     if (method === "GET" && path === "/v1/shielded/status") {
       const readLease = await quota.acquire("rows_read");
       if (!readLease.ok) {
@@ -18306,6 +21166,79 @@ async function handleRequest(request, env, ctx = {}) {
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/masp/assets") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 4);
+      const r = await doRpc(env, "/internal/masp/assets");
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "public, max-age=2" }), headerCtx);
+    }
+    if (method === "POST" && path === "/v1/faucet/voucher") {
+      const declared = request.headers.get("content-length");
+      if (declared !== null) {
+        const n = Number(declared);
+        if (!Number.isFinite(n) || n < 0 || n > 256) {
+          throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: voucher body ${declared} exceeds 256 B`);
+        }
+      }
+      await readBodyCapped(request, 256);
+      let seed = null;
+      try {
+        seed = resolveFaucetSeed(env);
+      } catch (err) {
+        throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!seed) {
+        throw new LecError("E-1103", "FAUCET_OPERATOR_KEY_UNCONFIGURED: faucet signing key is not configured");
+      }
+      const stateRes = await doRpc(env, "/internal/finality-state");
+      if (stateRes.status !== 200) throw mapDoError(stateRes);
+      const chainState = stateRes.body;
+      if (!chainState.genesis_hash || !/^[0-9a-f]{64}$/i.test(chainState.genesis_hash)) {
+        throw new LecError("E-1102", "GENESIS_UNAVAILABLE: chain genesis hash unavailable for the faucet voucher");
+      }
+      const cutRes = await doRpc(env, "/internal/cutover");
+      if (cutRes.status !== 200) throw mapDoError(cutRes);
+      const cut = cutRes.body;
+      const tipHeight = typeof cut.tip_height === "number" ? cut.tip_height : 0;
+      const rand = new Uint8Array(8);
+      crypto.getRandomValues(rand);
+      let nonce = 0n;
+      for (let i = 7; i >= 0; i--) nonce = nonce << 8n | BigInt(rand[i]);
+      nonce &= (1n << 63n) - 1n;
+      if (nonce === 0n) nonce = 1n;
+      const valueLem = SHIELDED_FAUCET_DRIP_LEM2;
+      const expiryHeight = BigInt(tipHeight + 720);
+      const genesis = fromHex(chainState.genesis_hash.toLowerCase());
+      const voucherDigest = computeVoucherDigestV3(genesis, nonce, valueLem, expiryHeight);
+      const signMsg = voucherSignMessageV3(voucherDigest);
+      const voucherSig = await signVoucherMessageV3(seed, signMsg);
+      const { publicKeyHex } = await getCachedSigningKey(seed);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(
+        jsonResponse2(
+          200,
+          {
+            ok: true,
+            nonce: nonce.toString(),
+            value_lem: valueLem.toString(),
+            expiry_height: expiryHeight.toString(),
+            faucet_pk: publicKeyHex,
+            voucher_sig: toHex(voucherSig),
+            voucher_digest: toHex(voucherDigest),
+            voucher_sign_message: toHex(signMsg)
+          },
+          headerCtx,
+          { "Cache-Control": "no-store" }
+        ),
+        headerCtx
+      );
     }
     if (method === "POST" && path === "/v1/faucet/shielded") {
       const sLoad = quota.currentLoad();
@@ -18777,6 +21710,9 @@ async function handleRequest(request, env, ctx = {}) {
     }
     if (method === "POST" && path === "/v1/submit") {
       const submitCt = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      if (LEGACY_SUBMIT_MEDIA_TYPES.includes(submitCt)) {
+        await assertLegacyEndpointOpen(env, `POST /v1/submit (${submitCt})`);
+      }
       if (submitCt === LECUNSHIELD1_MEDIA_TYPE) {
         throw new LecError(
           "E-1103",
@@ -18791,7 +21727,7 @@ async function handleRequest(request, env, ctx = {}) {
           { httpStatus: 415 }
         );
       }
-      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : submitCt === LECS2_MEDIA_TYPE || submitCt === LECUNSHIELD2_MEDIA_TYPE ? LECS2_SUBMIT_MAX_BYTES : submitCt === LECTK1_MEDIA_TYPE ? LECTK1_SUBMIT_MAX_BYTES : submitCt === LECAMM1_MEDIA_TYPE ? LECAMM1_SUBMIT_MAX_BYTES : MAX_TX_BODY_BYTES;
+      const bodyCap = submitCt === LECSHIELD1_MEDIA_TYPE ? LECT1_SHIELD_MAX_TX_BYTES : submitCt === LECS2_MEDIA_TYPE || submitCt === LECUNSHIELD2_MEDIA_TYPE ? LECS2_SUBMIT_MAX_BYTES : submitCt === LECTK1_MEDIA_TYPE ? LECTK1_SUBMIT_MAX_BYTES : submitCt === LECAMM1_MEDIA_TYPE ? LECAMM1_SUBMIT_MAX_BYTES : submitCt === LECS3_MEDIA_TYPE ? LECS3_MAX_BUNDLE_BYTES : submitCt === LECM3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE_ALIAS ? LECM3_MAX_BUNDLE_BYTES : submitCt === LECMA1_MEDIA_TYPE ? LECMA1_MAX_BYTES : MAX_TX_BODY_BYTES;
       const declared = request.headers.get("content-length");
       if (declared !== null) {
         const n = Number(declared);
@@ -18800,6 +21736,118 @@ async function handleRequest(request, env, ctx = {}) {
         }
       }
       const buf = await readBodyCapped(request, bodyCap);
+      const isV3Media = submitCt === LECS3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE_ALIAS || submitCt === LECMA1_MEDIA_TYPE;
+      if (isV3Media || hasLecs3Magic(buf) || hasLecm3Magic(buf) || hasLecma1Magic(buf)) {
+        if (submitCt === LECS3_MEDIA_TYPE) {
+          if (!hasLecs3Magic(buf)) {
+            throw new LecError("E-1103", `MEDIA_MAGIC_MISMATCH: ${LECS3_MEDIA_TYPE} requires magic LECS3`);
+          }
+        } else if (submitCt === LECM3_MEDIA_TYPE || submitCt === LECM3_MEDIA_TYPE_ALIAS) {
+          if (!hasLecm3Magic(buf)) {
+            throw new LecError("E-1103", `MEDIA_MAGIC_MISMATCH: ${submitCt} requires magic LECM3`);
+          }
+        } else if (submitCt === LECMA1_MEDIA_TYPE) {
+          if (!hasLecma1Magic(buf)) {
+            throw new LecError("E-1103", `MEDIA_MAGIC_MISMATCH: ${LECMA1_MEDIA_TYPE} requires magic LECMA1`);
+          }
+        } else {
+          throw new LecError(
+            "E-1103",
+            `MEDIA_MAGIC_MISMATCH: MASP v3 item requires Content-Type ${LECS3_MEDIA_TYPE}, ${LECM3_MEDIA_TYPE} or ${LECMA1_MEDIA_TYPE}, got ${submitCt}`
+          );
+        }
+        let lecs3 = null;
+        let lecm3 = null;
+        let lecma1 = null;
+        if (hasLecs3Magic(buf)) lecs3 = parseLecs3(buf);
+        else if (hasLecm3Magic(buf)) lecm3 = parseLecm3(buf);
+        else lecma1 = parseLecma1(buf);
+        let mintNote = null;
+        if (lecma1) {
+          const body = lecma1.body;
+          if (lecma1.op === LECMA1_OP_MINT || lecma1.op === LECMA1_OP_CREATE_ASSET && body.hasMint === true) {
+            if (!body.mintBundle) {
+              throw new LecError("E-1103", "MASP_V3_WIRE: LECMA1 mint op requires a 264 B embedded mint bundle");
+            }
+            mintNote = parseMintNoteBundle(body.mintBundle);
+          }
+        }
+        const pre3 = await doRpc(env, "/internal/masp/precheck", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf) }
+        });
+        if (pre3.status !== 200) throw mapDoError(pre3);
+        const pre3Body = pre3.body ?? {};
+        let sigVerified = false;
+        if (pre3Body.duplicate !== true) {
+          if (lecma1) {
+            if (lecma1.op === LECMA1_OP_CREATE_ASSET) {
+              const creatorPk = lecma1.body.creatorOtPk;
+              const sig = await verifyLecma1Signature(lecma1, creatorPk);
+              if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: LECMA1 ${sig.reason ?? "signature invalid"}`);
+              sigVerified = true;
+            } else {
+              if (!pre3Body.signer_pk_hex) {
+                throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority is renounced or unknown", { httpStatus: 403 });
+              }
+              const sig = await verifyLecma1Signature(lecma1, fromHex(pre3Body.signer_pk_hex));
+              if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: LECMA1 ${sig.reason ?? "signature invalid"}`);
+              sigVerified = true;
+            }
+          }
+          const chainGenesisHex = (env.GENESIS_HASH ?? headerCtx.genesisHash).toLowerCase();
+          if (lecm3) {
+            let opPk = null;
+            try {
+              opPk = await resolveFaucetOperatorPubkey(env);
+            } catch (err) {
+              if (err instanceof LecError) throw err;
+              throw new LecError("E-1103", `FAUCET_OPERATOR_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            if (!opPk) {
+              throw new LecError("E-1103", "FAUCET_OPERATOR_KEY_UNCONFIGURED: cannot verify a LECM3 voucher without the pinned faucet operator pubkey");
+            }
+            const vs = await verifyLecm3VoucherSignature(lecm3, {
+              genesisHash: fromHex(chainGenesisHex),
+              operatorPubkeyHex: opPk
+            });
+            if (!vs.ok) throw new LecError("E-1103", `PROOF_INVALID: LECM3 ${vs.reason ?? "voucher signature invalid"}`);
+          }
+          let gate3 = { ok: true, code: 0, tag: "no_proof" };
+          const feeBundle = lecma1 && lecma1.op === LECMA1_OP_CREATE_ASSET ? parseLecs3(lecma1.body.feeBundle) : null;
+          if (lecs3 || lecm3 || feeBundle || mintNote) {
+            const srv3 = await resolveShieldedV3Verifier(env);
+            if (srv3.kind === "failed") throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+            if (srv3.kind === "none") {
+              throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured");
+            }
+            if (lecs3) gate3 = srv3.verifier.verifyLecs3(lecs3);
+            else if (lecm3) gate3 = srv3.verifier.verifyLecm3(lecm3, fromHex(chainGenesisHex));
+            if (!gate3.ok) throw shieldedV3GateError(gate3);
+            if (feeBundle) {
+              const g2 = srv3.verifier.verifyLecs3(feeBundle);
+              if (!g2.ok) throw shieldedV3GateError(g2);
+            }
+            if (mintNote) {
+              const g2 = srv3.verifier.verifyMintNote(mintNote);
+              if (!g2.ok) throw shieldedV3GateError(g2);
+            }
+          }
+        }
+        const writeLease3 = await quota.acquire("rows_written");
+        if (!writeLease3.ok) {
+          headerCtx = baseCtx();
+          return finalize(breakerResponse(writeLease3, headerCtx), headerCtx);
+        }
+        quota.consume("rows_written", 2);
+        const r3 = await doRpc(env, "/internal/submit-masp", {
+          method: "POST",
+          body: { bytes_hex: toHex(buf), verified: true, sig_verified: sigVerified, nowSec: nowOf(env) }
+        });
+        if (r3.status !== 202 && r3.status !== 200) throw mapDoError(r3);
+        headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+        return finalize(jsonResponse2(202, r3.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+      }
       const isV2Media = submitCt === LECS2_MEDIA_TYPE || submitCt === LECUNSHIELD2_MEDIA_TYPE;
       if (isV2Media || hasShieldedV2Magic(buf)) {
         if (!isV2Media) {
@@ -19140,7 +22188,9 @@ async function handleRequest(request, env, ctx = {}) {
         pending: {
           public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
           shielded_hex: Array.isArray(wt.pending?.shielded_hex) ? wt.pending.shielded_hex : [],
-          shielded_mints_hex: Array.isArray(wt.pending?.shielded_mints_hex) ? wt.pending.shielded_mints_hex : []
+          shielded_mints_hex: Array.isArray(wt.pending?.shielded_mints_hex) ? wt.pending.shielded_mints_hex : [],
+          masp_hex: Array.isArray(wt.pending?.masp_hex) ? wt.pending.masp_hex : [],
+          masp_count: Array.isArray(wt.pending?.masp_hex) ? wt.pending.masp_hex.length : 0
         },
         ts: now
       };
@@ -19314,6 +22364,13 @@ async function handleRequest(request, env, ctx = {}) {
       if (parsedMints.length > 0 && !isFaucetEnabled(env)) {
         throw new LecError("E-1103", "FAUCET_DISABLED: shielded mint in block but the testnet faucet is disabled");
       }
+      const maspRaw = block.maspItems ?? [];
+      if (maspRaw.length > MAX_MASP_PROOFS_PER_BLOCK2) {
+        throw new LecError(
+          "E-1115",
+          `BLOCK_CPU_BUDGET: block carries ${maspRaw.length} MASP v3 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK2}`
+        );
+      }
       if (block.header.height > BigInt(Number.MAX_SAFE_INTEGER) || block.header.timestamp > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new LecError("E-1110", "POW_INVALID: header height/timestamp outside the safe integer range");
       }
@@ -19343,7 +22400,7 @@ async function handleRequest(request, env, ctx = {}) {
         nowSec: nowOf(env)
       });
       assertEmptyBlockAllowed({
-        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShieldedAll.length + parsedMints.length,
+        bundleCount: parsedBundles.length + publicTxsRaw.length + parsedShieldedAll.length + parsedMints.length + maspRaw.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending
       });
@@ -19401,6 +22458,63 @@ async function handleRequest(request, env, ctx = {}) {
         return breakerResponse(writeLease, headerCtx);
       }
       quota.consume("rows_written", 4);
+      if (maspRaw.length > 0) {
+        let srv3 = null;
+        let proofWeight = 0;
+        for (let i = 0; i < maspRaw.length; i++) {
+          const item = maspRaw[i];
+          if (hasLecma1Magic(item)) {
+            const lm = parseLecma1(item);
+            if (lm.op === LECMA1_OP_CREATE_ASSET) {
+              const body = lm.body;
+              proofWeight += body.hasMint ? 2 : 1;
+            } else if (lm.op === LECMA1_OP_MINT) {
+              proofWeight += 1;
+            }
+          } else if (hasLecs3Magic(item) || hasLecm3Magic(item)) {
+            proofWeight += 1;
+          } else {
+            throw new LecError("E-1103", `BLOCK_WIRE: MASP v3 item ${i} has an unknown magic`);
+          }
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK2) {
+            throw new LecError(
+              "E-1115",
+              `BLOCK_CPU_BUDGET: block carries ${proofWeight} MASP v3 Groth16 proofs > budget ${MAX_MASP_PROOFS_PER_BLOCK2}`
+            );
+          }
+          if (hasLecma1Magic(item)) {
+            const lm = parseLecma1(item);
+            if (lm.op !== LECMA1_OP_CREATE_ASSET && lm.op !== LECMA1_OP_MINT) continue;
+            if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
+            if (srv3.kind === "failed") throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+            if (srv3.kind === "none") throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured");
+            if (lm.op === LECMA1_OP_CREATE_ASSET) {
+              const body = lm.body;
+              const feeBundle = parseLecs3(body.feeBundle);
+              const g3 = srv3.verifier.verifyLecs3(feeBundle);
+              if (!g3.ok) throw shieldedV3GateError(g3);
+              if (body.hasMint) {
+                if (!body.mintBundle) throw new LecError("E-1103", "MASP_V3_WIRE: has_mint = 1 requires a 264 B mint bundle");
+                const g32 = srv3.verifier.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+                if (!g32.ok) throw shieldedV3GateError(g32);
+              }
+            } else {
+              const body = lm.body;
+              const g3 = srv3.verifier.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+              if (!g3.ok) throw shieldedV3GateError(g3);
+            }
+            continue;
+          }
+          if (!srv3) srv3 = await resolveShieldedV3Verifier(env);
+          if (srv3.kind === "failed") throw new LecError("E-1114", `VERIFIER_UNAVAILABLE: ${srv3.message}`);
+          if (srv3.kind === "none") throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no MASP v3 proof verifier configured");
+          let g2;
+          if (hasLecs3Magic(item)) g2 = srv3.verifier.verifyLecs3(parseLecs3(item));
+          else if (hasLecm3Magic(item)) g2 = srv3.verifier.verifyLecm3(parseLecm3(item), fromHex(win.chain.genesis_hash));
+          else throw new LecError("E-1103", `BLOCK_WIRE: MASP v3 item ${i} has an unknown magic`);
+          if (!g2.ok) throw shieldedV3GateError(g2);
+        }
+      }
       if (parsedMints.length > 0) {
         let opPk = null;
         try {
@@ -19427,7 +22541,7 @@ async function handleRequest(request, env, ctx = {}) {
           }
         }
       }
-      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw, shieldedMintsRaw);
+      const blockBodyRoot = computeBodyRootHex(block.bundles, publicTxsRaw, shieldedRaw, shieldedMintsRaw, maspRaw);
       const r = await doRpc(env, "/internal/block", {
         method: "POST",
         body: {
@@ -19443,6 +22557,7 @@ async function handleRequest(request, env, ctx = {}) {
             public_txs: publicTxsRaw.map((p) => ({ bytes_hex: toHex(p) })),
             shielded_bundles: shieldedRaw.map((s) => ({ bytes_hex: toHex(s) })),
             shielded_mints: shieldedMintsRaw.map((m) => ({ bytes_hex: toHex(m) })),
+            masp_items: maspRaw.map((m) => ({ bytes_hex: toHex(m), proof_verified: true, sig_verified: false })),
             body_root: blockBodyRoot,
             qc: null,
             transition: null
@@ -19542,6 +22657,13 @@ async function handleRequest(request, env, ctx = {}) {
           throw new LecError("E-1103", `INVALID_BODY: branch[${bi}] must be an object`);
         }
         const itemObj = item;
+        const rawBranchMasp = itemObj.masp_items;
+        if (rawBranchMasp !== void 0 && (!Array.isArray(rawBranchMasp) || rawBranchMasp.length > 0)) {
+          throw new LecError(
+            "E-1103",
+            `SYNC_BRANCH: branch block ${bi + 1} carries MASP v3 items (LECBLK5) \u2014 peer-branch sync for v3 items is disabled; use POST /v1/block`
+          );
+        }
         const rawShielded = itemObj.shielded_bundles ?? [];
         if (!Array.isArray(rawShielded)) {
           throw new LecError("E-1103", `SYNC_BRANCH: branch block ${bi + 1} shielded_bundles must be an array`);
@@ -20108,6 +23230,7 @@ var worker_default = {
 function withGateModules(env) {
   injectGateWasm(env, gateWasm);
   injectGateV2Wasm(env, gateV2Wasm);
+  injectGateV3Wasm(env, gateV3Wasm);
   return env;
 }
 var entry_default = {

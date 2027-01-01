@@ -22,6 +22,14 @@
 //!      `ext == ext_mint(genesis_hash, voucher_digest, 0^32, pool_in)`);
 //!   2. the full 7-point verification against the embedded pinned `vk_mint_v3.bin`
 //!      (sha `66cb9bee…b30f`).
+//! * **Embedded mint bundle** (264 B, inside `LECMA1`, same 6 public inputs + the
+//!   same pinned `vk_mint_v3.bin`): `pool_in u64le(8) | proof(128) | cm_out_0[32] |
+//!   cm_out_1[32] | asset_id[32] | ext_data_hash[32]`. Strict canonical parse
+//!   (proof 128 B, canonical `Fr` commitments / `asset_id`, `ext_data_hash < 2^253`,
+//!   `0 < pool_in ≤ MAX_SUPPLY_LEM`) then the full 7-point Groth16 check with public
+//!   inputs `[domain_mint, le32ToFr(asset_id), pool_in, ext, cm_out_0, cm_out_1]`.
+//!   The caller still enforces the `ext_mint(create_digest | mint_body_digest, asset_id,
+//!   pool_in)` binding, asset registry / authority / supply caps before/after the gate.
 //!
 //! The caller (edge/DO) still checks deadline expiry, the faucet Ed25519 voucher
 //! signature, nonce replay and the `LECMA1` fee-burn `feeExt` binding **before** calling
@@ -33,6 +41,7 @@
 //! WASM C-ABI (`wasm32` only): `lec_gate_v3_abi_version`, `lec_gate_v3_alloc`,
 //! `lec_gate_v3_ptr`, `verify_lecs3` (+ alias `lec_gate_v3_verify_lecs3`),
 //! `lec_gate_v3_aux_alloc`, `lec_gate_v3_aux_ptr`, `verify_lecm3`,
+//! `verify_mint_note` (+ alias `lec_gate_v3_verify_mint_note`),
 //! `lec_gate_v3_input_count`.
 
 use lec_groth16_gate::{GateError, Groth16Gate};
@@ -40,8 +49,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
 /// SHA-256 pin of the embedded `vk2_v3.bin` (584 B).
-pub const VK2_V3_SHA256: &str =
-    "03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315";
+pub const VK2_V3_SHA256: &str = "03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315";
 /// SHA-256 pin of the embedded `vk_mint_v3.bin` (456 B).
 pub const VK_MINT_V3_SHA256: &str =
     "66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f";
@@ -63,6 +71,8 @@ pub const LECS3_K2_BYTES: usize = 420;
 pub const LECM3_MAGIC: &[u8; 5] = b"LECM3";
 /// `LECM3` wire length.
 pub const LECM3_BYTES: usize = 388;
+/// Embedded `LECMA1` mint bundle length (`pool_in | proof | cm0 | cm1 | asset_id | ext`).
+pub const MINT_NOTE_BYTES: usize = 264;
 /// `domain_id_v3 = 0x54·2^16 + 3 = 5,505,027`.
 pub const LECS3_DOMAIN_ID: u64 = 5_505_027;
 /// `domain_id_mint = 0x54·2^16 + 4 = 5,505,028`.
@@ -84,13 +94,16 @@ pub const ACTION_KIND_FEE_BURN: u8 = 0x02;
 pub const MAX_LECS3_BYTES: usize = 512;
 /// Maximum `LECM3` bundle length accepted by the bridge.
 pub const MAX_LECM3_BYTES: usize = 512;
+/// Maximum embedded mint bundle length accepted by the bridge (exact 264 on the wire).
+pub const MAX_MINT_NOTE_BYTES: usize = 264;
 /// Maximum bundle length accepted by the single scratch buffer.
 pub const MAX_BUNDLE_BYTES: usize = 512;
 /// Auxiliary buffer size (32-byte genesis hash for `verify_lecm3`).
 pub const AUX_BYTES: usize = 32;
 
 /// ABI version reported to JS; bump on any layout/code change.
-pub const ABI_VERSION: u32 = 1;
+/// `2` — adds the `verify_mint_note` export (embedded `MintNoteCircuit` bundle).
+pub const ABI_VERSION: u32 = 2;
 
 // ───────────────────────────── stable error codes (i32) ─────────────────────────────
 /// Success.
@@ -359,8 +372,7 @@ fn parse_and_check_lecs3(bundle: &[u8]) -> Result<ParsedBundle, i32> {
         if pool_out > LECS3_MAX_SUPPLY_LEM {
             return Err(CODE_VALUE_BALANCE);
         }
-        let burn_ext =
-            compute_ext_data_hash_bytes_v3(1, &asset_id, pool_out, 0, deadline_height);
+        let burn_ext = compute_ext_data_hash_bytes_v3(1, &asset_id, pool_out, 0, deadline_height);
         if ext == burn_ext {
             boundary_word = asset_id;
         } else if pool_out == FEE_BURN_LEM && asset_id == zero32 {
@@ -446,6 +458,49 @@ fn parse_and_check_lecm3(bundle: &[u8], genesis_hash: &[u8; 32]) -> Result<Parse
     })
 }
 
+/// Strict embedded mint-bundle parse (264 B). Returns proof + 6 public-input words
+/// `[domain_mint, le32ToFr(asset_id), pool_in, ext_data_hash, cm_out_0, cm_out_1]`.
+///
+/// Policy enforced here (cheap + purely structural): canonical `Fr` for `cm_out_0`,
+/// `cm_out_1`, `asset_id` and `ext_data_hash`; `ext_data_hash < 2^253`; `pool_in > 0`
+/// and `pool_in ≤ LECS3_MAX_SUPPLY_LEM`. The `ext_mint(...)` binding, asset-authority
+/// and remaining-supply checks are consensus policy in the caller (edge/DO).
+fn parse_and_check_mint_note(bundle: &[u8]) -> Result<ParsedBundle, i32> {
+    if bundle.len() != MINT_NOTE_BYTES {
+        return Err(CODE_WITNESS_INVALID);
+    }
+    let pool_in = u64::from_le_bytes(bundle[0..8].try_into().expect("8 bytes"));
+    if pool_in == 0 || pool_in > LECS3_MAX_SUPPLY_LEM {
+        return Err(CODE_VALUE_BALANCE);
+    }
+    let mut proof = [0u8; 128];
+    proof.copy_from_slice(&bundle[8..136]);
+    let cm0 = parse_word(&bundle[136..168])?;
+    let cm1 = parse_word(&bundle[168..200])?;
+    let mut asset_id = [0u8; 32];
+    asset_id.copy_from_slice(&bundle[200..232]);
+    if !is_canonical_fr(&asset_id) {
+        return Err(CODE_NON_CANONICAL);
+    }
+    let mut ext = [0u8; 32];
+    ext.copy_from_slice(&bundle[232..264]);
+    if ext[31] & 0xE0 != 0 || !is_canonical_fr(&ext) {
+        return Err(CODE_NON_CANONICAL);
+    }
+    let public_inputs = vec![
+        u64_word(LECM3_DOMAIN_ID),
+        asset_id, // boundary_asset_tag = le32ToFr(asset_id)
+        u64_word(pool_in),
+        ext,
+        cm0,
+        cm1,
+    ];
+    Ok(ParsedBundle {
+        proof,
+        public_inputs,
+    })
+}
+
 fn hex_pin_to_digest(pin_hex: &str) -> [u8; 32] {
     let bytes = hex::decode(pin_hex).expect("compile-time pin is valid hex");
     let mut out = [0u8; 32];
@@ -471,9 +526,7 @@ impl GateV3 {
                 got: v3.n_public_inputs(),
             });
         }
-        Ok(Self {
-            gates: [v3, mint],
-        })
+        Ok(Self { gates: [v3, mint] })
     }
 
     /// Build from explicit VK bytes + pins (native tests / pin-drift tests).
@@ -485,9 +538,7 @@ impl GateV3 {
     ) -> Result<Self, GateError> {
         let v3 = Groth16Gate::from_pinned_vk(3, vk2_v3_bytes, vk2_v3_pin)?;
         let mint = Groth16Gate::from_pinned_vk(4, vk_mint_bytes, vk_mint_pin)?;
-        Ok(Self {
-            gates: [v3, mint],
-        })
+        Ok(Self { gates: [v3, mint] })
     }
 
     /// Public-input count of the pinned v3 circuit for `slot` (`0 → 10`, `1 → 6`).
@@ -516,6 +567,19 @@ impl GateV3 {
             return Err(CODE_BAD_ARGUMENT);
         }
         let parsed = parse_and_check_lecm3(bundle, genesis_hash)?;
+        self.gates[1]
+            .verify(&parsed.proof, &parsed.public_inputs)
+            .map_err(|e| code_for_gate_error(&e))
+    }
+
+    /// **Verify an embedded 264-byte `LECMA1` mint bundle** (`MintNoteCircuit` proof against
+    /// the pinned `vk_mint_v3.bin`). No genesis/policy binding here — the caller checks the
+    /// canonical `ext_mint(...)` binding and asset/supply invariants.
+    pub fn verify_mint_note(&self, bundle: &[u8]) -> Result<(), i32> {
+        if bundle.is_empty() || bundle.len() > MAX_MINT_NOTE_BYTES {
+            return Err(CODE_BAD_ARGUMENT);
+        }
+        let parsed = parse_and_check_mint_note(bundle)?;
         self.gates[1]
             .verify(&parsed.proof, &parsed.public_inputs)
             .map_err(|e| code_for_gate_error(&e))
@@ -557,6 +621,18 @@ pub fn verify_lecs3_bundle(bundle: &[u8]) -> i32 {
 pub fn verify_lecm3_bundle(bundle: &[u8], genesis_hash: &[u8; 32]) -> i32 {
     with_embedded_gate(
         |gate| match gate.verify_lecm3(bundle, genesis_hash) {
+            Ok(()) => CODE_OK,
+            Err(code) => code,
+        },
+        CODE_PVK_HASH_MISMATCH,
+    )
+}
+
+/// Verify an embedded 264-byte `LECMA1` mint bundle against the embedded pinned
+/// `vk_mint_v3` (0 = OK, negative stable error code).
+pub fn verify_mint_note_bundle(bundle: &[u8]) -> i32 {
+    with_embedded_gate(
+        |gate| match gate.verify_mint_note(bundle) {
             Ok(()) => CODE_OK,
             Err(code) => code,
         },

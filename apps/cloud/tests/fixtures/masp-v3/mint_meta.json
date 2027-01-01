@@ -1,0 +1,40 @@
+{
+  "schema": "lec-phase14c-masp-v3-mint-fixtures-v1",
+  "note": "Real embedded MintNoteCircuit bundles (264 B) + real FEE_BURN proof for LECMA1 MINT / CREATE_ASSET has_mint=1 (Phase 14F).",
+  "creator_seed_hex": "c610792c58a33c506e48f2229a6a48c721de4e231da53b6d619636921c55cd81",
+  "creator_pubkey_hex": "c74244428a04872824316f30c69b59f42fe66290eb6bb3941f1859f9cc3179cd",
+  "chain_id": "lec-cloud-1",
+  "genesis_hash_hex": "997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64",
+  "chain_id_hash_hex": "870c8ea17be33b1f",
+  "network_id_envelope": 84,
+  "owner_pk_le_hex": "94771768cd5542ab6bf691c59b0ad87293cbec2444863c9bc1932b9a9bf58f18",
+  "rcm_0": "1000001",
+  "rcm_1": "2000002",
+  "mint": {
+    "asset_id_hex": "6b638ad4dfce0cb0b7fed56145c27e1906f3b14488fac5171cc7e73e30105220",
+    "amount": "250000",
+    "mint_body_digest_hex": "b168432c3788590603f959101171ddf3278ba78004bacfdb1b253cb0ae8408f5",
+    "ext_data_hash_le_hex": "f9791898570a9332d034a32e6938cf388718557fe2d0bd892e30040413b3db1e",
+    "mint_bundle_bytes": 264,
+    "mint_bundle_sha256": "fe26bb3d3759cba66d86eee244762ef36da34b77fdc287136fa7735d47d03f25",
+    "txid_hex": "4e4fa2f8065abab6b7ac05b7222a6e6c600f90ca41758f1e70bed42e39545162",
+    "lecma1_bytes": 434
+  },
+  "create_mint": {
+    "name": "Lemon Minted",
+    "symbol": "LEMINT",
+    "description": "MASP v3 create with initial supply (Phase 14F fixture)",
+    "decimals": 2,
+    "flags": 0,
+    "initial_supply": "500000",
+    "max_supply": "1000000",
+    "creation_salt_hex": "fa95c51148c7d49783ecc1e6422b2143c68a63cb65dec8bfedcf9804ffe63827",
+    "metadata_hash_hex": "f5be863e9f9460790eeb141d5787dceb742cfcea5150d3948dae14e68839eebd",
+    "asset_id_hex": "408120e3d4d559925968e300ead874becc30797652a729d9515b031739cfe301",
+    "create_digest_hex": "2dd2eccca2b1b89a1bfeaca61014af90f8f53242108f97c665fe2a2a69cffe9d",
+    "mint_bundle_bytes": 264,
+    "mint_bundle_sha256": "01e0ea7b25822882e85cabc0843a6a099266e3cb2dc8b65154ffc7e0927e19c5",
+    "txid_hex": "8e2972637cd39693d8c74ea76ef274708626f65d95c0b3494f052278f85fb412",
+    "lecma1_bytes": 1018
+  }
+}

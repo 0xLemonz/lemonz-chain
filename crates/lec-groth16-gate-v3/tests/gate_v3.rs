@@ -18,8 +18,8 @@ fn read_fixture(name: &str) -> Vec<u8> {
 }
 
 fn genesis() -> [u8; 32] {
-    let bytes = hex::decode("997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64")
-        .unwrap();
+    let bytes =
+        hex::decode("997ac206c5c151922e4346b7c9fa77787a9c9d9ef393688d62cccc7503ba0c64").unwrap();
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     out
@@ -57,7 +57,9 @@ fn valid_v3_fixtures_verify() {
 fn lecs3_tamper_matrix() {
     let good = read_fixture("lecs3_k2_transfer_lec.bin");
     // every single-byte flip in the proof or body must fail
-    for pos in [16usize, 24, 60, 100, 143, 144, 160, 200, 240, 300, 336, 368, 376, 384, 416] {
+    for pos in [
+        16usize, 24, 60, 100, 143, 144, 160, 200, 240, 300, 336, 368, 376, 384, 416,
+    ] {
         let mut b = good.clone();
         b[pos] ^= 0x01;
         let code = verify_lecs3_bundle(&b);
@@ -160,7 +162,11 @@ fn lecm3_tamper_matrix() {
     for (off, val) in [(0usize, b'X'), (5, 2), (6, 3), (7, 1)] {
         let mut b = good.clone();
         b[off] = val;
-        assert_eq!(verify_lecm3_bundle(&b, &g), CODE_WITNESS_INVALID, "off {off}");
+        assert_eq!(
+            verify_lecm3_bundle(&b, &g),
+            CODE_WITNESS_INVALID,
+            "off {off}"
+        );
     }
     let mut b = good.clone();
     b[384] = 0;
@@ -185,7 +191,11 @@ fn lecm3_tamper_matrix() {
     for off in [240usize, 272, 280] {
         let mut b = good.clone();
         b[off] ^= 0x01;
-        assert_eq!(verify_lecm3_bundle(&b, &g), CODE_EXT_DATA_MISMATCH, "off {off}");
+        assert_eq!(
+            verify_lecm3_bundle(&b, &g),
+            CODE_EXT_DATA_MISMATCH,
+            "off {off}"
+        );
     }
     // proof bit flip → verification failure
     let mut b = good.clone();
@@ -208,4 +218,94 @@ fn modulus_le_bytes() -> [u8; 32] {
         out[i] = *b;
     }
     out
+}
+
+/// Build the canonical 264-byte embedded mint bundle from the Phase 14B token mint
+/// fixture (`proof_mint_v3_token.bin` + its 6 public-input words):
+/// `pool_in u64le(8) | proof(128) | cm_out_0[32] | cm_out_1[32] | asset_id[32] | ext[32]`.
+fn mint_note_token_bundle() -> Vec<u8> {
+    let proof = read_fixture("proof_mint_v3_token.bin");
+    let inputs = read_fixture("inputs_mint_v3_token.bin");
+    assert_eq!(proof.len(), 128);
+    assert_eq!(inputs.len(), 6 * 32);
+    let mut out = Vec::with_capacity(MINT_NOTE_BYTES);
+    out.extend_from_slice(&inputs[2 * 32..2 * 32 + 8]); // pool_in u64le (1000)
+    out.extend_from_slice(&proof);
+    out.extend_from_slice(&inputs[4 * 32..5 * 32]); // cm_out_0
+    out.extend_from_slice(&inputs[5 * 32..6 * 32]); // cm_out_1
+    out.extend_from_slice(&inputs[32..64]); // asset_id (= boundary_asset_tag)
+    out.extend_from_slice(&inputs[3 * 32..4 * 32]); // ext_data_hash
+    assert_eq!(out.len(), MINT_NOTE_BYTES);
+    out
+}
+
+#[test]
+fn mint_note_bundle_valid_and_tamper_matrix() {
+    let good = mint_note_token_bundle();
+    let ok_code = verify_mint_note_bundle(&good);
+    assert_eq!(
+        ok_code, CODE_OK,
+        "valid mint note bundle rejected with {ok_code}"
+    );
+
+    // 1-bit flip anywhere in the proof, pool_in, cm_out_0/1, asset_id or ext must fail.
+    for pos in [
+        0usize, 7, 8, 20, 70, 135, 136, 150, 167, 168, 199, 200, 220, 231, 232, 263,
+    ] {
+        let mut b = good.clone();
+        b[pos] ^= 0x01;
+        let code = verify_mint_note_bundle(&b);
+        assert!(code < 0, "flip at {pos} was accepted ({code})");
+    }
+    // Proof-only flip → negative (canonical decode or pairing failure).
+    let mut b = good.clone();
+    b[8] ^= 0x01;
+    let flip_code = verify_mint_note_bundle(&b);
+    assert!(flip_code < 0, "proof bitflip accepted ({flip_code})");
+
+    // Structural errors → -26 (truncated); oversize argument → -14.
+    assert_eq!(verify_mint_note_bundle(&good[..263]), CODE_WITNESS_INVALID);
+    let mut b = good.clone();
+    b.push(0);
+    assert_eq!(verify_mint_note_bundle(&b), CODE_BAD_ARGUMENT);
+
+    // Non-canonical Fr words → -25.
+    let q = modulus_le_bytes();
+    for range in [136usize..168, 168..200, 200..232, 232..264] {
+        let mut b = good.clone();
+        b[range.clone()].copy_from_slice(&q);
+        assert_eq!(
+            verify_mint_note_bundle(&b),
+            CODE_NON_CANONICAL,
+            "range {range:?}"
+        );
+    }
+    // ext top 3 bits must be zero → -25.
+    let mut b = good.clone();
+    b[232 + 31] |= 0x20;
+    assert_eq!(verify_mint_note_bundle(&b), CODE_NON_CANONICAL);
+
+    // pool_in 0 or > MAX_SUPPLY_LEM → -22 (cheap value policy).
+    let mut b = good.clone();
+    b[0..8].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(verify_mint_note_bundle(&b), CODE_VALUE_BALANCE);
+    let mut b = good.clone();
+    b[0..8].copy_from_slice(&(LECS3_MAX_SUPPLY_LEM + 1).to_le_bytes());
+    assert_eq!(verify_mint_note_bundle(&b), CODE_VALUE_BALANCE);
+
+    // Faucet LECM3 wire is not a mint-note bundle; the faucet proof does not verify
+    // against token public inputs (cross-circuit replay) → negative.
+    assert!(verify_mint_note_bundle(&read_fixture("lecm3_faucet.bin")) < 0);
+    let mut b = good.clone();
+    b[8..136].copy_from_slice(&read_fixture("proof_mint_v3_faucet.bin"));
+    assert_eq!(verify_mint_note_bundle(&b), CODE_VERIFICATION_FAILED);
+    let mut b = good.clone();
+    b[8..136].copy_from_slice(&read_fixture("proof2_v3_token_zz.bin"));
+    assert!(verify_mint_note_bundle(&b) < 0);
+
+    // Empty / oversize argument → -14.
+    assert_eq!(verify_mint_note_bundle(&[]), CODE_BAD_ARGUMENT);
+    let mut big = good.clone();
+    big.resize(MAX_MINT_NOTE_BYTES + 1, 0);
+    assert_eq!(verify_mint_note_bundle(&big), CODE_BAD_ARGUMENT);
 }

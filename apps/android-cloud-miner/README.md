@@ -112,6 +112,6 @@ Cloudflare account (and optionally Supabase archive) directly from the phone:
 * **Gates**: `lec_storage_contract_check()` must return `ok=true` for every row (`E-0702`) before
   the monitor; health/status pins (`genesis_hash`, `pvk_sha256`, `circuit_version`) must match
   (`E-0703`, fail-closed); bundle files are SHA-256 verified (`E-0705`, non-retryable).
-* **Assets**: `app/src/main/assets/one-tap/{manifest.json,node/worker.mjs,node/gate.wasm,miner/worker.mjs}`
+* **Assets**: `app/src/main/assets/one-tap/{manifest.json,node/worker.mjs,node/gate.wasm,node/gate_v2.wasm,node/gate_v3.wasm,miner/worker.mjs}`
   are built deterministically from `apps/cloud/` by `node tools/build_one_tap_assets.mjs`, which also
   keeps `BuildConfig.ONE_TAP_BUNDLE_SHA256` in sync with the manifest SHA-256.

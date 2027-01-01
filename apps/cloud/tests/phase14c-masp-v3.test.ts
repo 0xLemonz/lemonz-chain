@@ -349,7 +349,7 @@ describe('shielded-v3 — canonical hash golden vectors (§3.11)', () => {
     expect(p.shielded_v3_mint_domain_id).toBe(SHIELDED_V3_MINT_DOMAIN_ID);
     expect(p.v3_caps.max_masp_proofs_per_block).toBe(MAX_MASP_PROOFS_PER_BLOCK);
     expect(p.max_masp_assets).toBe(MAX_MASP_ASSETS);
-    expect(p.lecma1_mint_bundle_verifier).toBe(false);
+    expect(p.lecma1_mint_bundle_verifier).toBe(true);
   });
 });
 
@@ -506,7 +506,7 @@ describe('shielded-v3 — LECM3 (388 B) faucet voucher wire parser & policy', ()
 // ═════════════════════════════ 3) gate-v3 wasm bridge ═════════════════════════════
 
 describe('shielded-v3 — real lec_groth16_gate_v3.wasm bridge', () => {
-  it('zero-import wasm with the pinned SHA-256 a3d480b3…60ed, ABI 1, input counts 10 / 6', async () => {
+  it('zero-import wasm with the pinned SHA-256 bc2ccad1…4149, ABI 2, input counts 10 / 6', async () => {
     const bytes = new Uint8Array(fs.readFileSync(V3_GATE_PATH));
     expect(toHex(sha256(bytes))).toBe(GATE_V3_WASM_SHA256);
     expect(WebAssembly.Module.imports(wasmModuleV3)).toHaveLength(0);

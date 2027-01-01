@@ -150,56 +150,209 @@ export function HeroSection({ lang, onOpenDex }: { lang: Lang; onOpenDex: () => 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Downloads
+// Downloads — real published release v0.1.0-testnet
 // ---------------------------------------------------------------------------------------------
 
+/** Published GitHub Release: https://github.com/0xLemonz/lemonz-chain/releases/tag/v0.1.0-testnet */
+export const RELEASE_TAG = 'v0.1.0-testnet';
+export const REPO_URL = 'https://github.com/0xLemonz/lemonz-chain';
+export const REPO_RELEASES_URL = 'https://github.com/0xLemonz/lemonz-chain/releases';
+export const RELEASE_URL = `${REPO_RELEASES_URL}/tag/${RELEASE_TAG}`;
+export const RELEASE_DOWNLOAD_BASE = `${REPO_RELEASES_URL}/download/${RELEASE_TAG}`;
+export const RELEASE_GPG_FINGERPRINT = 'E33D89ABD59A5368';
+export const RELEASE_GPG_FINGERPRINT_FULL = '34B4 2791 6F5A C155 AB1B 134C E33D 89AB D59A 5368';
+export const PORTAL_URL = 'https://lemonz-portal-quu.pages.dev';
+
+/** Direct GitHub Release download URL for one published asset (never a relative /downloads link). */
+export function releaseAssetUrl(filename: string): string {
+  return `${RELEASE_DOWNLOAD_BASE}/${filename}`;
+}
+
+export interface DownloadFile {
+  filename: string;
+  label: string;
+  size: string;
+  sha256Prefix: string;
+  sig?: string;
+}
+
 export interface DownloadArtifact {
-  platform: 'linux' | 'windows' | 'android';
+  platform: 'android' | 'linux' | 'windows';
   title: string;
   components: string[];
-  filename: string;
+  badge: string;
+  files: DownloadFile[];
+  notes: string[];
   buildFromSource: string;
   requirements: string;
 }
 
 export const DOWNLOADS: DownloadArtifact[] = [
   {
+    platform: 'android',
+    title: 'Android Cloud Miner (APK)',
+    components: ['Lemonz Cloud Miner 1.0.0', 'com.lemonz.cloudminer'],
+    badge: 'Self-signed testnet key',
+    files: [
+      {
+        filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.apk',
+        label: 'APK',
+        size: '61.9 MB',
+        sha256Prefix: 'dd8559d72069',
+      },
+      {
+        filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.STATUS.txt',
+        label: 'Signing status',
+        size: '3.8 KB',
+        sha256Prefix: '4edf0fea72cb',
+      },
+    ],
+    notes: [
+      'v1 + v2 + v3 APK signature verified (apksig 8.7.3)',
+      'Built from commit 31c6175 (debug-mode build, re-signed)',
+      'BOOTSTRAP_SPKI_PINS pending owner config — /v1/pool/pins fails closed (E-0510) until injected',
+      'NOT a Google Play upload key — do not publish to Google Play',
+    ],
+    buildFromSource: 'cd apps/android-cloud-miner && ./gradlew assembleRelease',
+    requirements:
+      'Android 10+ (minSdk 29, targetSdk 36) · foreground service · battery-optimization exemption optional · no hashing/solver in app',
+  },
+  {
     platform: 'linux',
     title: 'Linux (x86_64)',
     components: ['lemonzd', 'lemonz-miner'],
-    filename: 'lemonz-chain-v0.1.0-linux-x86_64.tar.gz',
-    buildFromSource: 'cargo build --release -p lemonzd -p lemonz-miner && ./target/release/lemonzd --network testnet',
-    requirements: 'Ubuntu 22.04+ / glibc 2.35+ · systemd unit included · 4 GB RAM · 160 GB SSD (pruned mode supported)',
+    badge: 'GPG detached signature',
+    files: [
+      {
+        filename: 'lemonz-chain-linux-x86_64-v0.1.0-testnet.tar.gz',
+        label: 'tar.gz',
+        size: '2.6 MB',
+        sha256Prefix: 'abc5104eefd2',
+        sig: 'lemonz-chain-linux-x86_64-v0.1.0-testnet.tar.gz.asc',
+      },
+    ],
+    notes: ['GPG-signed (Ed25519 key E33D89ABD59A5368)'],
+    buildFromSource:
+      'cargo build --release -p lemonzd -p lemonz-miner && ./target/release/lemonzd --network testnet',
+    requirements:
+      'Ubuntu 22.04+ / glibc 2.35+ · systemd unit included · 4 GB RAM · 160 GB SSD (pruned mode supported)',
   },
   {
     platform: 'windows',
     title: 'Windows 10/11 (x86_64)',
     components: ['lemonzd.exe', 'lemonz-miner.exe'],
-    filename: 'lemonz-chain-v0.1.0-windows-x86_64.zip',
+    badge: 'GPG only · no Authenticode yet',
+    files: [
+      {
+        filename: 'lemonz-chain-windows-x86_64-v0.1.0-testnet.zip',
+        label: 'zip',
+        size: '2.4 MB',
+        sha256Prefix: '77a8a1c7d5dd',
+        sig: 'lemonz-chain-windows-x86_64-v0.1.0-testnet.zip.asc',
+      },
+    ],
+    notes: [
+      'GPG-signed (Ed25519 key E33D89ABD59A5368)',
+      'No Authenticode cert yet — SmartScreen "unknown publisher" warning remains',
+    ],
     buildFromSource: 'cargo build --release -p lemonzd -p lemonz-miner',
-    requirements: 'Windows 10 1909+ · WebView2 not required (CLI) · run as standard user; firewall rule for P2P 27100',
-  },
-  {
-    platform: 'android',
-    title: 'Android Cloud Miner',
-    components: ['LemonzCloudMiner.apk'],
-    filename: 'lemonz-cloud-miner-v0.1.0-arm64.apk',
-    buildFromSource: 'cd apps/android-cloud-miner && ./gradlew assembleRelease',
-    requirements: 'Android 12+ (API 31+) · foreground service · battery-optimization exemption optional · no hashing/solver in app',
+    requirements:
+      'Windows 10 1909+ · CLI (no WebView2 needed) · run as standard user; firewall rule for P2P 27100',
   },
 ];
 
-export const REPO_URL = 'https://github.com/0xLemonz/lemonz-chain';
-export const REPO_RELEASES_URL = 'https://github.com/0xLemonz/lemonz-chain/releases';
+export interface WebBundle {
+  slug: 'wallet' | 'explorer' | 'portal';
+  name: string;
+  url: string;
+  filename: string;
+  sig: string;
+  size: string;
+  sha256Prefix: string;
+  note: string;
+}
+
+export const WEB_BUNDLES: WebBundle[] = [
+  {
+    slug: 'wallet',
+    name: 'Wallet PWA',
+    url: WALLET_URL,
+    filename: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip',
+    sig: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip.asc',
+    size: '22.0 MB',
+    sha256Prefix: '293eece908d4',
+    note: 'Built from commit f382068 · ?v=f80a9003 prover cache-bust · must-revalidate',
+  },
+  {
+    slug: 'explorer',
+    name: 'Explorer',
+    url: EXPLORER_URL,
+    filename: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip',
+    sig: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip.asc',
+    size: '1.2 MB',
+    sha256Prefix: '2c79ae1c061c',
+    note: 'Static build · zero external CDN',
+  },
+  {
+    slug: 'portal',
+    name: 'Portal',
+    url: PORTAL_URL,
+    filename: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip',
+    sig: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip.asc',
+    size: '1.2 MB',
+    sha256Prefix: '3775f073e4fc',
+    note: 'This site (static build) · zero external CDN',
+  },
+];
+
+export interface VerificationFile {
+  slug: string;
+  filename: string;
+  label: string;
+  size: string;
+  sha256Prefix: string;
+}
+
+export const VERIFICATION_FILES: VerificationFile[] = [
+  {
+    slug: 'sha256sums',
+    filename: 'SHA256SUMS.txt',
+    label: 'Signed checksum manifest',
+    size: '1.3 KB',
+    sha256Prefix: 'b031ffc4fee2',
+  },
+  {
+    slug: 'sha256sums-sig',
+    filename: 'SHA256SUMS.txt.asc',
+    label: 'GPG signature over SHA256SUMS.txt',
+    size: '228 B',
+    sha256Prefix: 'b0e036d55704',
+  },
+  {
+    slug: 'gpg-pubkey',
+    filename: 'LEMONZ-TESTNET-GPG-PUBKEY.asc',
+    label: 'Testnet GPG public key (Ed25519)',
+    size: '425 B',
+    sha256Prefix: '663623f90060',
+  },
+  {
+    slug: 'spki-pins',
+    filename: 'LIVE-SPKI-PINS.txt',
+    label: 'Live TLS SPKI SHA-256 pins for lec-edge',
+    size: '2.2 KB',
+    sha256Prefix: 'e6b086011f2e',
+  },
+];
 
 export function DownloadsSection({ lang }: { lang: Lang }) {
+  const fa = lang === 'fa';
   return (
     <SectionCard
-      title={lang === 'fa' ? 'دانلودها' : 'Downloads'}
+      title={fa ? 'دانلودها' : 'Downloads'}
       subtitle={
-        lang === 'fa'
-          ? 'هنوز هیچ باینری منتشرشده‌ای روی GitHub Releases وجود ندارد — از سورس بساز یا Releases را دنبال کن'
-          : 'No release binaries have been published yet — build from source or watch GitHub Releases'
+        fa
+          ? `${RELEASE_TAG} روی GitHub Releases منتشر شد — ۱۶ فایل واقعی و تأییدشده با امضای GPG`
+          : `${RELEASE_TAG} is published on GitHub Releases — 16 real verified assets with GPG signatures`
       }
       testId="downloads-section"
     >
@@ -211,98 +364,303 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
           Testnet — single-party setup
         </span>
         <span className="leading-5">
-          {lang === 'fa'
+          {fa
             ? 'این تست‌نت با راه‌اندازی تک‌طرفه اجرا می‌شود (مراسم MPC برای مین‌نت هنوز انجام نشده) — از پول واقعی استفاده نکن.'
             : 'This testnet runs on a single-party setup (the mainnet MPC ceremony has not happened yet) — do not use real funds.'}
         </span>
       </div>
       <div
-        data-testid="downloads-not-published"
-        className="mb-4 rounded-card border border-warning/40 bg-warning/5 p-3 text-xs leading-5 text-fg2"
+        data-testid="downloads-published"
+        className="mb-4 rounded-card border border-accent/40 bg-accent/10 p-3 text-xs leading-5 text-fg2"
       >
-        <div className="mb-1 font-semibold text-fg">
-          {lang === 'fa' ? 'هنوز منتشر نشده — به‌زودی' : 'Not published yet — pending release'}
+        <div className="mb-1 flex flex-wrap items-center gap-2 font-semibold text-fg">
+          <span>{fa ? 'انتشار GitHub' : 'GitHub Release'}</span>
+          <span
+            data-testid="downloads-release-tag"
+            className="rounded-chip border border-accent/50 bg-accent/15 px-2 py-0.5 font-mono text-[10px] font-bold text-accent"
+          >
+            {RELEASE_TAG}
+          </span>
+          <span className="rounded-chip border border-borderSubtle bg-surface1 px-2 py-0.5 font-mono text-[10px] text-fg2">
+            Prerelease
+          </span>
         </div>
         <p>
-          {lang === 'fa'
-            ? 'هیچ فایل نصبی (tar.gz / zip / apk) تا امروز منتشر نشده است؛ لینک‌های قدیمی /downloads/* حذف شدند و دیگر HTML صفحهٔ اصلی را برنمی‌گردانند. تا زمان انتشار رسمی، از سورس بساز یا صفحهٔ GitHub Releases را ببین.'
-            : 'No installer files (tar.gz / zip / apk) have been published yet; the old /downloads/* links were removed and no longer return the SPA HTML. Until the official release, build from source or check GitHub Releases.'}
+          {fa
+            ? 'لینک‌های زیر مستقیم به فایل‌های واقعی همین انتشار در GitHub Releases می‌روند؛ مسیر /downloads/<نام‌فایل> هم ۳۰۲ به همان فایل می‌دهد.'
+            : 'The links below go directly to the real assets of this GitHub Release; the /downloads/<filename> route also 302-redirects to the exact asset.'}
+        </p>
+        <p className="mt-1.5" data-testid="downloads-gpg-fingerprint">
+          {fa ? 'اثر انگشت کلید GPG (Ed25519): ' : 'GPG key fingerprint (Ed25519): '}
+          <bdi dir="ltr" className="font-mono text-[11px] text-fg">
+            {RELEASE_GPG_FINGERPRINT_FULL}
+          </bdi>{' '}
+          <span className="font-mono text-[11px] text-accent">{RELEASE_GPG_FINGERPRINT}</span>
         </p>
         <a
-          href={REPO_RELEASES_URL}
+          href={RELEASE_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className="mt-2 inline-flex min-h-[36px] items-center rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg hover:border-accent"
+          className="mt-2 inline-flex min-h-[36px] items-center gap-1.5 rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg hover:border-accent"
           data-testid="downloads-releases-link"
         >
-          {lang === 'fa' ? 'صفحهٔ GitHub Releases ←' : 'GitHub Releases →'}
+          <Icon name="external-link" size={14} />
+          {fa ? 'صفحهٔ GitHub Release ←' : 'GitHub Release page →'}
         </a>
       </div>
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-        {DOWNLOADS.map((d) => (
-          <div key={d.platform} className="flex flex-col rounded-card border border-borderSubtle bg-surface2/60 p-3" data-testid={`download-${d.platform}`}>
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-fg">{d.title}</h3>
-              <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">
-                v0.1.0 testnet · pending
-              </span>
-            </div>
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {d.components.map((c) => (
-                <span key={c} className="rounded-chip bg-surface1 px-1.5 py-0.5 font-mono text-[11px] text-fg2">
-                  {c}
+        {DOWNLOADS.map((d) => {
+          const primary = d.files[0];
+          if (!primary) return null;
+          return (
+            <div
+              key={d.platform}
+              className="flex flex-col rounded-card border border-borderSubtle bg-surface2/60 p-3"
+              data-testid={`download-${d.platform}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-fg">{d.title}</h3>
+                <span className="rounded-chip border border-accent/40 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                  {RELEASE_TAG}
                 </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {d.components.map((c) => (
+                  <span
+                    key={c}
+                    className="rounded-chip bg-surface1 px-1.5 py-0.5 font-mono text-[11px] text-fg2"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+              <div
+                className="mt-2 inline-flex w-fit items-center gap-1 rounded-chip border border-warning/40 bg-warning/5 px-1.5 py-0.5 text-[10px] font-semibold text-fg2"
+                data-testid={`download-badge-${d.platform}`}
+              >
+                {d.badge}
+              </div>
+              <MonoAddress value={primary.filename} className="mt-2 text-[11px]" full />
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-fg3">
+                <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
+                  {primary.size}
+                </span>
+                <span
+                  className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono"
+                  data-testid={`download-sha256-${d.platform}`}
+                >
+                  SHA-256 {primary.sha256Prefix}…
+                </span>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <a
+                  href={releaseAssetUrl(primary.filename)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-field border border-accent/60 bg-accent/15 px-3 text-xs font-semibold text-accent hover:bg-accent/25"
+                  data-testid={`download-link-${d.platform}`}
+                >
+                  <Icon name="download" size={14} />
+                  {fa ? `دانلود ${primary.size}` : `Download · ${primary.size}`}
+                </a>
+                {primary.sig ? (
+                  <a
+                    href={releaseAssetUrl(primary.sig)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[36px] items-center rounded-field border border-borderSubtle bg-surface1 px-2.5 font-mono text-[10px] text-fg2 hover:border-accent"
+                    data-testid={`download-sig-${d.platform}`}
+                  >
+                    GPG .asc
+                  </a>
+                ) : null}
+              </div>
+              {d.files.slice(1).map((f) => (
+                <a
+                  key={f.filename}
+                  href={releaseAssetUrl(f.filename)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1.5 inline-flex w-fit flex-wrap items-center gap-1 font-mono text-[10px] text-fg2 underline-offset-2 hover:text-accent hover:underline"
+                  data-testid={`download-extra-${d.platform}`}
+                >
+                  {f.label}: {f.size} · SHA-256 {f.sha256Prefix}…
+                </a>
               ))}
+              <ul className="mt-2 list-disc space-y-0.5 ps-4 text-[11px] leading-4 text-fg3">
+                {d.notes.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ul>
+              <p className="mt-2 text-[11px] leading-4 text-fg3">{d.requirements}</p>
+              <details className="mt-2 text-[11px] text-fg2">
+                <summary className="cursor-pointer text-accent">
+                  {fa ? 'ساخت از سورس' : 'Build from source'}
+                </summary>
+                <code
+                  className="mt-1 block overflow-x-auto rounded-field border border-borderSubtle bg-canvas p-2 font-mono text-[10px] text-fg2"
+                  dir="ltr"
+                >
+                  {d.buildFromSource}
+                </code>
+              </details>
             </div>
-            <MonoAddress value={d.filename} className="mt-2 text-[11px]" full />
-            <p className="mt-2 text-[11px] leading-4 text-fg3">{d.requirements}</p>
-            <details className="mt-2 text-[11px] text-fg2">
-              <summary className="cursor-pointer text-accent">
-                {lang === 'fa' ? 'ساخت از سورس' : 'Build from source'}
-              </summary>
-              <code className="mt-1 block overflow-x-auto rounded-field border border-borderSubtle bg-canvas p-2 font-mono text-[10px] text-fg2" dir="ltr">
-                {d.buildFromSource}
-              </code>
-            </details>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+          );
+        })}
+      </div>
+      <div className="mt-4" data-testid="downloads-web-bundles">
+        <h3 className="mb-2 text-xs font-semibold text-fg">
+          {fa
+            ? 'بسته‌های وب (Wallet PWA / Explorer / Portal)'
+            : 'Web bundles (Wallet PWA / Explorer / Portal)'}
+        </h3>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          {WEB_BUNDLES.map((w) => (
+            <div
+              key={w.slug}
+              className="flex flex-col rounded-card border border-borderSubtle bg-surface2/60 p-3"
+              data-testid={`download-web-${w.slug}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-fg">{w.name}</h4>
+                <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">
+                  web-dist
+                </span>
+              </div>
               <a
-                href={REPO_RELEASES_URL}
+                href={w.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                aria-disabled="true"
-                className="inline-flex min-h-[44px] items-center rounded-field border border-borderSubtle bg-surface1 px-3 text-xs font-semibold text-fg2 hover:border-accent"
-                data-testid={`download-link-${d.platform}`}
+                className="mt-1 inline-flex w-fit items-center gap-1 text-[11px] text-accent hover:underline"
+                data-testid={`live-url-${w.slug}`}
               >
-                {lang === 'fa' ? 'دریافت از GitHub Releases (هنوز منتشر نشده)' : 'Get from GitHub Releases (not published yet)'}
+                <Icon name="external-link" size={12} />
+                <bdi dir="ltr">{w.url.replace('https://', '')}</bdi>
               </a>
+              <MonoAddress value={w.filename} className="mt-2 text-[11px]" full />
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-fg3">
+                <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
+                  {w.size}
+                </span>
+                <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
+                  SHA-256 {w.sha256Prefix}…
+                </span>
+              </div>
+              <p className="mt-1.5 text-[11px] leading-4 text-fg3">{w.note}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <a
+                  href={releaseAssetUrl(w.filename)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-field border border-accent/60 bg-accent/15 px-3 text-xs font-semibold text-accent hover:bg-accent/25"
+                  data-testid={`download-link-web-${w.slug}`}
+                >
+                  <Icon name="download" size={14} />
+                  {fa ? `دانلود zip · ${w.size}` : `Download zip · ${w.size}`}
+                </a>
+                <a
+                  href={releaseAssetUrl(w.sig)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[36px] items-center rounded-field border border-borderSubtle bg-surface1 px-2.5 font-mono text-[10px] text-fg2 hover:border-accent"
+                  data-testid={`download-sig-web-${w.slug}`}
+                >
+                  GPG .asc
+                </a>
+              </div>
             </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </div>
-      <div className="mt-4 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2" data-testid="verify-checklist">
+      <div
+        className="mt-4 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2"
+        data-testid="downloads-verification"
+      >
+        <div className="mb-1.5 font-semibold text-fg">
+          {fa ? 'فایل‌های تأیید' : 'Verification files'}
+        </div>
+        <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {VERIFICATION_FILES.map((v) => (
+            <li key={v.filename}>
+              <a
+                href={releaseAssetUrl(v.filename)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-field border border-borderSubtle bg-surface1/70 px-2.5 py-2 hover:border-accent"
+                data-testid={`verify-file-${v.slug}`}
+              >
+                <span className="font-mono text-[11px] text-fg group-hover:text-accent" dir="ltr">
+                  {v.filename}
+                </span>
+                <span className="text-[10px] text-fg3">{v.label}</span>
+                <span className="ms-auto font-mono text-[10px] text-fg3">
+                  {v.size} · SHA-256 {v.sha256Prefix}…
+                </span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div
+        className="mt-4 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2"
+        data-testid="verify-checklist"
+      >
         <div className="mb-1 font-semibold text-fg">
-          {lang === 'fa' ? 'قبل از اجرا تأیید کن' : 'Verify before you run'}
+          {fa ? 'قبل از اجرا تأیید کن' : 'Verify before you run'}
         </div>
         <ul className="list-disc space-y-1 ps-5">
           <li>
-            {lang === 'fa'
-              ? 'SHA-256 بسته را با مقدار موجود در مانیفست امضاشده مقایسه کن.'
-              : 'Compare the bundle SHA-256 with the value in the signed release manifest.'}
+            {fa ? (
+              <>
+                اثر انگشت کلید GPG را بررسی کن:{' '}
+                <bdi dir="ltr" className="font-mono text-[10px]">
+                  {RELEASE_GPG_FINGERPRINT_FULL}
+                </bdi>{' '}
+                (<bdi dir="ltr" className="font-mono text-[10px]">{RELEASE_GPG_FINGERPRINT}</bdi>)، سپس{' '}
+                <code dir="ltr">gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt</code> و امضای جداشدهٔ
+                هر بسته را تأیید کن.
+              </>
+            ) : (
+              <>
+                Check the GPG key fingerprint{' '}
+                <bdi dir="ltr" className="font-mono text-[10px]">
+                  {RELEASE_GPG_FINGERPRINT_FULL}
+                </bdi>{' '}
+                (<bdi dir="ltr" className="font-mono text-[10px]">{RELEASE_GPG_FINGERPRINT}</bdi>),
+                then run <code dir="ltr">gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt</code> and
+                verify each asset&apos;s detached <code>.asc</code> signature.
+              </>
+            )}
           </li>
           <li>
-            {lang === 'fa'
-              ? 'امضای Ed25519 مانیفست را با کلید ریشهٔ منتشرشده در مخزن تأیید کن (مانند Android PinnedConfig).'
-              : 'Verify the Ed25519 manifest signature with the release root key published in the repository (same model as Android PinnedConfig).'}
+            {fa ? (
+              <>
+                چک‌سام را با <code dir="ltr">sha256sum -c SHA256SUMS.txt</code> بسنج؛ این مانیفست دو
+                فایل قدیمی <code dir="ltr">NOT-RELEASE-READY</code> را هم فهرست می‌کند که عمداً
+                بارگذاری نشده‌اند، پس فقط همان دو «missing» گزارش می‌شوند.
+              </>
+            ) : (
+              <>
+                Check checksums with <code dir="ltr">sha256sum -c SHA256SUMS.txt</code>; the signed
+                manifest also lists two old <code dir="ltr">NOT-RELEASE-READY</code> debug files that
+                are deliberately not uploaded, so only those two are reported missing.
+              </>
+            )}
           </li>
           <li>
-            {lang === 'fa'
-              ? 'گواهی Sigstore/SLSA provenance را بررسی کن و hex بسته‌ها با مسیر build مطابقت داشته باشد.'
-              : 'Check the Sigstore/SLSA provenance attestation; the release manifest pins the expected workflow and commit.'}
+            {fa
+              ? 'ویندوز: بسته فقط امضای GPG جداشده دارد و هنوز گواهی Authenticode ندارد — تا اضافه‌شدن آن، هشدار SmartScreen می‌ماند.'
+              : 'Windows: the zip has a GPG detached signature only and no Authenticode certificate yet — the SmartScreen warning stays until one is added.'}
           </li>
           <li>
-            {lang === 'fa'
-              ? 'اپ اندروید هیچ الگوریتم هش/PoW ندارد — فقط کنترل OHTTP/HPKE، بررسی امضا و پرداخت.'
-              : 'The Android Cloud Miner contains no hashing/PoW solver — only OHTTP/HPKE control-plane, Ed25519 verification and payouts.'}
+            {fa
+              ? 'اندروید: APK با کلید تست‌نت خودامضا شده (نه کلید Google Play)؛ BOOTSTRAP_SPKI_PINS هنوز تنظیم نشده و هیچ الگوریتم هش/PoW در اپ نیست.'
+              : 'Android: the APK is signed with a self-signed testnet key (not a Google Play key); BOOTSTRAP_SPKI_PINS is still pending owner config, and the app contains no hashing/PoW solver.'}
+          </li>
+          <li>
+            {fa
+              ? 'هنوز هیچ attestation از نوع Sigstore/SLSA منتشر نشده؛ تأیید فعلی فقط GPG + SHA-256 است (راه‌اندازی تک‌طرفه، مین‌نت نه).'
+              : 'No Sigstore/SLSA attestation has been published yet — verification today is GPG + SHA-256 only (single-party testnet setup, not mainnet).'}
           </li>
         </ul>
       </div>

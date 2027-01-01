@@ -127,31 +127,87 @@ describe('Portal sections', () => {
     expect(html).toContain('data-testid="open-wallet"');
     expect(html).toContain('data-testid="open-dex"');
   });
-  it('downloads lists Linux/Windows lemonzd+lemonz-miner and Android Cloud Miner with verification checklist', () => {
-    expect(DOWNLOADS.map((d) => d.platform)).toEqual(['linux', 'windows', 'android']);
+  it('downloads shows the published v0.1.0-testnet release assets with real direct links, sizes, SHA-256 prefixes and GPG fingerprint', () => {
+    expect(DOWNLOADS.map((d) => d.platform)).toEqual(['android', 'linux', 'windows']);
     const html = renderToStaticMarkup(<DownloadsSection lang="en" />);
+    // Honest single-party testnet badge near the download area.
+    expect(html).toContain('data-testid="downloads-testnet-badge"');
+    expect(html).toContain('Testnet — single-party setup');
+    expect(html).toContain('do not use real funds');
+    // Published release banner (replaces the old pending card).
+    expect(html).toContain('data-testid="downloads-published"');
+    expect(html).not.toContain('data-testid="downloads-not-published"');
+    expect(html).toContain('data-testid="downloads-release-tag"');
+    expect(html).toContain('v0.1.0-testnet');
+    expect(html).toContain('https://github.com/0xLemonz/lemonz-chain/releases/tag/v0.1.0-testnet');
+    expect(html).toContain('34B4 2791 6F5A C155 AB1B 134C E33D 89AB D59A 5368');
+    expect(html).toContain('E33D89ABD59A5368');
+    // Direct GitHub Release download links for all 16 published assets (never relative /downloads/ links).
+    for (const f of [
+      'lemonz-cloud-miner-android-v1.0.0-testnet-signed.apk',
+      'lemonz-cloud-miner-android-v1.0.0-testnet-signed.STATUS.txt',
+      'lemonz-chain-linux-x86_64-v0.1.0-testnet.tar.gz',
+      'lemonz-chain-linux-x86_64-v0.1.0-testnet.tar.gz.asc',
+      'lemonz-chain-windows-x86_64-v0.1.0-testnet.zip',
+      'lemonz-chain-windows-x86_64-v0.1.0-testnet.zip.asc',
+      'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip',
+      'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip.asc',
+      'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip',
+      'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip.asc',
+      'lemonz-portal-v0.1.0-shielded-only-web-dist.zip',
+      'lemonz-portal-v0.1.0-shielded-only-web-dist.zip.asc',
+      'SHA256SUMS.txt',
+      'SHA256SUMS.txt.asc',
+      'LEMONZ-TESTNET-GPG-PUBKEY.asc',
+      'LIVE-SPKI-PINS.txt',
+    ]) {
+      expect(html).toContain(
+        `href="https://github.com/0xLemonz/lemonz-chain/releases/download/v0.1.0-testnet/${f}"`,
+      );
+    }
+    expect(html).not.toContain('href="/downloads/');
+    // Per-platform cards, badges, exact sizes and SHA-256 prefixes.
+    expect(html).toContain('data-testid="download-android"');
     expect(html).toContain('data-testid="download-linux"');
     expect(html).toContain('data-testid="download-windows"');
-    expect(html).toContain('data-testid="download-android"');
     expect(html).toContain('lemonzd');
     expect(html).toContain('lemonz-miner');
-    expect(html).toContain('LemonzCloudMiner.apk');
+    expect(html).toContain('Lemonz Cloud Miner 1.0.0');
+    expect(html).toContain('61.9 MB');
+    expect(html).toContain('2.6 MB');
+    expect(html).toContain('2.4 MB');
+    expect(html).toContain('Self-signed testnet key');
+    expect(html).toContain('GPG only · no Authenticode yet');
+    expect(html).toContain('dd8559d72069');
+    expect(html).toContain('abc5104eefd2');
+    expect(html).toContain('77a8a1c7d5dd');
+    expect(html).toContain('data-testid="download-badge-android"');
+    expect(html).toContain('data-testid="download-sig-linux"');
+    expect(html).toContain('data-testid="download-sig-windows"');
+    // Web bundles + verification files blocks.
+    expect(html).toContain('data-testid="downloads-web-bundles"');
+    expect(html).toContain('data-testid="download-web-wallet"');
+    expect(html).toContain('data-testid="download-web-explorer"');
+    expect(html).toContain('data-testid="download-web-portal"');
+    expect(html).toContain('22.0 MB');
+    expect(html).toContain('293eece908d4');
+    expect(html).toContain('data-testid="downloads-verification"');
+    expect(html).toContain('data-testid="verify-file-gpg-pubkey"');
+    expect(html).toContain('data-testid="verify-file-spki-pins"');
+    // Verification checklist (GPG + SHA-256 only — honest about no Sigstore/SLSA yet).
+    expect(html).toContain('data-testid="verify-checklist"');
     expect(html).toContain('SHA-256');
     expect(html).toContain('Ed25519');
     expect(html).toContain('Sigstore/SLSA');
     expect(html).toContain('no hashing/PoW solver');
-    // Phase 14H audit — honest single-party testnet badge near the download area.
-    expect(html).toContain('data-testid="downloads-testnet-badge"');
-    expect(html).toContain('Testnet — single-party setup');
-    expect(html).toContain('do not use real funds');
+    expect(html).toContain('sha256sum -c SHA256SUMS.txt');
+    expect(html).toContain('gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt');
+    expect(html).toContain('NOT-RELEASE-READY');
     const faDownloads = renderToStaticMarkup(<DownloadsSection lang="fa" />);
     expect(faDownloads).toContain('data-testid="downloads-testnet-badge"');
     expect(faDownloads).toContain('Testnet — single-party setup');
-    // P0-2: no fake /downloads/*.apk links (which used to return 200 SPA HTML); honest pending card.
-    expect(html).toContain('data-testid="downloads-not-published"');
-    expect(html).toContain('https://github.com/0xLemonz/lemonz-chain/releases');
-    expect(html).not.toContain('href="/downloads/');
-    expect(html).toContain('not published yet');
+    expect(faDownloads).toContain('data-testid="downloads-published"');
+    expect(faDownloads).toContain('v0.1.0-testnet');
   });
   it('parameters table lists consensus constants', () => {
     const html = renderToStaticMarkup(<ParametersSection lang="en" />);

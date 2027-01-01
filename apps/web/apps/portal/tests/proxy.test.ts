@@ -542,18 +542,81 @@ describe('P0 — POST /v1/block proxy (browser WebWorker miner block submission)
   });
 });
 
-describe('P0-2 — /downloads/* never serves the 200 SPA HTML fallback', () => {
-  it('returns an honest 404 JSON pointing at GitHub Releases', async () => {
-    const { onRequest, downloadsNotFound, RELEASES_URL } = await import('../functions/downloads/[[path]]');
-    for (const res of [downloadsNotFound(), await onRequest({ request: makeRequest(`${PORTAL_ORIGIN}/downloads/lemonz-cloud-miner-v0.1.0-arm64.apk`) })]) {
+describe('/downloads/* — 302 redirects to the published v0.1.0-testnet GitHub Release assets', () => {
+  it('redirects every one of the 16 published asset filenames to the exact GitHub Release URL', async () => {
+    const mod = await import('../functions/downloads/[[path]]');
+    expect(mod.RELEASE_ASSETS).toHaveLength(16);
+    expect(mod.RELEASE_TAG).toBe('v0.1.0-testnet');
+    for (const name of mod.RELEASE_ASSETS) {
+      const res = await mod.onRequest({
+        request: makeRequest(`${PORTAL_ORIGIN}/downloads/${name}`),
+      });
+      expect(res.status, name).toBe(302);
+      expect(res.headers.get('location'), name).toBe(
+        `https://github.com/0xLemonz/lemonz-chain/releases/download/v0.1.0-testnet/${name}`,
+      );
+      expect(res.headers.get('content-type')).toBeNull();
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      await res.body?.cancel();
+    }
+  });
+
+  it('answers HEAD with the same 302 and an empty body', async () => {
+    const { onRequest } = await import('../functions/downloads/[[path]]');
+    const res = await onRequest({
+      request: makeRequest(`${PORTAL_ORIGIN}/downloads/SHA256SUMS.txt`, { method: 'HEAD' }),
+    });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(
+      'https://github.com/0xLemonz/lemonz-chain/releases/download/v0.1.0-testnet/SHA256SUMS.txt',
+    );
+    expect(res.body).toBeNull();
+  });
+
+  it('returns honest 404 JSON for unknown, empty, nested, traversal or old filenames — never SPA HTML', async () => {
+    const { onRequest, downloadsNotFound, RELEASES_URL, RELEASE_URL } = await import(
+      '../functions/downloads/[[path]]'
+    );
+    const responses = [
+      downloadsNotFound(),
+      await onRequest({
+        request: makeRequest(`${PORTAL_ORIGIN}/downloads/lemonz-cloud-miner-v0.1.0-arm64.apk`),
+      }),
+      await onRequest({ request: makeRequest(`${PORTAL_ORIGIN}/downloads/`) }),
+      await onRequest({ request: makeRequest(`${PORTAL_ORIGIN}/downloads/foo/bar`) }),
+      await onRequest({ request: makeRequest(`${PORTAL_ORIGIN}/downloads/..%2F..%2Fetc%2Fpasswd`) }),
+      await onRequest({
+        request: makeRequest(`${PORTAL_ORIGIN}/downloads/lemonz-chain-linux-x86_64-v0.1.0-testnet.tar.gz.bak`),
+      }),
+    ];
+    for (const res of responses) {
       expect(res.status).toBe(404);
       expect(res.headers.get('content-type')).toContain('application/json');
       expect(res.headers.get('content-type')).not.toContain('text/html');
       expect(res.headers.get('cache-control')).toBe('no-store');
-      const body = (await res.json()) as { ok: boolean; error: { message: string; releases: string } };
+      const body = (await res.json()) as {
+        ok: boolean;
+        error: { lec_code: string; message: string; releases: string; release: string };
+      };
       expect(body.ok).toBe(false);
+      expect(body.error.lec_code).toBe('E-0404');
+      expect(body.error.message).toContain('Unknown release asset');
       expect(body.error.releases).toBe(RELEASES_URL);
-      expect(body.error.message).toContain('No release binaries');
+      expect(body.error.release).toBe(RELEASE_URL);
     }
+  });
+
+  it('returns 405 JSON with Allow: GET, HEAD for other methods', async () => {
+    const { onRequest } = await import('../functions/downloads/[[path]]');
+    const res = await onRequest({
+      request: makeRequest(`${PORTAL_ORIGIN}/downloads/SHA256SUMS.txt`, { method: 'POST' }),
+    });
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('GET, HEAD');
+    expect(res.headers.get('content-type')).toContain('application/json');
+    const body = (await res.json()) as { ok: boolean; error: { lec_code: string } };
+    expect(body.ok).toBe(false);
+    expect(body.error.lec_code).toBe('E-0405');
   });
 });

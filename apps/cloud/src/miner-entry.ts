@@ -182,7 +182,7 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
   };
 }
 
-export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Promise<Response> {
+async function handleMinerFetchInner(request: Request, env: MinerEntryEnv): Promise<Response> {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') {
@@ -212,6 +212,21 @@ export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Pr
     return minerJson(200, buildMinerStatus(env));
   }
   return minerJson(404, { ok: false, error: { lec_code: 'E-0404', message: `unknown route ${method} ${url.pathname}` } });
+}
+
+/** Phase 23A (G-5) — HSTS on every HTTPS response from the cloud-miner Worker. */
+export const MINER_STRICT_TRANSPORT_SECURITY = 'max-age=31536000; includeSubDomains';
+
+export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Promise<Response> {
+  const res = await handleMinerFetchInner(request, env);
+  try {
+    if (new URL(request.url).protocol === 'https:') {
+      res.headers.set('Strict-Transport-Security', MINER_STRICT_TRANSPORT_SECURITY);
+    }
+  } catch {
+    /* immutable/synthetic response headers — never break the response */
+  }
+  return res;
 }
 
 function logLine(env: MinerEntryEnv, rec: Record<string, unknown>): void {

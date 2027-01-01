@@ -107,3 +107,19 @@ the same testnet faucet configuration pins as the chain:
 
 Without them the sync fails closed with `FAUCET_OPERATOR_KEY_UNCONFIGURED` /
 `FAUCET_DISABLED` (never silently skips blocks).
+
+## Phase 23A — public faucet operator key + HSTS
+
+`GET /v1/status` and `GET /v1/shielded/status` now expose the read-only
+`faucet_operator_pubkey` field (64-char lowercase hex Ed25519 **public** key, or
+`null` when unconfigured). It is derived from `FAUCET_OPERATOR_PUBKEY` when pinned,
+otherwise from `FAUCET_SIGNING_KEY` / `NODE_SIGNING_KEY`; the private seed is never
+returned. A peer operator can read it from `lec-edge` and pin it as
+`FAUCET_OPERATOR_PUBKEY` on their own node. It is intentionally NOT added to
+`GET /v1/sync/status` (that surface stays secret-pattern-free).
+
+Every HTTPS response from `src/worker.ts` and `src/miner-entry.ts` now carries
+`Strict-Transport-Security: max-age=31536000; includeSubDomains` (plain-HTTP requests
+are untouched). `GET /v1/sync/status` is wired in `src/worker.ts` (`isKnownRoute` +
+handler via `/internal/peer-sync/status`) and covered by real `worker.fetch` HTTP
+tests in `tests/phase23a-hardening.test.ts`.

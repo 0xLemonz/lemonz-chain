@@ -437,3 +437,16 @@ export async function resolveFaucetOperatorPubkey(env: FinalityEnvLike): Promise
   if (!seed) return null;
   return (await deriveEd25519PublicKey(seed)).toLowerCase();
 }
+
+/**
+ * Phase 23A — resolve the faucet operator PUBLIC key without throwing (for the
+ * read-only public `/v1/status` and `/v1/shielded/status` views). Never returns
+ * the private seed; a malformed pin simply reports `null` instead of failing status.
+ */
+export async function tryResolveFaucetOperatorPubkey(env: FinalityEnvLike): Promise<string | null> {
+  try {
+    return await resolveFaucetOperatorPubkey(env);
+  } catch {
+    return null;
+  }
+}

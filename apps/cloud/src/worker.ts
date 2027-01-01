@@ -106,6 +106,7 @@ import {
   deriveValidatorSeeds,
   resolveFaucetOperatorPubkey,
   resolveFaucetSeed,
+  tryResolveFaucetOperatorPubkey,
   tryResolveValidatorPubkeys,
 } from './finality';
 import {
@@ -1526,7 +1527,7 @@ export async function finalizeTip(env: WorkerEnv, nowSec?: number): Promise<Fina
 
 // ───────────────────────────── Main handler ─────────────────────────────
 
-export async function handleRequest(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
+async function handleRequestInner(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
   const t0 = Date.now();
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
@@ -1792,6 +1793,10 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       }
       headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
       const validatorPubkeys = (await tryResolveValidatorPubkeys(env)) ?? [];
+      // Phase 23A — expose ONLY the faucet operator PUBLIC key (hex) so peer nodes
+      // (e.g. lec-3606) can pin FAUCET_OPERATOR_PUBKEY and fail-closed validate
+      // historical LECBLK5 / LECM3 blocks synced from this node. Never the seed.
+      const faucetOperatorPubkey = await tryResolveFaucetOperatorPubkey(env);
       const payload = {
         ok: true,
         chain_id: s.chain_id,
@@ -1806,6 +1811,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         finality_quorum: '5/7',
         validator_count: BOOTSTRAP_VALIDATORS,
         validators: validatorPubkeys.map((pubkey, index) => ({ index, pubkey })),
+        faucet_operator_pubkey: faucetOperatorPubkey,
         public_utxo_supply_lem: s.public_utxo_supply_lem ?? '0',
         faucet_minted_lem: s.faucet_minted_lem ?? '0',
         public_tx_count: s.public_tx_count ?? 0,
@@ -1904,7 +1910,13 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       quota.consume('rows_read', 4);
       const r = await doRpc(env, '/internal/shielded/status');
       if (r.status !== 200) throw mapDoError(r);
-      const body = JSON.stringify({ ...(r.body as Record<string, unknown>), ok: true });
+      // Phase 23A — same read-only faucet operator PUBLIC key (never the seed) so
+      // shielded status consumers / peer operators can discover it for pinning.
+      const body = JSON.stringify({
+        ...(r.body as Record<string, unknown>),
+        ok: true,
+        faucet_operator_pubkey: await tryResolveFaucetOperatorPubkey(env),
+      });
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
@@ -4286,6 +4298,25 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       /* logging never breaks a response */
     }
   }
+}
+
+/**
+ * Phase 23A (G-5) — every HTTPS response leaves the Worker with HSTS
+ * (`Strict-Transport-Security: max-age=31536000; includeSubDomains`). Plain-HTTP
+ * requests (local dev/tests) are left untouched: HSTS is only meaningful over TLS.
+ */
+export const STRICT_TRANSPORT_SECURITY = 'max-age=31536000; includeSubDomains';
+
+export async function handleRequest(request: Request, env: WorkerEnv, ctx: WorkerContextLike = {}): Promise<Response> {
+  const res = await handleRequestInner(request, env, ctx);
+  try {
+    if (new URL(request.url).protocol === 'https:') {
+      res.headers.set('Strict-Transport-Security', STRICT_TRANSPORT_SECURITY);
+    }
+  } catch {
+    /* immutable/synthetic response headers — never break the response */
+  }
+  return res;
 }
 
 function mapDoError(r: { status: number; body: unknown }): LecError {

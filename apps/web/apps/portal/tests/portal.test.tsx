@@ -178,9 +178,9 @@ describe('Portal sections', () => {
     expect(html).toContain('2.4 MB');
     expect(html).toContain('Self-signed testnet key');
     expect(html).toContain('GPG only · no Authenticode yet');
-    expect(html).toContain('e9e3b84c7881');
-    expect(html).toContain('64ba325eadd8');
-    expect(html).toContain('Built from commit 96b4deb');
+    expect(html).toContain('1c61b6d5a33d');
+    expect(html).toContain('6a0bb9dc8d19');
+    expect(html).toContain('Built from commit 69f0107');
     expect(html).toContain('abc5104eefd2');
     expect(html).toContain('77a8a1c7d5dd');
     expect(html).toContain('data-testid="download-badge-android"');
@@ -212,7 +212,7 @@ describe('Portal sections', () => {
     expect(html).toContain('lists all 9 release files');
     expect(html).not.toContain('BOOTSTRAP_SPKI_PINS is still pending');
     expect(html).toContain('BuildConfig.BOOTSTRAP_SPKI_PINS');
-    expect(html).toContain('e9e3b84c7881');
+    expect(html).toContain('1c61b6d5a33d');
     const faDownloads = renderToStaticMarkup(<DownloadsSection lang="fa" />);
     expect(faDownloads).toContain('data-testid="downloads-testnet-badge"');
     expect(faDownloads).toContain('Testnet — single-party setup');

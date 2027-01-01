@@ -198,18 +198,18 @@ export const DOWNLOADS: DownloadArtifact[] = [
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.apk',
         label: 'APK',
         size: '62.1 MB',
-        sha256Prefix: 'e9e3b84c7881',
+        sha256Prefix: '1c61b6d5a33d',
       },
       {
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.STATUS.txt',
         label: 'Signing status',
-        size: '5.7 KB',
-        sha256Prefix: '64ba325eadd8',
+        size: '5.9 KB',
+        sha256Prefix: '6a0bb9dc8d19',
       },
     ],
     notes: [
       'v1 + v2 + v3 APK signature verified (apksig 8.7.3)',
-      'Built from commit 96b4deb (Phase 19 — 8e07f15 + compile fix, debug-mode build, re-signed)',
+      'Built from commit 69f0107 (Phase 20 — EXPECTED_GENESIS_HASH + hash-only payout identity, debug-mode build, re-signed)',
       '3 live SPKI pins injected (leaf + YE1 + Root YE) in BuildConfig.BOOTSTRAP_SPKI_PINS — verified inside dex',
       'NOT a Google Play upload key — do not publish to Google Play',
     ],
@@ -304,7 +304,7 @@ export const WEB_BUNDLES: WebBundle[] = [
     sig: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '1.2 MB',
     shaNote: 'SHA-256 listed in signed SHA256SUMS.txt',
-    note: 'This site (static build) · rebuilt after 96b4deb · zero external CDN',
+    note: 'This site (static build) · rebuilt after 69f0107 · zero external CDN',
   },
 ];
 

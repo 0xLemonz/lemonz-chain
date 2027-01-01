@@ -363,7 +363,8 @@ fun HomeScreen(
                         text = if (paused) "PAUSED" else "ON",
                         tone = if (paused) CitrusColors.Amber else CitrusColors.Mint,
                     )
-                }                Spacer(Modifier.height(8.dp))
+                }
+                Spacer(Modifier.height(8.dp))
                 if (miner == null) {
                     Text(
                         text = "در انتظار اولین پاسخ /status ماینر…",

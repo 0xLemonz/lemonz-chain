@@ -105,10 +105,15 @@ describe('Wave 6 — encrypted IndexedDB vault record (Suçuk #672 / Agent #673)
     expect(parseVaultAad(record.aad)).toEqual({ app: 'lec-wallet', schema_version: 1, network_id: 0x54 });
     expect(validateVaultRecord(record)).toBe(true);
     // Zero raw mnemonic / plaintext vault bytes in the persisted record.
-    const words = phrase.split(' ').slice(0, 4);
+    // Check the ciphertext bytes (not the JSON envelope: keys such as `nonce` or `salt`
+    // legitimately contain short BIP-39 words like "once" as substrings).
     const serialized = JSON.stringify(record);
-    for (const w of words) expect(serialized).not.toContain(w);
+    expect(serialized).not.toContain(phrase);
+    const cipherBytes = Buffer.from(record.ciphertext).toString('latin1');
+    expect(cipherBytes).not.toContain(phrase);
+    for (const w of phrase.split(' ').slice(0, 4)) expect(cipherBytes).not.toContain(w);
     expect(serialized.toLowerCase()).not.toContain('4c454356');
+    expect(cipherBytes.toLowerCase()).not.toContain('4c454356');
     expect(validateVaultRecord({ ...record, salt: new Uint8Array(8) })).toBe(false);
     expect(validateVaultRecord({ ...record, aad: '{"app":"other","schema_version":1,"network_id":84}' })).toBe(false);
     expect(validateVaultRecord({ ...record, kdf_params: { alg: 'PBKDF2-HMAC-SHA256', iterations: 1 } })).toBe(false);

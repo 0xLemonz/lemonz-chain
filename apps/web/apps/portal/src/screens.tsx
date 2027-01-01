@@ -198,18 +198,18 @@ export const DOWNLOADS: DownloadArtifact[] = [
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.apk',
         label: 'APK',
         size: '62.8 MB',
-        sha256Prefix: 'f2651619bc53',
+        sha256Prefix: '6850157805f0',
       },
       {
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.STATUS.txt',
         label: 'Signing status',
-        size: '11.1 KB',
-        sha256Prefix: '9a2ee4792307',
+        size: '12.7 KB',
+        sha256Prefix: 'a4daff13fab0',
       },
     ],
     notes: [
       'v1 + v2 + v3 APK signature verified (apksig 8.7.3)',
-      'Built from commit 5b6a0bc (Phase 24F — HTTPS enforcement on Workers, readOnly dry-run, masp_txs signer, body_root sticky, wasm Cache-Control dedupe; on Phase 24C MASP authority signer + HSTS on Pages Functions + sw.js wasm guard; one-tap bundle 89abb6eb; debug-mode build, re-signed)',
+      'Built from commit 4e60fc9 (Phase 25 — solo% excluded from client load gate, ensureAlarm + midnight re-arm + alarm_armed, encrypted DeploySeedStore so Rerun deploy reuses seeds; on Phase 24F HTTPS enforcement on Workers, readOnly dry-run, masp_txs signer, body_root sticky, wasm Cache-Control dedupe; one-tap bundle 6b1edac5; debug-mode build, re-signed)',
       '3 live SPKI pins injected (leaf + YE1 + Root YE) in BuildConfig.BOOTSTRAP_SPKI_PINS — verified inside dex',
       'NOT a Google Play upload key — do not publish to Google Play',
     ],
@@ -283,8 +283,8 @@ export const WEB_BUNDLES: WebBundle[] = [
     filename: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip',
     sig: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '22.0 MB',
-    sha256Prefix: 'b2f57b486b8c',
-    note: 'Built from commit 5b6a0bc · ?v=f80a9003 prover cache-bust · must-revalidate',
+    sha256Prefix: '7330f4e34d9a',
+    note: 'Built from commit 4e60fc9 · ?v=f80a9003 prover cache-bust · must-revalidate',
   },
   {
     slug: 'explorer',
@@ -293,8 +293,8 @@ export const WEB_BUNDLES: WebBundle[] = [
     filename: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip',
     sig: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '1.2 MB',
-    sha256Prefix: '5fba8c6b17f0',
-    note: 'Built from commit 5b6a0bc · Static build · zero external CDN',
+    sha256Prefix: 'd35e482dae97',
+    note: 'Built from commit 4e60fc9 · Static build · zero external CDN',
   },
   {
     slug: 'portal',
@@ -304,7 +304,7 @@ export const WEB_BUNDLES: WebBundle[] = [
     sig: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '1.2 MB',
     shaNote: 'SHA-256 listed in signed SHA256SUMS.txt',
-    note: 'This site (static build) · rebuilt after 5b6a0bc · zero external CDN',
+    note: 'This site (static build) · rebuilt after 4e60fc9 · zero external CDN',
   },
 ];
 

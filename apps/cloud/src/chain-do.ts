@@ -53,6 +53,7 @@ import {
   SOLO_MIN_INTERVAL_S,
   SOLO_REQ_CAP,
   SYNC_LEASE_SECONDS,
+  SYNC_MAX_VERIFY_WEIGHT,
   LECT1_MAX_TX_BYTES,
   LecError,
   type FinalityState,
@@ -95,6 +96,7 @@ import {
   computeBodyRootHex,
   decodeLightPowHeader,
   lwma1NextTarget,
+  powHash,
   validateBlockTimestamp,
   verifyLightPow,
   workForTarget,
@@ -169,7 +171,40 @@ import {
   type Lect1Tx,
   type PublicUtxoRootEntry,
 } from './lect1';
-import { resolveFaucetOperatorPubkey, resolveValidatorPubkeys, verifyFinalityQc, type FinalityQcLike } from './finality';
+import {
+  buildFinalityQc,
+  deriveValidatorSeeds,
+  resolveFaucetOperatorPubkey,
+  resolveValidatorPubkeys,
+  verifyFinalityQc,
+  type FinalityQcLike,
+} from './finality';
+import { CloudProofVerifier, decodeBase64 as fromBase64Bytes, type PinnedCircuitKey } from './verifier';
+import { getGateModule } from './gate-modules';
+import {
+  PEER_SYNC_EXPORT_MAX_BLOCKS,
+  PEER_SYNC_EXPORT_MAX_BYTES,
+  PEER_SYNC_EXPORT_TIMEOUT_MS,
+  PEER_SYNC_MAX_BACKOFF_S,
+  PEER_SYNC_MAX_CANDIDATES,
+  PEER_SYNC_MAX_FULL_BRANCH_BLOCKS,
+  PEER_SYNC_PROBE_TIMEOUT_MS,
+  PEER_SYNC_REGISTRY_MAX_BYTES,
+  PEER_SYNC_REGISTRY_TIMEOUT_MS,
+  PEER_SYNC_STATUS_MAX_BYTES,
+  chooseBestSyncPeer,
+  extractRegistryCards,
+  fetchJsonBounded,
+  isRegistryUrlUsable,
+  normalizeOrigin,
+  parsePeerSyncBlocksPerTickEnv,
+  parsePeerSyncIntervalEnv,
+  parsePeerSyncStatus,
+  parsePeerSyncUrls,
+  resolveSyncPeerCard,
+  type FetchImpl,
+  type PeerSyncStateName,
+} from './peer-sync';
 import { parseBundle, assertBlockShape, computeTxid, type ParsedBundle } from './bundle';
 import { ArchiveConflictError, verifyArchiveReadBack, type ReadBackRow } from './archive-receipt';
 import { validatePeerCard, validatePeerCardWithSignature, type PeerCard } from './peer-card';
@@ -207,19 +242,23 @@ import {
   SHIELDED_DOMAIN_ID,
   SHIELDED_MAX_ACTION_WEIGHT,
   SHIELDED_MAX_BUNDLES_PER_BLOCK,
+  ShieldedVerifier,
   checkShieldedPolicy,
   parseShieldedBundle,
+  shieldedGateError,
   shieldedParamsStatic,
   type ParsedShieldedBundle,
 } from './shielded-v1';
 import {
   SHIELDED_V2_CIRCUIT_VERSION,
   SHIELDED_V2_DOMAIN_ID,
+  ShieldedV2Verifier,
   checkShieldedV2Policy,
   computeShieldedV2Txid,
   hasShieldedV2Magic,
   isShieldedV2DeadlineExpired,
   parseShieldedBundleV2,
+  shieldedV2GateError,
   shieldedV2ParamsStatic,
   type ParsedShieldedBundleV2,
 } from './shielded-v2';
@@ -271,8 +310,11 @@ import {
   parseLecs3,
   parseMintNoteBundle,
   shieldedV3ParamsStatic,
+  shieldedV3GateError,
   validateLecma1Create,
   verifyLecma1Signature,
+  verifyLecm3VoucherSignature,
+  ShieldedV3Verifier,
   type Lecma1CreateValidation,
   type ParsedLecma1,
   type ParsedLecma1Create,
@@ -397,6 +439,30 @@ export interface ChainDoEnv {
   MASP_BLOCK_VERIFY_BUDGET_MS?: string;
   /** Phase 16C — separate secret for the faucet voucher IP HMAC (NEVER `FAUCET_SIGNING_KEY`). */
   FAUCET_RATE_SECRET?: string;
+  /** Phase 22A — comma-separated node-to-node sync peers (`https://*.workers.dev` origins). */
+  BOOTSTRAP_PEERS?: string;
+  /** Phase 22A — alias peer list merged with `BOOTSTRAP_PEERS`. */
+  PEER_SYNC_URLS?: string;
+  /** Phase 22A — optional self-signed PeerCard registry (`/v1/peers`) used for discovery. */
+  PEERS_REGISTRY_URL?: string;
+  /** Phase 22A — sync attempt interval seconds (default 300, clamped 60..3600). */
+  PEER_SYNC_INTERVAL_SECONDS?: string;
+  /** Phase 22A — max new blocks per alarm tick (default 5, clamped 1..5). */
+  PEER_SYNC_BLOCKS_PER_TICK?: string;
+  /** Phase 22A — public origin of this node (excluded from peer candidates). */
+  NODE_PUBLIC_URL?: string;
+  /** Phase 22A — injectable outbound fetch (tests); defaults to global `fetch`. */
+  FETCH?: FetchImpl;
+  /** Phase 22A — gate wasm modules for re-verifying peer proofs inside the DO alarm. */
+  GATE_WASM_MODULE?: WebAssembly.Module | null;
+  GATE_V2_WASM_MODULE?: WebAssembly.Module | null;
+  GATE_V3_WASM_MODULE?: WebAssembly.Module | null;
+  /** Phase 22A — pinned legacy `LECB1` verifying keys (re-verifies peer legacy bundles). */
+  PINNED_VERIFIER_KEYS?: PinnedCircuitKey[] | null;
+  PINNED_VK_2_B64?: string;
+  PINNED_VK_2_SHA256?: string;
+  PINNED_VK_8_B64?: string;
+  PINNED_VK_8_SHA256?: string;
 }
 
 // ───────────────────────────── Schema (§5.1) ─────────────────────────────
@@ -634,6 +700,25 @@ export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
     last_ok_seq INTEGER,
     halted INTEGER NOT NULL DEFAULT 0,
     halt_reason TEXT
+  ) WITHOUT ROWID`,
+  // Phase 22A — node-to-node peer sync state (alarm-driven pull from `BOOTSTRAP_PEERS` /
+  // `PEER_SYNC_URLS` / `PEERS_REGISTRY_URL` / stored peer cards). Additive table; the
+  // legacy `sync_state` above stays the archive-outbox sync lease.
+  `CREATE TABLE IF NOT EXISTS peer_sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL DEFAULT 'disabled',
+    last_attempt_at INTEGER,
+    last_attempt_peer TEXT,
+    last_sync_at INTEGER,
+    last_sync_peer TEXT,
+    last_sync_height INTEGER,
+    last_sync_peer_height INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    peer_count INTEGER NOT NULL DEFAULT 0,
+    peers_json TEXT NOT NULL DEFAULT '[]'
   ) WITHOUT ROWID`,
   QUOTA_LEASE_DDL,
   WATCHDOG_STATE_DDL,
@@ -1536,6 +1621,8 @@ export interface SyncBlockInput {
   shielded_bundles?: Array<{ bytes_hex: string; proof_verified?: boolean }>;
   /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records carried by this block. */
   shielded_mints?: Array<{ bytes_hex: string; sig_verified?: boolean }>;
+  /** Phase 22A: MASP v3 items (`LECS3` / `LECM3` / `LECMA1`) carried by a `LECBLK5` block. */
+  masp_items?: Array<{ bytes_hex: string }>;
   /** Phase 8B Wave 4: optional canonical `body_root` claim, verified against the body. */
   body_root?: string;
   qc?: QuorumCertificate | null;
@@ -1554,6 +1641,8 @@ export interface SyncBlockView {
   shielded_bundles?: Array<{ bytes_hex: string }>;
   /** Phase 8B Wave 7C-3: `LECSM1` shielded-mint records carried by this block. */
   shielded_mints?: Array<{ bytes_hex: string }>;
+  /** Phase 22A: MASP v3 items (`LECS3` / `LECM3` / `LECMA1`) carried by a `LECBLK5` block. */
+  masp_items?: Array<{ bytes_hex: string }>;
   /** Phase 8B Wave 4: canonical body commitment (stored, or derived for legacy blocks). */
   body_root: string;
   /** Phase 8B Wave 4: body-committed block identifier. */
@@ -1581,6 +1670,141 @@ export interface SyncBranchResult {
   /** Phase 9 Wave 2A: orphaned shield txs re-queued / dropped on reorg. */
   shieldRequeued?: number;
   shieldRequeueDropped?: number;
+  /** Phase 22A: true when a lower local finalized prefix was replaced by a strictly higher peer-finalized branch. */
+  finalizedOverride?: boolean;
+}
+
+// ───────────────────────────── Phase 22A — peer sync types ─────────────────────────────
+
+export interface PeerSyncPeerView {
+  url: string;
+  ok: boolean;
+  height: number | null;
+  finalized_height: number | null;
+  error: string | null;
+}
+
+export interface PeerSyncStateView {
+  sync_state: PeerSyncStateName;
+  last_attempt_at: number | null;
+  last_attempt_peer: string | null;
+  last_sync_at: number | null;
+  last_sync_peer: string | null;
+  last_sync_height: number | null;
+  last_sync_peer_height: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+  consecutive_failures: number;
+  next_attempt_at: number | null;
+  peer_count: number;
+  peers: PeerSyncPeerView[];
+  height: number;
+  finalized_height: number;
+  interval_s: number;
+  blocks_per_tick: number;
+  sources: {
+    bootstrap_peers: number;
+    registry: boolean;
+    stored_cards: number;
+    configured: boolean;
+  };
+}
+
+interface PeerSyncRow {
+  state: PeerSyncStateName;
+  last_attempt_at: number | null;
+  last_attempt_peer: string | null;
+  last_sync_at: number | null;
+  last_sync_peer: string | null;
+  last_sync_height: number | null;
+  last_sync_peer_height: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+  consecutive_failures: number;
+  next_attempt_at: number;
+  peer_count: number;
+  peers: PeerSyncPeerView[];
+}
+
+/** Normalized block as exported by a peer's public `GET /v1/sync/blocks` endpoint. */
+interface PeerSyncExportedBlock {
+  height: number;
+  /** Peer-claimed hash — NEVER trusted; used only for linkage heuristics, re-computed locally. */
+  hash: string;
+  prev_hash: string;
+  timestamp: number;
+  header_hex: string;
+  bundles: Array<{ bytes_hex: string }>;
+  public_txs: Array<{ bytes_hex: string }>;
+  shielded_bundles: Array<{ bytes_hex: string }>;
+  shielded_mints: Array<{ bytes_hex: string }>;
+  masp_items: Array<{ bytes_hex: string }>;
+  body_root: string;
+}
+
+// Phase 22A — DO-isolate verifier instances keyed by the wasm module identity.
+const doShieldedV1Cache = new WeakMap<WebAssembly.Module, Promise<ShieldedVerifier | null>>();
+const doShieldedV2Cache = new WeakMap<WebAssembly.Module, Promise<ShieldedV2Verifier | null>>();
+const doShieldedV3Cache = new WeakMap<WebAssembly.Module, Promise<ShieldedV3Verifier | null>>();
+const doLegacyVerifierCache = new Map<string, Promise<CloudProofVerifier | null>>();
+
+function normalizePeerExportedBlock(raw: unknown, expectedHeight: number): PeerSyncExportedBlock {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new LecError('E-1102', `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} is not an object`);
+  }
+  const b = raw as Record<string, unknown>;
+  if (typeof b.height !== 'number' || b.height !== expectedHeight) {
+    throw new LecError(
+      'E-1102',
+      `PEER_SYNC_EXPORT_INVALID: expected block ${expectedHeight}, got ${String(b.height)}`,
+    );
+  }
+  const hexStr = (v: unknown, name: string, bytes: number | null): string => {
+    if (typeof v !== 'string' || v.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(v)) {
+      throw new LecError('E-1102', `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${name} must be hex`);
+    }
+    if (bytes !== null && v.length !== bytes * 2) {
+      throw new LecError(
+        'E-1102',
+        `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${name} must be ${bytes} B, got ${v.length / 2} B`,
+      );
+    }
+    return v.toLowerCase();
+  };
+  const section = (key: string): Array<{ bytes_hex: string }> => {
+    const v = b[key];
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v)) {
+      throw new LecError('E-1102', `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${key} must be an array`);
+    }
+    return v.map((it, i) => {
+      const o = it as { bytes_hex?: unknown } | null;
+      if (!o || typeof o !== 'object' || typeof o.bytes_hex !== 'string' || o.bytes_hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(o.bytes_hex)) {
+        throw new LecError('E-1102', `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${key}[${i}] invalid`);
+      }
+      return { bytes_hex: o.bytes_hex.toLowerCase() };
+    });
+  };
+  if (typeof b.timestamp !== 'number' || !Number.isSafeInteger(b.timestamp) || b.timestamp < 0) {
+    throw new LecError('E-1102', `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} timestamp invalid`);
+  }
+  const prevHash = hexStr(b.prev_hash, 'prev_hash', 32);
+  const claimedHash = hexStr(b.hash, 'hash', 32);
+  const headerHex = hexStr(b.header_hex, 'header_hex', CLOUD_HEADER_BYTES);
+  const bodyRoot = hexStr(b.body_root, 'body_root', 32);
+  return {
+    height: expectedHeight,
+    hash: claimedHash,
+    prev_hash: prevHash,
+    timestamp: b.timestamp,
+    header_hex: headerHex,
+    bundles: section('bundles'),
+    public_txs: section('public_txs'),
+    shielded_bundles: section('shielded_bundles'),
+    shielded_mints: section('shielded_mints'),
+    masp_items: section('masp_items'),
+    body_root: bodyRoot,
+  };
 }
 
 function cumulativeFromBytes(v: unknown): string {
@@ -1682,6 +1906,10 @@ export class ChainDO {
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`,
+    );
+    this.sql.exec(
+      `INSERT INTO peer_sync_state (id, state, consecutive_failures, next_attempt_at, peer_count, peers_json)
+       VALUES (1, 'disabled', 0, 0, 0, '[]') ON CONFLICT(id) DO NOTHING`,
     );
     const existing = queryOne<{ v: unknown }>(this.sql, `SELECT v FROM chain_meta WHERE id = 1`);
     if (!existing) {
@@ -4661,6 +4889,8 @@ export class ChainDO {
     const ledger = this.getLedger(now);
     const sync = this.syncState();
     const peerCount = queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
+    const peerSync = this.getPeerSyncView(now);
+    const healthyPeers = peerSync.sources.configured ? peerSync.peer_count : peerCount;
     const watchdog = this.getWatchdog();
     const day = utcDay(now);
     const faucet = queryOne<{ total: number | null }>(
@@ -4703,7 +4933,17 @@ export class ChainDO {
       watchdog,
       lease_ceiling_ratio: this.leases.leaseCeilingRatio,
       sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
-      peers: peerCount,
+      // Phase 22A — real node-to-node peer sync view: healthy peer count (`peers`/`peer_count`),
+      // sync state machine (`synced`/`syncing`/`behind`/`error`/`disabled`) and last sync facts.
+      peers: healthyPeers,
+      peer_count: healthyPeers,
+      peer_cards: peerCount,
+      peer_sync: peerSync,
+      sync_state: peerSync.sync_state,
+      last_sync_at: peerSync.last_sync_at,
+      last_sync_peer: peerSync.last_sync_peer,
+      last_sync_height: peerSync.last_sync_height,
+      last_sync_error: peerSync.last_error,
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
       faucet_drip_total_lem: Number(faucet?.total ?? 0),
       faucet_claims_today: faucetClaimsToday,
@@ -8077,8 +8317,11 @@ export class ChainDO {
     };
   }
 
-  /** Export the canonical chain (heights 1..tip) with canonical headers + bundles for peer sync. */
-  getSyncBlocks(): SyncBlockView[] {
+  /** Export the canonical chain (optionally heights `from..to`, default `1..tip`) with canonical headers + bundles for peer sync. */
+  getSyncBlocks(fromHeight?: number, toHeight?: number): SyncBlockView[] {
+    const lo = Number.isSafeInteger(fromHeight) && (fromHeight as number) > 0 ? (fromHeight as number) : 1;
+    const hi =
+      Number.isSafeInteger(toHeight) && (toHeight as number) >= lo ? (toHeight as number) : Number.MAX_SAFE_INTEGER;
     const rows = queryAll<{
       height: number;
       hash: unknown;
@@ -8088,7 +8331,10 @@ export class ChainDO {
       cumulative_work: unknown;
     }>(
       this.sql,
-      `SELECT height, hash, prev_hash, header, ts, cumulative_work FROM blocks ORDER BY height ASC`,
+      `SELECT height, hash, prev_hash, header, ts, cumulative_work FROM blocks
+       WHERE height >= ?1 AND height <= ?2 ORDER BY height ASC`,
+      lo,
+      hi,
     );
     const out: SyncBlockView[] = [];
     for (const r of rows) {
@@ -8113,6 +8359,11 @@ export class ChainDO {
         `SELECT record FROM shielded_minted WHERE height = ?1 ORDER BY mint_index ASC`,
         height,
       );
+      const maspItems = queryAll<{ raw: unknown }>(
+        this.sql,
+        `SELECT raw FROM masp_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height,
+      );
       const hashHex = toHex(toBytes(r.hash));
       // Phase 8B Wave 4 — export the body_root + body-committed block_id. Legacy blocks
       // (mined before the commitment existed) derive body_root deterministically from
@@ -8134,6 +8385,9 @@ export class ChainDO {
           : {}),
         ...(shieldedMints.length > 0
           ? { shielded_mints: shieldedMints.map((m) => ({ bytes_hex: toHex(toBytes(m.record)) })) }
+          : {}),
+        ...(maspItems.length > 0
+          ? { masp_items: maspItems.map((m) => ({ bytes_hex: toHex(toBytes(m.raw)) })) }
           : {}),
         body_root: bodyRoot,
         block_id: this.blockIdHexFor(hashHex, bodyRoot),
@@ -8205,7 +8459,17 @@ export class ChainDO {
   syncBranch(
     branch: SyncBlockInput[],
     nowSec?: number,
-    opts: { publicSigsVerified?: boolean; faucetOperatorPubkey?: string | null; mintSigsVerified?: boolean } = {},
+    opts: {
+      publicSigsVerified?: boolean;
+      faucetOperatorPubkey?: string | null;
+      mintSigsVerified?: boolean;
+      /**
+       * Phase 22A — auto peer sync only: allow replacing a strictly lower local finalized
+       * prefix when the peer's chain is finalized higher and the whole genesis→tip branch
+       * validates (longest/heaviest-finalized bootstrap rule). `POST /v1/sync` never sets it.
+       */
+      allowFinalizedOverride?: { peerFinalizedHeight: number } | null;
+    } = {},
   ): SyncBranchResult {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
@@ -8508,7 +8772,13 @@ export class ChainDO {
     }
 
     // Sticky finalized: never roll back below (or fork away from) the latest finalized checkpoint.
+    // Phase 22A — the ONLY exception is the trusted auto peer-sync path (`allowFinalizedOverride`):
+    // a bootstrap node whose finalized prefix is strictly lower may adopt a heavier branch that
+    // is finalized higher on the peer side, and only when the whole genesis→tip branch passed
+    // every check above. The override re-anchors finality at the fork point (below); the node
+    // never adopts the peer's QC/finalized_height as its own.
     const finalizedH = meta.finalized_height;
+    let finalizedOverrideApplied = false;
     if (finalizedH > 0) {
       if (branch.length < finalizedH) {
         throw new LecError(
@@ -8518,10 +8788,16 @@ export class ChainDO {
       }
       const atFinalized = branchHashes[finalizedH - 1]!;
       if (atFinalized !== meta.finalized_hash.toLowerCase()) {
-        throw new LecError(
-          'E-1105',
-          `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}… != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}… (fork at ${forkHeight} < finalized ${finalizedH})`,
-        );
+        const override = opts.allowFinalizedOverride ?? null;
+        const allowed =
+          override !== null && override.peerFinalizedHeight > finalizedH && branch.length > finalizedH;
+        if (!allowed) {
+          throw new LecError(
+            'E-1105',
+            `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}… != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}… (fork at ${forkHeight} < finalized ${finalizedH})`,
+          );
+        }
+        finalizedOverrideApplied = true;
       }
     }
 
@@ -8544,6 +8820,14 @@ export class ChainDO {
       cumulative_work: st.cumulative_work,
       epoch: Math.floor(forkHeight / EPOCH_BLOCKS),
     };
+    // Phase 22A — when a strictly-higher peer-finalized branch replaced the local finalized
+    // prefix, re-anchor local finality at the fork point so `finalized_hash` never points at
+    // an orphaned block; this node re-finalizes the new tip with its own validator keys.
+    if (finalizedOverrideApplied) {
+      simMeta.finalized_height = forkHeight;
+      simMeta.finalized_hash = st.hash.toLowerCase();
+      simMeta.finalized_epoch = Math.floor(forkHeight / EPOCH_BLOCKS);
+    }
     // Phase 9 Wave 2A — fork-height value-pool state for the V2 composite root:
     // derived ONLY from tables at height ≤ forkHeight (a reorg below the first shield
     // block restores `value_pools_v2 = false` and the V1 UTXO-set root).
@@ -10092,6 +10376,7 @@ export class ChainDO {
       blockId: this.blockIdHexFor(after.tip_hash.toLowerCase(), afterBodyRoot),
       shieldRequeued,
       shieldRequeueDropped,
+      ...(finalizedOverrideApplied ? { finalizedOverride: true } : {}),
     };
   }
 
@@ -11040,6 +11325,1036 @@ export class ChainDO {
     };
   }
 
+  // ─────────── Phase 22A — node-to-node automatic peer sync ───────────
+
+  /** Read the single `peer_sync_state` row without ever creating one. */
+  private readPeerSyncRow(): PeerSyncRow {
+    const r = queryOne<{
+      state: string;
+      last_attempt_at: number | null;
+      last_attempt_peer: string | null;
+      last_sync_at: number | null;
+      last_sync_peer: string | null;
+      last_sync_height: number | null;
+      last_sync_peer_height: number | null;
+      last_error: string | null;
+      last_error_at: number | null;
+      consecutive_failures: number;
+      next_attempt_at: number;
+      peer_count: number;
+      peers_json: string;
+    }>(
+      this.sql,
+      `SELECT state, last_attempt_at, last_attempt_peer, last_sync_at, last_sync_peer, last_sync_height,
+              last_sync_peer_height, last_error, last_error_at, consecutive_failures, next_attempt_at,
+              peer_count, peers_json
+         FROM peer_sync_state WHERE id = 1`,
+    );
+    let peers: PeerSyncPeerView[] = [];
+    if (r?.peers_json) {
+      try {
+        const parsed = JSON.parse(r.peers_json) as unknown;
+        if (Array.isArray(parsed)) {
+          peers = parsed
+            .filter((p): p is Record<string, unknown> => p !== null && typeof p === 'object' && !Array.isArray(p))
+            .map((p) => ({
+              url: typeof p.url === 'string' ? p.url : '',
+              ok: p.ok === true,
+              height: typeof p.height === 'number' ? p.height : null,
+              finalized_height: typeof p.finalized_height === 'number' ? p.finalized_height : null,
+              error: typeof p.error === 'string' ? p.error : null,
+            }));
+        }
+      } catch {
+        peers = [];
+      }
+    }
+    if (!r) {
+      return {
+        state: 'disabled',
+        last_attempt_at: null,
+        last_attempt_peer: null,
+        last_sync_at: null,
+        last_sync_peer: null,
+        last_sync_height: null,
+        last_sync_peer_height: null,
+        last_error: null,
+        last_error_at: null,
+        consecutive_failures: 0,
+        next_attempt_at: 0,
+        peer_count: 0,
+        peers: [],
+      };
+    }
+    const st: PeerSyncStateName =
+      r.state === 'synced' || r.state === 'syncing' || r.state === 'behind' || r.state === 'error'
+        ? r.state
+        : 'disabled';
+    return {
+      state: st,
+      last_attempt_at: r.last_attempt_at,
+      last_attempt_peer: r.last_attempt_peer,
+      last_sync_at: r.last_sync_at,
+      last_sync_peer: r.last_sync_peer,
+      last_sync_height: r.last_sync_height,
+      last_sync_peer_height: r.last_sync_peer_height,
+      last_error: r.last_error,
+      last_error_at: r.last_error_at,
+      consecutive_failures: Number(r.consecutive_failures ?? 0),
+      next_attempt_at: Number(r.next_attempt_at ?? 0),
+      peer_count: Number(r.peer_count ?? 0),
+      peers,
+    };
+  }
+
+  private writePeerSyncRow(row: PeerSyncRow): void {
+    this.sql.exec(
+      `INSERT INTO peer_sync_state (id, state, last_attempt_at, last_attempt_peer, last_sync_at, last_sync_peer,
+         last_sync_height, last_sync_peer_height, last_error, last_error_at, consecutive_failures, next_attempt_at,
+         peer_count, peers_json)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+       ON CONFLICT(id) DO UPDATE SET
+         state = excluded.state,
+         last_attempt_at = excluded.last_attempt_at,
+         last_attempt_peer = excluded.last_attempt_peer,
+         last_sync_at = excluded.last_sync_at,
+         last_sync_peer = excluded.last_sync_peer,
+         last_sync_height = excluded.last_sync_height,
+         last_sync_peer_height = excluded.last_sync_peer_height,
+         last_error = excluded.last_error,
+         last_error_at = excluded.last_error_at,
+         consecutive_failures = excluded.consecutive_failures,
+         next_attempt_at = excluded.next_attempt_at,
+         peer_count = excluded.peer_count,
+         peers_json = excluded.peers_json`,
+      row.state,
+      row.last_attempt_at,
+      row.last_attempt_peer,
+      row.last_sync_at,
+      row.last_sync_peer,
+      row.last_sync_height,
+      row.last_sync_peer_height,
+      row.last_error,
+      row.last_error_at,
+      row.consecutive_failures,
+      row.next_attempt_at,
+      row.peer_count,
+      JSON.stringify(row.peers.slice(0, PEER_SYNC_MAX_CANDIDATES)),
+    );
+  }
+
+  private peerSyncConfigured(nowSec: number): {
+    configured: boolean;
+    bootstrapCount: number;
+    registryConfigured: boolean;
+    storedCards: number;
+  } {
+    const envUrls = parsePeerSyncUrls(this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS);
+    const envListsPresent = [this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS].some(
+      (v) => typeof v === 'string' && v.trim() !== '',
+    );
+    const registryRaw = (this.env.PEERS_REGISTRY_URL ?? '').trim();
+    const registry = isRegistryUrlUsable(this.env.PEERS_REGISTRY_URL);
+    const storedCards = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, nowSec)?.c ?? 0,
+    );
+    return {
+      configured: envUrls.urls.length > 0 || envListsPresent || registryRaw !== '' || storedCards > 0,
+      bootstrapCount: envUrls.urls.length,
+      registryConfigured: registry.ok || registryRaw !== '',
+      storedCards,
+    };
+  }
+
+  /** Read-only view of the node-to-node peer sync state (no network, no writes). */
+  getPeerSyncView(nowSec?: number): PeerSyncStateView {
+    const now = nowSec ?? this.nowSec();
+    const row = this.readPeerSyncRow();
+    const cfg = this.peerSyncConfigured(now);
+    const meta = this.readMeta();
+    return {
+      sync_state: cfg.configured ? (row.state === 'disabled' ? 'behind' : row.state) : 'disabled',
+      last_attempt_at: row.last_attempt_at,
+      last_attempt_peer: row.last_attempt_peer,
+      last_sync_at: row.last_sync_at,
+      last_sync_peer: row.last_sync_peer,
+      last_sync_height: row.last_sync_height,
+      last_sync_peer_height: row.last_sync_peer_height,
+      last_error: row.last_error,
+      last_error_at: row.last_error_at,
+      consecutive_failures: row.consecutive_failures,
+      next_attempt_at: row.next_attempt_at > 0 ? row.next_attempt_at : null,
+      peer_count: row.peer_count,
+      peers: row.peers,
+      height: meta.tip_height,
+      finalized_height: meta.finalized_height,
+      interval_s: parsePeerSyncIntervalEnv(this.env.PEER_SYNC_INTERVAL_SECONDS),
+      blocks_per_tick: parsePeerSyncBlocksPerTickEnv(this.env.PEER_SYNC_BLOCKS_PER_TICK),
+      sources: {
+        bootstrap_peers: cfg.bootstrapCount,
+        registry: cfg.registryConfigured,
+        stored_cards: cfg.storedCards,
+        configured: cfg.configured,
+      },
+    };
+  }
+
+  private peerSyncFetchImpl(): FetchImpl {
+    return this.env.FETCH ?? ((input: string, init?: RequestInit) => fetch(input, init));
+  }
+
+  private localSyncIdentity(meta: ChainMeta) {
+    return {
+      chain_id: meta.chain_id,
+      network_id: meta.network_id,
+      genesis_hash: meta.genesis_hash,
+      pvk_sha256: meta.pvk_sha256,
+    };
+  }
+
+  /** Locally recomputed BLAKE3 PoW hash of an exported block header (never trusts `block.hash`). */
+  private exportedBlockHash(b: PeerSyncExportedBlock, meta: ChainMeta): string {
+    const headerBytes = fromHex(b.header_hex);
+    const h = decodeLightPowHeader(headerBytes);
+    return toHex(powHash(headerBytes, h.nonce, { genesisHash: meta.genesis_hash, chainId: meta.chain_id }));
+  }
+
+  private async fetchPeerBlocks(
+    peerUrl: string,
+    from: number,
+    to: number,
+    meta: ChainMeta,
+  ): Promise<PeerSyncExportedBlock[]> {
+    if (to - from + 1 > PEER_SYNC_MAX_FULL_BRANCH_BLOCKS) {
+      throw new LecError(
+        'E-1102',
+        `PEER_SYNC: requested range ${from}..${to} exceeds ${PEER_SYNC_MAX_FULL_BRANCH_BLOCKS} blocks`,
+      );
+    }
+    const out: PeerSyncExportedBlock[] = [];
+    let cursor = from;
+    while (cursor <= to) {
+      const pageEnd = Math.min(to, cursor + PEER_SYNC_EXPORT_MAX_BLOCKS - 1);
+      const res = await fetchJsonBounded(this.peerSyncFetchImpl(), `${peerUrl}/v1/sync/blocks?from=${cursor}&to=${pageEnd}`, {
+        timeoutMs: PEER_SYNC_EXPORT_TIMEOUT_MS,
+        maxBytes: PEER_SYNC_EXPORT_MAX_BYTES,
+      });
+      if (!res.ok) {
+        throw new LecError('E-1102', `PEER_SYNC: block export ${peerUrl} [${cursor}..${pageEnd}] failed: ${res.error}`);
+      }
+      const body = res.body;
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new LecError('E-1102', `PEER_SYNC: block export ${peerUrl} body is not an object`);
+      }
+      const b = body as Record<string, unknown>;
+      if (b.ok !== true) throw new LecError('E-1102', `PEER_SYNC: block export ${peerUrl} ok != true`);
+      if (
+        b.chain_id !== meta.chain_id ||
+        Number(b.network_id) !== meta.network_id ||
+        typeof b.genesis_hash !== 'string' ||
+        b.genesis_hash.toLowerCase() !== meta.genesis_hash.toLowerCase()
+      ) {
+        throw new LecError('E-1102', `PEER_SYNC: block export ${peerUrl} chain identity mismatch`);
+      }
+      const blocks = b.blocks;
+      const expected = pageEnd - cursor + 1;
+      if (!Array.isArray(blocks) || blocks.length !== expected) {
+        throw new LecError(
+          'E-1102',
+          `PEER_SYNC: block export ${peerUrl} returned ${Array.isArray(blocks) ? blocks.length : 'invalid'} blocks for ${cursor}..${pageEnd} (expected ${expected})`,
+        );
+      }
+      for (let i = 0; i < blocks.length; i++) {
+        out.push(normalizePeerExportedBlock(blocks[i], cursor + i));
+      }
+      cursor = pageEnd + 1;
+    }
+    return out;
+  }
+
+  private syncGateModule(slot: 'v1' | 'v2' | 'v3'): WebAssembly.Module | null {
+    const envMod =
+      slot === 'v1'
+        ? this.env.GATE_WASM_MODULE
+        : slot === 'v2'
+          ? this.env.GATE_V2_WASM_MODULE
+          : this.env.GATE_V3_WASM_MODULE;
+    return envMod ?? getGateModule(slot) ?? null;
+  }
+
+  private async syncShieldedV1Verifier(): Promise<ShieldedVerifier | null> {
+    const mod = this.syncGateModule('v1');
+    if (!mod) return null;
+    let p = doShieldedV1Cache.get(mod);
+    if (!p) {
+      p = ShieldedVerifier.create(mod).catch(() => null);
+      doShieldedV1Cache.set(mod, p);
+    }
+    return p;
+  }
+
+  private async syncShieldedV2Verifier(): Promise<ShieldedV2Verifier | null> {
+    const mod = this.syncGateModule('v2');
+    if (!mod) return null;
+    let p = doShieldedV2Cache.get(mod);
+    if (!p) {
+      p = ShieldedV2Verifier.create(mod).catch(() => null);
+      doShieldedV2Cache.set(mod, p);
+    }
+    return p;
+  }
+
+  private async syncShieldedV3Verifier(): Promise<ShieldedV3Verifier | null> {
+    const mod = this.syncGateModule('v3');
+    if (!mod) return null;
+    let p = doShieldedV3Cache.get(mod);
+    if (!p) {
+      p = ShieldedV3Verifier.create(mod).catch(() => null);
+      doShieldedV3Cache.set(mod, p);
+    }
+    return p;
+  }
+
+  private syncLegacyPinnedKeys(): PinnedCircuitKey[] | null {
+    if (this.env.PINNED_VERIFIER_KEYS && this.env.PINNED_VERIFIER_KEYS.length > 0) {
+      return this.env.PINNED_VERIFIER_KEYS;
+    }
+    const keys: PinnedCircuitKey[] = [];
+    if (this.env.PINNED_VK_2_B64) {
+      keys.push({
+        kind: 2,
+        nPublicInputs: 23,
+        artifactKind: 'vk',
+        artifact: fromBase64Bytes(this.env.PINNED_VK_2_B64),
+        pinSha256: this.env.PINNED_VK_2_SHA256 ?? '',
+      });
+    }
+    if (this.env.PINNED_VK_8_B64) {
+      keys.push({
+        kind: 8,
+        nPublicInputs: 71,
+        artifactKind: 'vk',
+        artifact: fromBase64Bytes(this.env.PINNED_VK_8_B64),
+        pinSha256: this.env.PINNED_VK_8_SHA256 ?? '',
+      });
+    }
+    return keys.length > 0 ? keys : null;
+  }
+
+  private async syncLegacyVerifier(): Promise<CloudProofVerifier | null> {
+    const mod = this.syncGateModule('v1');
+    const keys = this.syncLegacyPinnedKeys();
+    if (!mod || !keys) return null;
+    const circuitVersion = Number(this.env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
+    const networkId = Number(this.env.NETWORK_ID ?? '1');
+    const key = `${circuitVersion}|${networkId}|${keys.map((k) => `${k.kind}:${k.nPublicInputs}:${k.pinSha256}:${k.artifact.length}`).join(',')}`;
+    const cached = doLegacyVerifierCache.get(key);
+    if (cached) return cached;
+    const p = CloudProofVerifier.create(mod, { circuitVersion, networkId, keys }).catch(() => null);
+    if (doLegacyVerifierCache.size > 8) doLegacyVerifierCache.clear();
+    doLegacyVerifierCache.set(key, p);
+    return p;
+  }
+
+  /** Cheap per-block shielded/public verify weight (mirrors the `/v1/sync` CPU budget). */
+  private computePeerBlockVerifyWeight(b: PeerSyncExportedBlock): number {
+    let weight = 0;
+    for (const s of b.shielded_bundles) {
+      const raw = fromHex(s.bytes_hex);
+      if (hasShieldedV2Magic(raw)) {
+        const sb = parseShieldedBundleV2(raw);
+        const policy = checkShieldedV2Policy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        weight += sb.actionWeight;
+      } else {
+        const sb = parseShieldedBundle(raw);
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError('E-1103', policy.message);
+        weight += sb.actionWeight;
+      }
+    }
+    for (const p of b.public_txs) {
+      const raw = fromHex(p.bytes_hex);
+      if (raw.length > LECT1_MAX_TX_BYTES) {
+        throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: peer block ${b.height} public tx exceeds ${LECT1_MAX_TX_BYTES} B`);
+      }
+      const anyTx = parsePublicTxAny(raw);
+      if (anyTx.family === 'lect1' && anyTx.lect1?.kind === LECT1_KIND_SHIELD) {
+        weight += 1 + Math.ceil(anyTx.inputs.length / 4);
+      }
+    }
+    return weight;
+  }
+
+  /**
+   * Fail-closed verification of peer-supplied block sections before they may be
+   * attested for `syncBranch`/`admitBlock`: Ed25519 public tx signatures, Ed25519
+   * shielded-mint operator signatures and real Groth16 `LECS1`/`LECS2` proofs (pinned
+   * gate wasm, embedded VKs). Nothing is trusted from the peer.
+   */
+  private async verifyPeerBlockSections(
+    blocks: PeerSyncExportedBlock[],
+    meta: ChainMeta,
+    faucetOperatorPubkey: string | null,
+    opts: { verifyLegacyBundles: boolean },
+  ): Promise<void> {
+    let v1: ShieldedVerifier | null | undefined;
+    let v2: ShieldedV2Verifier | null | undefined;
+    let legacy: CloudProofVerifier | null | undefined;
+    for (const b of blocks) {
+      if (b.bundles.length > 0) {
+        const parsedBundles = b.bundles.map((x) => parseBundle(fromHex(x.bytes_hex)));
+        assertBlockShape(parsedBundles);
+        if (opts.verifyLegacyBundles) {
+          if (legacy === undefined) legacy = await this.syncLegacyVerifier();
+          if (!legacy) {
+            throw new LecError(
+              'E-1114',
+              `VERIFIER_UNAVAILABLE: no pinned legacy LECB1 verifier available in the DO for peer block ${b.height}`,
+            );
+          }
+          for (const pb of parsedBundles) {
+            const ok = await legacy.verifyBundle(pb);
+            if (!ok) throw new LecError('E-1103', `PROOF_INVALID: peer block ${b.height} legacy bundle rejected by Groth16 gate`);
+          }
+        }
+      }
+      for (const p of b.public_txs) {
+        const anyTx = parsePublicTxAny(fromHex(p.bytes_hex));
+        if (toHex(anyTx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+          throw new LecError('E-1103', `GENESIS_MISMATCH: peer block ${b.height} public tx genesis_hash`);
+        }
+        const sig = await verifyPublicTxAny(anyTx);
+        if (!sig.ok) {
+          throw new LecError(
+            'E-1103',
+            `PROOF_INVALID: peer block ${b.height} public tx ${sig.reason ?? 'Ed25519 signature invalid'}`,
+          );
+        }
+      }
+      for (const m of b.shielded_mints) {
+        const rawMint = fromHex(m.bytes_hex);
+        const rec = parseShieldedMintRecord(rawMint);
+        if (!faucetOperatorPubkey) {
+          throw new LecError(
+            'E-1103',
+            `FAUCET_OPERATOR_KEY_UNCONFIGURED: peer block ${b.height} shielded mint cannot be validated without the pinned faucet operator pubkey`,
+          );
+        }
+        if (rec.faucetPkHex !== faucetOperatorPubkey.toLowerCase()) {
+          throw new LecError('E-1103', `MINT_OPERATOR_MISMATCH: peer block ${b.height} shielded mint faucet_pk mismatch`);
+        }
+        const v = await verifyShieldedMintRecord(rec, {
+          chainId: meta.chain_id,
+          networkId: meta.network_id,
+          genesisHashHex: meta.genesis_hash,
+          faucetOperatorPubkeyHex: faucetOperatorPubkey,
+        });
+        if (!v.ok) {
+          throw new LecError('E-1103', `MINT_SIG_INVALID: peer block ${b.height} shielded mint ${v.reason}`);
+        }
+      }
+      for (const s of b.shielded_bundles) {
+        const raw = fromHex(s.bytes_hex);
+        if (hasShieldedV2Magic(raw)) {
+          const sb = parseShieldedBundleV2(raw);
+          const policy = checkShieldedV2Policy(sb);
+          if (!policy.ok) throw new LecError('E-1103', policy.message);
+          if (v2 === undefined) v2 = await this.syncShieldedV2Verifier();
+          if (!v2) {
+            throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded v2 gate wasm available in the DO for peer sync');
+          }
+          const g = v2.verifyBundle(sb);
+          if (!g.ok) throw shieldedV2GateError(g);
+        } else {
+          const sb = parseShieldedBundle(raw);
+          const policy = checkShieldedPolicy(sb);
+          if (!policy.ok) throw new LecError('E-1103', policy.message);
+          if (v1 === undefined) v1 = await this.syncShieldedV1Verifier();
+          if (!v1) {
+            throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no shielded gate wasm available in the DO for peer sync');
+          }
+          const g = v1.verifyBundle(sb);
+          if (!g.ok) throw shieldedGateError(g);
+        }
+      }
+    }
+  }
+
+  /** Real gate-v3 + Ed25519 authority verification of peer `LECBLK5` MASP v3 items. */
+  private async verifyPeerMaspItems(
+    blocks: PeerSyncExportedBlock[],
+    meta: ChainMeta,
+    faucetOperatorPubkey: string | null,
+  ): Promise<void> {
+    let v3: ShieldedV3Verifier | null | undefined;
+    const genesisBytes = fromHex(meta.genesis_hash);
+    for (const b of blocks) {
+      let proofWeight = 0;
+      for (let i = 0; i < b.masp_items.length; i++) {
+        const raw = fromHex(b.masp_items[i]!.bytes_hex);
+        if (raw.length > MAX_MASP_ITEM_BYTES) {
+          throw new LecError(
+            'E-1106',
+            `PAYLOAD_TOO_LARGE: peer block ${b.height} MASP item ${i} exceeds ${MAX_MASP_ITEM_BYTES} B`,
+          );
+        }
+        if (v3 === undefined) v3 = await this.syncShieldedV3Verifier();
+        if (!v3) {
+          throw new LecError('E-1114', 'VERIFIER_UNAVAILABLE: no MASP v3 gate wasm available in the DO for peer sync');
+        }
+        if (hasLecma1Magic(raw)) {
+          const lm = parseLecma1(raw);
+          if (lm.op === LECMA1_OP_CREATE_ASSET) {
+            const body = lm.body as ParsedLecma1Create;
+            proofWeight += body.hasMint ? 2 : 1;
+            if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+              throw new LecError('E-1115', `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+            }
+            const sig = await verifyLecma1Signature(lm, body.creatorOtPk);
+            if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? 'signature invalid'}`);
+            const g = v3.verifyLecs3(parseLecs3(body.feeBundle));
+            if (!g.ok) throw shieldedV3GateError(g);
+            if (body.hasMint) {
+              if (!body.mintBundle) throw new LecError('E-1103', `MASP_V3_WIRE: peer block ${b.height} has_mint=1 requires a mint bundle`);
+              const g3 = v3.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+              if (!g3.ok) throw shieldedV3GateError(g3);
+            }
+          } else if (lm.op === LECMA1_OP_MINT) {
+            const body = lm.body as ParsedLecma1Mint;
+            proofWeight += 1;
+            if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+              throw new LecError('E-1115', `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+            }
+            const asset = this.maspAssetRow(toHex(body.assetId));
+            if (!asset) throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: peer block ${b.height} MASP MINT asset is not registered`);
+            if (asset.mint_authority_pk === null) {
+              throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+            }
+            const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
+            if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? 'signature invalid'}`);
+            const g3 = v3.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+            if (!g3.ok) throw shieldedV3GateError(g3);
+          } else if (lm.op === LECMA1_OP_RENOUNCE_MINT || lm.op === LECMA1_OP_TRANSFER_OWNER) {
+            const body = lm.body as { assetId: Uint8Array };
+            const asset = this.maspAssetRow(toHex(body.assetId));
+            if (!asset) throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: peer block ${b.height} LECMA1 asset is not registered`);
+            if (asset.mint_authority_pk === null) {
+              throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+            }
+            const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
+            if (!sig.ok) throw new LecError('E-1103', `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? 'signature invalid'}`);
+          } else {
+            throw new LecError('E-1103', `MASP_V3_WIRE: peer block ${b.height} LECMA1 has unknown op ${lm.op}`);
+          }
+        } else if (hasLecs3Magic(raw)) {
+          proofWeight += 1;
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+            throw new LecError('E-1115', `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+          }
+          const g = v3.verifyLecs3(parseLecs3(raw));
+          if (!g.ok) throw shieldedV3GateError(g);
+        } else if (hasLecm3Magic(raw)) {
+          proofWeight += 1;
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+            throw new LecError('E-1115', `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+          }
+          if (!faucetOperatorPubkey) {
+            throw new LecError(
+              'E-1103',
+              `FAUCET_OPERATOR_KEY_UNCONFIGURED: peer block ${b.height} LECM3 voucher cannot be verified without the pinned faucet operator pubkey`,
+            );
+          }
+          const parsed = parseLecm3(raw);
+          const vs = await verifyLecm3VoucherSignature(parsed, {
+            genesisHash: genesisBytes,
+            operatorPubkeyHex: faucetOperatorPubkey,
+          });
+          if (!vs.ok) throw new LecError('E-1103', `PROOF_INVALID: peer block ${b.height} LECM3 ${vs.reason ?? 'voucher signature invalid'}`);
+          const g = v3.verifyLecm3(parsed, genesisBytes);
+          if (!g.ok) throw shieldedV3GateError(g);
+        } else {
+          throw new LecError('E-1103', `BLOCK_WIRE: peer block ${b.height} MASP item ${i} has an unknown magic`);
+        }
+      }
+    }
+  }
+
+  private localSyncBlockToInput(b: SyncBlockView): SyncBlockInput {
+    return {
+      header_hex: b.header_hex,
+      bundles: b.bundles ?? [],
+      ...(b.public_txs && b.public_txs.length > 0 ? { public_txs: b.public_txs } : {}),
+      ...(b.shielded_bundles && b.shielded_bundles.length > 0 ? { shielded_bundles: b.shielded_bundles } : {}),
+      ...(b.shielded_mints && b.shielded_mints.length > 0
+        ? { shielded_mints: b.shielded_mints.map((m) => ({ bytes_hex: m.bytes_hex, sig_verified: true })) }
+        : {}),
+      body_root: b.body_root,
+    };
+  }
+
+  private exportedBlockToVerifiedInput(b: PeerSyncExportedBlock): SyncBlockInput {
+    return {
+      header_hex: b.header_hex,
+      bundles: b.bundles,
+      ...(b.public_txs.length > 0 ? { public_txs: b.public_txs } : {}),
+      ...(b.shielded_bundles.length > 0
+        ? { shielded_bundles: b.shielded_bundles.map((s) => ({ bytes_hex: s.bytes_hex, proof_verified: true })) }
+        : {}),
+      ...(b.shielded_mints.length > 0
+        ? { shielded_mints: b.shielded_mints.map((m) => ({ bytes_hex: m.bytes_hex, sig_verified: true })) }
+        : {}),
+      ...(b.masp_items.length > 0 ? { masp_items: b.masp_items } : {}),
+      body_root: b.body_root,
+    };
+  }
+
+  /**
+   * Pull up to `blocksPerTick` new blocks from the selected peer and apply them through
+   * the real admission path (`syncBranch` for legacy branches, `admitBlock` per block for
+   * `LECBLK5` MASP v3 blocks). Returns the number of newly applied blocks.
+   */
+  private async pullPeerBranch(
+    best: { url: string; height: number; finalized_height: number },
+    nowSec: number,
+    blocksPerTick: number,
+  ): Promise<{ applied: number }> {
+    const meta = this.readMeta();
+    const tipHeight = meta.tip_height;
+    const target = Math.min(best.height, tipHeight + blocksPerTick);
+    if (target <= tipHeight) return { applied: 0 };
+
+    const localHashes = new Map<number, string>();
+    for (const r of queryAll<{ height: number; hash: unknown }>(
+      this.sql,
+      `SELECT height, hash FROM blocks WHERE height <= ?1`,
+      tipHeight,
+    )) {
+      localHashes.set(Number(r.height), toHex(toBytes(r.hash)));
+    }
+
+    type Entry = { height: number; trustedLocal: boolean; view?: SyncBlockView; exported?: PeerSyncExportedBlock; actualHash: string };
+    let entries: Entry[];
+    let forkMode = false;
+    if (tipHeight === 0) {
+      const fetched = await this.fetchPeerBlocks(best.url, 1, target, meta);
+      entries = fetched.map((b) => ({ height: b.height, trustedLocal: false, exported: b, actualHash: this.exportedBlockHash(b, meta) }));
+    } else {
+      const probeRange = await this.fetchPeerBlocks(best.url, tipHeight, target, meta);
+      const atTip = probeRange[0]!;
+      const actualTipHash = this.exportedBlockHash(atTip, meta);
+      if (actualTipHash === meta.tip_hash.toLowerCase()) {
+        const localPrefix = this.getSyncBlocks(1, tipHeight);
+        entries = localPrefix.map((v) => ({
+          height: v.height,
+          trustedLocal: true,
+          view: v,
+          actualHash: localHashes.get(v.height) ?? v.hash.toLowerCase(),
+        }));
+        for (const b of probeRange.slice(1)) {
+          entries.push({ height: b.height, trustedLocal: false, exported: b, actualHash: this.exportedBlockHash(b, meta) });
+        }
+      } else {
+        if (target > PEER_SYNC_MAX_FULL_BRANCH_BLOCKS) {
+          throw new LecError(
+            'E-1102',
+            `PEER_SYNC_FORK_TOO_DEEP: peer ${best.url} diverges at height ${tipHeight}; full-branch resync depth ${target} > ${PEER_SYNC_MAX_FULL_BRANCH_BLOCKS}`,
+          );
+        }
+        forkMode = true;
+        const fetched = await this.fetchPeerBlocks(best.url, 1, target, meta);
+        const localPrefixViews = new Map<number, SyncBlockView>();
+        for (const v of this.getSyncBlocks(1, tipHeight)) localPrefixViews.set(v.height, v);
+        entries = fetched.map((b) => {
+          const actual = this.exportedBlockHash(b, meta);
+          const trusted = b.height <= tipHeight && localHashes.get(b.height) === actual;
+          return trusted
+            ? ({ height: b.height, trustedLocal: true, view: localPrefixViews.get(b.height), actualHash: actual } as Entry)
+            : ({ height: b.height, trustedLocal: false, exported: b, actualHash: actual } as Entry);
+        });
+      }
+    }
+
+    const faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+
+    // ---- apply a per-tick verify-weight budget (CPU ceiling) by truncating the tail ----
+    let weight = 0;
+    let cut = entries.length;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]!;
+      if (e.trustedLocal) continue;
+      const w = this.computePeerBlockVerifyWeight(e.exported!);
+      if (weight + w > SYNC_MAX_VERIFY_WEIGHT) {
+        if (e.height <= tipHeight || i === 0) {
+          throw new LecError(
+            'E-1112',
+            `PEER_SYNC_WEIGHT_BUDGET: peer block ${e.height} verify weight ${weight + w} > ${SYNC_MAX_VERIFY_WEIGHT} per tick`,
+          );
+        }
+        cut = i;
+        break;
+      }
+      weight += w;
+    }
+    const appliedEntries = entries.slice(0, cut);
+    const untrusted = appliedEntries.filter((e) => !e.trustedLocal && e.exported).map((e) => e.exported!);
+    if (untrusted.length === 0) return { applied: 0 };
+
+    const localHasMasp =
+      queryOne<{ one: number }>(this.sql, `SELECT 1 AS one FROM masp_txs WHERE height <= ?1 LIMIT 1`, tipHeight) !== null;
+    const anyMaspNew = untrusted.some((b) => b.masp_items.length > 0);
+    if (forkMode) {
+      if (localHasMasp || anyMaspNew) {
+        throw new LecError(
+          'E-1102',
+          'PEER_SYNC_MASP_REORG_UNSUPPORTED: peer branch forks below local tip across MASP v3 (LECBLK5) blocks — refusing fail-closed',
+        );
+      }
+      // legacy fork: syncBranch handles the reorg (with the finalized override rule)
+    } else if (localHasMasp || anyMaspNew) {
+      // MASP v3 era: no branch dry-run exists for LECBLK5; admit block-by-block via admitBlock
+      return { applied: await this.admitPeerMaspExtension(untrusted, meta, nowSec, faucetOperatorPubkey) };
+    }
+
+    await this.verifyPeerBlockSections(untrusted, meta, faucetOperatorPubkey, { verifyLegacyBundles: false });
+
+    const branchInputs: SyncBlockInput[] = appliedEntries.map((e) => {
+      if (e.trustedLocal) return this.localSyncBlockToInput(e.view!);
+      if (e.exported!.masp_items.length > 0) {
+        throw new LecError('E-1102', 'PEER_SYNC_INTERNAL: MASP block reached the legacy syncBranch path');
+      }
+      return this.exportedBlockToVerifiedInput(e.exported!);
+    });
+    const res = this.syncBranch(branchInputs, nowSec, {
+      publicSigsVerified: true,
+      faucetOperatorPubkey,
+      ...(forkMode ? { allowFinalizedOverride: { peerFinalizedHeight: best.finalized_height } } : {}),
+    });
+    return { applied: res.appliedBlocks };
+  }
+
+  /** MASP v3 (`LECBLK5`) extension: verify + admit each next block through `admitBlock`. */
+  private async admitPeerMaspExtension(
+    newBlocks: PeerSyncExportedBlock[],
+    meta: ChainMeta,
+    nowSec: number,
+    faucetOperatorPubkey: string | null,
+  ): Promise<number> {
+    // Bound the v3 Groth16 work per tick: keep a prefix with total MASP proof weight ≤ 4.
+    const MASP_PROOF_WEIGHT_PER_TICK = 4;
+    const kept: PeerSyncExportedBlock[] = [];
+    let proofWeight = 0;
+    for (const b of newBlocks) {
+      let w = 0;
+      for (const it of b.masp_items) {
+        const raw = fromHex(it.bytes_hex);
+        if (hasLecma1Magic(raw)) {
+          const lm = parseLecma1(raw);
+          if (lm.op === LECMA1_OP_CREATE_ASSET) w += (lm.body as ParsedLecma1Create).hasMint ? 2 : 1;
+          else if (lm.op === LECMA1_OP_MINT) w += 1;
+        } else if (hasLecs3Magic(raw) || hasLecm3Magic(raw)) {
+          w += 1;
+        }
+      }
+      if (kept.length > 0 && proofWeight + w > MASP_PROOF_WEIGHT_PER_TICK) break;
+      if (w > MASP_PROOF_WEIGHT_PER_TICK) {
+        throw new LecError('E-1115', `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proof weight ${w} > ${MASP_PROOF_WEIGHT_PER_TICK}`);
+      }
+      proofWeight += w;
+      kept.push(b);
+    }
+    if (kept.length === 0) return 0;
+    // Sequential parent check happens inside admitBlock; refuse a non-contiguous chunk up front.
+    if (kept[0]!.height !== meta.tip_height + 1) {
+      throw new LecError('E-1105', `BAD_PARENT: peer MASP extension starts at ${kept[0]!.height} != tip+1 (${meta.tip_height + 1})`);
+    }
+    await this.verifyPeerBlockSections(kept, meta, faucetOperatorPubkey, { verifyLegacyBundles: true });
+    await this.verifyPeerMaspItems(kept, meta, faucetOperatorPubkey);
+    let applied = 0;
+    const domain = { genesisHash: meta.genesis_hash, chainId: meta.chain_id };
+    for (const b of kept) {
+      const headerBytes = fromHex(b.header_hex);
+      const h = decodeLightPowHeader(headerBytes);
+      const pow = verifyLightPow(h, headerBytes, domain);
+      const bundles = b.bundles.map((x) => fromHex(x.bytes_hex));
+      const input: BlockCandidateInput = {
+        height: b.height,
+        hash: pow.powHashHex,
+        prevHash: toHex(h.prevHash),
+        timestamp: Number(h.timestamp),
+        target: (h.target << 192n).toString(),
+        nonce: h.nonce.toString(),
+        header: headerBytes,
+        bundles: bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        publicTxs: b.public_txs.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
+        shieldedBundles: b.shielded_bundles.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true })),
+        shieldedMints: b.shielded_mints.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
+        maspItems: b.masp_items.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true, sigVerified: true })),
+        bodyRoot: b.body_root,
+        faucetOperatorPubkey,
+        qc: null,
+        transition: null,
+      };
+      this.admitBlock(input, nowSec);
+      applied += 1;
+    }
+    return applied;
+  }
+
+  /** Finalize our freshly synced tip with this node's own validator keys (same QC as the cron). */
+  private async finalizeSyncedTip(nowSec: number): Promise<number | null> {
+    const meta = this.readMeta();
+    if (meta.tip_height === 0 || meta.tip_height <= meta.finalized_height) return meta.finalized_height;
+    let seeds: Uint8Array[] | null;
+    try {
+      seeds = deriveValidatorSeeds(this.env);
+    } catch {
+      return null;
+    }
+    if (!seeds) return null;
+    try {
+      const qc = await buildFinalityQc({
+        chainId: meta.chain_id,
+        networkId: meta.network_id,
+        genesisHash: meta.genesis_hash,
+        validatorSetRoot: meta.validator_set_root,
+        height: meta.tip_height,
+        hash: meta.tip_hash,
+        seeds,
+      });
+      const pubkeys = await resolveValidatorPubkeys(this.env);
+      const verified = await verifyFinalityQc(qc as unknown as QuorumCertificate & FinalityQcLike, {
+        chainId: meta.chain_id,
+        networkId: meta.network_id,
+        genesisHash: meta.genesis_hash,
+        validatorSetRoot: meta.validator_set_root,
+        validatorPubkeys: pubkeys,
+      });
+      if (!verified.ok) return null;
+      const res = this.finalizeEpoch(
+        qc.epoch,
+        qc as unknown as QuorumCertificate,
+        { height: meta.tip_height, hash: meta.tip_hash },
+        nowSec,
+      );
+      return res.finalized_height;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Phase 22A — one smart alarm tick of automatic node-to-node sync. Runs only when a
+   * peer source is configured and the smart schedule (`next_attempt_at`, 300 s interval
+   * with exponential backoff up to 900 s on error) is due. Applies at most
+   * `PEER_SYNC_BLOCKS_PER_TICK` (≤ 5) new blocks per tick. Never throws.
+   */
+  async runPeerSync(nowSec: number): Promise<void> {
+    try {
+      await this.runPeerSyncInner(nowSec);
+    } catch (err) {
+      // The outer guard keeps the 60 s alarm loop alive no matter what.
+      console.log(
+        JSON.stringify({ event: 'peer_sync_unexpected', reason: err instanceof Error ? err.message : String(err) }),
+      );
+    }
+  }
+
+  private async runPeerSyncInner(nowSec: number): Promise<void> {
+    const meta = this.readMeta();
+    const local = this.localSyncIdentity(meta);
+    const fetchImpl = this.peerSyncFetchImpl();
+    const envUrls = parsePeerSyncUrls(this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS);
+    const registry = isRegistryUrlUsable(this.env.PEERS_REGISTRY_URL);
+    const storedRows = queryAll<{ card: string; valid_until: number }>(
+      this.sql,
+      `SELECT card, valid_until FROM peer_cards WHERE valid_until >= ?1 ORDER BY updated_at DESC LIMIT ?2`,
+      nowSec,
+      PEER_SYNC_MAX_CANDIDATES,
+    );
+    const selfOrigin = normalizeOrigin(this.env.NODE_PUBLIC_URL);
+    const candidates: string[] = [];
+    const rejected: Array<{ url: string; reason: string }> = [...envUrls.rejected];
+    const addCandidate = (url: string): void => {
+      if (selfOrigin && url === selfOrigin) return;
+      if (!candidates.includes(url) && candidates.length < PEER_SYNC_MAX_CANDIDATES) candidates.push(url);
+    };
+    for (const u of envUrls.urls) addCandidate(u);
+
+    let registryError: string | null = null;
+    if (registry.ok && registry.url) {
+      const r = await fetchJsonBounded(fetchImpl, registry.url, {
+        timeoutMs: PEER_SYNC_REGISTRY_TIMEOUT_MS,
+        maxBytes: PEER_SYNC_REGISTRY_MAX_BYTES,
+      });
+      if (!r.ok) {
+        registryError = `registry ${registry.url}: ${r.error ?? 'fetch failed'}`;
+      } else {
+        const rawCards = extractRegistryCards(r.body).slice(0, PEER_SYNC_MAX_CANDIDATES * 2);
+        for (const rawCard of rawCards) {
+          const res = await resolveSyncPeerCard(rawCard, { nowSec, local });
+          if (res.ok) addCandidate(res.card.url);
+          else rejected.push({ url: 'registry-card', reason: res.reason });
+        }
+      }
+    } else if (registry.reason) {
+      registryError = `registry url rejected: ${registry.reason}`;
+    }
+    for (const row of storedRows) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(row.card);
+      } catch {
+        rejected.push({ url: 'stored-card', reason: 'invalid JSON' });
+        continue;
+      }
+      const res = await resolveSyncPeerCard(raw, { nowSec, local });
+      if (res.ok) addCandidate(res.card.url);
+      else rejected.push({ url: 'stored-card', reason: res.reason });
+    }
+
+    const configured =
+      candidates.length > 0 ||
+      envUrls.rejected.length > 0 ||
+      (this.env.PEERS_REGISTRY_URL ?? '').trim() !== '' ||
+      storedRows.length > 0;
+    if (!configured) return; // no peer source configured: zero fetches, zero writes
+
+    const interval = parsePeerSyncIntervalEnv(this.env.PEER_SYNC_INTERVAL_SECONDS);
+    const blocksPerTick = parsePeerSyncBlocksPerTickEnv(this.env.PEER_SYNC_BLOCKS_PER_TICK);
+    const row = this.readPeerSyncRow();
+    if (nowSec < row.next_attempt_at) return; // smart schedule: not due yet
+
+    const attemptBase: PeerSyncRow = {
+      ...row,
+      state: 'syncing',
+      last_attempt_at: nowSec,
+      next_attempt_at: nowSec + interval,
+    };
+    this.writePeerSyncRow(attemptBase);
+
+    const backoffFor = (failures: number): number =>
+      Math.min(PEER_SYNC_MAX_BACKOFF_S, interval * Math.pow(2, Math.min(6, Math.max(0, failures - 1))));
+
+    if (candidates.length === 0) {
+      const failures = row.consecutive_failures + 1;
+      const msg = (registryError ?? 'no usable peer candidates (all rejected by the https/SSRF guard)').slice(0, 400);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        state: 'error',
+        last_error: msg,
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures),
+        peer_count: 0,
+        peers: [],
+      });
+      return;
+    }
+
+    const probes = await Promise.all(
+      candidates.map(async (url) => {
+        const r = await fetchJsonBounded(fetchImpl, `${url}/v1/status`, {
+          timeoutMs: PEER_SYNC_PROBE_TIMEOUT_MS,
+          maxBytes: PEER_SYNC_STATUS_MAX_BYTES,
+        });
+        if (!r.ok) {
+          const view: PeerSyncPeerView = { url, ok: false, height: null, finalized_height: null, error: r.error ?? `HTTP ${r.status}` };
+          return { ok: false as const, view };
+        }
+        const parsed = parsePeerSyncStatus(r.body, local);
+        if (!parsed.ok) {
+          const view: PeerSyncPeerView = { url, ok: false, height: null, finalized_height: null, error: parsed.reason };
+          return { ok: false as const, view };
+        }
+        const view: PeerSyncPeerView = {
+          url,
+          ok: true,
+          height: parsed.info.height,
+          finalized_height: parsed.info.finalized_height,
+          error: null,
+        };
+        return { ok: true as const, view, height: parsed.info.height, finalized_height: parsed.info.finalized_height };
+      }),
+    );
+    const peerViews: PeerSyncPeerView[] = probes.map((p) => p.view);
+    const healthy: Array<{ url: string; height: number; finalized_height: number }> = [];
+    for (const p of probes) {
+      if (p.ok) healthy.push({ url: p.view.url, height: p.height, finalized_height: p.finalized_height });
+    }
+
+    if (healthy.length === 0) {
+      const failures = row.consecutive_failures + 1;
+      const detail = probes
+        .map((p) => `${p.view.url} ${p.ok ? '' : (p.view.error ?? 'unhealthy')}`)
+        .join('; ')
+        .slice(0, 340);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        state: 'error',
+        last_error: `no healthy peer among ${probes.length}: ${detail}`,
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures),
+        peer_count: 0,
+        peers: peerViews,
+      });
+      return;
+    }
+    const best = chooseBestSyncPeer(healthy)!;
+    const baseState = { peer_count: healthy.length, peers: peerViews, last_attempt_peer: best.url };
+
+    if (best.height <= meta.tip_height) {
+      this.writePeerSyncRow({
+        ...attemptBase,
+        ...baseState,
+        state: 'synced',
+        last_error: null,
+        consecutive_failures: 0,
+        next_attempt_at: nowSec + interval,
+      });
+      return;
+    }
+
+    let applied = 0;
+    try {
+      const res = await this.pullPeerBranch(best, nowSec, blocksPerTick);
+      applied = res.applied;
+    } catch (err) {
+      const failures = row.consecutive_failures + 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        ...baseState,
+        state: 'error',
+        last_error: msg.slice(0, 400),
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures),
+      });
+      return;
+    }
+
+    // Finalize the freshly synced tip with our own validator keys (never the peer's QC).
+    await this.finalizeSyncedTip(nowSec);
+    const after = this.readMeta();
+    const behind = after.tip_height < best.height;
+    this.writePeerSyncRow({
+      ...attemptBase,
+      ...baseState,
+      state: behind ? 'behind' : 'synced',
+      last_sync_at: nowSec,
+      last_sync_peer: best.url,
+      last_sync_height: after.tip_height,
+      last_sync_peer_height: best.height,
+      last_error: null,
+      last_error_at: null,
+      consecutive_failures: 0,
+      next_attempt_at: nowSec + interval,
+    });
+    void applied;
+  }
+
   // ─────────── Safe alarm handler ───────────
 
   async alarm(): Promise<void> {
@@ -11138,6 +12453,11 @@ export class ChainDO {
         }
       }
     }
+    // Phase 22A — automatic node-to-node peer sync (smart 300 s schedule + backoff,
+    // ≤ 5 new blocks per tick). Disabled (zero fetches, zero writes) unless a peer source
+    // (`BOOTSTRAP_PEERS` / `PEER_SYNC_URLS` / `PEERS_REGISTRY_URL` / stored peer cards)
+    // is configured. Never throws into the alarm loop.
+    await this.runPeerSync(nowSec);
     // Re-arm the single alarm 60 s later (1 row write, included in the ring fence).
     await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
     return { ran: true, archived, reason: sync.halted === 1 ? 'SYNC_HALTED' : 'OK' };
@@ -11171,6 +12491,17 @@ export class ChainDO {
       if (request.method === 'GET' && path === '/internal/status') {
         const now = url.searchParams.get('now');
         return jsonResponse(this.getStatus(now ? Number(now) : undefined));
+      }
+      if (request.method === 'GET' && path === '/internal/peer-sync/status') {
+        const now = url.searchParams.get('now');
+        const meta = this.readMeta();
+        return jsonResponse({
+          ok: true,
+          chain_id: meta.chain_id,
+          network_id: meta.network_id,
+          genesis_hash: meta.genesis_hash,
+          ...this.getPeerSyncView(now ? Number(now) : undefined),
+        });
       }
       if (request.method === 'GET' && path === '/internal/shielded/params') {
         return jsonResponse({
@@ -11857,7 +13188,32 @@ export class ChainDO {
         );
       }
       if (request.method === 'GET' && path === '/internal/sync/blocks') {
-        return jsonResponse({ blocks: this.getSyncBlocks() });
+        const meta = this.readMeta();
+        const fromRaw = url.searchParams.get('from');
+        const toRaw = url.searchParams.get('to');
+        const from = fromRaw === null ? 1 : Number(fromRaw);
+        const to = toRaw === null ? meta.tip_height : Number(toRaw);
+        if (!Number.isSafeInteger(from) || from < 1) throw new LecError('E-1103', 'sync/blocks: from must be a positive integer');
+        if (!Number.isSafeInteger(to) || to < from) throw new LecError('E-1103', 'sync/blocks: to must be an integer >= from');
+        if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
+          throw new LecError(
+            'E-1106',
+            `PAYLOAD_TOO_LARGE: sync/blocks range ${from}..${to} exceeds ${PEER_SYNC_EXPORT_MAX_BLOCKS} blocks per page`,
+          );
+        }
+        const blocks = this.getSyncBlocks(from, Math.min(to, meta.tip_height));
+        return jsonResponse({
+          ok: true,
+          chain_id: meta.chain_id,
+          network_id: meta.network_id,
+          genesis_hash: meta.genesis_hash,
+          tip_height: meta.tip_height,
+          finalized_height: meta.finalized_height,
+          from,
+          to,
+          count: blocks.length,
+          blocks,
+        });
       }
       if (request.method === 'GET' && path === '/internal/compact') {
         const start = Number(url.searchParams.get('start') ?? '0');

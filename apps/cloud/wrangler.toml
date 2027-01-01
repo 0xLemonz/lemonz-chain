@@ -50,6 +50,21 @@ PQ_CAPABILITY_REQUIRED = "1"
 # FAILOVER_URL = "https://node2.example.org"
 # Phase 7 Wave 2: lease ceiling override (0.59 for both+Alarm-Boost; default 0.65).
 # LEASE_CEILING_RATIO = "0.59"
+# Phase 22A — node-to-node automatic peer sync (alarm-driven pull in ChainDO). Optional:
+# a `lec-node` deployment pointing at `lec-edge` syncs blocks automatically with
+# `BOOTSTRAP_PEERS` (comma-separated https://*.workers.dev origins) and/or the
+# self-signed PeerCard registry (`PEERS_REGISTRY_URL`, /v1/peers). `PEER_SYNC_URLS` is
+# an alias list merged with `BOOTSTRAP_PEERS`. Sync runs inside the 60 s DO alarm only
+# when due (default every 300 s, exponential backoff up to 900 s) and applies at most
+# 5 new blocks per tick (`PEER_SYNC_BLOCKS_PER_TICK`, clamped 1..5).
+# BOOTSTRAP_PEERS = "https://lec-edge.lemonz-chain.workers.dev"
+# PEER_SYNC_URLS = ""
+# PEERS_REGISTRY_URL = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
+# PEER_SYNC_INTERVAL_SECONDS = "300"
+# PEER_SYNC_BLOCKS_PER_TICK = "5"
+# Note: blocks that carry shielded mints / MASP v3 vault mints require the same
+# faucet operator pubkey pin (FAUCET_OPERATOR_PUBKEY / FAUCET_SIGNING_KEY) and
+# TESTNET_FAUCET_ENABLED=1 on the syncing node (fail-closed otherwise).
 # Optional Layer-1 watchdog (Account Analytics:Read token, never logged):
 # CF_ANALYTICS_TOKEN = ""   # set via `wrangler secret put CF_ANALYTICS_TOKEN`
 # CF_ACCOUNT_ID = ""

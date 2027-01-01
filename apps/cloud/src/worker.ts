@@ -100,6 +100,7 @@ import {
   verifyLecAmm1Signature,
 } from './amm';
 import { parsePublicTxAny, verifyPublicTxAny } from './public-tx';
+import { PEER_SYNC_EXPORT_MAX_BLOCKS } from './peer-sync';
 import {
   buildFinalityQc,
   deriveValidatorSeeds,
@@ -1599,6 +1600,8 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/miner/template' ||
           path === '/v1/pow' ||
           path === '/v1/peers' ||
+          path === '/v1/sync/status' ||
+          path === '/v1/sync/blocks' ||
           path === '/v1/compact' ||
           path === '/v1/subtrees' ||
           path === '/v1/value-pools' ||
@@ -1813,6 +1816,16 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
         lease_ceiling_ratio: s.lease_ceiling_ratio,
         sync: s.sync,
         peers: s.peers,
+        // Phase 22A — real node-to-node peer sync facts (healthy peer count, state machine,
+        // last sync peer/height/error) straight from the ChainDO `peer_sync_state` row.
+        peer_count: s.peer_count ?? s.peers ?? 0,
+        peer_cards: s.peer_cards ?? 0,
+        peer_sync: s.peer_sync ?? null,
+        sync_state: s.sync_state ?? 'disabled',
+        last_sync_at: s.last_sync_at ?? null,
+        last_sync_peer: s.last_sync_peer ?? null,
+        last_sync_height: s.last_sync_height ?? null,
+        last_sync_error: s.last_sync_error ?? null,
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
@@ -3570,6 +3583,55 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- GET /v1/sync/status — public read-only node-to-node peer sync status (no secrets) ----
+    if (method === 'GET' && path === '/v1/sync/status') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/peer-sync/status?now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+
+    // ---- GET /v1/sync/blocks?from&to — public read-only canonical block export for node sync ----
+    if (method === 'GET' && path === '/v1/sync/blocks') {
+      const fromRaw = url.searchParams.get('from');
+      const toRaw = url.searchParams.get('to');
+      const from = fromRaw === null ? NaN : Number(fromRaw);
+      const to = toRaw === null ? NaN : Number(toRaw);
+      if (!Number.isSafeInteger(from) || from < 1 || !Number.isSafeInteger(to) || to < from) {
+        throw new LecError('E-1103', 'sync/blocks: integer query params from (>= 1) and to (>= from) are required');
+      }
+      if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
+        throw new LecError(
+          'E-1106',
+          `PAYLOAD_TOO_LARGE: sync/blocks range ${from}..${to} exceeds ${PEER_SYNC_EXPORT_MAX_BLOCKS} blocks per page`,
+        );
+      }
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 2);
+      const r = await doRpc(env, `/internal/sync/blocks?from=${from}&to=${to}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify(r.body);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers: Record<string, string> = { 'Cache-Control': 'public, max-age=10', ETag: etagFor(body) };
+      if (request.headers.get('if-none-match') === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx,
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
     }
 
     // ---- POST /v1/sync — peer branch sync: Worker-layer LECS1 Groth16 gate → DO /internal/sync ----

@@ -22,6 +22,27 @@ fn fixtures_dir() -> PathBuf {
     repo_path("crates/lec-groth16-shielded/fixtures")
 }
 
+/// Resolve a proving-key artifact. The same pinned bytes are tracked for the
+/// browser wallet under `apps/web/apps/wallet-pwa/public/prover/` (what CI checks
+/// out); `research/params/proving_key/` is the untracked build output from the
+/// export examples. Prefer the tracked copy so local runs test the exact artifact
+/// shipped to browsers; every caller still asserts byte length + SHA-256 pin.
+fn pk_path(file: &str) -> PathBuf {
+    let tracked = repo_path(&format!("apps/web/apps/wallet-pwa/public/prover/{file}"));
+    if tracked.exists() {
+        return tracked;
+    }
+    let local = repo_path(&format!("research/params/proving_key/{file}"));
+    if local.exists() {
+        return local;
+    }
+    panic!(
+        "proving key {file} not found at {} or {} (run the export example or check out the tracked wallet prover assets)",
+        tracked.display(),
+        local.display()
+    );
+}
+
 fn read_fixture(name: &str) -> Vec<u8> {
     fs::read(fixtures_dir().join(name)).unwrap_or_else(|e| panic!("fixture {name}: {e}"))
 }
@@ -260,7 +281,7 @@ fn v3_real_prove_and_verify_lec_bundle() {
     assert!(!pk_is_loaded_v3(SLOT_V3));
     assert!(!pk_is_loaded_v3(SLOT_MINT));
 
-    let pk_path = repo_path("research/params/proving_key/pk2_v3_compressed.bin");
+    let pk_path = pk_path("pk2_v3_compressed.bin");
     let compressed = fs::read(&pk_path).expect("pk2_v3_compressed.bin");
     assert_eq!(compressed.len(), PK2_V3_BYTES);
     assert_eq!(sha256_hex(&compressed), PK2_V3_SHA256);
@@ -370,7 +391,7 @@ fn v3_real_prove_and_verify_mint_bundle() {
     let mw = hex_fixture("lemw3_faucet.hex");
     // Without PK → PK_NOT_INITIALIZED (after witness parse? no: pin check first then
     // csprng then parse then with_pk → verify the error emerges from with_pk)
-    let pk_path = repo_path("research/params/proving_key/pk_mint_v3_compressed.bin");
+    let pk_path = pk_path("pk_mint_v3_compressed.bin");
     let compressed = fs::read(&pk_path).expect("pk_mint_v3_compressed.bin");
     assert_eq!(compressed.len(), PK_MINT_V3_BYTES);
     assert_eq!(sha256_hex(&compressed), PK_MINT_V3_SHA256);
@@ -424,7 +445,7 @@ fn v3_real_prove_and_verify_mint_bundle() {
 #[test]
 fn v3_real_prove_and_verify_generic_mint_note_token_bundle() {
     prover_drop_pk_v3(SLOT_MINT);
-    let pk_path = repo_path("research/params/proving_key/pk_mint_v3_compressed.bin");
+    let pk_path = pk_path("pk_mint_v3_compressed.bin");
     let compressed = fs::read(&pk_path).expect("pk_mint_v3_compressed.bin");
     assert_eq!(compressed.len(), PK_MINT_V3_BYTES);
     assert_eq!(sha256_hex(&compressed), PK_MINT_V3_SHA256);

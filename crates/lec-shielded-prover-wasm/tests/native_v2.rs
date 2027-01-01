@@ -31,6 +31,27 @@ fn fixtures_dir() -> PathBuf {
     repo_path("crates/lec-groth16-shielded/fixtures")
 }
 
+/// Resolve a proving-key artifact. The same pinned bytes are tracked for the
+/// browser wallet under `apps/web/apps/wallet-pwa/public/prover/` (what CI checks
+/// out); `research/params/proving_key/` is the untracked build output from the
+/// export examples. Prefer the tracked copy so local runs test the exact artifact
+/// shipped to browsers; every caller still asserts byte length + SHA-256 pin.
+fn pk_path(file: &str) -> PathBuf {
+    let tracked = repo_path(&format!("apps/web/apps/wallet-pwa/public/prover/{file}"));
+    if tracked.exists() {
+        return tracked;
+    }
+    let local = repo_path(&format!("research/params/proving_key/{file}"));
+    if local.exists() {
+        return local;
+    }
+    panic!(
+        "proving key {file} not found at {} or {} (run the export example or check out the tracked wallet prover assets)",
+        tracked.display(),
+        local.display()
+    );
+}
+
 fn read_fixture(name: &str) -> Vec<u8> {
     fs::read(fixtures_dir().join(name)).unwrap_or_else(|e| panic!("fixture {name}: {e}"))
 }
@@ -303,10 +324,8 @@ fn lecw2_parser_prover_error_kinds() {
 
 #[test]
 fn real_k2_v2_prove_flow_with_pinned_pk2_v2() {
-    let compressed = fs::read(repo_path(
-        "research/params/proving_key/pk2_v2_shielded_compressed.bin",
-    ))
-    .expect("pk2_v2_shielded_compressed.bin must exist in research/params/proving_key/");
+    let compressed = fs::read(pk_path("pk2_v2_shielded_compressed.bin"))
+        .expect("pk2_v2_shielded_compressed.bin must be readable from research/params/proving_key/ or apps/web/apps/wallet-pwa/public/prover/");
     assert_eq!(compressed.len(), PK2_V2_BYTES);
     assert_eq!(sha256_hex(&compressed), PK2_V2_SHA256);
 

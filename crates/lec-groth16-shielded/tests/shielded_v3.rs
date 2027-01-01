@@ -366,25 +366,32 @@ fn golden_wire_sizes_and_manifest_pins() {
     assert!(manifest.contains("\"n_constraints\": 36867"));
     assert!(manifest.contains("\"n_constraints\": 1889"));
 
-    // PK pins match research/params/proving_key files when present.
+    // PK pins match the git-tracked wallet PWA copy (apps/web/apps/wallet-pwa/public/prover/)
+    // that CI checks out, or the research build output when present.
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .to_path_buf();
-    let pk_v3 = repo_root.join("research/params/proving_key/pk2_v3_compressed.bin");
-    if pk_v3.exists() {
-        let bytes = fs::read(&pk_v3).unwrap();
+    let pk_v3_candidates = [
+        repo_root.join("apps/web/apps/wallet-pwa/public/prover/pk2_v3_compressed.bin"),
+        repo_root.join("research/params/proving_key/pk2_v3_compressed.bin"),
+    ];
+    if let Some(pk_v3) = pk_v3_candidates.iter().find(|p| p.exists()) {
+        let bytes = fs::read(pk_v3).unwrap();
         assert_eq!(bytes.len(), 8_007_376);
         assert_eq!(
             hex32(&sha256(&bytes)),
             "0f0d17c9f92c8c999256a055fb9e088881d9c922075a53f5dede9b026c37146d"
         );
     }
-    let pk_mint = repo_root.join("research/params/proving_key/pk_mint_v3_compressed.bin");
-    if pk_mint.exists() {
-        let bytes = fs::read(&pk_mint).unwrap();
+    let pk_mint_candidates = [
+        repo_root.join("apps/web/apps/wallet-pwa/public/prover/pk_mint_v3_compressed.bin"),
+        repo_root.join("research/params/proving_key/pk_mint_v3_compressed.bin"),
+    ];
+    if let Some(pk_mint) = pk_mint_candidates.iter().find(|p| p.exists()) {
+        let bytes = fs::read(pk_mint).unwrap();
         assert_eq!(bytes.len(), 368_880);
         assert_eq!(
             hex32(&sha256(&bytes)),

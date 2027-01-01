@@ -91,6 +91,27 @@ export function sha256(data: Uint8Array): Uint8Array {
   return out;
 }
 
+/**
+ * RFC 2104 HMAC-SHA-256 (synchronous, built on the FIPS 180-4 `sha256` above so it is
+ * usable inside Durable Object `transactionSync()` callbacks). Phase 16C: `POST
+ * /v1/faucet/voucher` bucket key = `HMAC-SHA256(FAUCET_RATE_SECRET, "LEC_FAUCET_RL_V1\0" ||
+ * day_utc || ":" || ip)` — zero raw IP stored, rolling daily anonymity.
+ */
+export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const keyBlock = new Uint8Array(blockSize);
+  const k = key.length > blockSize ? sha256(key) : key;
+  keyBlock.set(k.subarray(0, Math.min(k.length, blockSize)));
+  const inner = new Uint8Array(blockSize + message.length);
+  for (let i = 0; i < blockSize; i++) inner[i] = keyBlock[i]! ^ 0x36;
+  inner.set(message, blockSize);
+  const innerHash = sha256(inner);
+  const outer = new Uint8Array(blockSize + 32);
+  for (let i = 0; i < blockSize; i++) outer[i] = keyBlock[i]! ^ 0x5c;
+  outer.set(innerHash, blockSize);
+  return sha256(outer);
+}
+
 const HEX_CHARS = '0123456789abcdef';
 
 export function toHex(bytes: Uint8Array): string {

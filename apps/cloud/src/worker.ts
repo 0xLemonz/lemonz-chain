@@ -354,6 +354,14 @@ export interface WorkerEnv {
   /** Phase 8 Wave 2A: faucet mint key secret / pubkey pin (never hardcoded). */
   FAUCET_SIGNING_KEY?: string;
   FAUCET_OPERATOR_PUBKEY?: string;
+  /** Phase 16C — `POST /v1/faucet/voucher` per-IP daily cap (default 5; `0` = denied). */
+  FAUCET_VOUCHER_IP_PER_DAY?: string;
+  /** Phase 16C — legacy alias for `FAUCET_VOUCHER_IP_PER_DAY` (5/IP cap). */
+  FAUCET_VOUCHER_IP_PER_HOUR?: string;
+  /** Phase 16C — `POST /v1/faucet/voucher` global UTC daily cap (default 50; `0` = denied). */
+  FAUCET_VOUCHER_GLOBAL_PER_DAY?: string;
+  /** Phase 16C — separate secret for the faucet voucher IP HMAC (NEVER `FAUCET_SIGNING_KEY`). */
+  FAUCET_RATE_SECRET?: string;
   /** Phase 8 Wave 2A: finality QC validator keys (pubkeys var or seed secrets). */
   BOOTSTRAP_VALIDATORS?: string;
   VALIDATOR_SEED_KEYS?: string;
@@ -711,6 +719,35 @@ export class TokenBucketSet {
 interface EdgeBuckets {
   work: TokenBucketSet;
   block: TokenBucketSet;
+}
+
+// ───────────────────────────── Phase 16C — faucet voucher caps ─────────────────────────────
+// NOTE: the voucher cap is NEVER an in-memory isolate Map — it is enforced atomically in
+// SQLite inside ChainDO (`/internal/faucet-voucher-issue`) with HMAC-SHA256(FAUCET_RATE_SECRET).
+
+export const FAUCET_VOUCHER_IP_PER_DAY_DEFAULT = 5;
+export const FAUCET_VOUCHER_GLOBAL_PER_DAY_DEFAULT = 50;
+
+/** Parse a non-negative integer cap env var; unset/invalid ⇒ default (0 = fail closed). */
+function parseVoucherCap(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const s = raw.trim();
+  if (!/^\d{1,9}$/.test(s)) return fallback;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : fallback;
+}
+
+export function faucetVoucherIpPerDay(env: WorkerEnv): number {
+  // `FAUCET_VOUCHER_IP_PER_DAY` is canonical; `FAUCET_VOUCHER_IP_PER_HOUR` kept as a
+  // legacy alias for deployments/tests that used the Phase 16C brief's env name.
+  return parseVoucherCap(
+    env.FAUCET_VOUCHER_IP_PER_DAY ?? env.FAUCET_VOUCHER_IP_PER_HOUR,
+    FAUCET_VOUCHER_IP_PER_DAY_DEFAULT,
+  );
+}
+
+export function faucetVoucherGlobalPerDay(env: WorkerEnv): number {
+  return parseVoucherCap(env.FAUCET_VOUCHER_GLOBAL_PER_DAY, FAUCET_VOUCHER_GLOBAL_PER_DAY_DEFAULT);
 }
 
 const bucketSets = new Map<string, EdgeBuckets>();
@@ -1197,8 +1234,14 @@ function degradedDiagnosticsResponse(
 
 function errorResponse(err: LecError, ctx: HeaderContext): Response {
   const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
-  if (err.retryAfterSeconds !== undefined) headers['Retry-After'] = String(Math.max(1, Math.ceil(err.retryAfterSeconds)));
-  return jsonResponse(err.httpStatus, err.toBody(), ctx, headers);
+  const body: Record<string, unknown> = err.toBody() as unknown as Record<string, unknown>;
+  if (err.retryAfterSeconds !== undefined) {
+    const retry = Math.max(1, Math.ceil(err.retryAfterSeconds));
+    headers['Retry-After'] = String(retry);
+    // Phase 16C — rate-limit responses carry the retry window in JSON too.
+    body.retry_after_sec = retry;
+  }
+  return jsonResponse(err.httpStatus, body, ctx, headers);
 }
 
 // ───────────────────────────── Edge cache helpers ─────────────────────────────
@@ -1662,11 +1705,21 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
     headerCtx = baseCtx();
 
-    // Phase 14C — Shielded-Only `410 E-1116` gate for the legacy public user endpoints.
-    // The DO is authoritative (`/internal/cutover`): at/after `SHIELDED_ONLY_HEIGHT` every
-    // legacy route answers `410 GONE` with `E-1116 SHIELDED_ONLY_CHAIN`.
+    // Phase 14C + Phase 16C (C-2) — Shielded-Only `410 E-1116` gate for ALL legacy public
+    // read/write user endpoints. The DO is authoritative (`/internal/cutover`): at/after
+    // `SHIELDED_ONLY_HEIGHT` every legacy route answers `410 GONE` with `E-1116`.
+    // `GET /v1/tokens/icon/:sha256` stays OPEN: MASP private token icons are content-addressed.
     const legacyGatedGet =
-      (path === '/v1/public/account' || path === '/v1/faucet/balance' || path === '/v1/tokens') && method === 'GET';
+      method === 'GET' &&
+      (path === '/v1/public/account' ||
+        path === '/v1/faucet/balance' ||
+        path === '/v1/tokens' ||
+        path === '/v1/pools' ||
+        path === '/v1/pools/quote' ||
+        /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) ||
+        /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) ||
+        /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) ||
+        /^\/v1\/balances\/[0-9a-f]{40}$/.test(path));
     const legacyGatedPost =
       (path === '/v1/faucet' || path === '/v1/faucet/shielded') && method === 'POST';
     if (legacyGatedGet || legacyGatedPost) {
@@ -1884,7 +1937,28 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           throw new LecError('E-1106', `PAYLOAD_TOO_LARGE: voucher body ${declared} exceeds 256 B`);
         }
       }
-      await readBodyCapped(request, 256);
+      // Phase 16C (@sucuk #823) — never discard the streamed body result: a chunked body
+      // that cannot be read within 256 B must fail closed with 413 E-1106.
+      const voucherBody = (await readBodyCapped(request, 256)) as Uint8Array | null;
+      if (voucherBody === null || voucherBody === undefined) {
+        throw new LecError('E-1106', 'PAYLOAD_TOO_LARGE: voucher body could not be read within 256 B');
+      }
+      // Phase 16C (C-1) — load fast-fail: never mint vouchers while the quota breaker is
+      // shedding (mirrors POST /v1/faucet/shielded).
+      const sLoad = quota.currentLoad();
+      if (sLoad !== 'ok') {
+        headerCtx = baseCtx();
+        const retry = Math.max(1, secondsToUtcMidnight(nowOf(env)));
+        const err = new LecError(
+          'E-1102',
+          `QUOTA_SHED: faucet voucher paused while node load is "${sLoad}" (fast-fail so tip/block traffic is never starved)`,
+          { retryAfterSeconds: retry },
+        );
+        return finalize(
+          jsonResponse(503, err.toBody(), headerCtx, { 'Cache-Control': 'no-store', 'Retry-After': String(retry) }),
+          headerCtx,
+        );
+      }
       let seed: Uint8Array | null = null;
       try {
         seed = resolveFaucetSeed(env);
@@ -1894,25 +1968,46 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (!seed) {
         throw new LecError('E-1103', 'FAUCET_OPERATOR_KEY_UNCONFIGURED: faucet signing key is not configured');
       }
-      const stateRes = await doRpc(env, '/internal/finality-state');
-      if (stateRes.status !== 200) throw mapDoError(stateRes);
-      const chainState = stateRes.body as { genesis_hash?: string };
-      if (!chainState.genesis_hash || !/^[0-9a-f]{64}$/i.test(chainState.genesis_hash)) {
-        throw new LecError('E-1102', 'GENESIS_UNAVAILABLE: chain genesis hash unavailable for the faucet voucher');
-      }
-      const cutRes = await doRpc(env, '/internal/cutover');
-      if (cutRes.status !== 200) throw mapDoError(cutRes);
-      const cut = cutRes.body as { tip_height?: number };
-      const tipHeight = typeof cut.tip_height === 'number' ? cut.tip_height : 0;
+      const nowSec = nowOf(env);
+      const ipRaw =
+        (
+          request.headers.get('cf-connecting-ip') ??
+          request.headers.get('x-forwarded-for') ??
+          'unknown'
+        )
+          .split(',')[0]!
+          .trim()
+          .toLowerCase()
+          .slice(0, 128) || 'unknown';
       const rand = new Uint8Array(8);
       crypto.getRandomValues(rand);
       let nonce = 0n;
       for (let i = 7; i >= 0; i--) nonce = (nonce << 8n) | BigInt(rand[i]!);
       nonce &= (1n << 63n) - 1n;
       if (nonce === 0n) nonce = 1n;
+      // Phase 16C (C-1, team consensus) — ONE atomic ChainDO RPC: HMAC-SHA256 IP bucket
+      // (rolling daily anonymity, zero raw IP stored) + per-IP daily cap + global UTC
+      // daily cap + genesis/tip snapshot. Fail-closed 429 E-1109 with Retry-After header
+      // and `retry_after_sec` in JSON.
+      const issueRes = await doRpc(env, '/internal/faucet-voucher-issue', {
+        method: 'POST',
+        body: {
+          voucher_id: nonce.toString(),
+          ip: ipRaw,
+          nowSec,
+          ip_per_day: faucetVoucherIpPerDay(env),
+          global_per_day: faucetVoucherGlobalPerDay(env),
+        },
+      });
+      if (issueRes.status !== 200) throw mapDoError(issueRes);
+      const issued = (issueRes.body ?? {}) as { genesis_hash?: string; tip_height?: number };
+      if (!issued.genesis_hash || !/^[0-9a-f]{64}$/i.test(issued.genesis_hash)) {
+        throw new LecError('E-1102', 'GENESIS_UNAVAILABLE: chain genesis hash unavailable for the faucet voucher');
+      }
+      const tipHeight = typeof issued.tip_height === 'number' ? issued.tip_height : 0;
       const valueLem = MASP_V3_FAUCET_DRIP_LEM;
       const expiryHeight = BigInt(tipHeight + 720);
-      const genesis = fromHex(chainState.genesis_hash.toLowerCase());
+      const genesis = fromHex(issued.genesis_hash.toLowerCase());
       const voucherDigest = computeVoucherDigestV3(genesis, nonce, valueLem, expiryHeight);
       const signMsg = voucherSignMessageV3(voucherDigest);
       const voucherSig = await signVoucherMessageV3(seed, signMsg);
@@ -4095,12 +4190,17 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 }
 
 function mapDoError(r: { status: number; body: unknown }): LecError {
-  const b = (r.body ?? {}) as { error?: { lec_code?: string; message?: string }; retry_after_s?: number };
+  const b = (r.body ?? {}) as {
+    error?: { lec_code?: string; message?: string };
+    retry_after_s?: number;
+    retry_after_sec?: number;
+  };
   const code = (b.error?.lec_code ?? 'E-1102') as LecError['lecCode'];
   const known = code in ERROR_HTTP_STATUS ? code : 'E-1102';
+  const retryRaw = typeof b.retry_after_s === 'number' ? b.retry_after_s : b.retry_after_sec;
   const retry =
-    typeof b.retry_after_s === 'number' && Number.isFinite(b.retry_after_s) && b.retry_after_s > 0
-      ? { retryAfterSeconds: b.retry_after_s }
+    typeof retryRaw === 'number' && Number.isFinite(retryRaw) && retryRaw > 0
+      ? { retryAfterSeconds: retryRaw }
       : {};
   // Preserve an explicit DO HTTP status (e.g. 422 INPUT_OWNER_MISMATCH / 403 MINT_NOT_ALLOWED).
   const statusOverride = r.status >= 400 && r.status <= 599 ? r.status : undefined;

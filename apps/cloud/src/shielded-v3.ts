@@ -1109,6 +1109,21 @@ const LECMA1_HEADER_BYTES = 58;
 const LECMA1_SIG_BYTES = 64;
 const LECMA1_TRAILER_BYTES = 4;
 
+/**
+ * Phase 16C (D-4) — a `TRANSFER_OWNER new_owner_pk` must be a usable Ed25519 public key:
+ * exactly 32 bytes, not all-zero, and a canonical compressed-point encoding (masked
+ * y < 2^255 − 19). Burning mint authority permanently is only `RENOUNCE_MINT`.
+ */
+function isValidNewOwnerPk(pk: Uint8Array): boolean {
+  if (pk.length !== 32) return false;
+  if (pk.every((b) => b === 0)) return false;
+  const enc = pk.slice();
+  enc[31] = enc[31]! & 0x7f;
+  let v = 0n;
+  for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(enc[i]!);
+  return v < (1n << 255n) - 19n;
+}
+
 export function parseLecma1(bytes: Uint8Array): ParsedLecma1 {
   if (!(bytes instanceof Uint8Array)) throw new LecError('E-1103', 'LECMA1_WIRE: tx must be bytes');
   if (bytes.length > LECMA1_MAX_BYTES) {
@@ -1241,6 +1256,15 @@ export function parseLecma1(bytes: Uint8Array): ParsedLecma1 {
     cursor += 32;
     const newOwnerPk = bytes.slice(cursor, cursor + 32);
     cursor += 32;
+    // Phase 16C (D-4): an all-zero (or non-canonical) `new_owner_pk` would make the
+    // asset impossible to renounce forever (`mint_authority_pk` = 64 zero hex,
+    // `mint_enabled` stays true). Burning mint authority must be explicit `RENOUNCE_MINT`.
+    if (!isValidNewOwnerPk(newOwnerPk)) {
+      throw new LecError(
+        'E-1103',
+        'INVALID_OWNER_KEY: TRANSFER_OWNER new_owner_pk must be a non-zero canonical Ed25519 public key — use RENOUNCE_MINT to burn mint authority permanently',
+      );
+    }
     body = { assetId, newOwnerPk };
   }
   if (cursor !== bodyEnd) {

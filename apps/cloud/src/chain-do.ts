@@ -62,7 +62,7 @@ import {
   type TipResponse,
   type WatchdogView,
 } from './types';
-import { sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
+import { hmacSha256, sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
 import { cborDecode, cborEncode, type CborValue } from './cbor';
 import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
 import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, secondsToUtcMidnight, utcDay } from './quota-lease';
@@ -395,6 +395,8 @@ export interface ChainDoEnv {
   SHIELDED_ONLY_HEIGHT?: string;
   /** Phase 14C — block-level MASP v3 proof budget (default `2` from `MAX_MASP_PROOFS_PER_BLOCK`). */
   MASP_BLOCK_VERIFY_BUDGET_MS?: string;
+  /** Phase 16C — separate secret for the faucet voucher IP HMAC (NEVER `FAUCET_SIGNING_KEY`). */
+  FAUCET_RATE_SECRET?: string;
 }
 
 // ───────────────────────────── Schema (§5.1) ─────────────────────────────
@@ -511,6 +513,20 @@ export const MASP_SCHEMA_STATEMENTS: readonly string[] = [
     ref TEXT NOT NULL,
     expires_at INTEGER NOT NULL
   ) WITHOUT ROWID`,
+  // Phase 16C (C-1) — off-chain faucet voucher issuance ledger: enforces the global
+  // UTC daily cap and the per-IP-HMAC daily cap atomically inside the ChainDO. Stores
+  // only `HMAC-SHA256(FAUCET_RATE_SECRET, "LEC_FAUCET_RL_V1\0" || day_utc || ":" || ip)`
+  // (never the raw IP address); `day_utc` inside the HMAC gives rolling daily anonymity.
+  // Bounded: rows of earlier UTC days are deleted on every reservation. Never rolled
+  // back by chain reorgs (issuance is off-chain).
+  `CREATE TABLE IF NOT EXISTS faucet_voucher_issuance (
+    voucher_id TEXT PRIMARY KEY CHECK(length(voucher_id) BETWEEN 1 AND 32),
+    day_utc TEXT NOT NULL CHECK(length(day_utc) = 10),
+    ip_hmac TEXT NOT NULL CHECK(length(ip_hmac) = 64),
+    issued_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS faucet_voucher_issuance_day_ip ON faucet_voucher_issuance(day_utc, ip_hmac)`,
+  `CREATE INDEX IF NOT EXISTS faucet_voucher_issuance_at ON faucet_voucher_issuance(issued_at)`,
 ];
 
 export const CHAIN_SCHEMA_STATEMENTS: readonly string[] = [
@@ -2056,6 +2072,128 @@ export class ChainDO {
     };
   }
 
+  /**
+   * Phase 16C (C-1, team consensus @jack #822 / @sucuk #823 / @bob #825) — atomic
+   * faucet voucher issuance decision in one ChainDO RPC (`/internal/faucet-voucher-issue`).
+   *
+   * Enforces inside ONE `transactionSync`:
+   *  - `ip_hmac = HMAC-SHA256(FAUCET_RATE_SECRET, "LEC_FAUCET_RL_V1\0" || day_utc || ":" || ip)`
+   *    (separate secret from `FAUCET_SIGNING_KEY`; `day_utc` inside the HMAC gives rolling
+   *    daily anonymity and ZERO raw IP is ever stored);
+   *  - per-`ip_hmac` daily cap (`ipPerDay`) AND global UTC daily cap (`globalPerDay`),
+   *    fail-closed `429 E-1109` with `retryAfterSeconds` (→ `Retry-After` header +
+   *    `retry_after_sec` in JSON);
+   *  - bounded table: rows of earlier UTC days are deleted on every issuance.
+   *
+   * Also returns the chain's `genesis_hash` and `tip_height` so the edge signs the voucher
+   * from THIS single RPC (no separate `/internal/finality-state` + `/internal/cutover` hops).
+   */
+  issueFaucetVoucher(args: {
+    voucherId: string;
+    ip: string;
+    nowSec?: number;
+    ipPerDay: number;
+    globalPerDay: number;
+  }): {
+    ok: true;
+    voucher_id: string;
+    day_utc: string;
+    issued_today: number;
+    global_limit: number;
+    remaining_today: number;
+    ip_issued_today: number;
+    ip_limit: number;
+    genesis_hash: string;
+    tip_height: number;
+  } {
+    const voucherId = String(args.voucherId ?? '');
+    if (!/^\d{1,24}$/.test(voucherId)) {
+      throw new LecError('E-1103', 'FAUCET_VOUCHER_ID_INVALID: voucher_id must be a decimal string');
+    }
+    const ip = String(args.ip ?? '').trim().toLowerCase().slice(0, 128) || 'unknown';
+    const ipPerDay = Number(args.ipPerDay);
+    const globalPerDay = Number(args.globalPerDay);
+    if (!Number.isSafeInteger(ipPerDay) || ipPerDay < 0 || !Number.isSafeInteger(globalPerDay) || globalPerDay < 0) {
+      throw new LecError('E-1103', 'FAUCET_VOUCHER_CAP_INVALID: caps must be non-negative integers');
+    }
+    const rateSecret = this.env.FAUCET_RATE_SECRET?.trim();
+    if (!rateSecret) {
+      throw new LecError(
+        'E-1107',
+        'FAUCET_RATE_SECRET_UNCONFIGURED: faucet voucher rate limiting requires a separate FAUCET_RATE_SECRET secret',
+      );
+    }
+    if (this.env.FAUCET_SIGNING_KEY && rateSecret === this.env.FAUCET_SIGNING_KEY.trim()) {
+      throw new LecError(
+        'E-1107',
+        'FAUCET_RATE_SECRET_INVALID: FAUCET_RATE_SECRET must be a separate secret from FAUCET_SIGNING_KEY (domain separation)',
+      );
+    }
+    const now = args.nowSec ?? this.nowSec();
+    const day = utcDay(now);
+    // Rolling daily anonymity: day_utc is part of the HMAC input, so an IP maps to a
+    // different 32-byte bucket key each UTC day and cannot be correlated across days.
+    const ipHmac = toHex(
+      hmacSha256(
+        utf8Encode(rateSecret),
+        utf8Encode(`LEC_FAUCET_RL_V1\0${day}:${ip}`),
+      ),
+    );
+    const retry = Math.max(1, secondsToUtcMidnight(now));
+    return this.ctx.storage.transactionSync(() => {
+      // Old-day cleanup keeps the table bounded (only today's rows remain).
+      this.sql.exec(`DELETE FROM faucet_voucher_issuance WHERE day_utc <> ?1`, day);
+      const globalRow = queryOne<{ c: number }>(
+        this.sql,
+        `SELECT COUNT(*) AS c FROM faucet_voucher_issuance WHERE day_utc = ?1`,
+        day,
+      );
+      const issuedToday = Number(globalRow?.c ?? 0);
+      if (issuedToday >= globalPerDay) {
+        throw new LecError(
+          'E-1109',
+          `FAUCET_VOUCHER_GLOBAL_CAP: ${globalPerDay} vouchers/day reached; retry after ${retry}s`,
+          { httpStatus: 429, retryAfterSeconds: retry },
+        );
+      }
+      const ipRow = queryOne<{ c: number }>(
+        this.sql,
+        `SELECT COUNT(*) AS c FROM faucet_voucher_issuance WHERE day_utc = ?1 AND ip_hmac = ?2`,
+        day,
+        ipHmac,
+      );
+      const ipIssued = Number(ipRow?.c ?? 0);
+      if (ipIssued >= ipPerDay) {
+        throw new LecError(
+          'E-1109',
+          `FAUCET_VOUCHER_IP_CAP: ${ipPerDay} vouchers/IP/day reached; retry after ${retry}s`,
+          { httpStatus: 429, retryAfterSeconds: retry },
+        );
+      }
+      this.sql.exec(
+        `INSERT INTO faucet_voucher_issuance (voucher_id, day_utc, ip_hmac, issued_at) VALUES (?1, ?2, ?3, ?4)`,
+        voucherId,
+        day,
+        ipHmac,
+        now,
+      );
+      this.dataWrites += 2;
+      const meta = this.readMeta();
+      return {
+        ok: true as const,
+        voucher_id: voucherId,
+        day_utc: day,
+        issued_today: issuedToday + 1,
+        global_limit: globalPerDay,
+        remaining_today: Math.max(0, globalPerDay - issuedToday - 1),
+        ip_issued_today: ipIssued + 1,
+        ip_limit: ipPerDay,
+        genesis_hash: meta.genesis_hash,
+        tip_height: meta.tip_height,
+      };
+    });
+  }
+
   /** Σ LEC minted through MASP v3 (`LECM3` faucet vouchers + `LECMA1` create-mint). */
   maspMintLem(): bigint {
     const row = queryOne<{ t: number | null }>(
@@ -2428,7 +2566,7 @@ export class ChainDO {
           if (!ic) {
             throw new LecError(
               'E-1103',
-              `ICON_NOT_UPLOADED: icon_sha256 ${val.iconSha256Hex.slice(0, 16)}… has not been uploaded via POST /v1/masp/icon`,
+              `ICON_NOT_UPLOADED: icon_sha256 ${val.iconSha256Hex.slice(0, 16)}… has not been uploaded via POST /v1/tokens/icon`,
             );
           }
         }
@@ -3026,6 +3164,14 @@ export class ChainDO {
           dropPending(m.txidHex, []);
         } else if (lm.op === LECMA1_OP_TRANSFER_OWNER) {
           const b = lm.body as { assetId: Uint8Array; newOwnerPk: Uint8Array };
+          // Phase 16C (D-4) — defense-in-depth: `parseLecma1` already rejects an all-zero
+          // new owner; re-check here so a zero key can never reach `masp_assets`.
+          if (b.newOwnerPk.length !== 32 || b.newOwnerPk.every((x) => x === 0)) {
+            throw new LecError(
+              'E-1103',
+              'INVALID_OWNER_KEY: TRANSFER_OWNER new_owner_pk must not be all-zero — use RENOUNCE_MINT to burn mint authority permanently',
+            );
+          }
           this.sql.exec(
             `UPDATE masp_assets SET mint_authority_pk = ?1 WHERE asset_id_hex = ?2`,
             toHex(b.newOwnerPk),
@@ -5344,9 +5490,10 @@ export class ChainDO {
     const count = (where = '1=1'): number =>
       Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM ${where}`)?.c ?? 0);
     const includable = this.getPendingShieldedHex(now);
-    // Also runs the stale-MASP eviction pass, so `masp_pending_count` below counts
-    // the post-eviction queue (never rows that can no longer be included).
-    const maspIncludable = this.getPendingMaspHex(now);
+    // Phase 16C (C-6) — PUBLIC GET status is strictly read-only: `readOnly: true`
+    // makes the MASP pending scan skip every eviction (a read must never write).
+    // Eviction runs on `/v1/work`, `submitMaspItem` and `admitBlock` only.
+    const maspIncludable = this.getPendingMaspHex(now, MAX_MASP_PROOFS_PER_BLOCK, { readOnly: true });
     const lastRow = queryOne<{ h: number | null }>(this.sql, `SELECT MAX(height) AS h FROM shielded_txs`);
     const blockRow = queryOne<{ c: number }>(this.sql, `SELECT COUNT(DISTINCT height) AS c FROM shielded_txs`);
     const ts = this.turnstileView();
@@ -5420,7 +5567,12 @@ export class ChainDO {
       shielded_only_active: this.isShieldedOnlyActive(),
       burned_public_supply_lem: this.burnedPublicSupplyLem().toString(),
       active_public_supply_lem: this.activePublicSupplyLem().toString(),
-      masp_lec_pool_lem: this.maspLecPoolLem().toString(),
+      // Phase 16C (D-2) — transparent Shielded-Only supply accounting:
+      //  - `shielded_pool_supply_lem` (kept backward-compatible) = legacy v1/v2 pool;
+      //  - `masp_lec_pool_lem` = MASP v3 net contribution (mints − burns, can be negative);
+      //  - `total_shielded_lec_lem` = legacy pool + MASP net = honest MASP-inclusive total.
+      masp_lec_pool_lem: (this.maspMintLem() - this.maspBurnLem()).toString(),
+      total_shielded_lec_lem: (this.shieldedPoolSupplyLem() + this.maspMintLem() - this.maspBurnLem()).toString(),
       masp_asset_count: this.maspAssetCount(),
       masp_pending_count: count(`masp_pending WHERE verified = 1`),
       masp_pending_includable: maspIncludable.length,
@@ -6049,7 +6201,11 @@ export class ChainDO {
    * Rows whose rejection is transient (`reserved by a pending transaction` / pool
    * underflow that a pending mint can top up) stay queued untouched.
    */
-  getPendingMaspHex(nowSec?: number, limit = MAX_MASP_PROOFS_PER_BLOCK): string[] {
+  getPendingMaspHex(
+    nowSec?: number,
+    limit = MAX_MASP_PROOFS_PER_BLOCK,
+    opts: { readOnly?: boolean } = {},
+  ): string[] {
     const now = nowSec ?? this.nowSec();
     const meta = this.readMeta();
     const nextHeight = meta.tip_height + 1;
@@ -6057,7 +6213,8 @@ export class ChainDO {
     const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
     // The verified queue is capped at 256 rows (`submitMaspItem`) — one bounded scan
     // walks past any stale prefix until enough includable items are found (or the queue
-    // is exhausted) while evicting hard-invalid rows on the way.
+    // is exhausted) while evicting hard-invalid rows on the way. Phase 16C: `readOnly`
+    // skips every eviction (used by the public GET status view — a read must not write).
     const rows = queryAll<{ txid_hex: string; raw: unknown }>(
       this.sql,
       `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT 256`,
@@ -6071,18 +6228,18 @@ export class ChainDO {
       const rowTxidHex = String(r.txid_hex).toLowerCase();
       const raw = toBytes(r.raw);
       if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) {
-        this.evictMaspPendingRow(rowTxidHex);
+        if (!opts.readOnly) this.evictMaspPendingRow(rowTxidHex);
         continue;
       }
       let item: ParsedMaspItem;
       try {
         item = this.parseMaspItem(raw, { atHeight: nextHeight, now });
       } catch (err) {
-        if (!isTransientMaspPendingError(err)) this.evictMaspPendingRow(rowTxidHex);
+        if (!opts.readOnly && !isTransientMaspPendingError(err)) this.evictMaspPendingRow(rowTxidHex);
         continue;
       }
       if (item.txidHex !== rowTxidHex) {
-        this.evictMaspPendingRow(rowTxidHex);
+        if (!opts.readOnly) this.evictMaspPendingRow(rowTxidHex);
         continue;
       }
       // Phase 14F — never offer a combination whose Groth16 proof weight exceeds the
@@ -6096,7 +6253,7 @@ export class ChainDO {
           item.txidHex,
         )
       ) {
-        this.evictMaspPendingRow(item.txidHex);
+        if (!opts.readOnly) this.evictMaspPendingRow(item.txidHex);
         continue;
       }
       const { nfs, cms } = this.maspItemNullifiersAndCms(item);
@@ -8055,11 +8212,40 @@ export class ChainDO {
           mintBytes.push(rawMint);
         }
       }
+      // Phase 16C (D-1) — `SHIELDED_ONLY_HEIGHT` cutover guard inside `syncBranch`,
+      // mirroring `admitBlock` (`E-1123 LEGACY_SOURCE_FORBIDDEN`): no peer branch may
+      // smuggle legacy bundles / public txs / shielded bundles / shielded mints at or
+      // above the immutable cutover height.
+      const branchBlockHeight = i + 1;
+      const cutoverHeight = this.shieldedOnlyHeight();
+      const hasLegacySections =
+        bundleBytes.length > 0 ||
+        publicBytes.length > 0 ||
+        shieldedBytes.length > 0 ||
+        mintBytes.length > 0;
+      if (cutoverHeight > 0 && branchBlockHeight >= cutoverHeight) {
+        if (hasLegacySections) {
+          throw new LecError(
+            'E-1123',
+            `LEGACY_SOURCE_FORBIDDEN: branch block ${branchBlockHeight} >= SHIELDED_ONLY_HEIGHT ${cutoverHeight} carries legacy sections`,
+            { httpStatus: 410 },
+          );
+        }
+      }
       // Canonical body commitment over the complete branch body (wire order).
       // Phase 14C — MASP v3 branch blocks (`LECBLK5`) are not simulated in the peer-branch
       // dry-run in this wave: fail closed instead of silently dropping items.
       const rawMaspIn = (item as { masp_items?: unknown }).masp_items;
       if (rawMaspIn !== undefined && (!Array.isArray(rawMaspIn) || rawMaspIn.length > 0)) {
+        if (cutoverHeight > 0 && branchBlockHeight >= cutoverHeight) {
+          // A branch crossing `SHIELDED_ONLY_HEIGHT` with real post-cutover MASP v3 items
+          // cannot be validated/applied by `syncBranch`: refuse explicitly (fail closed).
+          throw new LecError(
+            'E-1116',
+            `SHIELDED_ONLY_CHAIN: branch block ${branchBlockHeight} >= SHIELDED_ONLY_HEIGHT ${cutoverHeight} carries MASP v3 items (LECBLK5) — peer-branch sync for v3 items is disabled; fail closed, use POST /v1/block`,
+            { httpStatus: 410 },
+          );
+        }
         throw new LecError(
           'E-1103',
           `SYNC_BRANCH: branch block ${i + 1} carries MASP v3 items (LECBLK5) — peer-branch sync for v3 items is not enabled in Phase 14C; use POST /v1/block`,
@@ -8449,6 +8635,22 @@ export class ChainDO {
       const raw = branchBytes[i - 1]!;
       const hashHex = branchHashes[i - 1]!;
       const prevHashHex = toHex(h.prevHash);
+      // Phase 16C (D-1) — defense-in-depth cutover ban in the dry-run (mirrors the
+      // parse-loop guard and `admitBlock`): no legacy section at/above `H`.
+      if (this.isShieldedOnlyNextHeight(i)) {
+        const legacyCount =
+          branchBundleBytes[i - 1]!.length +
+          branchPublicBytes[i - 1]!.length +
+          branchShieldedBytes[i - 1]!.length +
+          branchMintBytes[i - 1]!.length;
+        if (legacyCount > 0) {
+          throw new LecError(
+            'E-1123',
+            `LEGACY_SOURCE_FORBIDDEN: branch block ${i} >= SHIELDED_ONLY_HEIGHT ${this.shieldedOnlyHeight()} carries legacy sections`,
+            { httpStatus: 410 },
+          );
+        }
+      }
       if (prevHashHex !== simMeta.tip_hash.toLowerCase()) {
         throw new LecError('E-1105', `BAD_PARENT: branch block ${i} prev_hash does not match simulated parent ${simMeta.tip_hash.slice(0, 16)}…`);
       }
@@ -10753,6 +10955,27 @@ export class ChainDO {
         const limitRaw = Number(url.searchParams.get('limit') ?? String(SHIELDED_LEAVES_DEFAULT_LIMIT));
         return jsonResponse(this.getNctLeavesPage(fromRaw, limitRaw));
       }
+      // Phase 16C (C-1) — atomic faucet voucher issuance (HMAC IP bucket + global UTC
+      // daily cap + genesis/tip snapshot in ONE Durable Object RPC).
+      if (request.method === 'POST' && path === '/internal/faucet-voucher-issue') {
+        const body = (await request.json()) as {
+          voucher_id?: unknown;
+          ip?: unknown;
+          nowSec?: unknown;
+          ip_per_day?: unknown;
+          global_per_day?: unknown;
+        };
+        return jsonResponse(
+          this.issueFaucetVoucher({
+            voucherId: String(body.voucher_id ?? ''),
+            ip: String(body.ip ?? ''),
+            nowSec: typeof body.nowSec === 'number' && Number.isFinite(body.nowSec) ? body.nowSec : undefined,
+            ipPerDay: Number(body.ip_per_day),
+            globalPerDay: Number(body.global_per_day),
+          }),
+          200,
+        );
+      }
       if (request.method === 'POST' && path === '/internal/faucet/shielded') {
         if (
           !isFaucetEnabled({
@@ -11569,7 +11792,11 @@ export class ChainDO {
     } catch (err) {
       if (err instanceof LecError) {
         const body = err.toBody() as unknown as Record<string, unknown>;
-        if (err.retryAfterSeconds !== undefined) body.retry_after_s = Math.max(1, Math.ceil(err.retryAfterSeconds));
+        if (err.retryAfterSeconds !== undefined) {
+          const retrySec = Math.max(1, Math.ceil(err.retryAfterSeconds));
+          body.retry_after_s = retrySec;
+          body.retry_after_sec = retrySec;
+        }
         return jsonResponse(body, err.httpStatus);
       }
       const msg = err instanceof Error ? err.message : String(err);

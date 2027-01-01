@@ -12,10 +12,12 @@
  *                  with ±20% jitter, `limit/shed ≥ 85%` ⇒ failover or stop) and
  *                  `X-LEC-Genesis` consistency
  *   GET /v1/pow  → LWMA window + `expected_target`
+ *   GET /v1/work → Phase 16D: best-effort `pending.masp_hex` (MASP v3 items); when present
+ *                  the block is encoded as `LECBLK5` (≤ 2 items), otherwise empty `LECBLK1`
  *   solve `pow_hash = BLAKE3_256("LEC_LPOW_V1" || genesis || chain_id || header[0..308]
  *         || nonce) < target << 192` locally (client-side only — nothing is mined on
  *         the Worker)
- *   POST /v1/block with the canonical `LECBLK1` wire (`application/lec-block`)
+ *   POST /v1/block with the canonical `LECBLK1` / `LECBLK5` wire (`application/lec-block`)
  *
  * **Security rules baked in:**
  * - Only `https://` node URLs (plus `http://127.0.0.1|localhost` only with
@@ -220,6 +222,45 @@ export interface ByocMinerOptions {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
+/** Phase 16D — deterministic `X-LEC-Miner-Id` (32 hex chars) for GET /v1/work. */
+export function minerIdForAddress(address: string): string {
+  return toHex(sha256(utf8Encode(`LEC_BYOC_MINER_ID:${address}`))).slice(0, 32);
+}
+
+/** Phase 16D — validated `pending.masp_hex` from GET /v1/work (never silently dropped). */
+export interface PendingMaspParse {
+  ok: boolean;
+  items: Uint8Array[];
+  reason?: string;
+}
+
+export function parsePendingMaspHex(pending: unknown): PendingMaspParse {
+  if (pending === null || typeof pending !== 'object' || Array.isArray(pending)) {
+    return { ok: false, items: [], reason: 'pending_not_object' };
+  }
+  const arr = (pending as Record<string, unknown>).masp_hex;
+  if (arr === undefined) return { ok: true, items: [] };
+  if (!Array.isArray(arr)) return { ok: false, items: [], reason: 'masp_hex_not_array' };
+  if (arr.length === 0) return { ok: true, items: [] };
+  if (arr.length > 2) return { ok: false, items: [], reason: 'too_many_masp_items' };
+  const items: Uint8Array[] = [];
+  for (const raw of arr) {
+    if (typeof raw !== 'string' || raw.length < 2 || raw.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(raw)) {
+      return { ok: false, items: [], reason: 'invalid_masp_hex' };
+    }
+    if (raw.length / 2 > 4096) return { ok: false, items: [], reason: 'masp_item_too_large' };
+    const bytes = fromHex(raw);
+    const m5 = bytes.length >= 5 ? String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!, bytes[4]!) : '';
+    const m6 =
+      bytes.length >= 6 ? String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!, bytes[4]!, bytes[5]!) : '';
+    if (m5 !== 'LECS3' && m5 !== 'LECM3' && m6 !== 'LECMA1') {
+      return { ok: false, items: [], reason: 'unknown_masp_magic' };
+    }
+    items.push(bytes);
+  }
+  return { ok: true, items };
+}
+
 function assertHex64(v: unknown, label: string): string {
   if (typeof v !== 'string' || !HEX64.test(v.toLowerCase())) {
     throw new MinerError('BAD_NODE_RESPONSE', `${label} must be 64-char hex`);
@@ -269,6 +310,48 @@ export class ByocMiner {
 
   get currentNode(): string {
     return this.opts.nodes[this.nodeIndex]!;
+  }
+
+  /**
+   * Phase 16D — best-effort GET /v1/work for `pending.masp_hex` (LECBLK5). A 429/503,
+   * network error or tip race must never block mining: log the reason and fall back to
+   * an empty LECBLK1 block (the edge EMPTY_BLOCK_GUARD protects the chain). Malformed
+   * pending items are rejected fail-closed and logged — never silently dropped.
+   */
+  private async fetchPendingMaspItems(expectedHash: string, expectedHeight: number): Promise<Uint8Array[]> {
+    const address = this.opts.address ?? 'byoc-miner';
+    const minerId = minerIdForAddress(address);
+    let out: { res: Response; body: unknown };
+    try {
+      out = await this.requestJson(this.currentNode, '/v1/work', {
+        headers: { 'X-LEC-Miner-Id': minerId },
+      });
+    } catch {
+      this.log('pending: GET /v1/work unavailable (network) — mining without pending MASP items');
+      return [];
+    }
+    if (out.res.status !== 200 || !out.body || typeof out.body !== 'object') {
+      const retry = out.res.headers.get('retry-after');
+      this.log(
+        `pending: GET /v1/work returned HTTP ${out.res.status}${retry ? ` (retry-after ${retry}s)` : ''} — mining without pending MASP items`,
+      );
+      return [];
+    }
+    const body = out.body as { hash?: unknown; next_height?: unknown; pending?: unknown };
+    if (
+      typeof body.hash !== 'string' ||
+      body.hash.toLowerCase() !== expectedHash.toLowerCase() ||
+      body.next_height !== expectedHeight
+    ) {
+      this.log('pending: GET /v1/work tip moved between reads — ignoring pending MASP items this round');
+      return [];
+    }
+    const parsed = parsePendingMaspHex(body.pending);
+    if (!parsed.ok) {
+      this.log(`pending: GET /v1/work pending.masp_hex rejected (${parsed.reason}) — mining without pending MASP items`);
+      return [];
+    }
+    return parsed.items;
   }
 
   private checkAborted(): void {
@@ -509,6 +592,9 @@ export class ByocMiner {
         throw new MinerError('CHAIN_MISMATCH', '/v1/pow chain_id does not match preflight');
       }
 
+      // Phase 16D — pending MASP v3 items for a LECBLK5 block (best-effort; see method).
+      const pendingMasp = await this.fetchPendingMaspItems(pow.hash, pow.next_height);
+
       const nowSec = this.nowFn();
       const parentTs = BigInt(tip.timestamp);
       const timestamp = BigInt(Math.max(nowSec, tip.timestamp + 1));
@@ -562,7 +648,17 @@ export class ByocMiner {
       }
       const solveMs = Date.now() - solveStart;
       const minedHeader: LightPowHeader = { ...header, nonce: solved.nonce };
-      const wire = encodeBlockWire(minedHeader, []);
+      let wire: Uint8Array;
+      try {
+        wire =
+          pendingMasp.length > 0
+            ? encodeBlockWire(minedHeader, [], [], [], [], pendingMasp)
+            : encodeBlockWire(minedHeader, []);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`pending: LECBLK5 encoding rejected (${msg}) — refreshing work instead of dropping pending items`);
+        continue;
+      }
       this.log(
         `solved block height=${header.height.toString()} target=${header.target.toString()} ` +
           `nonce=${solved.nonce.toString()} attempts=${solved.iterations} ms=${solveMs} hash=${solved.hashHex}`,
@@ -709,7 +805,7 @@ Options:
   --help                     show this help
 
 This miner holds NO database URL, NO admin and NO service-role key; it only talks
-to the node's public /health, /v1/tip, /v1/pow and /v1/block endpoints.
+to the node's public /health, /v1/tip, /v1/pow, /v1/work and /v1/block endpoints.
 `;
 
 export function parseCliArgs(argv: readonly string[]): CliArgs {

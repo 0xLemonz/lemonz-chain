@@ -167,6 +167,8 @@ async function makeNode(overrides: Partial<WorkerEnv> = {}, doOverrides: Partial
       NETWORK_ID: '1',
       TESTNET_FAUCET_ENABLED: '1',
       FAUCET_SIGNING_KEY: FAUCET_SEED_HEX,
+      // Phase 16C — separate rate-limit secret required for POST /v1/faucet/voucher.
+      FAUCET_RATE_SECRET: '33'.repeat(32),
       ...doOverrides,
     },
     NOW,

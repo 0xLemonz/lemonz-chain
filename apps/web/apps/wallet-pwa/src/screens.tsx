@@ -1792,8 +1792,11 @@ export function ShieldedSendCard({
   const isLec = selected.assetIdHex === LEC_ASSET_ID_HEX;
   const amountLem = isLec ? parseShieldedAmountLem(f.amountText) : parseAssetUnits(f.amountText, selected.decimals);
   const recipientTrim = f.recipient.trim();
-  const recipientFr = recipientTrim && !/^zu(ot)?1/i.test(recipientTrim) ? leHexToFrCanonical(recipientTrim.toLowerCase()) : null;
-  const recipientAddrLike = /^zu(ot)?1[a-z0-9]{20,}$/i.test(recipientTrim);
+  // Phase 14F (F-W-1) — accept BOTH v2 shielded address forms: static `zu21…` and one-time `zuot1…`
+  // (legacy Halo2 `zut1…`/`zu1…` stay rejected here, matching the message below).
+  const recipientShieldedPrefix = /^(zu21|zuot1)/i.test(recipientTrim);
+  const recipientFr = recipientTrim && !recipientShieldedPrefix ? leHexToFrCanonical(recipientTrim.toLowerCase()) : null;
+  const recipientAddrLike = /^(zu21|zuot1)[a-z0-9]{20,}$/i.test(recipientTrim);
   const recipientValid = recipientAddrLike || (recipientFr !== null && recipientFr > 0n);
   const sendBusy = f.sendBusy === true || isShieldedSendBusyPhase(f.sendState.phase);
   const canSend =

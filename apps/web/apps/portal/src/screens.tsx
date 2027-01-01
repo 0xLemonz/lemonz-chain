@@ -301,6 +301,22 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
 // Network parameters
 // ---------------------------------------------------------------------------------------------
 
+/** Phase 14B — pinned MASP v3 parameters (mirror of
+ * `crates/lec-groth16-shielded/fixtures/manifest_v3.json` and `GET /v1/shielded/v3/params`).
+ * Shown as static network parameters — zero extra network requests. */
+export const MASP_V3_PINS = {
+  circuitVersion: 3,
+  domainId: 5_505_027,
+  mintDomainId: 5_505_028,
+  vk2V3Sha256: '03d137e3d88bc53eab026e46530b69a521b3db2cc5fa91023a2da6e17e7bf315',
+  vkMintV3Sha256: '66cb9bee914c71a6c1188e8928393caedcc2c543648039d12541c614cd20b30f',
+  gateV3WasmSha256: 'a3d480b3fd524cf507cb8d215afc34376fac91441ac55956a2dbc355b0d860ed',
+  setupLabel: 'single-party testnet setup (NOT mainnet MPC ceremony)',
+  lecs3Bytes: 420,
+  lecm3Bytes: 388,
+  lecma1MaxBytes: 4096,
+} as const;
+
 export function ParametersSection({ lang }: { lang: Lang }) {
   const rows: Array<[string, string, string]> = [
     ['Block time', lang === 'fa' ? 'زمان بلاک' : 'Block time', `${CONSENSUS.blockTimeSeconds} s`],
@@ -321,7 +337,11 @@ export function ParametersSection({ lang }: { lang: Lang }) {
   return (
     <SectionCard
       title={lang === 'fa' ? 'پارامترهای شبکه' : 'Network parameters'}
-      subtitle={lang === 'fa' ? 'مقادیر ثابت اجماع (Consensus v1)' : 'Consensus v1 constants'}
+      subtitle={
+        lang === 'fa'
+          ? 'مقادیر ثابت اجماع (Consensus v1) و پارامترهای MASP v3'
+          : 'Consensus v1 & MASP v3 parameters'
+      }
       testId="parameters-section"
     >
       <div className="hidden overflow-x-auto sm:block">
@@ -355,6 +375,61 @@ export function ParametersSection({ lang }: { lang: Lang }) {
           </div>
         ))}
       </dl>
+      <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3" data-testid="parameters-v3-pins">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-fg">
+            {lang === 'fa' ? 'پین‌های MASP v3 (Shielded-Only)' : 'MASP v3 pins (Shielded-Only)'}
+          </span>
+          <span
+            data-testid="parameters-circuit-version-v3"
+            className="rounded-chip border border-violet/50 bg-violet/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet"
+          >
+            <bdi dir="ltr">circuit_version_v3: {MASP_V3_PINS.circuitVersion}</bdi>
+          </span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-2">
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2">
+            <div className="text-fg3">{lang === 'fa' ? 'دامنهٔ v3 / mint' : 'v3 / mint domain IDs'}</div>
+            <bdi dir="ltr" className="font-mono text-fg" data-testid="parameters-v3-domains">
+              {MASP_V3_PINS.domainId} / {MASP_V3_PINS.mintDomainId}
+            </bdi>
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2">
+            <div className="text-fg3">{lang === 'fa' ? 'باندل‌های سیم v3' : 'v3 wire bundles'}</div>
+            <bdi dir="ltr" className="font-mono text-fg">
+              LECS3 {MASP_V3_PINS.lecs3Bytes} B · LECM3 {MASP_V3_PINS.lecm3Bytes} B · LECMA1 ≤ {MASP_V3_PINS.lecma1MaxBytes} B
+            </bdi>
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2 sm:col-span-2">
+            <div className="text-fg3">vk2_v3_sha256</div>
+            <CopyHash value={MASP_V3_PINS.vk2V3Sha256} lang={lang} testId="parameters-vk2-v3" buttonTestId="parameters-vk2-v3-copy" />
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2">
+            <div className="text-fg3">vk_mint_v3_sha256</div>
+            <CopyHash
+              value={MASP_V3_PINS.vkMintV3Sha256}
+              lang={lang}
+              testId="parameters-vk-mint-v3"
+              buttonTestId="parameters-vk-mint-v3-copy"
+            />
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2">
+            <div className="text-fg3">gate_v3_wasm_sha256</div>
+            <CopyHash
+              value={MASP_V3_PINS.gateV3WasmSha256}
+              lang={lang}
+              testId="parameters-gate-v3"
+              buttonTestId="parameters-gate-v3-copy"
+            />
+          </div>
+          <div className="rounded-field border border-borderSubtle bg-surface1 p-2 sm:col-span-2">
+            <div className="text-fg3">{lang === 'fa' ? 'برچسب راه‌اندازی' : 'setup label'}</div>
+            <bdi dir="ltr" className="font-mono text-fg2">
+              {MASP_V3_PINS.setupLabel}
+            </bdi>
+          </div>
+        </div>
+      </div>
     </SectionCard>
   );
 }

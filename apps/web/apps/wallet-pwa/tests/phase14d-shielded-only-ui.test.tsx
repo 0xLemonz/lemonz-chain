@@ -16,6 +16,8 @@ import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   SHIELDED_LEAF_SOURCES_V3,
+  encodeOneTimeShieldedAddress,
+  encodeStaticShieldedAddress,
   isKnownShieldedLeafSource,
   initWasmFromBytes,
   type LecWasm,
@@ -37,7 +39,7 @@ vi.mock('@lec/core', async (importOriginal) => {
   return { ...actual, loadWasm: () => hoisted.loadWasm!() };
 });
 
-import WalletApp from '../src/App';
+import WalletApp, { sidebarShieldedAddressOf } from '../src/App';
 
 const WALLET_ORIGIN = 'https://lemonz-wallet-3kz.pages.dev';
 const noop = () => {};
@@ -303,6 +305,14 @@ describe('Phase 14D — Wallet UI is Shielded-Only (EN + FA RTL)', () => {
     await vi.waitFor(() => expect((c.querySelector('[data-testid="create-wallet"]') as HTMLButtonElement | null)?.disabled).toBe(false), { timeout: 5000 });
     act(() => (c.querySelector('[data-testid="create-wallet"]') as HTMLButtonElement).click());
     await vi.waitFor(() => expect(c.querySelector('[data-testid="shielded-owner-pk"]')).not.toBeNull(), { timeout: 5000 });
+    // Phase 14F (F-W-1): the sidebar account chip (data-testid="account-address") is the MASP v3
+    // static `zu21…` shielded address — NEVER the legacy Halo2 `zut1…` address (Send rejects it).
+    await vi.waitFor(() => expect(c.querySelector('[data-testid="account-address"]')).not.toBeNull(), { timeout: 5000 });
+    const accountAddress = c.querySelector('[data-testid="account-address"] bdi')?.getAttribute('title') ?? '';
+    expect(accountAddress).toMatch(/^zu21[a-z0-9]{20,}$/);
+    expect(accountAddress).not.toMatch(/^zut1/);
+    expect(accountAddress).not.toContain('zut1');
+    expect(c.querySelector('[data-testid="account-address-copy"]')).not.toBeNull();
     const navText = [...c.querySelectorAll('nav button, nav a, [role="tab"], [data-testid^="nav-"]')].map((n) => n.textContent ?? '').join(' | ');
     expect(navText).not.toMatch(/Bridge/i);
     expect(navText).not.toMatch(/Public/i);
@@ -313,6 +323,46 @@ describe('Phase 14D — Wallet UI is Shielded-Only (EN + FA RTL)', () => {
     expect(c.querySelector('[data-testid="balance-private"]')).not.toBeNull();
     void wasm;
     void bytes;
+  });
+});
+
+describe('Phase 14F (F-W-1) — sidebar account chip is a v2 shielded address (zuot1…/zu21…), never legacy zut1…', () => {
+  // Golden wave9b-shielded-v2 vectors (canonical little-endian Fr / 11-byte diversifier).
+  const OWNER = '94771768cd5542ab6bf691c59b0ad87293cbec2444863c9bc1932b9a9bf58f18';
+  const D_HEX = '0102030405060708090a0b';
+  const PK_D = '12220cd312173ed973ffa6a5dcd4d70e347eac6e0594f670422bb6f1e7cc8526';
+  const STATIC_ADDR = encodeStaticShieldedAddress({ ownerPkHex: OWNER, networkId: 0x54 });
+  const ONETIME_ADDR = encodeOneTimeShieldedAddress({ dHex: D_HEX, pkDHex: PK_D, networkId: 0x54 });
+
+  it('sidebar address prefers the active one-time zuot1…, falls back to static zu21… — never zut1…', () => {
+    expect(STATIC_ADDR.startsWith('zu21')).toBe(true);
+    expect(ONETIME_ADDR.startsWith('zuot1')).toBe(true);
+    const onlyStatic = sidebarShieldedAddressOf({ otAddresses: [], ownerPkHex: OWNER, networkId: 0x54 });
+    expect(onlyStatic).toBe(STATIC_ADDR);
+    expect(onlyStatic).not.toMatch(/^zut1/);
+    const withOt = sidebarShieldedAddressOf({
+      otAddresses: [{ index: 0, d_hex: D_HEX, owner_pk_hex: PK_D, status: 'fresh', created_at: 1 }],
+      ownerPkHex: OWNER,
+      networkId: 0x54,
+    });
+    expect(withOt).toBe(ONETIME_ADDR);
+    expect(withOt).not.toMatch(/^zut1/);
+    // No shielded identity yet ⇒ empty (chip shows "No account yet") — never a legacy address.
+    expect(sidebarShieldedAddressOf({ otAddresses: [], ownerPkHex: null, networkId: 0x54 })).toBe('');
+  });
+
+  it('Send recipient gate accepts zu21… static and zuot1… one-time, rejects legacy zut1…', () => {
+    const legacyZut1 = `zut1${'q'.repeat(40)}`;
+    for (const [addr, ok] of [[STATIC_ADDR, true], [ONETIME_ADDR, true], [legacyZut1, false]] as const) {
+      const html = renderToStaticMarkup(
+        <ShieldedSendCard lang="en" blocked={false} flow={flow({ recipient: addr, notes: [], spendableLem: 0n })} />,
+      );
+      if (ok) {
+        expect(html, addr).not.toContain('data-testid="shielded-send-recipient-error"');
+      } else {
+        expect(html, addr).toContain('data-testid="shielded-send-recipient-error"');
+      }
+    }
   });
 });
 

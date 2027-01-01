@@ -1002,6 +1002,7 @@ export default function App() {
           <NodeStatusCard
             status={nodeStatus}
             health={nodeHealth}
+            shieldedStatus={shieldedStatus}
             errorCode={nodeError}
             load={liveLoadInfo}
             lang={lang}

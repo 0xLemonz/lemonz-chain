@@ -14,6 +14,7 @@ import {
   DexPanel,
   DownloadsSection,
   HeroSection,
+  MASP_V3_PINS,
   ParametersSection,
   PortalStatusCard,
   type DexForm,
@@ -160,6 +161,18 @@ describe('Portal sections', () => {
     // <480px: stacked card list instead of a scrollable table (locked breakpoint rule).
     expect(html).toContain('hidden overflow-x-auto sm:block');
     expect(html).toContain('divide-y divide-borderSubtle/60 sm:hidden');
+    // Phase 14F (O-2): subtitle names MASP v3 and the card shows the pinned v3 hashes/domains.
+    expect(html).toContain('Consensus v1 &amp; MASP v3 parameters');
+    expect(html).not.toContain('Consensus v1 constants');
+    expect(html).toContain('circuit_version_v3: 3');
+    expect(html).toContain('5505027 / 5505028');
+    expect(html).toContain('vk2_v3_sha256');
+    expect(html).toContain('vk_mint_v3_sha256');
+    expect(html).toContain('gate_v3_wasm_sha256');
+    expect(html).toContain(MASP_V3_PINS.vk2V3Sha256);
+    expect(html).toContain(MASP_V3_PINS.vkMintV3Sha256);
+    expect(html).toContain(MASP_V3_PINS.gateV3WasmSha256);
+    expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
   });
 });
 

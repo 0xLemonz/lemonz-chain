@@ -154,12 +154,15 @@ import {
   syncShieldedNotesWithLeaves,
 } from './shielded-witness';
 import {
+  activeOneTimeRecord,
   buildUnshieldPreview,
   decodeUnshieldRecipient,
   defaultUnshieldDeadline,
   generateNewOneTimeAddress,
   markOwnerOneTimeUsed,
+  oneTimeAddressString,
   ownerPkBelongsToWallet,
+  staticShieldedAddress,
   verifyOneTimeRecordDerivation,
 } from './shielded-address';
 import { ShieldedProverClient, proveAndSubmitShielded } from './prover-client';
@@ -173,6 +176,26 @@ import { ProverError, type ProverProgress } from './prover-protocol';
 import { TokensScreen, type TokenSubTab } from './tokens-screens';
 
 export const WALLET_WALLET_URL = '/';
+
+/** Phase 14F (F-W-1) — the sidebar account chip address: the active one-time `zuot1…`
+ * address when the local book has one, else the static `zu21…` address, else `''`.
+ * It NEVER returns the legacy Halo2 `zut1…` address (the Send tab rejects it). */
+export function sidebarShieldedAddressOf(args: {
+  otAddresses: readonly OneTimeAddressRecord[];
+  ownerPkHex: string | null;
+  networkId: number;
+}): string {
+  const activeOt = activeOneTimeRecord(args.otAddresses);
+  if (activeOt) {
+    try {
+      return oneTimeAddressString(activeOt, args.networkId);
+    } catch {
+      /* fall through to the static address */
+    }
+  }
+  return staticShieldedAddress(args.ownerPkHex, args.networkId) ?? '';
+}
+
 const WALLET_VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
 // Wave 5 (Agent #662): real deployed Pages origins (dead *.lemonz.example removed).
 export const WALLET_EXPLORER_URL = WALLET_VITE_ENV.VITE_EXPLORER_URL || 'https://lemonz-explorer-6zt.pages.dev';
@@ -974,9 +997,10 @@ export default function App() {
       return;
     }
     // Recipient: zuot1…/zu2… address → owner_pk, or a 64-hex canonical owner_pk.
+    // Phase 14F (F-W-1) — accept BOTH v2 shielded forms: static `zu21…` and one-time `zuot1…`.
     const rawRecipient = shieldedSendRecipient.trim();
     let recipientHex = rawRecipient.toLowerCase();
-    if (/^zu(ot)?1/i.test(rawRecipient)) {
+    if (/^(zu21|zuot1)/i.test(rawRecipient)) {
       const lower = rawRecipient.toLowerCase();
       let dec = decodeShieldedAddress(lower, networkId);
       if (!dec.ok && dec.reason === 'wrong-network') dec = decodeShieldedAddress(lower, 0x54);
@@ -2792,7 +2816,14 @@ export default function App() {
     { key: 'dex', label: lang === 'fa' ? 'مبدل محرمانه' : 'Shielded Swap', href: `${WALLET_PORTAL_URL}/dex`, icon: 'dex' },
   ];
 
-  const activeAddress = addresses[activeIndex] ?? addresses[0] ?? '';
+  // Phase 14F (F-W-1) — the sidebar account chip shows the active MASP v3 shielded address:
+  // the active one-time `zuot1…` address when one exists, otherwise the static `zu21…` address.
+  // It NEVER shows the legacy Halo2 `zut1…` address (the Send tab rejects it as a recipient).
+  const sidebarShieldedAddress = sidebarShieldedAddressOf({
+    otAddresses,
+    ownerPkHex: shieldedIdentity?.ownerPkHex ?? null,
+    networkId,
+  });
   const networkName = NETWORKS[networkId].name;
   // Before the first sync ever runs there is no scan error to report — neutral idle state.
   const notSyncedYet = progress === null && lastHeight === null && syncErrorCode === null;
@@ -2898,9 +2929,9 @@ export default function App() {
                   {networkName}
                 </StatusPill>
               </div>
-              {activeAddress ? (
+              {sidebarShieldedAddress ? (
                 <CopyHash
-                  value={activeAddress}
+                  value={sidebarShieldedAddress}
                   lang={lang}
                   truncate={{ head: 8, tail: 6 }}
                   testId="account-address"

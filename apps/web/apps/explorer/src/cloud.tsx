@@ -122,6 +122,7 @@ export function isPinMismatch(status: CloudStatusResponse | null, health: CloudH
 export function NodeStatusCard({
   status,
   health,
+  shieldedStatus = null,
   errorCode,
   load,
   lang = 'en',
@@ -130,6 +131,9 @@ export function NodeStatusCard({
 }: {
   status: CloudStatusResponse | null;
   health: CloudHealthResponse | null;
+  /** Phase 14F (F-EX-1) — the 4 Shielded-Only cutover fields live on `/v1/shielded/status`,
+   * not `/v1/status`. Fed from the already-fetched shieldedStatus (null while loading). */
+  shieldedStatus?: ShieldedStatusResponse | null;
   errorCode: string | null;
   load: LoadBadgeInfo | null;
   lang?: Lang;
@@ -149,6 +153,11 @@ export function NodeStatusCard({
   // Breaker-open diagnostics have no DO-only fields: `—` means "degraded/unavailable",
   // never a 404 E-0404 "not found".
   const dash = <UnknownDash badge={degraded ? 'degraded' : undefined} />;
+  // Phase 14F (F-EX-1) — the Shielded-Only LEC tiles read the 4 cutover fields from
+  // `/v1/shielded/status` (already fetched). A legacy/fixture node that echoes them on
+  // `/v1/status` is still honoured as a fallback; while loading, a plain `—` is shown
+  // (NEVER a false `E-0404` chip).
+  const shielded = shieldedStatus ?? status;
   return (
     <StatusCard
       title={lang === 'fa' ? 'وضعیت نود Cloud-LEC (/v1/status)' : 'Cloud-LEC node status (/v1/status)'}
@@ -312,17 +321,39 @@ export function NodeStatusCard({
               <StatTile
                 testId="node-masp-v3-enabled"
                 label="masp_v3_enabled"
-                value={typeof status?.masp_v3_enabled === 'boolean' ? <Mono>{status.masp_v3_enabled ? 'true' : 'false'}</Mono> : dash}
+                value={
+                  typeof shielded?.masp_v3_enabled === 'boolean' ? (
+                    <Mono>{shielded.masp_v3_enabled ? 'true' : 'false'}</Mono>
+                  ) : (
+                    <PlainDash />
+                  )
+                }
               />
               <StatTile
                 testId="node-shielded-only-active"
                 label="shielded_only_active"
-                value={typeof status?.shielded_only_active === 'boolean' ? <Mono>{status.shielded_only_active ? 'active' : 'pre-cutover'}</Mono> : dash}
+                value={
+                  typeof shielded?.shielded_only_active === 'boolean' ? (
+                    <Mono>{shielded.shielded_only_active ? 'active' : 'pre-cutover'}</Mono>
+                  ) : (
+                    <PlainDash />
+                  )
+                }
               />
               <StatTile
                 testId="node-shielded-only-height"
                 label="shielded_only_height"
-                value={typeof status?.shielded_only_height === 'number' ? <Mono>{status.shielded_only_height}</Mono> : dash}
+                value={
+                  typeof shielded?.shielded_only_height === 'number' ? (
+                    shielded.shielded_only_height > 0 ? (
+                      <Mono>{shielded.shielded_only_height}</Mono>
+                    ) : (
+                      <Mono>pre-cutover</Mono>
+                    )
+                  ) : (
+                    <PlainDash />
+                  )
+                }
               />
               <StatTile
                 testId="node-shielded-pool-supply"
@@ -342,7 +373,13 @@ export function NodeStatusCard({
                     ? 'عرضهٔ عمومی سوخته در کات‌اور (تاریخی — هرگز به استخر خصوصی منتقل نشد)'
                     : 'historical pre-cutover burned supply (never swept into the private pool)'
                 }
-                value={lecFromLem(status?.burned_public_supply_lem) !== null ? <Mono>{lecFromLem(status?.burned_public_supply_lem)} LEC</Mono> : dash}
+                value={
+                  lecFromLem(shielded?.burned_public_supply_lem) !== null ? (
+                    <Mono>{lecFromLem(shielded?.burned_public_supply_lem)} LEC</Mono>
+                  ) : (
+                    <PlainDash />
+                  )
+                }
               />
             </div>
           </div>

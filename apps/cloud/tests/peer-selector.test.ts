@@ -52,9 +52,11 @@ describe('peer-selector — header parsing & SSRF/origin guards', () => {
       req: 3,
       solo: 4,
       reset: 123,
-      maxPct: 4,
+      // P0-1: solo stays parsed/exposed but is excluded from maxPct (account-wide load).
+      maxPct: 3,
     });
-    expect(parseQuotaHeader('read=10;write=60;req=5;solo=99;reset=9')?.maxPct).toBe(99);
+    expect(parseQuotaHeader('read=10;write=60;req=5;solo=99;reset=9')?.maxPct).toBe(60);
+    expect(parseQuotaHeader('read=10;write=60;req=5;solo=99;reset=9')?.solo).toBe(99);
     expect(parseQuotaHeader('read=1;write=2;req=3;reset=4')).toBeNull(); // solo missing ⇒ fail-closed
     expect(parseQuotaHeader('read=abc;write=2;req=3;solo=4;reset=5')).toBeNull();
     expect(parseQuotaHeader('read=101;write=2;req=3;solo=4;reset=5')).toBeNull();
@@ -285,7 +287,7 @@ describe('peer-selector — probe contract (redirect/timeout/cap/pins)', () => {
       { headers: okWorkHeaders({ 'x-lec-load': 'limit' }), expectReason: /load_limit/ },
       { headers: { 'x-lec-quota': 'read=1;write=1;req=1;solo=1;reset=9' }, expectReason: /load_limit/ }, // missing load ⇒ fail-closed
       { headers: okWorkHeaders({ 'x-lec-quota': 'read=65;write=1;req=1;solo=1;reset=9' }), expectReason: /load_warn/ },
-      { headers: okWorkHeaders({ 'x-lec-quota': 'read=1;write=1;req=1;solo=65;reset=9' }), expectReason: /load_warn/ },
+      { headers: okWorkHeaders({ 'x-lec-quota': 'read=1;write=1;req=90;solo=1;reset=9' }), expectReason: /load_warn/ },
       { headers: okWorkHeaders({ 'x-lec-quota': 'garbage' }), expectReason: /bad_quota_header/ },
     ];
     for (const c of cases) {
@@ -293,6 +295,35 @@ describe('peer-selector — probe contract (redirect/timeout/cap/pins)', () => {
       const res = await probeWork(card, PINS, MINER_ID, NOW, { fetchImpl });
       expect(res.healthy, JSON.stringify(c)).toBe(false);
       expect(res.reason).toMatch(c.expectReason);
+    }
+  });
+
+  it('P0-1: a high solo budget (solo=65/90) with X-LEC-Load: ok is still healthy; read/req ≥ 65 still warn', async () => {
+    const card = (await signCard({ now: NOW })) as unknown as PeerCard;
+    // The exact regressions that stopped cloud mining at solo ≥ 65%: solo is the share of the
+    // 6,500 req/day SOLO_REQ_CAP, not account-wide load — the server already gates /v1/work.
+    for (const solo of [65, 70, 90, 99]) {
+      const { fetchImpl } = makeFetch(() =>
+        jsonRes(workBody(NOW), { headers: okWorkHeaders({ 'x-lec-quota': `read=4;write=3;req=32;solo=${solo};reset=9` }) }),
+      );
+      const res = await probeWork(card, PINS, MINER_ID, NOW, { fetchImpl });
+      expect(res.healthy, `solo=${solo}`).toBe(true);
+      expect(res.reason, `solo=${solo}`).toBeUndefined();
+      expect(res.load).toBe('ok');
+      // solo stays visible on the parsed quota for observability/UI.
+      expect(res.quota?.solo).toBe(solo);
+      expect(res.maxPct).toBe(32);
+    }
+    // Account-wide read or req ≥ 65 still makes the node unhealthy despite X-LEC-Load: ok.
+    for (const [quota, reason] of [
+      ['read=90;write=3;req=32;solo=10;reset=9', /load_warn/],
+      ['read=4;write=3;req=90;solo=10;reset=9', /load_warn/],
+    ] as const) {
+      const { fetchImpl } = makeFetch(() => jsonRes(workBody(NOW), { headers: okWorkHeaders({ 'x-lec-quota': quota }) }));
+      const res = await probeWork(card, PINS, MINER_ID, NOW, { fetchImpl });
+      expect(res.healthy, quota).toBe(false);
+      expect(res.reason, quota).toMatch(reason);
+      expect(res.maxPct, quota).toBe(90);
     }
   });
 

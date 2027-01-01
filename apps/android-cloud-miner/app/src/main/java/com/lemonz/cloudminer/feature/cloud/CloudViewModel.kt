@@ -28,6 +28,7 @@ import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.core.CloudflareApi
 import com.lemonz.cloudminer.core.DeployContext
 import com.lemonz.cloudminer.core.DeployRecord
+import com.lemonz.cloudminer.core.DeploySeedStore
 import com.lemonz.cloudminer.core.DeployService
 import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.DeployedPins
@@ -106,6 +107,13 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     private val tokenStore = TokenStore(
         box = KeystoreSecretBox(AndroidKeystoreSecretBoxCipher(app)),
         storage = FileSecretStorage(File(app.noBackupFilesDir, TokenStore.DIR_NAME)),
+    )
+    // Phase 25C (P1-2) — encrypted per-deployment seeds so "Rerun deploy" reuses the same
+    // NODE_KEY / NODE_SIGNING_KEY / validator master seed / faucet rate secret / MINER_SEED
+    // / MINER_ID instead of regenerating and overwriting the live Worker's keys.
+    private val seedStore = DeploySeedStore(
+        box = KeystoreSecretBox(AndroidKeystoreSecretBoxCipher(app)),
+        storage = FileSecretStorage(File(app.noBackupFilesDir, DeploySeedStore.DIR_NAME)),
     )
     private val payoutStore = EncryptedConfigStore(app)
     private val stateFile = File(app.filesDir, STATE_FILE_NAME)
@@ -190,7 +198,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     private fun service(): DeployService? {
         return try {
             val bundle = cachedBundle ?: loadBundle().also { cachedBundle = it }
-            DeployService(cf, sb, bundle, transport)
+            DeployService(cf, sb, bundle, transport, seedStore = seedStore)
         } catch (e: kotlin.Exception) {
             val msg = CloudRedactor.redact(e.message ?: "bundle integrity error")
             _ui.value = _ui.value.copy(message = msg)
@@ -789,6 +797,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     /** Revoke & Wipe: wipes ciphertext, Keystore alias and memory, then opens the revoke page. */
     fun revokeAndWipe() {
         tokenStore.wipeAll()
+        seedStore.wipe() // explicit reset ⇒ the next deploy generates fresh seeds
         stopPolling()
         dispatch(CloudEvent.ConfirmWipeAndRevoke(System.currentTimeMillis()), "Token wiped and revoked locally")
         if (machine.revokeRequested) {

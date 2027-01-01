@@ -73,6 +73,13 @@ class DeployService(
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val verifyPollAttempts: Int = 45,
     private val verifyPollIntervalMs: Long = 2_000L,
+    /**
+     * Phase 25C (P1-2) — encrypted store of the seeds generated for a deployment, so a
+     * "Rerun deploy" / resumed run reuses the exact same `NODE_KEY` / `NODE_SIGNING_KEY` /
+     * `BOOTSTRAP_VALIDATOR_MASTER_SEED` / `FAUCET_RATE_SECRET` / `MINER_SECRET_SEED` /
+     * `MINER_ID` instead of rotating them. Null = generate per run (legacy behaviour).
+     */
+    private val seedStore: DeploySeedStore? = null,
 ) {
     fun runAll(
         plan: DeployPlan,
@@ -275,19 +282,38 @@ class DeployService(
     }
 
     /**
-     * Idempotently derives the non-persisted deploy material (32-byte node/miner seeds,
-     * payout hashes, miner id). Safe to call on resume: it only fills missing fields and
-     * re-validates the payout address; a seed is only ever generated before it is sent.
+     * Idempotently derives the deploy material (32-byte node/miner seeds, payout hashes,
+     * miner id). Safe to call on resume: it only fills missing fields and re-validates the
+     * payout address; a seed is only ever generated before it is sent.
+     *
+     * Phase 25C (P1-2) — when a [seedStore] is wired, fields missing on this run are first
+     * filled from the seeds already persisted (encrypted) for this account/deployment, and
+     * only the still-missing ones are generated randomly. Fresh seeds are then sealed into
+     * the store so the next rerun reuses them instead of rotating the Worker's keys.
      */
     private fun ensureBundleDerived(ctx: DeployContext): StepState? {
+        val needsSeeds = (ctx.role.hasNode &&
+            (ctx.nodeSecretSeed == null || ctx.validatorMasterSeed == null || ctx.faucetRateSecret == null)) ||
+            (ctx.role.hasMiner && (ctx.minerSecretSeed == null || ctx.minerId == null))
+        val stored: StoredDeploySeeds? = if (needsSeeds) loadStoredSeeds(ctx) else null
+        var generated = false
         if (ctx.role.hasNode) {
-            if (ctx.nodeSecretSeed == null) ctx.nodeSecretSeed = randomBytes(32)
+            if (ctx.nodeSecretSeed == null) {
+                ctx.nodeSecretSeed = stored?.nodeKeyHex?.let { DeploySeedStore.seedBytes(it) }
+                    ?: randomBytes(32).also { generated = true }
+            }
             // Phase 20 env alignment: the live `lec-edge` node signs 5/7 bootstrap QCs via
             // BOOTSTRAP_VALIDATOR_MASTER_SEED; a one-tap node without it never finalizes
             // (`no_validator_keys`, finalized_height stays 0). FAUCET_RATE_SECRET is the
             // separate HMAC secret the faucet voucher rate-limit requires (E-1107 otherwise).
-            if (ctx.validatorMasterSeed == null) ctx.validatorMasterSeed = randomBytes(32)
-            if (ctx.faucetRateSecret == null) ctx.faucetRateSecret = randomBytes(32)
+            if (ctx.validatorMasterSeed == null) {
+                ctx.validatorMasterSeed = stored?.validatorMasterSeedHex?.let { DeploySeedStore.seedBytes(it) }
+                    ?: randomBytes(32).also { generated = true }
+            }
+            if (ctx.faucetRateSecret == null) {
+                ctx.faucetRateSecret = stored?.faucetRateSecretHex?.let { DeploySeedStore.seedBytes(it) }
+                    ?: randomBytes(32).also { generated = true }
+            }
         }
         if (ctx.role.hasMiner) {
             val address = PayoutAddressRules.sanitize(ctx.payoutAddress?.trim().orEmpty())
@@ -309,10 +335,69 @@ class DeployService(
             if (ctx.minerPk == null) {
                 ctx.minerPk = OneTapBundles.sha256Hex("LEC_BYOC_MINER_PK:$address".toByteArray(Charsets.UTF_8))
             }
-            if (ctx.minerId == null) ctx.minerId = randomHex(8)
-            if (ctx.minerSecretSeed == null) ctx.minerSecretSeed = randomBytes(32)
+            if (ctx.minerId == null) {
+                ctx.minerId = stored?.minerId?.takeIf { DeploySeedStore.hexOf(it, DeploySeedStore.MINER_ID_BYTES) != null }
+                    ?: randomHex(8).also { generated = true }
+            }
+            if (ctx.minerSecretSeed == null) {
+                ctx.minerSecretSeed = stored?.minerSecretSeedHex?.let { DeploySeedStore.seedBytes(it) }
+                    ?: randomBytes(32).also { generated = true }
+            }
         }
+        if (generated) persistDeploySeeds(ctx, stored)
         return null
+    }
+
+    /** Reads the persisted seeds for this account; never fails a deploy on a store error. */
+    private fun loadStoredSeeds(ctx: DeployContext): StoredDeploySeeds? {
+        val store = seedStore ?: return null
+        if (ctx.accountId.isBlank()) return null
+        val stored = try {
+            store.load(ctx.accountId)
+        } catch (_: Exception) {
+            return null
+        }
+        // Guard against a malformed/partial blob: only trust well-formed hex values.
+        if (stored == null) return null
+        return StoredDeploySeeds(
+            nodeKeyHex = stored.nodeKeyHex?.takeIf { DeploySeedStore.hexOf(it, DeploySeedStore.SEED_BYTES) != null },
+            validatorMasterSeedHex = stored.validatorMasterSeedHex?.takeIf {
+                DeploySeedStore.hexOf(it, DeploySeedStore.SEED_BYTES) != null
+            },
+            faucetRateSecretHex = stored.faucetRateSecretHex?.takeIf {
+                DeploySeedStore.hexOf(it, DeploySeedStore.SEED_BYTES) != null
+            },
+            minerSecretSeedHex = stored.minerSecretSeedHex?.takeIf {
+                DeploySeedStore.hexOf(it, DeploySeedStore.SEED_BYTES) != null
+            },
+            minerId = stored.minerId?.takeIf { DeploySeedStore.hexOf(it, DeploySeedStore.MINER_ID_BYTES) != null },
+        ).takeIf { !it.isEmpty() }
+    }
+
+    /** Seals the seeds generated in this run (merged over [existing]) into the seed store. */
+    private fun persistDeploySeeds(ctx: DeployContext, existing: StoredDeploySeeds?) {
+        val store = seedStore ?: return
+        if (ctx.accountId.isBlank()) return
+        val nodeHex = ctx.nodeSecretSeed?.takeIf { ctx.role.hasNode }?.let { Blake3.hex(it) }
+        val validatorHex = ctx.validatorMasterSeed?.takeIf { ctx.role.hasNode }?.let { Blake3.hex(it) }
+        val faucetHex = ctx.faucetRateSecret?.takeIf { ctx.role.hasNode }?.let { Blake3.hex(it) }
+        val minerHex = ctx.minerSecretSeed?.takeIf { ctx.role.hasMiner }?.let { Blake3.hex(it) }
+        val minerId = ctx.minerId?.takeIf { ctx.role.hasMiner && it.isNotBlank() }
+        if (nodeHex == null && minerHex == null) return
+        val merged = StoredDeploySeeds(
+            nodeKeyHex = nodeHex ?: existing?.nodeKeyHex,
+            validatorMasterSeedHex = validatorHex ?: existing?.validatorMasterSeedHex,
+            faucetRateSecretHex = faucetHex ?: existing?.faucetRateSecretHex,
+            minerSecretSeedHex = minerHex ?: existing?.minerSecretSeedHex,
+            minerId = minerId ?: existing?.minerId,
+        )
+        if (merged == existing) return
+        try {
+            store.save(ctx.accountId, merged)
+        } catch (_: Exception) {
+            // Best-effort: seeds already generated for this run are still usable; the next
+            // run regenerates if persistence failed (never fails an in-flight deploy).
+        }
     }
 
     /** Resolves the workers.dev subdomain + script URLs when a resumed run has none yet. */

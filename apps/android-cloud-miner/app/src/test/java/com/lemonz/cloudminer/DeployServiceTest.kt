@@ -11,7 +11,11 @@ import com.lemonz.cloudminer.core.CloudflareApi
 import com.lemonz.cloudminer.core.DeployContext
 import com.lemonz.cloudminer.core.DeployPlan
 import com.lemonz.cloudminer.core.DeployRecord
+import com.lemonz.cloudminer.core.DeploySeedStore
 import com.lemonz.cloudminer.core.DeployService
+import com.lemonz.cloudminer.core.InMemorySecretStorage
+import com.lemonz.cloudminer.core.KeystoreSecretBox
+import com.lemonz.cloudminer.core.StoredDeploySeeds
 import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.JsonVal
 import com.lemonz.cloudminer.core.OnboardingPersisted
@@ -25,6 +29,7 @@ import com.lemonz.cloudminer.core.TokenFingerprint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.SecureRandom
@@ -50,6 +55,9 @@ class DeployServiceTest {
         val sleeps = ArrayList<Long>()
         var createSubdomainCalls = 0
         var migrationRejected = false
+        // Phase 25C (P1-2) — encrypted seed store wired into every harness (own in-memory backing).
+        val seedStorage: InMemorySecretStorage = InMemorySecretStorage()
+        val seedStore = DeploySeedStore(KeystoreSecretBox(FakeGcmCipher()), seedStorage)
         val fake = CloudTestSupport.FakeTransport { call -> route(call) }
         val transport = CloudApiTransport(fake)
         val cf = CloudflareApi(transport, sleep = { sleeps.add(it) }, clock = { 5_000L })
@@ -64,6 +72,7 @@ class DeployServiceTest {
             sleep = { sleeps.add(it) },
             verifyPollAttempts = 2,
             verifyPollIntervalMs = 0L,
+            seedStore = seedStore,
         )
 
         fun callsTo(fragment: String): List<CloudTestSupport.RecordedCall> =
@@ -907,5 +916,131 @@ class DeployServiceTest {
         assertEquals(CloudErrorCodes.E_0703, failed2.code)
         assertTrue(failed2.message.contains("pvk_sha256"))
         assertTrue(failed2.message.contains("circuit_version miner=2 bundle=3"))
+    }
+
+    // ---- Phase 25C (P1-2): Rerun deploy must reuse the persisted seeds, never rotate ----
+
+    private fun secretsText(h: Harness, script: String): Map<String, String> {
+        val call = h.callsTo("/secrets-bulk").last { it.url.contains("/$script/") }
+        val json = CloudTestSupport.parseJsonBody(call) as JsonVal.Obj
+        val secrets = json.fields["secrets"] as JsonVal.Obj
+        return secrets.fields.mapValues { (_, v) -> ((v as JsonVal.Obj).fields["text"] as JsonVal.Str).value }
+    }
+
+    private fun minerIdFromUpload(h: Harness): String? {
+        val upload = h.callsTo("/workers/scripts/lec-cloud-miner")
+            .last { it.method == "PUT" && !it.url.endsWith("/schedules") && !it.url.contains("/subdomain") }
+        return Regex("\"name\":\"MINER_ID\",\"text\":\"([0-9a-f]{16})\"")
+            .find(CloudTestSupport.bodyText(upload))?.groupValues?.get(1)
+    }
+
+    @Test
+    fun firstDeployGeneratesAndPersistsSeedsEncrypted() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.BOTH, ArchiveChoice.PURE_CF)
+        val ctx = h.context(CloudRole.BOTH)
+        assertTrue(runAll(h, plan, ctx).completed)
+        val nodeSecrets = secretsText(h, "lec-node")
+        val minerSecrets = secretsText(h, "lec-cloud-miner")
+        val nodeKey = nodeSecrets["NODE_KEY"]!!
+        assertTrue(Regex("^[0-9a-f]{64}$").matches(nodeKey))
+        assertEquals(nodeKey, nodeSecrets["NODE_SIGNING_KEY"]) // same Ed25519 seed, as before
+        assertNotNull(nodeSecrets["BOOTSTRAP_VALIDATOR_MASTER_SEED"])
+        assertNotNull(nodeSecrets["FAUCET_RATE_SECRET"])
+        val minerSeed = minerSecrets["MINER_SECRET_SEED"]!!
+        val minerId = minerIdFromUpload(h)!!
+
+        // Persisted: the store holds exactly the uploaded seeds + MINER_ID for this account.
+        val stored = h.seedStore.load(CloudTestSupport.ACCOUNT_ID)
+        assertNotNull(stored)
+        assertEquals(nodeKey, stored!!.nodeKeyHex)
+        assertEquals(nodeSecrets["BOOTSTRAP_VALIDATOR_MASTER_SEED"], stored.validatorMasterSeedHex)
+        assertEquals(nodeSecrets["FAUCET_RATE_SECRET"], stored.faucetRateSecretHex)
+        assertEquals(minerSeed, stored.minerSecretSeedHex)
+        assertEquals(minerId, stored.minerId)
+
+        // Only one sealed blob was written (save skipped when nothing changed).
+        assertEquals(1, h.seedStorage.writeCount)
+        // Encrypted at rest: the stored bytes never contain the plaintext secret hex.
+        val blob = h.seedStorage.read(DeploySeedStore.FILE_NAME)!!
+        assertFalse(String(blob, Charsets.ISO_8859_1).contains(nodeKey))
+        assertFalse(String(blob, Charsets.ISO_8859_1).contains(minerSeed))
+        assertFalse(String(blob, Charsets.ISO_8859_1).contains(minerId))
+        // Memory copies in the context are zeroized after the run.
+        assertTrue(ctx.nodeSecretSeed!!.all { it == 0.toByte() })
+        assertTrue(ctx.minerSecretSeed!!.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun rerunDeployReusesTheExactSameStoredSeedsAndMinerId() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.BOTH, ArchiveChoice.PURE_CF)
+        assertTrue(runAll(h, plan, h.context(CloudRole.BOTH)).completed)
+        val firstNode = secretsText(h, "lec-node")
+        val firstMiner = secretsText(h, "lec-cloud-miner")
+        val firstMinerId = minerIdFromUpload(h)!!
+        assertEquals(1, h.seedStorage.writeCount)
+
+        // "Rerun deploy": a brand-new DeployRecord + brand-new DeployContext (fresh random
+        // sequence, as CloudViewModel.buildContext does). No context field is carried over.
+        val rec2 = runAll(h, plan, h.context(CloudRole.BOTH))
+        assertTrue(rec2.completed)
+        val secondNode = secretsText(h, "lec-node")
+        val secondMiner = secretsText(h, "lec-cloud-miner")
+        val secondMinerId = minerIdFromUpload(h)!!
+
+        // Same keys: NODE_KEY / NODE_SIGNING_KEY / validator master / faucet rate / miner seed / MINER_ID.
+        assertEquals(firstNode["NODE_KEY"], secondNode["NODE_KEY"])
+        assertEquals(firstNode["NODE_SIGNING_KEY"], secondNode["NODE_SIGNING_KEY"])
+        assertEquals(firstNode["BOOTSTRAP_VALIDATOR_MASTER_SEED"], secondNode["BOOTSTRAP_VALIDATOR_MASTER_SEED"])
+        assertEquals(firstNode["FAUCET_RATE_SECRET"], secondNode["FAUCET_RATE_SECRET"])
+        assertEquals(firstMiner["MINER_SECRET_SEED"], secondMiner["MINER_SECRET_SEED"])
+        assertEquals(firstMinerId, secondMinerId)
+        // Nothing new was generated → no extra sealed write.
+        assertEquals(1, h.seedStorage.writeCount)
+    }
+
+    @Test
+    fun rerunAfterNodeOnlyStoredSeedsKeepsNodeKeysAndAddsMinerOnBothRole() {
+        // A miner-only → nothing; node-only → keeps node keys → a later BOTH run keeps them.
+        val h = Harness()
+        val nodePlan = DeployPlan.forRole(CloudRole.NODE, ArchiveChoice.PURE_CF)
+        assertTrue(runAll(h, nodePlan, h.context(CloudRole.NODE)).completed)
+        val firstNode = secretsText(h, "lec-node")
+
+        val bothPlan = DeployPlan.forRole(CloudRole.BOTH, ArchiveChoice.PURE_CF)
+        assertTrue(runAll(h, bothPlan, h.context(CloudRole.BOTH)).completed)
+        val secondNode = secretsText(h, "lec-node")
+        assertEquals(firstNode["NODE_KEY"], secondNode["NODE_KEY"])
+        assertEquals(firstNode["BOOTSTRAP_VALIDATOR_MASTER_SEED"], secondNode["BOOTSTRAP_VALIDATOR_MASTER_SEED"])
+        assertEquals(firstNode["FAUCET_RATE_SECRET"], secondNode["FAUCET_RATE_SECRET"])
+        // The miner material that did not exist before was generated once and stored (2 writes).
+        assertEquals(2, h.seedStorage.writeCount)
+        val stored = h.seedStore.load(CloudTestSupport.ACCOUNT_ID)!!
+        assertEquals(firstNode["NODE_KEY"], stored.nodeKeyHex)
+        assertNotNull(stored.minerSecretSeedHex)
+        assertNotNull(stored.minerId)
+    }
+
+    @Test
+    fun withoutSeedStoreEveryRunGeneratesFreshSeedsAsBefore() {
+        // Null seedStore keeps the legacy per-run behaviour (no persistence wired).
+        val h = Harness()
+        val legacy = DeployService(
+            cf = h.cf,
+            sb = h.sb,
+            bundle = h.fixture.bundle,
+            probeTransport = h.transport,
+            random = SecureRandom().apply { setSeed(7L) },
+            clock = { 5_000L },
+            sleep = { h.sleeps.add(it) },
+            verifyPollAttempts = 2,
+            verifyPollIntervalMs = 0L,
+            seedStore = null,
+        )
+        val plan = DeployPlan.forRole(CloudRole.NODE, ArchiveChoice.PURE_CF)
+        val ctx = h.context(CloudRole.NODE)
+        assertTrue(legacy.runAll(plan, ctx, DeployRecord.empty(plan, 5_000L)).completed)
+        assertNull(h.seedStore.load(CloudTestSupport.ACCOUNT_ID))
     }
 }

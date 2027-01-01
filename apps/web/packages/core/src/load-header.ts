@@ -116,10 +116,17 @@ export function parseQuotaHeader(value: string | null | undefined): LoadQuota | 
   };
 }
 
-/** Derive a load level from quota percentages (ok < 65 · warn >= 65 · limit >= 85). */
+/**
+ * Derive a load level from quota percentages (ok < 65 · warn >= 65 · limit >= 85).
+ *
+ * P0-1: `solo` is the percentage of the SOLO_REQ_CAP (6,500/day) that the server only gates
+ * on `/v1/work`; it is NOT account-wide load (`X-LEC-Load` measures quotaRatios() against
+ * REQUESTS_LIMIT=100,000). It stays parsed/exposed on LoadQuota for inspection but is excluded
+ * from the threshold (same as LoadBadge and Android's EdgeHeaders.kt:60).
+ */
 export function deriveLoadLevelFromQuota(quota: LoadQuota | null | undefined): LoadState | null {
   if (!quota) return null;
-  const max = Math.max(quota.read, quota.write, quota.req, quota.solo ?? 0);
+  const max = Math.max(quota.read, quota.write, quota.req);
   if (max >= LOAD_LIMIT_PCT) return 'limit';
   if (max >= LOAD_WARN_PCT) return 'warn';
   return 'ok';
@@ -150,7 +157,7 @@ export function parseLoadHeaders(src: HeaderSource): LoadHeaderInfo {
   const header = normalizeLevel(rawLoad);
   const quotaLevel = deriveLoadLevelFromQuota(quota);
   // Agent #632: take the WORSE of both signals — `X-LEC-Load: ok` can never mask
-  // a quota header that says `solo=95` (or read/req ≥ 65%).
+  // a quota header whose read/write/req ≥ 65% (solo is excluded per P0-1).
   const level: LoadLevel = maxLoadLevel(header.level, quotaLevel ?? 'unknown');
   const failoverRaw = readHeader(src, 'x-lec-failover');
   let failoverUrl: string | null = null;

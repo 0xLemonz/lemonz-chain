@@ -252,7 +252,7 @@ fun HomeScreen(
         if (bundleOutdated) {
             InlineNotice(
                 title = "آپدیت جدید نود و ماینر موجوده (شامل سینک خودکار نودها)",
-                body = "باندل روی استقرار تو از این نسخهٔ اپ قدیمی‌تره. با «آپدیت با Rerun deploy» همان نود و ماینر به‌صورت idempotent دوباره آپلود می‌شن؛ هیچ دیتا یا کلیدی پاک نمی‌شه.",
+                body = "باندل روی استقرار تو از این نسخهٔ اپ قدیمی‌تره. با «آپدیت با Rerun deploy» همان نود و ماینر به‌صورت idempotent دوباره آپلود می‌شن؛ دادهٔ نود (Durable Object) حفظ می‌شه و کلیدها و بذرهای Worker دوباره ساخته نمی‌شن.",
                 tone = CitrusColors.Lemon,
                 icon = "⬆️",
                 action = {

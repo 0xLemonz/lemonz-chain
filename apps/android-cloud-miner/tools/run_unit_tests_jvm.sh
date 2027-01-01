@@ -58,6 +58,7 @@ SRC=(
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/SupabaseApi.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/KeystoreSecretBox.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/TokenStore.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/DeploySeedStore.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/OneTapBundles.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/DeployService.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudMonitor.kt"
@@ -99,6 +100,7 @@ TESTS=(
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/SupabaseApiTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/KeystoreSecretBoxTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/TokenStoreTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/DeploySeedStoreTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/OneTapBundlesTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/DeployServiceTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt"
@@ -135,6 +137,7 @@ CLASSES=(
   com.lemonz.cloudminer.SupabaseApiTest
   com.lemonz.cloudminer.KeystoreSecretBoxTest
   com.lemonz.cloudminer.TokenStoreTest
+  com.lemonz.cloudminer.DeploySeedStoreTest
   com.lemonz.cloudminer.OneTapBundlesTest
   com.lemonz.cloudminer.DeployServiceTest
   com.lemonz.cloudminer.CloudMonitorTest

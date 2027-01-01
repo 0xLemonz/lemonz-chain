@@ -221,7 +221,11 @@ export function parseQuotaHeader(value: string | null | undefined): QuotaHeaderP
   ) {
     return null;
   }
-  const maxPct = Math.max(out.read, out.write, out.req, out.solo);
+  // P0-1: `solo` is the share of the per-node SOLO_REQ_CAP (6,500 req/day) that the server
+  // gates only on `/v1/work`; it is NOT account-wide load (X-LEC-Load derives from
+  // quotaRatios() against REQUESTS_LIMIT=100,000). Keep `solo` for observability/UI but
+  // never let it feed the client-side health gate (matches EdgeHeaders.kt:60 on Android).
+  const maxPct = Math.max(out.read, out.write, out.req);
   return { read: out.read, write: out.write, req: out.req, solo: out.solo, reset: out.reset, maxPct };
 }
 

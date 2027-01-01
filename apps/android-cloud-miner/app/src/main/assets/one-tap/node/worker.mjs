@@ -11737,6 +11737,7 @@ function decodeOutpointKeysBlob(blob) {
   }
   return out;
 }
+var ENSURE_ALARM_THROTTLE_SECONDS = 300;
 var ChainDO = class {
   sql;
   ctx;
@@ -11745,6 +11746,8 @@ var ChainDO = class {
   adapter;
   /** Count of data-path (non-ledger) SQL writes; used by adversarial tests. */
   dataWrites = 0;
+  /** Phase 25 — last `nowSec` at which `ensureAlarm()` ran (null until the first request). */
+  alarmCheckedAtSec = null;
   /** Phase 17B (@jack #848) — 2 s memo for `getShieldedStatusView` (fingerprint-keyed). */
   shieldedStatusMemo = null;
   constructor(ctx, env = {}) {
@@ -21104,6 +21107,68 @@ var ChainDO = class {
     void applied;
   }
   // ─────────── Safe alarm handler ───────────
+  /**
+   * Phase 25 — self-healing alarm loop. A Durable Object whose 60 s alarm was never
+   * armed (e.g. a DO created/upgraded before the alarm loop + Peer Sync existed, or an
+   * eviction that lost the platform alarm) would never run `alarm()` → `runPeerSync()`
+   * again (`last_attempt_at` stays null forever). On the first live request per isolate
+   * — then at most once every `ENSURE_ALARM_THROTTLE_SECONDS` — check `getAlarm()` and
+   * arm the next tick `(nowSec + 60) * 1000` when it is unset.
+   *
+   * Side-effect-safe: never throws into a read endpoint, makes no storage call when the
+   * daily quota is `paused` (a paused alarm re-arms for 00:00 UTC via `handleAlarm`, and
+   * this probe resumes on the first request after the ledger's new UTC day), never arms
+   * when an alarm already exists, and tolerates storage shims without
+   * `getAlarm`/`setAlarm`.
+   */
+  async ensureAlarm(nowSec) {
+    if (typeof this.ctx.storage.getAlarm !== "function" || typeof this.ctx.storage.setAlarm !== "function") {
+      return false;
+    }
+    if (this.alarmCheckedAtSec !== null && Math.abs(nowSec - this.alarmCheckedAtSec) < ENSURE_ALARM_THROTTLE_SECONDS) {
+      return false;
+    }
+    this.alarmCheckedAtSec = nowSec;
+    try {
+      const ledger = this.leases.ledger(nowSec);
+      if (ledger.state === "paused") return false;
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing != null) return false;
+      await this.ctx.storage.setAlarm((nowSec + 60) * 1e3);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * P1-1 — re-arm the alarm for 00:00 UTC (+5 s grace) after a paused-ledger or
+   * ring-fence-exhausted tick, so the DO wakes up on its own when the daily quota resets
+   * (there is no cron path that re-arms it). Best-effort: never throws.
+   */
+  async armAlarmAtMidnight(nowSec) {
+    try {
+      if (typeof this.ctx.storage.setAlarm !== "function") return;
+      await this.ctx.storage.setAlarm((nextUtcMidnight(nowSec) + 5) * 1e3);
+    } catch {
+    }
+  }
+  /**
+   * P1-1 observability — current alarm arm state for `GET /v1/sync/status`.
+   * `alarm_armed: false` with `sources.configured: true` means the 60 s alarm loop is dead.
+   * Returns nulls (unknown) when the storage shim has no `getAlarm()` or it throws.
+   */
+  async getAlarmStatus() {
+    try {
+      if (typeof this.ctx.storage.getAlarm !== "function") return { alarm_armed: null, next_alarm_at: null };
+      const ms = await this.ctx.storage.getAlarm();
+      if (ms === null || ms === void 0) return { alarm_armed: false, next_alarm_at: null };
+      const n = Number(ms);
+      if (!Number.isFinite(n)) return { alarm_armed: null, next_alarm_at: null };
+      return { alarm_armed: true, next_alarm_at: Math.floor(n / 1e3) };
+    } catch {
+      return { alarm_armed: null, next_alarm_at: null };
+    }
+  }
   async alarm() {
     const now = this.nowSec();
     try {
@@ -21115,8 +21180,9 @@ var ChainDO = class {
       try {
         const ledger = this.leases.ledger(now);
         const existing = await this.ctx.storage.getAlarm();
-        if (ledger.state !== "paused" && existing === null) {
-          await this.ctx.storage.setAlarm((now + 60) * 1e3);
+        if (existing === null) {
+          if (ledger.state === "paused") await this.armAlarmAtMidnight(now);
+          else await this.ctx.storage.setAlarm((now + 60) * 1e3);
         }
       } catch {
       }
@@ -21125,7 +21191,8 @@ var ChainDO = class {
   /**
    * One alarm tick per 60 s. Ring-fenced write budget = 8 per block
    * (`11,520/day`). Behavior:
-   *  - `paused` quota ⇒ stop (cron resume re-arms after 00:00 UTC);
+   *  - `paused` quota ⇒ stop the 60 s loop but re-arm the alarm at `nextUtcMidnight + 5s`
+   *    (the daily ledger resets at 00:00 UTC, so the DO wakes up on its own then);
    *  - halted sync (`ARCHIVE_CONFLICT`) ⇒ never call the archive adapter,
    *    never prune, but keep the block alarm scheduled;
    *  - otherwise record 8 ring-fenced writes, opportunistically sync one
@@ -21135,10 +21202,12 @@ var ChainDO = class {
   async handleAlarm(nowSec) {
     const ledger = this.leases.ledger(nowSec);
     if (ledger.state === "paused") {
+      await this.armAlarmAtMidnight(nowSec);
       return { ran: false, archived: 0, reason: "QUOTA_PAUSED" };
     }
     const rec = this.leases.recordAlarmWrite(ALARM_WRITES_PER_BLOCK, nowSec);
     if (!rec.ok) {
+      await this.armAlarmAtMidnight(nowSec);
       return { ran: false, archived: 0, reason: "RING_FENCE_EXHAUSTED" };
     }
     await this.ctx.storage.setAlarm((nowSec + 60) * 1e3);
@@ -21217,6 +21286,7 @@ var ChainDO = class {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      await this.ensureAlarm(this.nowSec());
       if (request.method === "POST" && path === "/internal/quota/grant") {
         const body = await request.json();
         const now = body.nowSec ?? this.nowSec();
@@ -21248,7 +21318,9 @@ var ChainDO = class {
           chain_id: meta.chain_id,
           network_id: meta.network_id,
           genesis_hash: meta.genesis_hash,
-          ...this.getPeerSyncView(now ? Number(now) : void 0)
+          ...this.getPeerSyncView(now ? Number(now) : void 0),
+          // P1-1 — make a dead alarm loop visible (alarm_armed=false, next_alarm_at=null).
+          ...await this.getAlarmStatus()
         });
       }
       if (request.method === "GET" && path === "/internal/shielded/params") {

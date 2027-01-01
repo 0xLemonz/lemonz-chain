@@ -2249,7 +2249,7 @@ function parseQuotaHeader(value) {
   if (out.read === void 0 || out.write === void 0 || out.req === void 0 || out.solo === void 0 || out.reset === void 0) {
     return null;
   }
-  const maxPct = Math.max(out.read, out.write, out.req, out.solo);
+  const maxPct = Math.max(out.read, out.write, out.req);
   return { read: out.read, write: out.write, req: out.req, solo: out.solo, reset: out.reset, maxPct };
 }
 function parseLoadHeader(value) {

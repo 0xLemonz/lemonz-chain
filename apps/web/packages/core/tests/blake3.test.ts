@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Blake3Hasher, blake3, blake3Hex, parseQuotaHeader, deriveLoadLevelFromQuota } from '@lec/core';
+import { Blake3Hasher, blake3, blake3Hex, parseQuotaHeader, parseLoadHeaders, deriveLoadLevelFromQuota } from '@lec/core';
 
 /**
  * Vectors from the Rust `blake3` crate (1.8.9) over `input[i] = i % 251`,
@@ -67,9 +67,22 @@ describe('@lec/core load-header — Phase 7 solo field', () => {
     expect(parseQuotaHeader('garbage')).toBeNull();
   });
 
-  it('deriveLoadLevelFromQuota includes solo percentage in the max', () => {
-    expect(deriveLoadLevelFromQuota({ read: 1, write: 1, req: 1, solo: 70, reset: 1 })).toBe('warn');
-    expect(deriveLoadLevelFromQuota({ read: 1, write: 1, req: 1, solo: 90, reset: 1 })).toBe('limit');
+  it('deriveLoadLevelFromQuota excludes solo from the max (P0-1: solo is /v1/work-only budget)', () => {
+    // solo is the percentage of the 6,500/day SOLO_REQ_CAP, not account-wide load.
+    expect(deriveLoadLevelFromQuota({ read: 4, write: 3, req: 32, solo: 70, reset: 1 })).toBe('ok');
+    expect(deriveLoadLevelFromQuota({ read: 4, write: 3, req: 32, solo: 90, reset: 1 })).toBe('ok');
+    expect(deriveLoadLevelFromQuota({ read: 4, write: 3, req: 32, solo: 99, reset: 1 })).toBe('ok');
+    // read/write/req still drive the thresholds.
+    expect(deriveLoadLevelFromQuota({ read: 65, write: 0, req: 0, solo: 1, reset: 1 })).toBe('warn');
+    expect(deriveLoadLevelFromQuota({ read: 4, write: 3, req: 90, solo: 1, reset: 1 })).toBe('limit');
+    expect(deriveLoadLevelFromQuota({ read: 90, write: 0, req: 0, solo: 1, reset: 1 })).toBe('limit');
+    expect(deriveLoadLevelFromQuota({ read: 4, write: 3, req: 32, solo: 90, reset: 1 })).toBe('ok');
     expect(deriveLoadLevelFromQuota({ read: 1, write: 1, req: 1, reset: 1 })).toBe('ok');
+    // parseLoadHeaders keeps solo= visible while deriving `ok` from read/write/req + X-LEC-Load.
+    const h = parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=4;write=3;req=32;solo=90;reset=1' });
+    expect(h.level).toBe('ok');
+    expect(h.quota?.solo).toBe(90);
+    // X-LEC-Load: ok can never mask a hot read/req quota.
+    expect(parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=90;write=3;req=32;solo=10;reset=1' }).level).toBe('limit');
   });
 });

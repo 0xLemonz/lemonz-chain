@@ -66,7 +66,7 @@ import {
 import { hmacSha256, sha256, fromHex, isHexOfLength, normalizeHash, toBlob, toBytes, toHex, utf8Encode } from './crypto';
 import { cborDecode, cborEncode, type CborValue } from './cbor';
 import { execStatements, queryAll, queryOne, type SqlStorageLike } from './sql';
-import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, parseLeaseCeilingRatio, secondsToUtcMidnight, utcDay } from './quota-lease';
+import { LeaseManager, QUOTA_LEASE_DDL, WATCHDOG_STATE_DDL, nextUtcMidnight, parseLeaseCeilingRatio, secondsToUtcMidnight, utcDay } from './quota-lease';
 import {
   FAUCET_COOLDOWN_SECONDS,
   FAUCET_DRIP_LEM,
@@ -1864,6 +1864,13 @@ export function decodeOutpointKeysBlob(blob: Uint8Array): Array<{ txid: Uint8Arr
 
 // ───────────────────────────── ChainDO ─────────────────────────────
 
+/**
+ * Phase 25 — minimum seconds between two `ensureAlarm()` storage checks on one live
+ * isolate. The first request on a fresh isolate always checks (`alarmCheckedAtSec` is
+ * null); afterwards normal read traffic adds at most one `getAlarm()` per window.
+ */
+export const ENSURE_ALARM_THROTTLE_SECONDS = 300;
+
 export class ChainDO {
   readonly sql: SqlStorageLike;
   private readonly ctx: DurableObjectStateLike;
@@ -1872,6 +1879,8 @@ export class ChainDO {
   private readonly adapter: StorageAdapter | null;
   /** Count of data-path (non-ledger) SQL writes; used by adversarial tests. */
   dataWrites = 0;
+  /** Phase 25 — last `nowSec` at which `ensureAlarm()` ran (null until the first request). */
+  private alarmCheckedAtSec: number | null = null;
   /** Phase 17B (@jack #848) — 2 s memo for `getShieldedStatusView` (fingerprint-keyed). */
   private shieldedStatusMemo: {
     key: string;
@@ -12552,6 +12561,80 @@ export class ChainDO {
 
   // ─────────── Safe alarm handler ───────────
 
+  /**
+   * Phase 25 — self-healing alarm loop. A Durable Object whose 60 s alarm was never
+   * armed (e.g. a DO created/upgraded before the alarm loop + Peer Sync existed, or an
+   * eviction that lost the platform alarm) would never run `alarm()` → `runPeerSync()`
+   * again (`last_attempt_at` stays null forever). On the first live request per isolate
+   * — then at most once every `ENSURE_ALARM_THROTTLE_SECONDS` — check `getAlarm()` and
+   * arm the next tick `(nowSec + 60) * 1000` when it is unset.
+   *
+   * Side-effect-safe: never throws into a read endpoint, makes no storage call when the
+   * daily quota is `paused` (a paused alarm re-arms for 00:00 UTC via `handleAlarm`, and
+   * this probe resumes on the first request after the ledger's new UTC day), never arms
+   * when an alarm already exists, and tolerates storage shims without
+   * `getAlarm`/`setAlarm`.
+   */
+  private async ensureAlarm(nowSec: number): Promise<boolean> {
+    if (
+      typeof this.ctx.storage.getAlarm !== 'function' ||
+      typeof this.ctx.storage.setAlarm !== 'function'
+    ) {
+      return false;
+    }
+    if (
+      this.alarmCheckedAtSec !== null &&
+      Math.abs(nowSec - this.alarmCheckedAtSec) < ENSURE_ALARM_THROTTLE_SECONDS
+    ) {
+      return false;
+    }
+    // Mark the attempt before touching storage so a failing storage backend is not
+    // hammered by every subsequent read request either.
+    this.alarmCheckedAtSec = nowSec;
+    try {
+      const ledger = this.leases.ledger(nowSec);
+      if (ledger.state === 'paused') return false;
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing != null) return false;
+      await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * P1-1 — re-arm the alarm for 00:00 UTC (+5 s grace) after a paused-ledger or
+   * ring-fence-exhausted tick, so the DO wakes up on its own when the daily quota resets
+   * (there is no cron path that re-arms it). Best-effort: never throws.
+   */
+  private async armAlarmAtMidnight(nowSec: number): Promise<void> {
+    try {
+      if (typeof this.ctx.storage.setAlarm !== 'function') return;
+      await this.ctx.storage.setAlarm((nextUtcMidnight(nowSec) + 5) * 1000);
+    } catch {
+      /* best-effort: ensureAlarm() re-arms on the next inbound RPC */
+    }
+  }
+
+  /**
+   * P1-1 observability — current alarm arm state for `GET /v1/sync/status`.
+   * `alarm_armed: false` with `sources.configured: true` means the 60 s alarm loop is dead.
+   * Returns nulls (unknown) when the storage shim has no `getAlarm()` or it throws.
+   */
+  async getAlarmStatus(): Promise<{ alarm_armed: boolean | null; next_alarm_at: number | null }> {
+    try {
+      if (typeof this.ctx.storage.getAlarm !== 'function') return { alarm_armed: null, next_alarm_at: null };
+      const ms = await this.ctx.storage.getAlarm();
+      if (ms === null || ms === undefined) return { alarm_armed: false, next_alarm_at: null };
+      const n = Number(ms);
+      if (!Number.isFinite(n)) return { alarm_armed: null, next_alarm_at: null };
+      return { alarm_armed: true, next_alarm_at: Math.floor(n / 1000) };
+    } catch {
+      return { alarm_armed: null, next_alarm_at: null };
+    }
+  }
+
   async alarm(): Promise<void> {
     const now = this.nowSec();
     try {
@@ -12559,16 +12642,17 @@ export class ChainDO {
     } catch (err) {
       // Phase 24F (F-24E-08) — a thrown tick must never kill the 60 s alarm loop.
       // `handleAlarm` arms the next tick before any heavy work; this only repairs the
-      // loop when it threw before that point (and never in the intentionally-disarmed
-      // `paused` state). The safety net itself never throws.
+      // loop when it threw before that point (a paused ledger re-arms for 00:00 UTC + 5 s
+      // like `handleAlarm` does — P1-1). The safety net itself never throws.
       console.log(
         JSON.stringify({ event: 'alarm_unexpected', reason: err instanceof Error ? err.message : String(err) }),
       );
       try {
         const ledger = this.leases.ledger(now);
         const existing = await this.ctx.storage.getAlarm();
-        if (ledger.state !== 'paused' && existing === null) {
-          await this.ctx.storage.setAlarm((now + 60) * 1000);
+        if (existing === null) {
+          if (ledger.state === 'paused') await this.armAlarmAtMidnight(now);
+          else await this.ctx.storage.setAlarm((now + 60) * 1000);
         }
       } catch {
         /* the alarm safety net never throws */
@@ -12579,7 +12663,8 @@ export class ChainDO {
   /**
    * One alarm tick per 60 s. Ring-fenced write budget = 8 per block
    * (`11,520/day`). Behavior:
-   *  - `paused` quota ⇒ stop (cron resume re-arms after 00:00 UTC);
+   *  - `paused` quota ⇒ stop the 60 s loop but re-arm the alarm at `nextUtcMidnight + 5s`
+   *    (the daily ledger resets at 00:00 UTC, so the DO wakes up on its own then);
    *  - halted sync (`ARCHIVE_CONFLICT`) ⇒ never call the archive adapter,
    *    never prune, but keep the block alarm scheduled;
    *  - otherwise record 8 ring-fenced writes, opportunistically sync one
@@ -12589,17 +12674,21 @@ export class ChainDO {
   async handleAlarm(nowSec: number): Promise<{ ran: boolean; archived: number; reason: string }> {
     const ledger = this.leases.ledger(nowSec);
     if (ledger.state === 'paused') {
+      await this.armAlarmAtMidnight(nowSec);
       return { ran: false, archived: 0, reason: 'QUOTA_PAUSED' };
     }
     const rec = this.leases.recordAlarmWrite(ALARM_WRITES_PER_BLOCK, nowSec);
     if (!rec.ok) {
+      // P1-1: ring-fence budget for today is spent ⇒ the ledger resets at 00:00 UTC; arm one
+      // wake-up then instead of letting the loop die for good (there is no cron re-arm).
+      await this.armAlarmAtMidnight(nowSec);
       return { ran: false, archived: 0, reason: 'RING_FENCE_EXHAUSTED' };
     }
     // Phase 24F (F-24E-08) — re-arm the next 60 s tick BEFORE any heavy work
     // (`runPeerSync` can pull up to 5 blocks / a reorg). Previously `setAlarm` sat at
     // the very end, so a throw or an invocation kill (CPU/timeout) mid-tick left the DO
-    // with no alarm at all and the loop silently dead. Paused / ring-fence-exhausted
-    // exits above still intentionally do not arm (ledger reset by the cron at 00:00 UTC).
+    // with no alarm at all and the loop silently dead. The paused / ring-fence-exhausted
+    // exits above arm the alarm for `nextUtcMidnight + 5s` themselves (P1-1).
     await this.ctx.storage.setAlarm((nowSec + 60) * 1000);
     let archived = 0;
     const sync = this.syncState();
@@ -12687,6 +12776,8 @@ export class ChainDO {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      // Phase 25 — self-healing alarm loop: cheap, throttled, never throws.
+      await this.ensureAlarm(this.nowSec());
       if (request.method === 'POST' && path === '/internal/quota/grant') {
         const body = (await request.json()) as { resource: QuotaResource; quantum: number; nowSec?: number };
         const now = body.nowSec ?? this.nowSec();
@@ -12719,6 +12810,8 @@ export class ChainDO {
           network_id: meta.network_id,
           genesis_hash: meta.genesis_hash,
           ...this.getPeerSyncView(now ? Number(now) : undefined),
+          // P1-1 — make a dead alarm loop visible (alarm_armed=false, next_alarm_at=null).
+          ...(await this.getAlarmStatus()),
         });
       }
       if (request.method === 'GET' && path === '/internal/shielded/params') {

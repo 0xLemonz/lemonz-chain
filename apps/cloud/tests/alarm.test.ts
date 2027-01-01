@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { makeTestDo } from './helpers/node-sql';
 import { ChainDO, type DurableObjectStateLike } from '../src/chain-do';
 import { NeonAdapter } from '../src/storage-adapter';
-import { utcDay } from '../src/quota-lease';
+import { nextUtcMidnight, utcDay } from '../src/quota-lease';
 import { sha256, toHex, utf8Encode } from '../src/crypto';
 import { RING_FENCE_ALARM, SYNC_LEASE_SECONDS } from '../src/types';
 import { buildBundle } from './helpers/bundle';
@@ -25,7 +25,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('ChainDO safe alarm handler — ring fence, pause, archive sync (P0-01/P0-03)', () => {
-  it('ring-fences 8 writes per block: 1,440 alarms fill 11,520; the 1,441st refuses without arming', async () => {
+  it('ring-fences 8 writes per block: 1,440 alarms fill 11,520; the 1,441st refuses and re-arms at next UTC midnight + 5 s (P1-1)', async () => {
     const { doObj, storage } = await makeTestDo({}, NOW);
     for (let i = 0; i < 1440; i++) {
       const r = await doObj.handleAlarm(NOW);
@@ -39,10 +39,14 @@ describe('ChainDO safe alarm handler — ring fence, pause, archive sync (P0-01/
     expect(ledger.state).toBe('ok'); // 11.52% < 65%
     const over = await doObj.handleAlarm(NOW);
     expect(over).toMatchObject({ ran: false, archived: 0, reason: 'RING_FENCE_EXHAUSTED' });
-    expect(storage.setAlarmCalls).toBe(1440); // no extra setAlarm row write
+    // P1-1: the exhausted tick must still leave one alarm armed for 00:00 UTC + 5 s so the
+    // loop genuinely restarts when the daily ledger resets (no alarm write is charged).
+    expect(storage.setAlarmCalls).toBe(1441);
+    expect(storage.alarmAt).toBe((nextUtcMidnight(NOW) + 5) * 1000);
+    expect(doObj.getLedger(NOW).alarm_write_used).toBe(RING_FENCE_ALARM);
   });
 
-  it('stops when quota is paused (>=95%) and never calls the adapter', async () => {
+  it('stops when quota is paused (>=95%), never calls the adapter and arms the alarm at next UTC midnight + 5 s (P1-1)', async () => {
     let fetchCalls = 0;
     const adapter = new NeonAdapter({
       connectionString: CONN,
@@ -57,7 +61,8 @@ describe('ChainDO safe alarm handler — ring fence, pause, archive sync (P0-01/
     expect(doObj.getLedger(NOW).state).toBe('paused');
     const r = await doObj.handleAlarm(NOW);
     expect(r).toMatchObject({ ran: false, archived: 0, reason: 'QUOTA_PAUSED' });
-    expect(storage.setAlarmCalls).toBe(0);
+    expect(storage.setAlarmCalls).toBe(1);
+    expect(storage.alarmAt).toBe((nextUtcMidnight(NOW) + 5) * 1000);
     expect(doObj.getLedger(NOW).alarm_write_used).toBe(0);
     expect(fetchCalls).toBe(0);
   });

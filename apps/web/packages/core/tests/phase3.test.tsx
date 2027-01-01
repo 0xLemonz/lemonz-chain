@@ -244,9 +244,18 @@ describe('X-LEC-Load / X-LEC-Quota / X-LEC-Failover parser + backoff', () => {
     expect(bogus.loadHeaderPresent).toBe(true);
     expect(bogus.unrecognizedLoadValue).toBe(true);
     expect(bogus.raw).toBe('superfast');
-    // `X-LEC-Load: ok` can never mask a hot quota header (solo=95 ⇒ limit).
-    const masked = parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=1;write=0;req=10;solo=95;reset=1' });
+    // P0-1: `X-LEC-Load: ok` is never masked by a high account-wide quota (read=95 ⇒ limit).
+    const masked = parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=95;write=0;req=10;solo=10;reset=1' });
     expect(masked.level).toBe('limit');
+    // P0-1: `solo` is the share of the 6,500/day SOLO_REQ_CAP (gated only on /v1/work), not
+    // account-wide load — solo=95 with X-LEC-Load: ok stays `ok` and is still exposed on quota.
+    const soloHot = parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=4;write=3;req=32;solo=95;reset=1' });
+    expect(soloHot.level).toBe('ok');
+    expect(soloHot.quota?.solo).toBe(95);
+    // Account-wide req ≥ 85 still yields `limit` despite X-LEC-Load: ok.
+    expect(parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=4;write=3;req=90;solo=10;reset=1' }).level).toBe('limit');
+    // ...and req ≥ 65 < 85 yields `warn`.
+    expect(parseLoadHeaders({ 'x-lec-load': 'ok', 'x-lec-quota': 'read=4;write=3;req=70;solo=95;reset=1' }).level).toBe('warn');
     // And a worse header level is kept when the quota says ok.
     expect(parseLoadHeaders({ 'x-lec-load': 'limit', 'x-lec-quota': 'read=1;write=0;req=1;reset=1' }).level).toBe('limit');
     expect(parseLoadHeaders({ 'x-lec-load': 'shed', 'x-lec-quota': 'read=1;write=0;req=1;reset=1' }).level).toBe('shed');

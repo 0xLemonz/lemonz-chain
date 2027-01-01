@@ -337,6 +337,19 @@ data class NodeSnapshot(
     val validatorCount: Int = 0,
     val publicTxCount: Long = 0,
     val peersCount: Int = 0,
+    // ---- Phase 22A/23C — node-to-node peer sync facts from `GET /v1/status` ----------
+    /** `synced` / `syncing` / `behind` / `error` / `disabled` (blank when an older node omits it). */
+    val syncState: String = "",
+    /** Healthy sync peers reported as `peer_count` (null when the node is older and omits it). */
+    val peerCount: Int? = null,
+    /** Unix seconds of the last successful peer sync (`last_sync_at`), or null if never. */
+    val lastSyncAt: Long? = null,
+    /** Origin of the peer the last successful sync came from (`last_sync_peer`). */
+    val lastSyncPeer: String = "",
+    /** Height reached by the last successful peer sync (`last_sync_height`), or null. */
+    val lastSyncHeight: Long? = null,
+    /** Last peer-sync error message (`last_sync_error`), blank when none. */
+    val lastSyncError: String = "",
     val syncSyncing: Boolean = false,
     val syncHalted: Boolean = false,
     val syncHaltReason: String = "",
@@ -505,4 +518,54 @@ class CloudSecret internal constructor(private val chars: CharArray) : Closeable
     override fun close() {
         chars.fill('\u0000')
     }
+}
+
+/** Honest colour bucket for the peer-sync UI chip (mapped to CitrusColors in Compose). */
+enum class PeerSyncTone { OK, PROGRESS, NEUTRAL, WARN }
+
+/** Pure display model for the `sync_state` field returned by `GET /v1/status`. */
+data class PeerSyncDisplay(
+    val wire: String,
+    val labelFa: String,
+    val tone: PeerSyncTone,
+    val active: Boolean,
+)
+
+/**
+ * Phase 22A/23C — pure rules that turn the node's honest `sync_state` into UI text and
+ * a tone bucket. An unknown/blank value (older node that does not report peer sync yet)
+ * collapses to `disabled`, never to `synced`.
+ */
+object PeerSyncDisplayRules {
+    const val SYNCED: String = "synced"
+    const val SYNCING: String = "syncing"
+    const val BEHIND: String = "behind"
+    const val DISABLED: String = "disabled"
+    const val ERROR: String = "error"
+
+    /** Normalizes the wire value; unknown/blank collapses to `disabled` (never invents `synced`). */
+    fun normalize(raw: String?): String = when (val v = raw?.trim()?.lowercase().orEmpty()) {
+        SYNCED, SYNCING, BEHIND, DISABLED, ERROR -> v
+        else -> DISABLED
+    }
+
+    fun display(raw: String?): PeerSyncDisplay = when (normalize(raw)) {
+        SYNCED -> PeerSyncDisplay(SYNCED, "سینک‌شده", PeerSyncTone.OK, true)
+        SYNCING -> PeerSyncDisplay(SYNCING, "در حال سینک", PeerSyncTone.PROGRESS, true)
+        BEHIND -> PeerSyncDisplay(BEHIND, "عقب‌تر از همتا", PeerSyncTone.PROGRESS, true)
+        ERROR -> PeerSyncDisplay(ERROR, "خطای سینک", PeerSyncTone.WARN, true)
+        else -> PeerSyncDisplay(DISABLED, "غیرفعال", PeerSyncTone.NEUTRAL, false)
+    }
+}
+
+/**
+ * Phase 23C — true when the persisted deployment was built from a different one-tap
+ * bundle than this app ships (`BuildConfig.ONE_TAP_BUNDLE_SHA256`). Blank hashes (e.g.
+ * a reconnect-only deployment or an older record without a hash) never count as outdated.
+ */
+fun isBundleOutdated(deployedSha256: String?, currentSha256: String?): Boolean {
+    val deployed = deployedSha256?.trim()?.lowercase().orEmpty()
+    val current = currentSha256?.trim()?.lowercase().orEmpty()
+    if (deployed.isEmpty() || current.isEmpty()) return false
+    return deployed != current
 }

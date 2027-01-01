@@ -22,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "ab21f9eb03a00d26e51e857424c9f9f02a2e866f86d8758f12aef069af31efed",
-        "size": 1001922
+        "sha256": "98b0b596b8b04bfe002f12c6697280c1352a2465b948710b3c39b8c741920e46",
+        "size": 1060765
       },
       {
         "name": "node/gate.wasm",
@@ -150,8 +150,18 @@
       },
       {
         "type": "plain_text",
+        "name": "BOOTSTRAP_PEERS",
+        "text": "https://lec-edge.lemonz-chain.workers.dev"
+      },
+      {
+        "type": "plain_text",
         "name": "PEERS_REGISTRY_URL",
-        "text": "${PEERS_REGISTRY_URL}"
+        "text": "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
+      },
+      {
+        "type": "plain_text",
+        "name": "FAUCET_OPERATOR_PUBKEY",
+        "text": "16b75d8c7bac49a17bac3bdf5694545343565cf6e2631f128d3a78d6cb18726b"
       }
     ],
     "migrations": {
@@ -169,8 +179,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "48e894d6e7ecfeda73fa0f8b61c879f08515d2955ce924477e72f1f274705128",
-        "size": 155127
+        "sha256": "7bf8ad5b88c15f0d0908602ba9b0aef6b3dc3829bcc8dee914d3a0da2ca14a00",
+        "size": 155534
       }
     ],
     "bindings": [

@@ -127,6 +127,8 @@ object CloudTestSupport {
                     textBinding("LEASE_CEILING_RATIO", "\${LEASE_CEILING_RATIO}"),
                     textBinding("PEERS_JSON", "\${PEERS_JSON}"),
                     textBinding("PEERS_REGISTRY_URL", "\${PEERS_REGISTRY_URL}"),
+                    textBinding("BOOTSTRAP_PEERS", "https://lec-edge.lemonz-chain.workers.dev"),
+                    textBinding("FAUCET_OPERATOR_PUBKEY", "16b75d8c7bac49a17bac3bdf5694545343565cf6e2631f128d3a78d6cb18726b"),
                 ),
             )
             val minerBindings = JsonVal.Arr(

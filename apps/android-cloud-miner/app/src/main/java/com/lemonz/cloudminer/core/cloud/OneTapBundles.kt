@@ -173,11 +173,17 @@ class OneTapBundle(
             val key = match.groupValues[1]
             values[key] ?: throw IllegalArgumentException("missing binding value for placeholder $key")
         }
-        if (RAW_ADDRESS_RE.containsMatchIn(replaced)) {
+        // Phase 23C: a caller-supplied value named after the binding itself overrides the
+        // manifest's baked-in public default (e.g. BOOTSTRAP_PEERS / PEERS_REGISTRY_URL /
+        // FAUCET_OPERATOR_PUBKEY on node uploads). Placeholder bindings still fail closed
+        // above when their value is missing.
+        val bindingName = o.strOrNull("name")
+        val resolvedText = if (bindingName != null) values[bindingName] ?: replaced else replaced
+        if (RAW_ADDRESS_RE.containsMatchIn(resolvedText)) {
             throw IllegalArgumentException("raw shielded address must never be placed in Worker metadata")
         }
         val copy = LinkedHashMap(o.fields)
-        copy["text"] = JsonVal.str(replaced)
+        copy["text"] = JsonVal.str(resolvedText)
         return JsonVal.Obj(copy)
     }
 

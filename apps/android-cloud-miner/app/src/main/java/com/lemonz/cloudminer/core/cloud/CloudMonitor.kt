@@ -136,6 +136,8 @@ class CloudMonitor(
         val syncObj = o.fieldOrNull("sync") as? JsonVal.Obj
         val validatorsArr = o.fieldOrNull("validators") as? JsonVal.Arr
         val validatorCountField = (o.fieldOrNull("validator_count") as? JsonVal.Num)?.value?.toInt()
+        val peersField = (o.fieldOrNull("peers") as? JsonVal.Num)?.value?.toInt()
+        val peerCountField = (o.fieldOrNull("peer_count") as? JsonVal.Num)?.value?.toInt()
         return NodeSnapshot(
             ok = o.boolOrNull("ok") ?: false,
             height = o.longOrNull("height") ?: 0L,
@@ -156,7 +158,14 @@ class CloudMonitor(
             finalityQuorum = o.strOrNull("finality_quorum") ?: "",
             validatorCount = validatorCountField ?: (validatorsArr?.items?.size ?: 0),
             publicTxCount = o.longOrNull("public_tx_count") ?: 0L,
-            peersCount = (o.fieldOrNull("peers") as? JsonVal.Num)?.value?.toInt() ?: 0,
+            peersCount = peersField ?: 0,
+            // Phase 22A/23C — real node-to-node peer sync facts from `/v1/status`.
+            syncState = o.strOrNull("sync_state") ?: "",
+            peerCount = peerCountField ?: peersField,
+            lastSyncAt = o.longOrNull("last_sync_at"),
+            lastSyncPeer = o.strOrNull("last_sync_peer") ?: "",
+            lastSyncHeight = o.longOrNull("last_sync_height"),
+            lastSyncError = o.strOrNull("last_sync_error") ?: "",
             syncSyncing = syncObj?.boolOrNull("syncing") ?: false,
             syncHalted = syncObj?.boolOrNull("halted") ?: false,
             syncHaltReason = syncObj?.strOrNull("halt_reason") ?: "",

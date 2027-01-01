@@ -28,6 +28,15 @@ const ASSETS = path.join(PROJECT_ROOT, "app", "src", "main", "assets", "one-tap"
 
 const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
 
+// Phase 22A / 23A / 23C — public one-tap node defaults. Baked into the generated
+// manifest so every fresh node AND every older node re-uploaded through
+// "Rerun deploy (idempotent)" automatically joins the live edge's peer sync
+// (BOOTSTRAP_PEERS + /v1/peers registry) and fail-closed verifies synced historical
+// LECBLK5 / LECM3 blocks with the faucet operator PUBLIC key (never a seed).
+const BOOTSTRAP_PEERS_DEFAULT = "https://lec-edge.lemonz-chain.workers.dev";
+const PEERS_REGISTRY_URL_DEFAULT = "https://lec-edge.lemonz-chain.workers.dev/v1/peers";
+const FAUCET_OPERATOR_PUBKEY_DEFAULT = "16b75d8c7bac49a17bac3bdf5694545343565cf6e2631f128d3a78d6cb18726b";
+
 function esbuildBundle(entry, outfile, extraArgs = []) {
   const bin = path.join(CLOUD, "node_modules", ".bin", "esbuild");
   const args = [
@@ -238,7 +247,11 @@ function main() {
     { type: "plain_text", name: "PINNED_VK_8_B64", text: vars.PINNED_VK_8_B64 },
     { type: "plain_text", name: "PINNED_VK_8_SHA256", text: vars.PINNED_VK_8_SHA256 },
     { type: "plain_text", name: "PEERS_JSON", text: "${PEERS_JSON}" },
-    { type: "plain_text", name: "PEERS_REGISTRY_URL", text: "${PEERS_REGISTRY_URL}" },
+    // Phase 22A/23C — node-to-node automatic peer sync: baked public defaults.
+    { type: "plain_text", name: "BOOTSTRAP_PEERS", text: BOOTSTRAP_PEERS_DEFAULT },
+    { type: "plain_text", name: "PEERS_REGISTRY_URL", text: PEERS_REGISTRY_URL_DEFAULT },
+    // Phase 23A/23C — Ed25519 PUBLIC key of the lec-edge faucet operator (never the seed).
+    { type: "plain_text", name: "FAUCET_OPERATOR_PUBKEY", text: FAUCET_OPERATOR_PUBKEY_DEFAULT },
   ];
 
   const minerBindings = [

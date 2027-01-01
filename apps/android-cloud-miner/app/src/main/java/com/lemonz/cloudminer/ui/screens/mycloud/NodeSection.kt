@@ -28,6 +28,8 @@ import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.core.EdgeHeaders
 import com.lemonz.cloudminer.core.LoadLevel
 import com.lemonz.cloudminer.core.MonitorSnapshot
+import com.lemonz.cloudminer.core.PeerSyncDisplayRules
+import com.lemonz.cloudminer.core.PeerSyncTone
 import com.lemonz.cloudminer.core.boolLabel
 import com.lemonz.cloudminer.core.sanitizeLabel
 import com.lemonz.cloudminer.core.utcShort
@@ -73,6 +75,14 @@ fun NodeSection(
         else -> "IDLE"
     }
     val syncTone = if (node?.syncHalted == true) CitrusColors.Coral else CitrusColors.Mint
+    // Phase 22A/23C — honest node-to-node peer sync state (`sync_state` + peer facts).
+    val nodeSync = PeerSyncDisplayRules.display(node?.syncState)
+    val nodeSyncTone = when (nodeSync.tone) {
+        PeerSyncTone.OK -> CitrusColors.Mint
+        PeerSyncTone.PROGRESS -> CitrusColors.Lemon
+        PeerSyncTone.WARN -> CitrusColors.Amber
+        PeerSyncTone.NEUTRAL -> CitrusColors.TextLow
+    }
     val pollingText = when {
         snap.pollingStopped -> "STOPPED"
         snap.pollingIntervalMs <= 0L -> "—"
@@ -108,6 +118,14 @@ fun NodeSection(
                         )
                         StatusChip(text = syncText, tone = syncTone)
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusChip(
+                            text = if (node == null) "PEER …" else "PEER " + nodeSync.wire.uppercase(),
+                            tone = nodeSyncTone,
+                            pulsing = node != null && nodeSync.wire == PeerSyncDisplayRules.SYNCING,
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     if (node != null) {
                         Text(
@@ -119,6 +137,13 @@ fun NodeSection(
                             text = "کورم: " + node.finalityQuorum.ifBlank { "—" },
                             style = MaterialTheme.typography.bodySmall,
                             color = CitrusColors.TextMid,
+                        )
+                        Text(
+                            text = "سینک همتاها: " + nodeSync.labelFa +
+                                " · همتای سالم: ${node.peerCount ?: node.peersCount}" +
+                                (node.lastSyncHeight?.let { " · ارتفاع آخرین سینک: $it" } ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = nodeSyncTone,
                         )
                     } else {
                         Text(
@@ -175,7 +200,7 @@ fun NodeSection(
                 HeroStatTile(
                     label = "ولیدیتورها",
                     value = node.validatorCount.toString(),
-                    supporting = "همتایان: ${node.peersCount}",
+                    supporting = "همتایان: ${node.peerCount ?: node.peersCount}",
                     tone = CitrusColors.Cyan,
                     modifier = Modifier.weight(1f),
                 )
@@ -295,9 +320,44 @@ fun NodeSection(
 
             GlowAccordion(
                 title = "همگام‌سازی، بار و سهمیه",
-                subtitle = "sync · load · solo quota · watchdog",
+                subtitle = "sync · peer sync · load · solo quota · watchdog",
                 badge = "Details",
             ) {
+                // Phase 22A/23C — real node-to-node peer sync facts (`GET /v1/status`).
+                KeyValueRow(
+                    label = "peer sync_state",
+                    value = nodeSync.wire + " · " + nodeSync.labelFa,
+                    valueColor = nodeSyncTone,
+                )
+                KeyValueRow(
+                    label = "peer_count (همتای سالم)",
+                    value = (node.peerCount ?: node.peersCount).toString(),
+                    valueColor = nodeSyncTone,
+                )
+                KeyValueRow(
+                    label = "last_sync_height",
+                    value = node.lastSyncHeight?.toString() ?: "—",
+                )
+                KeyValueRow(
+                    label = "last_sync_peer",
+                    value = node.lastSyncPeer.ifBlank { "—" },
+                    copyable = node.lastSyncPeer.isNotBlank(),
+                )
+                node.lastSyncAt?.let { ts ->
+                    KeyValueRow(
+                        label = "last_sync_at",
+                        value = utcShort(ts),
+                        copyable = true,
+                        copyValue = ts.toString(),
+                    )
+                }
+                if (node.lastSyncError.isNotBlank()) {
+                    KeyValueRow(
+                        label = "last_sync_error",
+                        value = sanitizeLabel(node.lastSyncError, 120),
+                        valueColor = CitrusColors.Amber,
+                    )
+                }
                 val syncFull = when {
                     node.syncHalted -> if (node.syncHaltReason.isNotBlank()) "halted: " + sanitizeLabel(node.syncHaltReason, 80) else "halted"
                     node.syncSyncing -> "syncing"

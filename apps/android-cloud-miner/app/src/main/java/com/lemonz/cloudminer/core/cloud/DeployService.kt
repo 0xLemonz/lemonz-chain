@@ -664,7 +664,14 @@ class DeployService(
         // Wave 4/5: fresh DO ledger name matching wrangler.toml (not the stale ledger = chain id).
         map["CHAIN_DO_NAME"] = "lec-cloud-2"
         map["PEERS_JSON"] = ctx.peersJson
-        map["PEERS_REGISTRY_URL"] = registryUrlFor(ctx, nodeUrl)
+        // Phase 22A/23C — node-to-node automatic peer sync defaults (public values, never
+        // secrets). Explicit ctx override wins; otherwise the node always joins the live
+        // edge so every fresh deploy — and every older node re-uploaded through
+        // "Rerun deploy (idempotent)" — starts syncing blocks automatically.
+        map["PEERS_REGISTRY_URL"] = ctx.peersRegistryUrl?.trim().orEmpty().ifEmpty { DEFAULT_PEERS_REGISTRY_URL }
+        map["BOOTSTRAP_PEERS"] = DEFAULT_BOOTSTRAP_PEERS
+        map["FAUCET_OPERATOR_PUBKEY"] = DEFAULT_FAUCET_OPERATOR_PUBKEY
+        map["TESTNET_FAUCET_ENABLED"] = DEFAULT_TESTNET_FAUCET_ENABLED
         return map
     }
 
@@ -730,5 +737,15 @@ class DeployService(
 
         /** Live self-signed PeerCard registry for miner-only one-tap deploys. */
         const val DEFAULT_PEERS_REGISTRY_URL: String = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
+
+        /** Phase 22A/23C — live edge origin every one-tap node bootstraps peer sync from. */
+        const val DEFAULT_BOOTSTRAP_PEERS: String = "https://lec-edge.lemonz-chain.workers.dev"
+
+        /** Phase 23A/23C — Ed25519 PUBLIC key of the lec-edge faucet operator (never a seed). */
+        const val DEFAULT_FAUCET_OPERATOR_PUBKEY: String =
+            "16b75d8c7bac49a17bac3bdf5694545343565cf6e2631f128d3a78d6cb18726b"
+
+        /** Triple-locked testnet faucet parity with `wrangler.toml` [vars]. */
+        const val DEFAULT_TESTNET_FAUCET_ENABLED: String = "1"
     }
 }

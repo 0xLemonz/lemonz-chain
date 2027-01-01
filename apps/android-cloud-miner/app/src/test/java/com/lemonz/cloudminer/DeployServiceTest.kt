@@ -837,6 +837,14 @@ class DeployServiceTest {
         )
         assertTrue(uploadBody.contains("\"name\":\"TESTNET_FAUCET_ENABLED\""))
         assertTrue(uploadBody.contains("\"text\":\"1\""))
+        // Phase 22A/23C — every one-tap node (fresh or after Rerun deploy) joins lec-edge
+        // peer sync and pins the faucet operator PUBLIC key (never a secret).
+        assertTrue(uploadBody.contains("\"name\":\"BOOTSTRAP_PEERS\""))
+        assertTrue(uploadBody.contains(DeployService.DEFAULT_BOOTSTRAP_PEERS))
+        assertTrue(uploadBody.contains("\"name\":\"PEERS_REGISTRY_URL\""))
+        assertTrue(uploadBody.contains(DeployService.DEFAULT_PEERS_REGISTRY_URL))
+        assertTrue(uploadBody.contains("\"name\":\"FAUCET_OPERATOR_PUBKEY\""))
+        assertTrue(uploadBody.contains(DeployService.DEFAULT_FAUCET_OPERATOR_PUBKEY))
         val secretsJson = CloudTestSupport.parseJsonBody(h.callsTo("/secrets-bulk").single()) as JsonVal.Obj
         val secretMap = secretsJson.fields["secrets"] as JsonVal.Obj
         for (name in listOf("BOOTSTRAP_VALIDATOR_MASTER_SEED", "FAUCET_RATE_SECRET")) {

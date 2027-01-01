@@ -3823,7 +3823,7 @@ function buildMinerStatus(env) {
     }
   };
 }
-async function handleMinerFetch(request, env) {
+async function handleMinerFetchInner(request, env) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   if (method === "OPTIONS") {
@@ -3844,6 +3844,17 @@ async function handleMinerFetch(request, env) {
     return minerJson(200, buildMinerStatus(env));
   }
   return minerJson(404, { ok: false, error: { lec_code: "E-0404", message: `unknown route ${method} ${url.pathname}` } });
+}
+var MINER_STRICT_TRANSPORT_SECURITY = "max-age=31536000; includeSubDomains";
+async function handleMinerFetch(request, env) {
+  const res = await handleMinerFetchInner(request, env);
+  try {
+    if (new URL(request.url).protocol === "https:") {
+      res.headers.set("Strict-Transport-Security", MINER_STRICT_TRANSPORT_SECURITY);
+    }
+  } catch {
+  }
+  return res;
 }
 function logLine(env, rec) {
   const line = JSON.stringify(rec);
@@ -3936,6 +3947,7 @@ var miner_entry_default = {
   }
 };
 export {
+  MINER_STRICT_TRANSPORT_SECURITY,
   MinerDO,
   PAYOUT_PLACEHOLDER_VALUES,
   buildMinerStatus,

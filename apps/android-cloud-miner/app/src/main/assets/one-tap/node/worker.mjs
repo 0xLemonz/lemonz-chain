@@ -3301,236 +3301,6 @@ async function verifyPublicTxAny(any) {
   return verifyLect1Signatures(any.lect1);
 }
 
-// src/blake3.ts
-var IV = new Uint32Array([
-  1779033703,
-  3144134277,
-  1013904242,
-  2773480762,
-  1359893119,
-  2600822924,
-  528734635,
-  1541459225
-]);
-var MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-var BLAKE3_BLOCK_LEN = 64;
-var BLAKE3_CHUNK_LEN = 1024;
-var CHUNK_START = 1 << 0;
-var CHUNK_END = 1 << 1;
-var PARENT = 1 << 2;
-var ROOT = 1 << 3;
-function rotr32(x, n) {
-  return x >>> n | x << 32 - n;
-}
-function g(s, a, b, c, d, mx, my) {
-  s[a] = s[a] + s[b] + mx >>> 0;
-  s[d] = rotr32(s[d] ^ s[a], 16);
-  s[c] = s[c] + s[d] >>> 0;
-  s[b] = rotr32(s[b] ^ s[c], 12);
-  s[a] = s[a] + s[b] + my >>> 0;
-  s[d] = rotr32(s[d] ^ s[a], 8);
-  s[c] = s[c] + s[d] >>> 0;
-  s[b] = rotr32(s[b] ^ s[c], 7);
-}
-function round(s, m) {
-  g(s, 0, 4, 8, 12, m[0], m[1]);
-  g(s, 1, 5, 9, 13, m[2], m[3]);
-  g(s, 2, 6, 10, 14, m[4], m[5]);
-  g(s, 3, 7, 11, 15, m[6], m[7]);
-  g(s, 0, 5, 10, 15, m[8], m[9]);
-  g(s, 1, 6, 11, 12, m[10], m[11]);
-  g(s, 2, 7, 8, 13, m[12], m[13]);
-  g(s, 3, 4, 9, 14, m[14], m[15]);
-}
-function permute(m) {
-  const tmp = new Uint32Array(16);
-  for (let i = 0; i < 16; i++) tmp[i] = m[MSG_PERMUTATION[i]];
-  m.set(tmp);
-}
-function blake3Compress(cv, blockWords, counterLo, counterHi, blockLen, flags, out) {
-  const s = new Uint32Array(16);
-  s[0] = cv[0];
-  s[1] = cv[1];
-  s[2] = cv[2];
-  s[3] = cv[3];
-  s[4] = cv[4];
-  s[5] = cv[5];
-  s[6] = cv[6];
-  s[7] = cv[7];
-  s[8] = IV[0];
-  s[9] = IV[1];
-  s[10] = IV[2];
-  s[11] = IV[3];
-  s[12] = counterLo >>> 0;
-  s[13] = counterHi >>> 0;
-  s[14] = blockLen >>> 0;
-  s[15] = flags >>> 0;
-  const m = new Uint32Array(16);
-  m.set(blockWords);
-  for (let r = 0; r < 7; r++) {
-    round(s, m);
-    if (r < 6) permute(m);
-  }
-  for (let i = 0; i < 8; i++) {
-    out[i] = (s[i] ^ s[i + 8]) >>> 0;
-    out[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
-  }
-}
-function wordsFromLEBytes(bytes) {
-  const words = new Uint32Array(16);
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, BLAKE3_BLOCK_LEN);
-  for (let i = 0; i < 16; i++) words[i] = dv.getUint32(i * 4, true);
-  return words;
-}
-function outputWordsToBytes(words) {
-  const out = new Uint8Array(64);
-  const dv = new DataView(out.buffer);
-  for (let i = 0; i < 16; i++) dv.setUint32(i * 4, words[i], true);
-  return out;
-}
-function outputChainingValue(o) {
-  const out = new Uint32Array(16);
-  blake3Compress(o.inputCv, o.blockWords, o.counterLo, o.counterHi, o.blockLen, o.flags, out);
-  return out.slice(0, 8);
-}
-function outputRootBytes(o, outLen) {
-  const result = new Uint8Array(outLen);
-  let offset = 0;
-  let blockCounter = 0;
-  while (offset < outLen) {
-    const out = new Uint32Array(16);
-    blake3Compress(o.inputCv, o.blockWords, blockCounter, 0, o.blockLen, o.flags | ROOT, out);
-    const bytes = outputWordsToBytes(out);
-    const take = Math.min(64, outLen - offset);
-    result.set(bytes.subarray(0, take), offset);
-    offset += take;
-    blockCounter++;
-  }
-  return result;
-}
-function parentOutput(left, right, flags) {
-  const blockWords = new Uint32Array(16);
-  blockWords.set(left, 0);
-  blockWords.set(right, 8);
-  return { inputCv: IV, blockWords, counterLo: 0, counterHi: 0, blockLen: 64, flags: flags | PARENT };
-}
-var ChunkState = class _ChunkState {
-  cv;
-  blocksCompressed = 0;
-  block = new Uint8Array(BLAKE3_BLOCK_LEN);
-  blockLen = 0;
-  counterLo;
-  flags;
-  constructor(keyWords, counterLo, flags) {
-    this.cv = keyWords;
-    this.counterLo = counterLo;
-    this.flags = flags;
-  }
-  len() {
-    return this.blocksCompressed * BLAKE3_BLOCK_LEN + this.blockLen;
-  }
-  startFlag() {
-    return this.blocksCompressed === 0 ? CHUNK_START : 0;
-  }
-  update(data, offset, length) {
-    let off = offset;
-    let rem = length;
-    while (rem > 0) {
-      if (this.blockLen === BLAKE3_BLOCK_LEN) {
-        const out = new Uint32Array(16);
-        blake3Compress(
-          this.cv,
-          wordsFromLEBytes(this.block),
-          this.counterLo,
-          0,
-          BLAKE3_BLOCK_LEN,
-          this.flags | this.startFlag(),
-          out
-        );
-        this.cv = out.slice(0, 8);
-        this.blocksCompressed++;
-        this.block = new Uint8Array(BLAKE3_BLOCK_LEN);
-        this.blockLen = 0;
-      }
-      const take = Math.min(BLAKE3_BLOCK_LEN - this.blockLen, rem);
-      this.block.set(data.subarray(off, off + take), this.blockLen);
-      this.blockLen += take;
-      off += take;
-      rem -= take;
-    }
-  }
-  output() {
-    return {
-      inputCv: this.cv,
-      blockWords: wordsFromLEBytes(this.block),
-      counterLo: this.counterLo,
-      counterHi: 0,
-      blockLen: this.blockLen,
-      flags: this.flags | this.startFlag() | CHUNK_END
-    };
-  }
-  clone() {
-    const c = new _ChunkState(this.cv, this.counterLo, this.flags);
-    c.blocksCompressed = this.blocksCompressed;
-    c.block = this.block.slice();
-    c.blockLen = this.blockLen;
-    return c;
-  }
-};
-var Blake3Hasher = class _Blake3Hasher {
-  flags;
-  chunkState;
-  cvStack = [];
-  constructor(flags = 0) {
-    this.flags = flags;
-    this.chunkState = new ChunkState(IV, 0, flags);
-  }
-  update(data) {
-    let off = 0;
-    while (off < data.length) {
-      if (this.chunkState.len() === BLAKE3_CHUNK_LEN) this.finishChunk();
-      const take = Math.min(data.length - off, BLAKE3_CHUNK_LEN - this.chunkState.len());
-      this.chunkState.update(data, off, take);
-      off += take;
-    }
-    return this;
-  }
-  finishChunk() {
-    const chunkCv = outputChainingValue(this.chunkState.output());
-    let totalChunks = this.chunkState.counterLo + 1;
-    let cv = chunkCv;
-    while ((totalChunks & 1) === 0) {
-      const left = this.cvStack.pop();
-      if (!left) throw new Error("blake3: internal cv stack underflow");
-      cv = outputChainingValue(parentOutput(left, cv, this.flags));
-      totalChunks = Math.floor(totalChunks / 2);
-    }
-    this.cvStack.push(cv);
-    this.chunkState = new ChunkState(IV, this.chunkState.counterLo + 1, this.flags);
-  }
-  /** Finalize to `outLen` bytes (default 32 = BLAKE3-256). The hasher is consumed. */
-  finalize(outLen = 32) {
-    if (!Number.isInteger(outLen) || outLen < 1 || outLen > 65535) throw new Error("blake3: invalid outLen");
-    let output = this.chunkState.output();
-    let remaining = this.cvStack.length;
-    while (remaining > 0) {
-      remaining--;
-      output = parentOutput(this.cvStack[remaining], outputChainingValue(output), this.flags);
-    }
-    return outputRootBytes(output, outLen);
-  }
-  clone() {
-    const h = new _Blake3Hasher(this.flags);
-    h.chunkState = this.chunkState.clone();
-    h.cvStack.length = 0;
-    for (const cv of this.cvStack) h.cvStack.push(cv.slice());
-    return h;
-  }
-};
-function blake3(data) {
-  return new Blake3Hasher().update(data).finalize(32);
-}
-
 // src/peer-card.ts
 var PeerCardError = class extends Error {
   constructor(reason, message) {
@@ -3898,467 +3668,234 @@ async function validatePeerCardWithSignature(card, opts) {
   return valid;
 }
 
-// src/peer-card-signer.ts
-var PKCS8_ED25519_PREFIX = new Uint8Array([
-  48,
-  46,
-  2,
-  1,
-  0,
-  48,
-  5,
-  6,
-  3,
-  43,
-  101,
-  112,
-  4,
-  34,
-  4,
-  32
+// src/blake3.ts
+var IV = new Uint32Array([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
 ]);
-var ED25519_SEED_BYTES = 32;
-var PeerCardSignerError = class extends Error {
-  constructor(reason, message) {
-    super(message);
-    this.reason = reason;
-    this.name = "PeerCardSignerError";
+var MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+var BLAKE3_BLOCK_LEN = 64;
+var BLAKE3_CHUNK_LEN = 1024;
+var CHUNK_START = 1 << 0;
+var CHUNK_END = 1 << 1;
+var PARENT = 1 << 2;
+var ROOT = 1 << 3;
+function rotr32(x, n) {
+  return x >>> n | x << 32 - n;
+}
+function g(s, a, b, c, d, mx, my) {
+  s[a] = s[a] + s[b] + mx >>> 0;
+  s[d] = rotr32(s[d] ^ s[a], 16);
+  s[c] = s[c] + s[d] >>> 0;
+  s[b] = rotr32(s[b] ^ s[c], 12);
+  s[a] = s[a] + s[b] + my >>> 0;
+  s[d] = rotr32(s[d] ^ s[a], 8);
+  s[c] = s[c] + s[d] >>> 0;
+  s[b] = rotr32(s[b] ^ s[c], 7);
+}
+function round(s, m) {
+  g(s, 0, 4, 8, 12, m[0], m[1]);
+  g(s, 1, 5, 9, 13, m[2], m[3]);
+  g(s, 2, 6, 10, 14, m[4], m[5]);
+  g(s, 3, 7, 11, 15, m[6], m[7]);
+  g(s, 0, 5, 10, 15, m[8], m[9]);
+  g(s, 1, 6, 11, 12, m[10], m[11]);
+  g(s, 2, 7, 8, 13, m[12], m[13]);
+  g(s, 3, 4, 9, 14, m[14], m[15]);
+}
+function permute(m) {
+  const tmp = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) tmp[i] = m[MSG_PERMUTATION[i]];
+  m.set(tmp);
+}
+function blake3Compress(cv, blockWords, counterLo, counterHi, blockLen, flags, out) {
+  const s = new Uint32Array(16);
+  s[0] = cv[0];
+  s[1] = cv[1];
+  s[2] = cv[2];
+  s[3] = cv[3];
+  s[4] = cv[4];
+  s[5] = cv[5];
+  s[6] = cv[6];
+  s[7] = cv[7];
+  s[8] = IV[0];
+  s[9] = IV[1];
+  s[10] = IV[2];
+  s[11] = IV[3];
+  s[12] = counterLo >>> 0;
+  s[13] = counterHi >>> 0;
+  s[14] = blockLen >>> 0;
+  s[15] = flags >>> 0;
+  const m = new Uint32Array(16);
+  m.set(blockWords);
+  for (let r = 0; r < 7; r++) {
+    round(s, m);
+    if (r < 6) permute(m);
+  }
+  for (let i = 0; i < 8; i++) {
+    out[i] = (s[i] ^ s[i + 8]) >>> 0;
+    out[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
+  }
+}
+function wordsFromLEBytes(bytes) {
+  const words = new Uint32Array(16);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, BLAKE3_BLOCK_LEN);
+  for (let i = 0; i < 16; i++) words[i] = dv.getUint32(i * 4, true);
+  return words;
+}
+function outputWordsToBytes(words) {
+  const out = new Uint8Array(64);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < 16; i++) dv.setUint32(i * 4, words[i], true);
+  return out;
+}
+function outputChainingValue(o) {
+  const out = new Uint32Array(16);
+  blake3Compress(o.inputCv, o.blockWords, o.counterLo, o.counterHi, o.blockLen, o.flags, out);
+  return out.slice(0, 8);
+}
+function outputRootBytes(o, outLen) {
+  const result = new Uint8Array(outLen);
+  let offset = 0;
+  let blockCounter = 0;
+  while (offset < outLen) {
+    const out = new Uint32Array(16);
+    blake3Compress(o.inputCv, o.blockWords, blockCounter, 0, o.blockLen, o.flags | ROOT, out);
+    const bytes = outputWordsToBytes(out);
+    const take = Math.min(64, outLen - offset);
+    result.set(bytes.subarray(0, take), offset);
+    offset += take;
+    blockCounter++;
+  }
+  return result;
+}
+function parentOutput(left, right, flags) {
+  const blockWords = new Uint32Array(16);
+  blockWords.set(left, 0);
+  blockWords.set(right, 8);
+  return { inputCv: IV, blockWords, counterLo: 0, counterHi: 0, blockLen: 64, flags: flags | PARENT };
+}
+var ChunkState = class _ChunkState {
+  cv;
+  blocksCompressed = 0;
+  block = new Uint8Array(BLAKE3_BLOCK_LEN);
+  blockLen = 0;
+  counterLo;
+  flags;
+  constructor(keyWords, counterLo, flags) {
+    this.cv = keyWords;
+    this.counterLo = counterLo;
+    this.flags = flags;
+  }
+  len() {
+    return this.blocksCompressed * BLAKE3_BLOCK_LEN + this.blockLen;
+  }
+  startFlag() {
+    return this.blocksCompressed === 0 ? CHUNK_START : 0;
+  }
+  update(data, offset, length) {
+    let off = offset;
+    let rem = length;
+    while (rem > 0) {
+      if (this.blockLen === BLAKE3_BLOCK_LEN) {
+        const out = new Uint32Array(16);
+        blake3Compress(
+          this.cv,
+          wordsFromLEBytes(this.block),
+          this.counterLo,
+          0,
+          BLAKE3_BLOCK_LEN,
+          this.flags | this.startFlag(),
+          out
+        );
+        this.cv = out.slice(0, 8);
+        this.blocksCompressed++;
+        this.block = new Uint8Array(BLAKE3_BLOCK_LEN);
+        this.blockLen = 0;
+      }
+      const take = Math.min(BLAKE3_BLOCK_LEN - this.blockLen, rem);
+      this.block.set(data.subarray(off, off + take), this.blockLen);
+      this.blockLen += take;
+      off += take;
+      rem -= take;
+    }
+  }
+  output() {
+    return {
+      inputCv: this.cv,
+      blockWords: wordsFromLEBytes(this.block),
+      counterLo: this.counterLo,
+      counterHi: 0,
+      blockLen: this.blockLen,
+      flags: this.flags | this.startFlag() | CHUNK_END
+    };
+  }
+  clone() {
+    const c = new _ChunkState(this.cv, this.counterLo, this.flags);
+    c.blocksCompressed = this.blocksCompressed;
+    c.block = this.block.slice();
+    c.blockLen = this.blockLen;
+    return c;
   }
 };
-function parseSeed(seed) {
-  let bytes;
-  if (typeof seed === "string") {
-    const s = seed.trim();
-    if (/^[0-9a-fA-F]{64}$/.test(s)) bytes = fromHex(s);
-    else if (s.length === ED25519_SEED_BYTES) bytes = utf8Encode(s);
-    else throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be 32 bytes (64 hex chars or 32-char text)");
-  } else if (seed instanceof Uint8Array) {
-    bytes = seed;
-  } else {
-    throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be a Uint8Array or string");
+var Blake3Hasher = class _Blake3Hasher {
+  flags;
+  chunkState;
+  cvStack = [];
+  constructor(flags = 0) {
+    this.flags = flags;
+    this.chunkState = new ChunkState(IV, 0, flags);
   }
-  if (bytes.length !== ED25519_SEED_BYTES) {
-    throw new PeerCardSignerError("BAD_SEED", `NODE_KEY seed must be exactly ${ED25519_SEED_BYTES} bytes`);
-  }
-  return bytes;
-}
-function pkcs8FromSeed(seed) {
-  const out = new Uint8Array(PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES);
-  out.set(PKCS8_ED25519_PREFIX, 0);
-  out.set(seed, PKCS8_ED25519_PREFIX.length);
-  return out;
-}
-function base64ToBytes(s) {
-  try {
-    const norm = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-    const b64 = norm + "=".repeat((4 - norm.length % 4) % 4);
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch {
-    return null;
-  }
-}
-function base64UrlDecode(s) {
-  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4);
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-function parseNodeSigningKey(raw) {
-  if (typeof raw !== "string") throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be a string");
-  const s = raw.trim();
-  if (s.length === 0) throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY is empty");
-  if (/^[0-9a-fA-F]{64}$/.test(s)) return fromHex(s);
-  const pem = /^-----BEGIN PRIVATE KEY-----([\s\S]+)-----END PRIVATE KEY-----$/.exec(s);
-  if (pem) {
-    const der = base64ToBytes(pem[1]);
-    if (der) return seedFromPkcs8(der);
-    throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY PEM is not valid base64");
-  }
-  const decoded = base64ToBytes(s);
-  if (decoded) {
-    if (decoded.length === ED25519_SEED_BYTES) return decoded;
-    if (decoded.length === PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) return seedFromPkcs8(decoded);
-  }
-  if (s.length === ED25519_SEED_BYTES) return utf8Encode(s);
-  throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be 32-byte hex, base64 seed, base64/PEM PKCS#8 Ed25519 key, or 32-char text");
-}
-function seedFromPkcs8(der) {
-  if (der.length !== PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) {
-    throw new PeerCardSignerError("BAD_SEED", `PKCS#8 Ed25519 key must be ${PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES} bytes`);
-  }
-  for (let i = 0; i < PKCS8_ED25519_PREFIX.length; i++) {
-    if (der[i] !== PKCS8_ED25519_PREFIX[i]) {
-      throw new PeerCardSignerError("BAD_SEED", "PKCS#8 key is not an Ed25519 private key");
+  update(data) {
+    let off = 0;
+    while (off < data.length) {
+      if (this.chunkState.len() === BLAKE3_CHUNK_LEN) this.finishChunk();
+      const take = Math.min(data.length - off, BLAKE3_CHUNK_LEN - this.chunkState.len());
+      this.chunkState.update(data, off, take);
+      off += take;
     }
+    return this;
   }
-  return der.slice(PKCS8_ED25519_PREFIX.length);
-}
-async function importSigningKey(seed, extractable = true) {
-  const raw = parseSeed(seed);
-  try {
-    return await crypto.subtle.importKey("pkcs8", pkcs8FromSeed(raw), { name: "Ed25519" }, extractable, ["sign"]);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new PeerCardSignerError("BAD_SEED", `Ed25519 pkcs8 import failed: ${msg}`);
-  }
-}
-var SIGNING_KEY_CACHE_MAX = 8;
-var signingKeyCache = /* @__PURE__ */ new Map();
-function seedFingerprint(seed) {
-  return toHex(sha256(seed));
-}
-async function getCachedSigningKey(seed) {
-  const raw = parseSeed(seed);
-  const id = seedFingerprint(raw);
-  let pending = signingKeyCache.get(id);
-  if (!pending) {
-    if (signingKeyCache.size >= SIGNING_KEY_CACHE_MAX) {
-      const oldest = signingKeyCache.keys().next().value;
-      if (oldest !== void 0) signingKeyCache.delete(oldest);
+  finishChunk() {
+    const chunkCv = outputChainingValue(this.chunkState.output());
+    let totalChunks = this.chunkState.counterLo + 1;
+    let cv = chunkCv;
+    while ((totalChunks & 1) === 0) {
+      const left = this.cvStack.pop();
+      if (!left) throw new Error("blake3: internal cv stack underflow");
+      cv = outputChainingValue(parentOutput(left, cv, this.flags));
+      totalChunks = Math.floor(totalChunks / 2);
     }
-    pending = (async () => {
-      const key = await importSigningKey(raw, true);
-      const jwk = await crypto.subtle.exportKey("jwk", key);
-      if (!jwk.x) throw new PeerCardSignerError("SIGN_FAILED", "Ed25519 private key JWK has no public x member");
-      return { key, publicKeyHex: toHex(base64UrlDecode(jwk.x)) };
-    })();
-    signingKeyCache.set(id, pending);
-    pending.catch(() => {
-      if (signingKeyCache.get(id) === pending) signingKeyCache.delete(id);
-    });
+    this.cvStack.push(cv);
+    this.chunkState = new ChunkState(IV, this.chunkState.counterLo + 1, this.flags);
   }
-  return pending;
-}
-async function deriveEd25519PublicKey(seed) {
-  const cached = await getCachedSigningKey(seed);
-  return cached.publicKeyHex;
-}
-async function signPeerCard(card, seed) {
-  const { sig: _drop, ...unsigned } = card;
-  void _drop;
-  const { key } = await getCachedSigningKey(seed);
-  try {
-    const sigBytes = new Uint8Array(
-      await crypto.subtle.sign({ name: "Ed25519" }, key, peerCardSigningBytes(unsigned))
-    );
-    return { ...unsigned, sig: toHex(sigBytes) };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new PeerCardSignerError("SIGN_FAILED", `PeerCard sign failed: ${msg}`);
-  }
-}
-async function buildSelfCard(params, seed) {
-  validatePeerUrl(params.url);
-  const node_id = await deriveEd25519PublicKey(seed);
-  const ttl = Math.min(Math.max(60, params.ttlSeconds ?? PEER_CARD_MAX_TTL_SECONDS), PEER_CARD_MAX_TTL_SECONDS);
-  const ts = params.nowSec;
-  const solo_admission = params.soloEnabled === true ? {
-    enabled: true,
-    req_per_day: Math.min(params.soloReqPerDay ?? SOLO_REQ_CAP, SOLO_REQ_CAP),
-    max_clients: Math.min(params.soloMaxClients ?? SOLO_MAX_CLIENTS, 32),
-    min_interval_s: Math.max(params.soloMinIntervalS ?? SOLO_MIN_INTERVAL_S, SOLO_MIN_INTERVAL_S)
-  } : void 0;
-  const unsigned = {
-    node_id,
-    url: params.url,
-    genesis_hash: params.genesis_hash.toLowerCase(),
-    chain_id: params.chain_id,
-    network_id: params.network_id,
-    operator_id: params.operator_id,
-    ...params.operator_tag !== void 0 ? { operator_tag: params.operator_tag } : {},
-    storage_backend: params.storage_backend,
-    capabilities: params.capabilities,
-    height: params.height,
-    finalized_height: params.finalized_height,
-    head_root: params.head_root.toLowerCase(),
-    checkpoint_hash: params.checkpoint_hash.toLowerCase(),
-    pvk_sha256: params.pvk_sha256.toLowerCase(),
-    ...solo_admission ? { solo_admission } : {},
-    ts,
-    valid_until: ts + ttl
-  };
-  const signed = await signPeerCard(unsigned, seed);
-  return signed;
-}
-
-// src/finality.ts
-function concatBytes4(parts) {
-  let len = 0;
-  for (const p of parts) len += p.length;
-  const out = new Uint8Array(len);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
-}
-function u64le(v) {
-  const out = new Uint8Array(8);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, Number(v & 0xffffffffn), true);
-  dv.setUint32(4, Number(v >> 32n & 0xffffffffn), true);
-  return out;
-}
-function isZero64(slot) {
-  for (let i = 0; i < slot.length; i++) if (slot[i] !== 0) return false;
-  return true;
-}
-function deriveValidatorSeeds(env) {
-  const rawKeys = env.VALIDATOR_SEED_KEYS?.trim();
-  if (rawKeys) {
-    let parsed;
-    try {
-      parsed = JSON.parse(rawKeys);
-    } catch {
-      throw new LecError("E-1103", "QC_INVALID: VALIDATOR_SEED_KEYS is not valid JSON");
+  /** Finalize to `outLen` bytes (default 32 = BLAKE3-256). The hasher is consumed. */
+  finalize(outLen = 32) {
+    if (!Number.isInteger(outLen) || outLen < 1 || outLen > 65535) throw new Error("blake3: invalid outLen");
+    let output = this.chunkState.output();
+    let remaining = this.cvStack.length;
+    while (remaining > 0) {
+      remaining--;
+      output = parentOutput(this.cvStack[remaining], outputChainingValue(output), this.flags);
     }
-    if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
-      throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex seeds`);
-    }
-    return parsed.map((k, i) => {
-      if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
-        throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS[${i}] must be a 32-byte hex seed`);
-      }
-      return fromHex(k.trim());
-    });
+    return outputRootBytes(output, outLen);
   }
-  const master = env.BOOTSTRAP_VALIDATOR_MASTER_SEED?.trim();
-  if (master) {
-    const masterBytes = /^[0-9a-fA-F]{64}$/.test(master) ? fromHex(master) : utf8Encode(master);
-    if (masterBytes.length < 32) {
-      throw new LecError(
-        "E-1103",
-        `QC_INVALID: BOOTSTRAP_VALIDATOR_MASTER_SEED must provide at least 32 bytes of entropy (got ${masterBytes.length} B; use 64 hex chars or >= 32 UTF-8 bytes)`
-      );
-    }
-    const seeds = [];
-    for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
-      seeds.push(sha256(concatBytes4([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
-    }
-    return seeds;
+  clone() {
+    const h = new _Blake3Hasher(this.flags);
+    h.chunkState = this.chunkState.clone();
+    h.cvStack.length = 0;
+    for (const cv of this.cvStack) h.cvStack.push(cv.slice());
+    return h;
   }
-  return null;
-}
-function parseValidatorPubkeysEnv(raw) {
-  const s = raw?.trim();
-  if (!s) return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(s);
-  } catch {
-    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS is not valid JSON");
-  }
-  if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
-    throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex pubkeys`);
-  }
-  const out = [];
-  for (let i = 0; i < parsed.length; i++) {
-    const k = parsed[i];
-    if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
-      throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS[${i}] must be a 32-byte hex pubkey`);
-    }
-    out.push(k.trim().toLowerCase());
-  }
-  if (new Set(out).size !== out.length) {
-    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS contains duplicate validator pubkeys");
-  }
-  return out;
-}
-async function resolveValidatorPubkeys(env) {
-  const fromEnv = parseValidatorPubkeysEnv(env.BOOTSTRAP_VALIDATORS);
-  if (fromEnv) return fromEnv;
-  const seeds = deriveValidatorSeeds(env);
-  if (!seeds) return null;
-  const pubkeys = [];
-  for (const seed of seeds) pubkeys.push((await deriveEd25519PublicKey(seed)).toLowerCase());
-  if (new Set(pubkeys).size !== pubkeys.length) {
-    throw new LecError("E-1103", "QC_INVALID: derived validator pubkeys are not distinct");
-  }
-  return pubkeys;
-}
-async function tryResolveValidatorPubkeys(env) {
-  try {
-    return await resolveValidatorPubkeys(env);
-  } catch {
-    return null;
-  }
-}
-var QC_ROOTS_SIGNING_DOMAIN = "LEC_QC_V2\0";
-function qcMessageDigest(p) {
-  if (!Number.isSafeInteger(p.epoch) || p.epoch < 0) throw new LecError("E-1103", "QC_INVALID: bad epoch");
-  if (!Number.isSafeInteger(p.height) || p.height < 0) throw new LecError("E-1103", "QC_INVALID: bad height");
-  if (!isHexOfLength(p.genesisHash, 32) || !isHexOfLength(p.checkpointHash, 32) || !isHexOfLength(p.validatorSetRoot, 32)) {
-    throw new LecError("E-1103", "QC_INVALID: 32-byte hex field expected");
-  }
-  const roots = p.roots === void 0 || p.roots === null ? null : p.roots;
-  if (roots !== null && !isHexOfLength(roots, 32)) {
-    throw new LecError("E-1103", "QC_INVALID: qc.roots must be 32-byte hex");
-  }
-  return sha256(
-    concatBytes4([
-      utf8Encode(roots === null ? QC_SIGNING_DOMAIN : QC_ROOTS_SIGNING_DOMAIN),
-      utf8Encode(p.chainId),
-      Uint8Array.from([p.networkId & 255]),
-      fromHex(p.genesisHash),
-      u64le(BigInt(p.epoch)),
-      u64le(BigInt(p.height)),
-      fromHex(p.checkpointHash),
-      fromHex(p.validatorSetRoot),
-      ...roots === null ? [] : [fromHex(roots)]
-    ])
-  );
-}
-function decodeSignerBitmap(bitmapHex, totalValidators) {
-  if (typeof bitmapHex !== "string" || bitmapHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(bitmapHex)) {
-    return { count: 0, ok: false, reason: "signer_bitmap is not hex" };
-  }
-  const bytes = fromHex(bitmapHex);
-  const expectedBytes = Math.ceil(totalValidators / 8);
-  if (bytes.length !== expectedBytes) return { count: 0, ok: false, reason: "signer_bitmap length mismatch" };
-  for (let i = totalValidators; i < expectedBytes * 8; i++) {
-    if (bytes[i >> 3] >> (i & 7) & 1) return { count: 0, ok: false, reason: "signer_bitmap padding bit set" };
-  }
-  let count = 0;
-  for (let i = 0; i < totalValidators; i++) if (bytes[i >> 3] >> (i & 7) & 1) count++;
-  return { count, ok: true };
-}
-async function verifyFinalityQc(qc, ctx) {
-  const required = BOOTSTRAP_QUORUM;
-  const fail = (reason, count = 0) => ({ ok: false, count, required, reason });
-  if (!qc || typeof qc !== "object") return fail("QC_NOT_OBJECT");
-  if (qc.phase !== "bootstrap_5_7") return fail("QC_PHASE_MISMATCH");
-  if (qc.total_validators !== BOOTSTRAP_VALIDATORS) return fail("QC_TOTAL_VALIDATORS_MISMATCH");
-  if (!isHexOfLength(qc.checkpoint_hash, 32)) return fail("QC_BAD_CHECKPOINT_HASH");
-  if (!isHexOfLength(qc.validator_set_root, 32)) return fail("QC_BAD_SET_ROOT");
-  if (qc.validator_set_root.toLowerCase() !== ctx.validatorSetRoot.toLowerCase()) {
-    return fail("QC_WRONG_VALIDATOR_SET_ROOT");
-  }
-  if (!Number.isSafeInteger(qc.height) || qc.height < 0) return fail("QC_BAD_HEIGHT");
-  if (!Number.isSafeInteger(qc.epoch) || qc.epoch < 0) return fail("QC_BAD_EPOCH");
-  if (qc.epoch !== Math.floor(qc.height / EPOCH_BLOCKS)) {
-    return fail(`QC_EPOCH_MISMATCH: epoch ${qc.epoch} != floor(${qc.height}/${EPOCH_BLOCKS})`);
-  }
-  const rootsPresent = qc.roots !== void 0 && qc.roots !== null;
-  if (rootsPresent && (typeof qc.roots !== "string" || !isHexOfLength(qc.roots, 32))) {
-    return fail("QC_BAD_ROOTS: qc.roots must be 32-byte hex when present");
-  }
-  const pubkeys = ctx.validatorPubkeys;
-  if (!pubkeys || pubkeys.length !== BOOTSTRAP_VALIDATORS) {
-    return fail("QC_VALIDATORS_UNCONFIGURED: BOOTSTRAP_VALIDATORS / validator seed secret is not configured");
-  }
-  if (new Set(pubkeys.map((p) => p.toLowerCase())).size !== BOOTSTRAP_VALIDATORS) {
-    return fail("QC_VALIDATORS_DUPLICATE");
-  }
-  const bm = decodeSignerBitmap(qc.signer_bitmap, BOOTSTRAP_VALIDATORS);
-  if (!bm.ok) return fail(`QC_BITMAP_INVALID: ${bm.reason}`);
-  if (bm.count < BOOTSTRAP_QUORUM) {
-    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${bm.count}/${required}`, bm.count);
-  }
-  if (typeof qc.aggregate_sig !== "string" || qc.aggregate_sig.length !== BOOTSTRAP_VALIDATORS * 64 * 2 || !/^[0-9a-fA-F]*$/.test(qc.aggregate_sig)) {
-    return fail(
-      `QC_BAD_AGGREGATE_SIG: aggregate_sig must be ${BOOTSTRAP_VALIDATORS}\xD764 B hex slots (got ${typeof qc.aggregate_sig === "string" ? qc.aggregate_sig.length / 2 : 0} B)`
-    );
-  }
-  const agg = fromHex(qc.aggregate_sig);
-  const digest = qcMessageDigest({
-    chainId: ctx.chainId,
-    networkId: ctx.networkId,
-    genesisHash: ctx.genesisHash,
-    epoch: qc.epoch,
-    height: qc.height,
-    checkpointHash: qc.checkpoint_hash.toLowerCase(),
-    validatorSetRoot: qc.validator_set_root.toLowerCase(),
-    ...rootsPresent ? { roots: qc.roots.toLowerCase() } : {}
-  });
-  const bitmapBytes = fromHex(qc.signer_bitmap);
-  const seenSig = /* @__PURE__ */ new Set();
-  let verifiedCount = 0;
-  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
-    const signed = (bitmapBytes[i >> 3] >> (i & 7) & 1) === 1;
-    const slot = agg.subarray(i * 64, (i + 1) * 64);
-    if (!signed) {
-      if (!isZero64(slot)) return fail(`QC_NON_SIGNER_SLOT_NOT_ZERO: validator ${i} is not in the bitmap but has a signature slot`);
-      continue;
-    }
-    const sigHex = toHex(slot);
-    if (seenSig.has(sigHex)) return fail(`QC_DUPLICATE_SIGNER: identical signature in two signer slots (index ${i})`);
-    seenSig.add(sigHex);
-    const ok = await verifyEd25519(fromHex(pubkeys[i]), slot, digest);
-    if (!ok) return fail(`QC_SIGNATURE_INVALID: Ed25519 verification failed for validator ${i}`, verifiedCount);
-    verifiedCount += 1;
-  }
-  if (verifiedCount < BOOTSTRAP_QUORUM) {
-    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${verifiedCount}/${required}`, verifiedCount);
-  }
-  return { ok: true, count: verifiedCount, required };
-}
-async function buildFinalityQc(p) {
-  const epoch = p.epoch ?? Math.floor(p.height / EPOCH_BLOCKS);
-  if (p.seeds.length !== BOOTSTRAP_VALIDATORS) {
-    throw new LecError("E-1103", `QC_INVALID: ${BOOTSTRAP_VALIDATORS} validator seeds required to build a QC`);
-  }
-  const roots = p.roots === void 0 || p.roots === null ? void 0 : p.roots.toLowerCase();
-  const digest = qcMessageDigest({
-    chainId: p.chainId,
-    networkId: p.networkId,
-    genesisHash: p.genesisHash,
-    epoch,
-    height: p.height,
-    checkpointHash: p.hash.toLowerCase(),
-    validatorSetRoot: p.validatorSetRoot.toLowerCase(),
-    ...roots !== void 0 ? { roots } : {}
-  });
-  const slots = [];
-  const bitmap = new Uint8Array(Math.ceil(BOOTSTRAP_VALIDATORS / 8));
-  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
-    const { key } = await getCachedSigningKey(p.seeds[i]);
-    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, digest));
-    if (sig.length !== 64) throw new LecError("E-1103", "QC_INVALID: Ed25519 sign produced a non-64-byte signature");
-    slots.push(sig);
-    bitmap[i >> 3] |= 1 << (i & 7);
-  }
-  const agg = new Uint8Array(BOOTSTRAP_VALIDATORS * 64);
-  slots.forEach((s, i) => agg.set(s, i * 64));
-  return {
-    phase: "bootstrap_5_7",
-    epoch,
-    height: p.height,
-    checkpoint_hash: p.hash.toLowerCase(),
-    validator_set_root: p.validatorSetRoot.toLowerCase(),
-    signer_bitmap: toHex(bitmap),
-    total_validators: BOOTSTRAP_VALIDATORS,
-    aggregate_sig: toHex(agg),
-    ...roots !== void 0 ? { roots } : {},
-    round: 0
-  };
-}
-function resolveFaucetSeed(env) {
-  const explicit = env.FAUCET_SIGNING_KEY?.trim();
-  if (explicit) return parseNodeSigningKey(explicit);
-  const nodeSeedRaw = env.NODE_SIGNING_KEY?.trim();
-  if (nodeSeedRaw) {
-    const nodeSeed = parseNodeSigningKey(nodeSeedRaw);
-    return sha256(concatBytes4([utf8Encode("LEC_FAUCET_KEY_V1"), nodeSeed]));
-  }
-  return null;
-}
-async function resolveFaucetOperatorPubkey(env) {
-  const pinned = env.FAUCET_OPERATOR_PUBKEY?.trim();
-  if (pinned) {
-    if (!isHexOfLength(pinned, 32)) {
-      throw new LecError("E-1103", "FAUCET_OPERATOR_PUBKEY must be a 32-byte hex Ed25519 public key");
-    }
-    return pinned.toLowerCase();
-  }
-  const seed = resolveFaucetSeed(env);
-  if (!seed) return null;
-  return (await deriveEd25519PublicKey(seed)).toLowerCase();
+};
+function blake3(data) {
+  return new Blake3Hasher().update(data).finalize(32);
 }
 
 // src/verifier.ts
@@ -7548,6 +7085,723 @@ function windowTimestamps(rows) {
   return rows.map((r) => BigInt(r.timestamp));
 }
 
+// src/peer-selector.ts
+function isHttpsOrigin(value) {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
+    if (u.pathname && u.pathname !== "/" || u.search || u.hash) return false;
+    return Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+function assertSsrfSafeHost(url) {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIpLiteralHost(host) || host.includes(":")) {
+    if (isForbiddenAddress(host)) {
+      throw new Error(`SSRF guard: forbidden address ${host}`);
+    }
+    throw new Error(`SSRF guard: IP literal host not allowed (${host})`);
+  }
+}
+function assertAllowedPeerOrigin(urlStr) {
+  if (!isHttpsOrigin(urlStr)) {
+    throw new Error("peer url must be a bare https origin (no path/query/credentials)");
+  }
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
+  return url;
+}
+function assertAllowedRegistryUrl(urlStr) {
+  const url = validatePeerUrl(urlStr);
+  assertSsrfSafeHost(url);
+  return url;
+}
+
+// src/peer-sync.ts
+var PEER_SYNC_DEFAULT_INTERVAL_S = 300;
+var PEER_SYNC_MIN_INTERVAL_S = 60;
+var PEER_SYNC_MAX_INTERVAL_S = 3600;
+var PEER_SYNC_MAX_BACKOFF_S = 900;
+var PEER_SYNC_DEFAULT_BLOCKS_PER_TICK = 5;
+var PEER_SYNC_MAX_BLOCKS_PER_TICK = 5;
+var PEER_SYNC_MAX_CANDIDATES = 8;
+var PEER_SYNC_PROBE_TIMEOUT_MS = 4e3;
+var PEER_SYNC_EXPORT_TIMEOUT_MS = 8e3;
+var PEER_SYNC_REGISTRY_TIMEOUT_MS = 4e3;
+var PEER_SYNC_STATUS_MAX_BYTES = 64 * 1024;
+var PEER_SYNC_REGISTRY_MAX_BYTES = 64 * 1024;
+var PEER_SYNC_EXPORT_MAX_BLOCKS = 64;
+var PEER_SYNC_EXPORT_MAX_BYTES = 4 * 1024 * 1024;
+var PEER_SYNC_MAX_FULL_BRANCH_BLOCKS = 2048;
+function assertAllowedSyncPeerOrigin(raw) {
+  const trimmed = raw.trim();
+  const u = assertAllowedPeerOrigin(trimmed);
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host.endsWith(".workers.dev") || host === "workers.dev") {
+    throw new Error("peer sync origin must be an https://*.workers.dev host");
+  }
+  return new URL(u.origin);
+}
+function parsePeerSyncUrls(...raws) {
+  const urls = [];
+  const rejected = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const raw of raws) {
+    if (typeof raw !== "string") continue;
+    for (const part of raw.split(",")) {
+      const value = part.trim();
+      if (value === "") continue;
+      try {
+        const u = assertAllowedSyncPeerOrigin(value);
+        const origin = u.origin;
+        if (!seen.has(origin)) {
+          seen.add(origin);
+          urls.push(origin);
+        }
+      } catch (err) {
+        rejected.push({ url: value.slice(0, 160), reason: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+  return { urls, rejected };
+}
+function normalizeOrigin(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+function parsePeerSyncIntervalEnv(raw) {
+  const n = raw === void 0 ? NaN : Number(raw.trim());
+  if (!Number.isFinite(n)) return PEER_SYNC_DEFAULT_INTERVAL_S;
+  return Math.max(PEER_SYNC_MIN_INTERVAL_S, Math.min(PEER_SYNC_MAX_INTERVAL_S, Math.floor(n)));
+}
+function parsePeerSyncBlocksPerTickEnv(raw) {
+  const n = raw === void 0 ? NaN : Number(raw.trim());
+  if (!Number.isFinite(n)) return PEER_SYNC_DEFAULT_BLOCKS_PER_TICK;
+  return Math.max(1, Math.min(PEER_SYNC_MAX_BLOCKS_PER_TICK, Math.floor(n)));
+}
+function parsePeerSyncStatus(body, local) {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, reason: "status body is not a JSON object" };
+  }
+  const b = body;
+  if (b.ok !== true) return { ok: false, reason: "peer status ok != true" };
+  if (b.chain_id !== local.chain_id) return { ok: false, reason: `chain_id mismatch (${String(b.chain_id)})` };
+  if (Number(b.network_id) !== local.network_id) return { ok: false, reason: `network_id mismatch (${String(b.network_id)})` };
+  if (typeof b.genesis_hash !== "string" || b.genesis_hash.toLowerCase() !== local.genesis_hash.toLowerCase()) {
+    return { ok: false, reason: "genesis_hash mismatch" };
+  }
+  if (local.pvk_sha256 && typeof b.pvk_sha256 === "string" && b.pvk_sha256.toLowerCase() !== local.pvk_sha256.toLowerCase()) {
+    return { ok: false, reason: "pvk_sha256 mismatch" };
+  }
+  const height = b.height;
+  const finalized = b.finalized_height;
+  if (typeof height !== "number" || !Number.isSafeInteger(height) || height < 0) {
+    return { ok: false, reason: "invalid height" };
+  }
+  if (typeof finalized !== "number" || !Number.isSafeInteger(finalized) || finalized < 0) {
+    return { ok: false, reason: "invalid finalized_height" };
+  }
+  return { ok: true, info: { height, finalized_height: finalized } };
+}
+function extractRegistryCards(body) {
+  if (Array.isArray(body)) return body;
+  if (body !== null && typeof body === "object") {
+    const cards = body.cards;
+    if (Array.isArray(cards)) return cards;
+  }
+  return [];
+}
+async function resolveSyncPeerCard(raw, opts) {
+  try {
+    const card = await validatePeerCardWithSignature(raw, {
+      now: opts.nowSec,
+      genesisHash: opts.local.genesis_hash,
+      chainId: opts.local.chain_id,
+      expectedNetworkId: opts.local.network_id
+    });
+    if (opts.local.pvk_sha256 && (!card.pvk_sha256 || card.pvk_sha256.toLowerCase() !== opts.local.pvk_sha256.toLowerCase())) {
+      return { ok: false, reason: "card pvk_sha256 missing or mismatch" };
+    }
+    const origin = assertAllowedSyncPeerOrigin(card.url);
+    return {
+      ok: true,
+      card: {
+        url: origin.origin,
+        nodeId: card.node_id.toLowerCase(),
+        height: card.height,
+        finalized_height: card.finalized_height
+      }
+    };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+function isRegistryUrlUsable(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return { ok: false, url: null };
+  try {
+    const u = assertAllowedRegistryUrl(raw.trim());
+    return { ok: true, url: u.toString() };
+  } catch (err) {
+    return { ok: false, url: null, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+function chooseBestSyncPeer(peers) {
+  if (peers.length === 0) return null;
+  const sorted = [...peers].sort((a, b) => {
+    if (b.height !== a.height) return b.height - a.height;
+    if (b.finalized_height !== a.finalized_height) return b.finalized_height - a.finalized_height;
+    return a.url < b.url ? -1 : a.url > b.url ? 1 : 0;
+  });
+  return sorted[0] ?? null;
+}
+async function readTextCapped(res, maxBytes) {
+  const body = res.body;
+  const reader = body && typeof body.getReader === "function" ? body.getReader() : null;
+  if (!reader) {
+    const text = await res.text();
+    if (text.length > maxBytes) throw new Error(`response exceeds ${maxBytes} B`);
+    return text;
+  }
+  const chunks = [];
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        throw new Error(`response exceeds ${maxBytes} B`);
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
+async function fetchJsonBounded(fetchImpl, url, opts) {
+  let timer;
+  try {
+    const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(opts.timeoutMs) : void 0;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timeout after ${opts.timeoutMs} ms`)), opts.timeoutMs);
+    });
+    const init = {
+      method: "GET",
+      redirect: "manual",
+      credentials: "omit",
+      headers: { accept: "application/json" }
+    };
+    if (signal) init.signal = signal;
+    const res = await Promise.race([fetchImpl(url, init), timeout]);
+    if (res.type === "opaqueredirect" || res.status >= 300 && res.status < 400) {
+      try {
+        await res.body?.cancel?.();
+      } catch {
+      }
+      return { ok: false, status: res.status, error: `redirect rejected (HTTP ${res.status})` };
+    }
+    const text = await Promise.race([readTextCapped(res, opts.maxBytes), timeout]);
+    if (res.status !== 200) return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return { ok: false, status: res.status, error: "invalid JSON" };
+    }
+    return { ok: true, status: res.status, body };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+}
+
+// src/peer-card-signer.ts
+var PKCS8_ED25519_PREFIX = new Uint8Array([
+  48,
+  46,
+  2,
+  1,
+  0,
+  48,
+  5,
+  6,
+  3,
+  43,
+  101,
+  112,
+  4,
+  34,
+  4,
+  32
+]);
+var ED25519_SEED_BYTES = 32;
+var PeerCardSignerError = class extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+    this.name = "PeerCardSignerError";
+  }
+};
+function parseSeed(seed) {
+  let bytes;
+  if (typeof seed === "string") {
+    const s = seed.trim();
+    if (/^[0-9a-fA-F]{64}$/.test(s)) bytes = fromHex(s);
+    else if (s.length === ED25519_SEED_BYTES) bytes = utf8Encode(s);
+    else throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be 32 bytes (64 hex chars or 32-char text)");
+  } else if (seed instanceof Uint8Array) {
+    bytes = seed;
+  } else {
+    throw new PeerCardSignerError("BAD_SEED", "NODE_KEY seed must be a Uint8Array or string");
+  }
+  if (bytes.length !== ED25519_SEED_BYTES) {
+    throw new PeerCardSignerError("BAD_SEED", `NODE_KEY seed must be exactly ${ED25519_SEED_BYTES} bytes`);
+  }
+  return bytes;
+}
+function pkcs8FromSeed(seed) {
+  const out = new Uint8Array(PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES);
+  out.set(PKCS8_ED25519_PREFIX, 0);
+  out.set(seed, PKCS8_ED25519_PREFIX.length);
+  return out;
+}
+function base64ToBytes(s) {
+  try {
+    const norm = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    const b64 = norm + "=".repeat((4 - norm.length % 4) % 4);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+function base64UrlDecode(s) {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function parseNodeSigningKey(raw) {
+  if (typeof raw !== "string") throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be a string");
+  const s = raw.trim();
+  if (s.length === 0) throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY is empty");
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return fromHex(s);
+  const pem = /^-----BEGIN PRIVATE KEY-----([\s\S]+)-----END PRIVATE KEY-----$/.exec(s);
+  if (pem) {
+    const der = base64ToBytes(pem[1]);
+    if (der) return seedFromPkcs8(der);
+    throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY PEM is not valid base64");
+  }
+  const decoded = base64ToBytes(s);
+  if (decoded) {
+    if (decoded.length === ED25519_SEED_BYTES) return decoded;
+    if (decoded.length === PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) return seedFromPkcs8(decoded);
+  }
+  if (s.length === ED25519_SEED_BYTES) return utf8Encode(s);
+  throw new PeerCardSignerError("BAD_SEED", "NODE_SIGNING_KEY must be 32-byte hex, base64 seed, base64/PEM PKCS#8 Ed25519 key, or 32-char text");
+}
+function seedFromPkcs8(der) {
+  if (der.length !== PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES) {
+    throw new PeerCardSignerError("BAD_SEED", `PKCS#8 Ed25519 key must be ${PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES} bytes`);
+  }
+  for (let i = 0; i < PKCS8_ED25519_PREFIX.length; i++) {
+    if (der[i] !== PKCS8_ED25519_PREFIX[i]) {
+      throw new PeerCardSignerError("BAD_SEED", "PKCS#8 key is not an Ed25519 private key");
+    }
+  }
+  return der.slice(PKCS8_ED25519_PREFIX.length);
+}
+async function importSigningKey(seed, extractable = true) {
+  const raw = parseSeed(seed);
+  try {
+    return await crypto.subtle.importKey("pkcs8", pkcs8FromSeed(raw), { name: "Ed25519" }, extractable, ["sign"]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PeerCardSignerError("BAD_SEED", `Ed25519 pkcs8 import failed: ${msg}`);
+  }
+}
+var SIGNING_KEY_CACHE_MAX = 8;
+var signingKeyCache = /* @__PURE__ */ new Map();
+function seedFingerprint(seed) {
+  return toHex(sha256(seed));
+}
+async function getCachedSigningKey(seed) {
+  const raw = parseSeed(seed);
+  const id = seedFingerprint(raw);
+  let pending = signingKeyCache.get(id);
+  if (!pending) {
+    if (signingKeyCache.size >= SIGNING_KEY_CACHE_MAX) {
+      const oldest = signingKeyCache.keys().next().value;
+      if (oldest !== void 0) signingKeyCache.delete(oldest);
+    }
+    pending = (async () => {
+      const key = await importSigningKey(raw, true);
+      const jwk = await crypto.subtle.exportKey("jwk", key);
+      if (!jwk.x) throw new PeerCardSignerError("SIGN_FAILED", "Ed25519 private key JWK has no public x member");
+      return { key, publicKeyHex: toHex(base64UrlDecode(jwk.x)) };
+    })();
+    signingKeyCache.set(id, pending);
+    pending.catch(() => {
+      if (signingKeyCache.get(id) === pending) signingKeyCache.delete(id);
+    });
+  }
+  return pending;
+}
+async function deriveEd25519PublicKey(seed) {
+  const cached = await getCachedSigningKey(seed);
+  return cached.publicKeyHex;
+}
+async function signPeerCard(card, seed) {
+  const { sig: _drop, ...unsigned } = card;
+  void _drop;
+  const { key } = await getCachedSigningKey(seed);
+  try {
+    const sigBytes = new Uint8Array(
+      await crypto.subtle.sign({ name: "Ed25519" }, key, peerCardSigningBytes(unsigned))
+    );
+    return { ...unsigned, sig: toHex(sigBytes) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PeerCardSignerError("SIGN_FAILED", `PeerCard sign failed: ${msg}`);
+  }
+}
+async function buildSelfCard(params, seed) {
+  validatePeerUrl(params.url);
+  const node_id = await deriveEd25519PublicKey(seed);
+  const ttl = Math.min(Math.max(60, params.ttlSeconds ?? PEER_CARD_MAX_TTL_SECONDS), PEER_CARD_MAX_TTL_SECONDS);
+  const ts = params.nowSec;
+  const solo_admission = params.soloEnabled === true ? {
+    enabled: true,
+    req_per_day: Math.min(params.soloReqPerDay ?? SOLO_REQ_CAP, SOLO_REQ_CAP),
+    max_clients: Math.min(params.soloMaxClients ?? SOLO_MAX_CLIENTS, 32),
+    min_interval_s: Math.max(params.soloMinIntervalS ?? SOLO_MIN_INTERVAL_S, SOLO_MIN_INTERVAL_S)
+  } : void 0;
+  const unsigned = {
+    node_id,
+    url: params.url,
+    genesis_hash: params.genesis_hash.toLowerCase(),
+    chain_id: params.chain_id,
+    network_id: params.network_id,
+    operator_id: params.operator_id,
+    ...params.operator_tag !== void 0 ? { operator_tag: params.operator_tag } : {},
+    storage_backend: params.storage_backend,
+    capabilities: params.capabilities,
+    height: params.height,
+    finalized_height: params.finalized_height,
+    head_root: params.head_root.toLowerCase(),
+    checkpoint_hash: params.checkpoint_hash.toLowerCase(),
+    pvk_sha256: params.pvk_sha256.toLowerCase(),
+    ...solo_admission ? { solo_admission } : {},
+    ts,
+    valid_until: ts + ttl
+  };
+  const signed = await signPeerCard(unsigned, seed);
+  return signed;
+}
+
+// src/finality.ts
+function concatBytes4(parts) {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function u64le(v) {
+  const out = new Uint8Array(8);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, Number(v & 0xffffffffn), true);
+  dv.setUint32(4, Number(v >> 32n & 0xffffffffn), true);
+  return out;
+}
+function isZero64(slot) {
+  for (let i = 0; i < slot.length; i++) if (slot[i] !== 0) return false;
+  return true;
+}
+function deriveValidatorSeeds(env) {
+  const rawKeys = env.VALIDATOR_SEED_KEYS?.trim();
+  if (rawKeys) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawKeys);
+    } catch {
+      throw new LecError("E-1103", "QC_INVALID: VALIDATOR_SEED_KEYS is not valid JSON");
+    }
+    if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
+      throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex seeds`);
+    }
+    return parsed.map((k, i) => {
+      if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
+        throw new LecError("E-1103", `QC_INVALID: VALIDATOR_SEED_KEYS[${i}] must be a 32-byte hex seed`);
+      }
+      return fromHex(k.trim());
+    });
+  }
+  const master = env.BOOTSTRAP_VALIDATOR_MASTER_SEED?.trim();
+  if (master) {
+    const masterBytes = /^[0-9a-fA-F]{64}$/.test(master) ? fromHex(master) : utf8Encode(master);
+    if (masterBytes.length < 32) {
+      throw new LecError(
+        "E-1103",
+        `QC_INVALID: BOOTSTRAP_VALIDATOR_MASTER_SEED must provide at least 32 bytes of entropy (got ${masterBytes.length} B; use 64 hex chars or >= 32 UTF-8 bytes)`
+      );
+    }
+    const seeds = [];
+    for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+      seeds.push(sha256(concatBytes4([utf8Encode("LEC_BOOTSTRAP_VALIDATOR_KEY_V1"), masterBytes, Uint8Array.from([i])])));
+    }
+    return seeds;
+  }
+  return null;
+}
+function parseValidatorPubkeysEnv(raw) {
+  const s = raw?.trim();
+  if (!s) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS is not valid JSON");
+  }
+  if (!Array.isArray(parsed) || parsed.length !== BOOTSTRAP_VALIDATORS) {
+    throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS must be a JSON array of ${BOOTSTRAP_VALIDATORS} hex pubkeys`);
+  }
+  const out = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const k = parsed[i];
+    if (typeof k !== "string" || !isHexOfLength(k.trim(), 32)) {
+      throw new LecError("E-1103", `QC_INVALID: BOOTSTRAP_VALIDATORS[${i}] must be a 32-byte hex pubkey`);
+    }
+    out.push(k.trim().toLowerCase());
+  }
+  if (new Set(out).size !== out.length) {
+    throw new LecError("E-1103", "QC_INVALID: BOOTSTRAP_VALIDATORS contains duplicate validator pubkeys");
+  }
+  return out;
+}
+async function resolveValidatorPubkeys(env) {
+  const fromEnv = parseValidatorPubkeysEnv(env.BOOTSTRAP_VALIDATORS);
+  if (fromEnv) return fromEnv;
+  const seeds = deriveValidatorSeeds(env);
+  if (!seeds) return null;
+  const pubkeys = [];
+  for (const seed of seeds) pubkeys.push((await deriveEd25519PublicKey(seed)).toLowerCase());
+  if (new Set(pubkeys).size !== pubkeys.length) {
+    throw new LecError("E-1103", "QC_INVALID: derived validator pubkeys are not distinct");
+  }
+  return pubkeys;
+}
+async function tryResolveValidatorPubkeys(env) {
+  try {
+    return await resolveValidatorPubkeys(env);
+  } catch {
+    return null;
+  }
+}
+var QC_ROOTS_SIGNING_DOMAIN = "LEC_QC_V2\0";
+function qcMessageDigest(p) {
+  if (!Number.isSafeInteger(p.epoch) || p.epoch < 0) throw new LecError("E-1103", "QC_INVALID: bad epoch");
+  if (!Number.isSafeInteger(p.height) || p.height < 0) throw new LecError("E-1103", "QC_INVALID: bad height");
+  if (!isHexOfLength(p.genesisHash, 32) || !isHexOfLength(p.checkpointHash, 32) || !isHexOfLength(p.validatorSetRoot, 32)) {
+    throw new LecError("E-1103", "QC_INVALID: 32-byte hex field expected");
+  }
+  const roots = p.roots === void 0 || p.roots === null ? null : p.roots;
+  if (roots !== null && !isHexOfLength(roots, 32)) {
+    throw new LecError("E-1103", "QC_INVALID: qc.roots must be 32-byte hex");
+  }
+  return sha256(
+    concatBytes4([
+      utf8Encode(roots === null ? QC_SIGNING_DOMAIN : QC_ROOTS_SIGNING_DOMAIN),
+      utf8Encode(p.chainId),
+      Uint8Array.from([p.networkId & 255]),
+      fromHex(p.genesisHash),
+      u64le(BigInt(p.epoch)),
+      u64le(BigInt(p.height)),
+      fromHex(p.checkpointHash),
+      fromHex(p.validatorSetRoot),
+      ...roots === null ? [] : [fromHex(roots)]
+    ])
+  );
+}
+function decodeSignerBitmap(bitmapHex, totalValidators) {
+  if (typeof bitmapHex !== "string" || bitmapHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(bitmapHex)) {
+    return { count: 0, ok: false, reason: "signer_bitmap is not hex" };
+  }
+  const bytes = fromHex(bitmapHex);
+  const expectedBytes = Math.ceil(totalValidators / 8);
+  if (bytes.length !== expectedBytes) return { count: 0, ok: false, reason: "signer_bitmap length mismatch" };
+  for (let i = totalValidators; i < expectedBytes * 8; i++) {
+    if (bytes[i >> 3] >> (i & 7) & 1) return { count: 0, ok: false, reason: "signer_bitmap padding bit set" };
+  }
+  let count = 0;
+  for (let i = 0; i < totalValidators; i++) if (bytes[i >> 3] >> (i & 7) & 1) count++;
+  return { count, ok: true };
+}
+async function verifyFinalityQc(qc, ctx) {
+  const required = BOOTSTRAP_QUORUM;
+  const fail = (reason, count = 0) => ({ ok: false, count, required, reason });
+  if (!qc || typeof qc !== "object") return fail("QC_NOT_OBJECT");
+  if (qc.phase !== "bootstrap_5_7") return fail("QC_PHASE_MISMATCH");
+  if (qc.total_validators !== BOOTSTRAP_VALIDATORS) return fail("QC_TOTAL_VALIDATORS_MISMATCH");
+  if (!isHexOfLength(qc.checkpoint_hash, 32)) return fail("QC_BAD_CHECKPOINT_HASH");
+  if (!isHexOfLength(qc.validator_set_root, 32)) return fail("QC_BAD_SET_ROOT");
+  if (qc.validator_set_root.toLowerCase() !== ctx.validatorSetRoot.toLowerCase()) {
+    return fail("QC_WRONG_VALIDATOR_SET_ROOT");
+  }
+  if (!Number.isSafeInteger(qc.height) || qc.height < 0) return fail("QC_BAD_HEIGHT");
+  if (!Number.isSafeInteger(qc.epoch) || qc.epoch < 0) return fail("QC_BAD_EPOCH");
+  if (qc.epoch !== Math.floor(qc.height / EPOCH_BLOCKS)) {
+    return fail(`QC_EPOCH_MISMATCH: epoch ${qc.epoch} != floor(${qc.height}/${EPOCH_BLOCKS})`);
+  }
+  const rootsPresent = qc.roots !== void 0 && qc.roots !== null;
+  if (rootsPresent && (typeof qc.roots !== "string" || !isHexOfLength(qc.roots, 32))) {
+    return fail("QC_BAD_ROOTS: qc.roots must be 32-byte hex when present");
+  }
+  const pubkeys = ctx.validatorPubkeys;
+  if (!pubkeys || pubkeys.length !== BOOTSTRAP_VALIDATORS) {
+    return fail("QC_VALIDATORS_UNCONFIGURED: BOOTSTRAP_VALIDATORS / validator seed secret is not configured");
+  }
+  if (new Set(pubkeys.map((p) => p.toLowerCase())).size !== BOOTSTRAP_VALIDATORS) {
+    return fail("QC_VALIDATORS_DUPLICATE");
+  }
+  const bm = decodeSignerBitmap(qc.signer_bitmap, BOOTSTRAP_VALIDATORS);
+  if (!bm.ok) return fail(`QC_BITMAP_INVALID: ${bm.reason}`);
+  if (bm.count < BOOTSTRAP_QUORUM) {
+    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${bm.count}/${required}`, bm.count);
+  }
+  if (typeof qc.aggregate_sig !== "string" || qc.aggregate_sig.length !== BOOTSTRAP_VALIDATORS * 64 * 2 || !/^[0-9a-fA-F]*$/.test(qc.aggregate_sig)) {
+    return fail(
+      `QC_BAD_AGGREGATE_SIG: aggregate_sig must be ${BOOTSTRAP_VALIDATORS}\xD764 B hex slots (got ${typeof qc.aggregate_sig === "string" ? qc.aggregate_sig.length / 2 : 0} B)`
+    );
+  }
+  const agg = fromHex(qc.aggregate_sig);
+  const digest = qcMessageDigest({
+    chainId: ctx.chainId,
+    networkId: ctx.networkId,
+    genesisHash: ctx.genesisHash,
+    epoch: qc.epoch,
+    height: qc.height,
+    checkpointHash: qc.checkpoint_hash.toLowerCase(),
+    validatorSetRoot: qc.validator_set_root.toLowerCase(),
+    ...rootsPresent ? { roots: qc.roots.toLowerCase() } : {}
+  });
+  const bitmapBytes = fromHex(qc.signer_bitmap);
+  const seenSig = /* @__PURE__ */ new Set();
+  let verifiedCount = 0;
+  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+    const signed = (bitmapBytes[i >> 3] >> (i & 7) & 1) === 1;
+    const slot = agg.subarray(i * 64, (i + 1) * 64);
+    if (!signed) {
+      if (!isZero64(slot)) return fail(`QC_NON_SIGNER_SLOT_NOT_ZERO: validator ${i} is not in the bitmap but has a signature slot`);
+      continue;
+    }
+    const sigHex = toHex(slot);
+    if (seenSig.has(sigHex)) return fail(`QC_DUPLICATE_SIGNER: identical signature in two signer slots (index ${i})`);
+    seenSig.add(sigHex);
+    const ok = await verifyEd25519(fromHex(pubkeys[i]), slot, digest);
+    if (!ok) return fail(`QC_SIGNATURE_INVALID: Ed25519 verification failed for validator ${i}`, verifiedCount);
+    verifiedCount += 1;
+  }
+  if (verifiedCount < BOOTSTRAP_QUORUM) {
+    return fail(`BOOTSTRAP_QUORUM_NOT_MET: ${verifiedCount}/${required}`, verifiedCount);
+  }
+  return { ok: true, count: verifiedCount, required };
+}
+async function buildFinalityQc(p) {
+  const epoch = p.epoch ?? Math.floor(p.height / EPOCH_BLOCKS);
+  if (p.seeds.length !== BOOTSTRAP_VALIDATORS) {
+    throw new LecError("E-1103", `QC_INVALID: ${BOOTSTRAP_VALIDATORS} validator seeds required to build a QC`);
+  }
+  const roots = p.roots === void 0 || p.roots === null ? void 0 : p.roots.toLowerCase();
+  const digest = qcMessageDigest({
+    chainId: p.chainId,
+    networkId: p.networkId,
+    genesisHash: p.genesisHash,
+    epoch,
+    height: p.height,
+    checkpointHash: p.hash.toLowerCase(),
+    validatorSetRoot: p.validatorSetRoot.toLowerCase(),
+    ...roots !== void 0 ? { roots } : {}
+  });
+  const slots = [];
+  const bitmap = new Uint8Array(Math.ceil(BOOTSTRAP_VALIDATORS / 8));
+  for (let i = 0; i < BOOTSTRAP_VALIDATORS; i++) {
+    const { key } = await getCachedSigningKey(p.seeds[i]);
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, digest));
+    if (sig.length !== 64) throw new LecError("E-1103", "QC_INVALID: Ed25519 sign produced a non-64-byte signature");
+    slots.push(sig);
+    bitmap[i >> 3] |= 1 << (i & 7);
+  }
+  const agg = new Uint8Array(BOOTSTRAP_VALIDATORS * 64);
+  slots.forEach((s, i) => agg.set(s, i * 64));
+  return {
+    phase: "bootstrap_5_7",
+    epoch,
+    height: p.height,
+    checkpoint_hash: p.hash.toLowerCase(),
+    validator_set_root: p.validatorSetRoot.toLowerCase(),
+    signer_bitmap: toHex(bitmap),
+    total_validators: BOOTSTRAP_VALIDATORS,
+    aggregate_sig: toHex(agg),
+    ...roots !== void 0 ? { roots } : {},
+    round: 0
+  };
+}
+function resolveFaucetSeed(env) {
+  const explicit = env.FAUCET_SIGNING_KEY?.trim();
+  if (explicit) return parseNodeSigningKey(explicit);
+  const nodeSeedRaw = env.NODE_SIGNING_KEY?.trim();
+  if (nodeSeedRaw) {
+    const nodeSeed = parseNodeSigningKey(nodeSeedRaw);
+    return sha256(concatBytes4([utf8Encode("LEC_FAUCET_KEY_V1"), nodeSeed]));
+  }
+  return null;
+}
+async function resolveFaucetOperatorPubkey(env) {
+  const pinned = env.FAUCET_OPERATOR_PUBKEY?.trim();
+  if (pinned) {
+    if (!isHexOfLength(pinned, 32)) {
+      throw new LecError("E-1103", "FAUCET_OPERATOR_PUBKEY must be a 32-byte hex Ed25519 public key");
+    }
+    return pinned.toLowerCase();
+  }
+  const seed = resolveFaucetSeed(env);
+  if (!seed) return null;
+  return (await deriveEd25519PublicKey(seed)).toLowerCase();
+}
+async function tryResolveFaucetOperatorPubkey(env) {
+  try {
+    return await resolveFaucetOperatorPubkey(env);
+  } catch {
+    return null;
+  }
+}
+
 // src/sql.ts
 function queryAll(sql, query, ...bindings) {
   return sql.exec(query, ...bindings).toArray();
@@ -9193,6 +9447,15 @@ function memoryLedgerFromSql(sql, utxos, opts = {}) {
   return port;
 }
 
+// src/gate-modules.ts
+var gateModules = {};
+function registerGateModule(slot, mod) {
+  gateModules[slot] = mod;
+}
+function getGateModule(slot) {
+  return gateModules[slot] ?? null;
+}
+
 // src/archive-receipt.ts
 var ArchiveConflictError = class extends LecError {
   key;
@@ -10796,6 +11059,25 @@ var CHAIN_SCHEMA_STATEMENTS = [
     halted INTEGER NOT NULL DEFAULT 0,
     halt_reason TEXT
   ) WITHOUT ROWID`,
+  // Phase 22A — node-to-node peer sync state (alarm-driven pull from `BOOTSTRAP_PEERS` /
+  // `PEER_SYNC_URLS` / `PEERS_REGISTRY_URL` / stored peer cards). Additive table; the
+  // legacy `sync_state` above stays the archive-outbox sync lease.
+  `CREATE TABLE IF NOT EXISTS peer_sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL DEFAULT 'disabled',
+    last_attempt_at INTEGER,
+    last_attempt_peer TEXT,
+    last_sync_at INTEGER,
+    last_sync_peer TEXT,
+    last_sync_height INTEGER,
+    last_sync_peer_height INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    peer_count INTEGER NOT NULL DEFAULT 0,
+    peers_json TEXT NOT NULL DEFAULT '[]'
+  ) WITHOUT ROWID`,
   QUOTA_LEASE_DDL,
   WATCHDOG_STATE_DDL,
   `CREATE TABLE IF NOT EXISTS usage_buckets (
@@ -11304,6 +11586,68 @@ function isTransientMaspPendingError(err) {
   const msg = err instanceof Error ? err.message : String(err);
   return msg.includes("reserved by a pending transaction") || msg.includes("reserved by pending MASP flow") || msg.includes("TURNSTILE_UNDERFLOW");
 }
+var doShieldedV1Cache = /* @__PURE__ */ new WeakMap();
+var doShieldedV2Cache = /* @__PURE__ */ new WeakMap();
+var doShieldedV3Cache = /* @__PURE__ */ new WeakMap();
+var doLegacyVerifierCache = /* @__PURE__ */ new Map();
+function normalizePeerExportedBlock(raw, expectedHeight) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new LecError("E-1102", `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} is not an object`);
+  }
+  const b = raw;
+  if (typeof b.height !== "number" || b.height !== expectedHeight) {
+    throw new LecError(
+      "E-1102",
+      `PEER_SYNC_EXPORT_INVALID: expected block ${expectedHeight}, got ${String(b.height)}`
+    );
+  }
+  const hexStr = (v, name, bytes) => {
+    if (typeof v !== "string" || v.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(v)) {
+      throw new LecError("E-1102", `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${name} must be hex`);
+    }
+    if (bytes !== null && v.length !== bytes * 2) {
+      throw new LecError(
+        "E-1102",
+        `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${name} must be ${bytes} B, got ${v.length / 2} B`
+      );
+    }
+    return v.toLowerCase();
+  };
+  const section = (key) => {
+    const v = b[key];
+    if (v === void 0 || v === null) return [];
+    if (!Array.isArray(v)) {
+      throw new LecError("E-1102", `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${key} must be an array`);
+    }
+    return v.map((it, i) => {
+      const o = it;
+      if (!o || typeof o !== "object" || typeof o.bytes_hex !== "string" || o.bytes_hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(o.bytes_hex)) {
+        throw new LecError("E-1102", `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} ${key}[${i}] invalid`);
+      }
+      return { bytes_hex: o.bytes_hex.toLowerCase() };
+    });
+  };
+  if (typeof b.timestamp !== "number" || !Number.isSafeInteger(b.timestamp) || b.timestamp < 0) {
+    throw new LecError("E-1102", `PEER_SYNC_EXPORT_INVALID: block ${expectedHeight} timestamp invalid`);
+  }
+  const prevHash = hexStr(b.prev_hash, "prev_hash", 32);
+  const claimedHash = hexStr(b.hash, "hash", 32);
+  const headerHex = hexStr(b.header_hex, "header_hex", CLOUD_HEADER_BYTES);
+  const bodyRoot = hexStr(b.body_root, "body_root", 32);
+  return {
+    height: expectedHeight,
+    hash: claimedHash,
+    prev_hash: prevHash,
+    timestamp: b.timestamp,
+    header_hex: headerHex,
+    bundles: section("bundles"),
+    public_txs: section("public_txs"),
+    shielded_bundles: section("shielded_bundles"),
+    shielded_mints: section("shielded_mints"),
+    masp_items: section("masp_items"),
+    body_root: bodyRoot
+  };
+}
 function cumulativeFromBytes(v) {
   const hex = toHex(toBytes(v));
   if (hex === "") return "0";
@@ -11375,6 +11719,10 @@ var ChainDO = class {
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`
+    );
+    this.sql.exec(
+      `INSERT INTO peer_sync_state (id, state, consecutive_failures, next_attempt_at, peer_count, peers_json)
+       VALUES (1, 'disabled', 0, 0, 0, '[]') ON CONFLICT(id) DO NOTHING`
     );
     const existing = queryOne(this.sql, `SELECT v FROM chain_meta WHERE id = 1`);
     if (!existing) {
@@ -14020,6 +14368,8 @@ var ChainDO = class {
     const ledger = this.getLedger(now);
     const sync = this.syncState();
     const peerCount = queryOne(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, now)?.c ?? 0;
+    const peerSync = this.getPeerSyncView(now);
+    const healthyPeers = peerSync.sources.configured ? peerSync.peer_count : peerCount;
     const watchdog = this.getWatchdog();
     const day = utcDay(now);
     const faucet = queryOne(
@@ -14061,7 +14411,17 @@ var ChainDO = class {
       watchdog,
       lease_ceiling_ratio: this.leases.leaseCeilingRatio,
       sync: { syncing: sync.syncing === 1, halted: sync.halted === 1, halt_reason: sync.halt_reason },
-      peers: peerCount,
+      // Phase 22A — real node-to-node peer sync view: healthy peer count (`peers`/`peer_count`),
+      // sync state machine (`synced`/`syncing`/`behind`/`error`/`disabled`) and last sync facts.
+      peers: healthyPeers,
+      peer_count: healthyPeers,
+      peer_cards: peerCount,
+      peer_sync: peerSync,
+      sync_state: peerSync.sync_state,
+      last_sync_at: peerSync.last_sync_at,
+      last_sync_peer: peerSync.last_sync_peer,
+      last_sync_height: peerSync.last_sync_height,
+      last_sync_error: peerSync.last_error,
       bootstrap_vote_authorized: m.bootstrap_vote_authorized,
       faucet_drip_total_lem: Number(faucet?.total ?? 0),
       faucet_claims_today: faucetClaimsToday,
@@ -17020,11 +17380,16 @@ var ChainDO = class {
       target: decodeLightPowHeader(row.header).target
     };
   }
-  /** Export the canonical chain (heights 1..tip) with canonical headers + bundles for peer sync. */
-  getSyncBlocks() {
+  /** Export the canonical chain (optionally heights `from..to`, default `1..tip`) with canonical headers + bundles for peer sync. */
+  getSyncBlocks(fromHeight, toHeight) {
+    const lo = Number.isSafeInteger(fromHeight) && fromHeight > 0 ? fromHeight : 1;
+    const hi = Number.isSafeInteger(toHeight) && toHeight >= lo ? toHeight : Number.MAX_SAFE_INTEGER;
     const rows = queryAll(
       this.sql,
-      `SELECT height, hash, prev_hash, header, ts, cumulative_work FROM blocks ORDER BY height ASC`
+      `SELECT height, hash, prev_hash, header, ts, cumulative_work FROM blocks
+       WHERE height >= ?1 AND height <= ?2 ORDER BY height ASC`,
+      lo,
+      hi
     );
     const out = [];
     for (const r of rows) {
@@ -17049,6 +17414,11 @@ var ChainDO = class {
         `SELECT record FROM shielded_minted WHERE height = ?1 ORDER BY mint_index ASC`,
         height
       );
+      const maspItems = queryAll(
+        this.sql,
+        `SELECT raw FROM masp_txs WHERE height = ?1 ORDER BY rowid ASC`,
+        height
+      );
       const hashHex = toHex(toBytes(r.hash));
       const bodyRoot = this.blockBodyRootHex(height);
       out.push({
@@ -17062,6 +17432,7 @@ var ChainDO = class {
         ...publicTxs.length > 0 ? { public_txs: publicTxs.map((p) => ({ bytes_hex: toHex(toBytes(p.raw)) })) } : {},
         ...shielded.length > 0 ? { shielded_bundles: shielded.map((s) => ({ bytes_hex: toHex(toBytes(s.raw)) })) } : {},
         ...shieldedMints.length > 0 ? { shielded_mints: shieldedMints.map((m) => ({ bytes_hex: toHex(toBytes(m.record)) })) } : {},
+        ...maspItems.length > 0 ? { masp_items: maspItems.map((m) => ({ bytes_hex: toHex(toBytes(m.raw)) })) } : {},
         body_root: bodyRoot,
         block_id: this.blockIdHexFor(hashHex, bodyRoot)
       });
@@ -17373,6 +17744,7 @@ var ChainDO = class {
       forkHeight = h;
     }
     const finalizedH = meta.finalized_height;
+    let finalizedOverrideApplied = false;
     if (finalizedH > 0) {
       if (branch.length < finalizedH) {
         throw new LecError(
@@ -17382,10 +17754,15 @@ var ChainDO = class {
       }
       const atFinalized = branchHashes[finalizedH - 1];
       if (atFinalized !== meta.finalized_hash.toLowerCase()) {
-        throw new LecError(
-          "E-1105",
-          `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}\u2026 != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}\u2026 (fork at ${forkHeight} < finalized ${finalizedH})`
-        );
+        const override = opts.allowFinalizedOverride ?? null;
+        const allowed = override !== null && override.peerFinalizedHeight > finalizedH && branch.length > finalizedH;
+        if (!allowed) {
+          throw new LecError(
+            "E-1105",
+            `FINALIZED_REORG_REJECTED: branch block ${finalizedH} ${atFinalized.slice(0, 16)}\u2026 != finalized checkpoint ${meta.finalized_hash.slice(0, 16)}\u2026 (fork at ${forkHeight} < finalized ${finalizedH})`
+          );
+        }
+        finalizedOverrideApplied = true;
       }
     }
     const st = this.stateAt(forkHeight, meta);
@@ -17406,6 +17783,11 @@ var ChainDO = class {
       cumulative_work: st.cumulative_work,
       epoch: Math.floor(forkHeight / EPOCH_BLOCKS)
     };
+    if (finalizedOverrideApplied) {
+      simMeta.finalized_height = forkHeight;
+      simMeta.finalized_hash = st.hash.toLowerCase();
+      simMeta.finalized_epoch = Math.floor(forkHeight / EPOCH_BLOCKS);
+    }
     const forkShieldRow = queryOne(
       this.sql,
       `SELECT COALESCE(SUM(value_lem), 0) AS total, COUNT(*) AS c FROM shield_txs WHERE height <= ?1`,
@@ -18769,7 +19151,8 @@ var ChainDO = class {
       bodyRoot: afterBodyRoot,
       blockId: this.blockIdHexFor(after.tip_hash.toLowerCase(), afterBodyRoot),
       shieldRequeued,
-      shieldRequeueDropped
+      shieldRequeueDropped,
+      ...finalizedOverrideApplied ? { finalizedOverride: true } : {}
     };
   }
   // ─────────── Read views for the explorer: compact / header / value-pools ───────────
@@ -19617,6 +20000,911 @@ var ChainDO = class {
       storage_backend: this.env.LEC_STORAGE ?? "do"
     };
   }
+  // ─────────── Phase 22A — node-to-node automatic peer sync ───────────
+  /** Read the single `peer_sync_state` row without ever creating one. */
+  readPeerSyncRow() {
+    const r = queryOne(
+      this.sql,
+      `SELECT state, last_attempt_at, last_attempt_peer, last_sync_at, last_sync_peer, last_sync_height,
+              last_sync_peer_height, last_error, last_error_at, consecutive_failures, next_attempt_at,
+              peer_count, peers_json
+         FROM peer_sync_state WHERE id = 1`
+    );
+    let peers = [];
+    if (r?.peers_json) {
+      try {
+        const parsed = JSON.parse(r.peers_json);
+        if (Array.isArray(parsed)) {
+          peers = parsed.filter((p) => p !== null && typeof p === "object" && !Array.isArray(p)).map((p) => ({
+            url: typeof p.url === "string" ? p.url : "",
+            ok: p.ok === true,
+            height: typeof p.height === "number" ? p.height : null,
+            finalized_height: typeof p.finalized_height === "number" ? p.finalized_height : null,
+            error: typeof p.error === "string" ? p.error : null
+          }));
+        }
+      } catch {
+        peers = [];
+      }
+    }
+    if (!r) {
+      return {
+        state: "disabled",
+        last_attempt_at: null,
+        last_attempt_peer: null,
+        last_sync_at: null,
+        last_sync_peer: null,
+        last_sync_height: null,
+        last_sync_peer_height: null,
+        last_error: null,
+        last_error_at: null,
+        consecutive_failures: 0,
+        next_attempt_at: 0,
+        peer_count: 0,
+        peers: []
+      };
+    }
+    const st = r.state === "synced" || r.state === "syncing" || r.state === "behind" || r.state === "error" ? r.state : "disabled";
+    return {
+      state: st,
+      last_attempt_at: r.last_attempt_at,
+      last_attempt_peer: r.last_attempt_peer,
+      last_sync_at: r.last_sync_at,
+      last_sync_peer: r.last_sync_peer,
+      last_sync_height: r.last_sync_height,
+      last_sync_peer_height: r.last_sync_peer_height,
+      last_error: r.last_error,
+      last_error_at: r.last_error_at,
+      consecutive_failures: Number(r.consecutive_failures ?? 0),
+      next_attempt_at: Number(r.next_attempt_at ?? 0),
+      peer_count: Number(r.peer_count ?? 0),
+      peers
+    };
+  }
+  writePeerSyncRow(row) {
+    this.sql.exec(
+      `INSERT INTO peer_sync_state (id, state, last_attempt_at, last_attempt_peer, last_sync_at, last_sync_peer,
+         last_sync_height, last_sync_peer_height, last_error, last_error_at, consecutive_failures, next_attempt_at,
+         peer_count, peers_json)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+       ON CONFLICT(id) DO UPDATE SET
+         state = excluded.state,
+         last_attempt_at = excluded.last_attempt_at,
+         last_attempt_peer = excluded.last_attempt_peer,
+         last_sync_at = excluded.last_sync_at,
+         last_sync_peer = excluded.last_sync_peer,
+         last_sync_height = excluded.last_sync_height,
+         last_sync_peer_height = excluded.last_sync_peer_height,
+         last_error = excluded.last_error,
+         last_error_at = excluded.last_error_at,
+         consecutive_failures = excluded.consecutive_failures,
+         next_attempt_at = excluded.next_attempt_at,
+         peer_count = excluded.peer_count,
+         peers_json = excluded.peers_json`,
+      row.state,
+      row.last_attempt_at,
+      row.last_attempt_peer,
+      row.last_sync_at,
+      row.last_sync_peer,
+      row.last_sync_height,
+      row.last_sync_peer_height,
+      row.last_error,
+      row.last_error_at,
+      row.consecutive_failures,
+      row.next_attempt_at,
+      row.peer_count,
+      JSON.stringify(row.peers.slice(0, PEER_SYNC_MAX_CANDIDATES))
+    );
+  }
+  peerSyncConfigured(nowSec) {
+    const envUrls = parsePeerSyncUrls(this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS);
+    const envListsPresent = [this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS].some(
+      (v) => typeof v === "string" && v.trim() !== ""
+    );
+    const registryRaw = (this.env.PEERS_REGISTRY_URL ?? "").trim();
+    const registry = isRegistryUrlUsable(this.env.PEERS_REGISTRY_URL);
+    const storedCards = Number(
+      queryOne(this.sql, `SELECT COUNT(*) AS c FROM peer_cards WHERE valid_until >= ?1`, nowSec)?.c ?? 0
+    );
+    return {
+      configured: envUrls.urls.length > 0 || envListsPresent || registryRaw !== "" || storedCards > 0,
+      bootstrapCount: envUrls.urls.length,
+      registryConfigured: registry.ok || registryRaw !== "",
+      storedCards
+    };
+  }
+  /** Read-only view of the node-to-node peer sync state (no network, no writes). */
+  getPeerSyncView(nowSec) {
+    const now = nowSec ?? this.nowSec();
+    const row = this.readPeerSyncRow();
+    const cfg = this.peerSyncConfigured(now);
+    const meta = this.readMeta();
+    return {
+      sync_state: cfg.configured ? row.state === "disabled" ? "behind" : row.state : "disabled",
+      last_attempt_at: row.last_attempt_at,
+      last_attempt_peer: row.last_attempt_peer,
+      last_sync_at: row.last_sync_at,
+      last_sync_peer: row.last_sync_peer,
+      last_sync_height: row.last_sync_height,
+      last_sync_peer_height: row.last_sync_peer_height,
+      last_error: row.last_error,
+      last_error_at: row.last_error_at,
+      consecutive_failures: row.consecutive_failures,
+      next_attempt_at: row.next_attempt_at > 0 ? row.next_attempt_at : null,
+      peer_count: row.peer_count,
+      peers: row.peers,
+      height: meta.tip_height,
+      finalized_height: meta.finalized_height,
+      interval_s: parsePeerSyncIntervalEnv(this.env.PEER_SYNC_INTERVAL_SECONDS),
+      blocks_per_tick: parsePeerSyncBlocksPerTickEnv(this.env.PEER_SYNC_BLOCKS_PER_TICK),
+      sources: {
+        bootstrap_peers: cfg.bootstrapCount,
+        registry: cfg.registryConfigured,
+        stored_cards: cfg.storedCards,
+        configured: cfg.configured
+      }
+    };
+  }
+  peerSyncFetchImpl() {
+    return this.env.FETCH ?? ((input, init) => fetch(input, init));
+  }
+  localSyncIdentity(meta) {
+    return {
+      chain_id: meta.chain_id,
+      network_id: meta.network_id,
+      genesis_hash: meta.genesis_hash,
+      pvk_sha256: meta.pvk_sha256
+    };
+  }
+  /** Locally recomputed BLAKE3 PoW hash of an exported block header (never trusts `block.hash`). */
+  exportedBlockHash(b, meta) {
+    const headerBytes = fromHex(b.header_hex);
+    const h = decodeLightPowHeader(headerBytes);
+    return toHex(powHash(headerBytes, h.nonce, { genesisHash: meta.genesis_hash, chainId: meta.chain_id }));
+  }
+  async fetchPeerBlocks(peerUrl, from, to, meta) {
+    if (to - from + 1 > PEER_SYNC_MAX_FULL_BRANCH_BLOCKS) {
+      throw new LecError(
+        "E-1102",
+        `PEER_SYNC: requested range ${from}..${to} exceeds ${PEER_SYNC_MAX_FULL_BRANCH_BLOCKS} blocks`
+      );
+    }
+    const out = [];
+    let cursor = from;
+    while (cursor <= to) {
+      const pageEnd = Math.min(to, cursor + PEER_SYNC_EXPORT_MAX_BLOCKS - 1);
+      const res = await fetchJsonBounded(this.peerSyncFetchImpl(), `${peerUrl}/v1/sync/blocks?from=${cursor}&to=${pageEnd}`, {
+        timeoutMs: PEER_SYNC_EXPORT_TIMEOUT_MS,
+        maxBytes: PEER_SYNC_EXPORT_MAX_BYTES
+      });
+      if (!res.ok) {
+        throw new LecError("E-1102", `PEER_SYNC: block export ${peerUrl} [${cursor}..${pageEnd}] failed: ${res.error}`);
+      }
+      const body = res.body;
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        throw new LecError("E-1102", `PEER_SYNC: block export ${peerUrl} body is not an object`);
+      }
+      const b = body;
+      if (b.ok !== true) throw new LecError("E-1102", `PEER_SYNC: block export ${peerUrl} ok != true`);
+      if (b.chain_id !== meta.chain_id || Number(b.network_id) !== meta.network_id || typeof b.genesis_hash !== "string" || b.genesis_hash.toLowerCase() !== meta.genesis_hash.toLowerCase()) {
+        throw new LecError("E-1102", `PEER_SYNC: block export ${peerUrl} chain identity mismatch`);
+      }
+      const blocks = b.blocks;
+      const expected = pageEnd - cursor + 1;
+      if (!Array.isArray(blocks) || blocks.length !== expected) {
+        throw new LecError(
+          "E-1102",
+          `PEER_SYNC: block export ${peerUrl} returned ${Array.isArray(blocks) ? blocks.length : "invalid"} blocks for ${cursor}..${pageEnd} (expected ${expected})`
+        );
+      }
+      for (let i = 0; i < blocks.length; i++) {
+        out.push(normalizePeerExportedBlock(blocks[i], cursor + i));
+      }
+      cursor = pageEnd + 1;
+    }
+    return out;
+  }
+  syncGateModule(slot) {
+    const envMod = slot === "v1" ? this.env.GATE_WASM_MODULE : slot === "v2" ? this.env.GATE_V2_WASM_MODULE : this.env.GATE_V3_WASM_MODULE;
+    return envMod ?? getGateModule(slot) ?? null;
+  }
+  async syncShieldedV1Verifier() {
+    const mod = this.syncGateModule("v1");
+    if (!mod) return null;
+    let p = doShieldedV1Cache.get(mod);
+    if (!p) {
+      p = ShieldedVerifier.create(mod).catch(() => null);
+      doShieldedV1Cache.set(mod, p);
+    }
+    return p;
+  }
+  async syncShieldedV2Verifier() {
+    const mod = this.syncGateModule("v2");
+    if (!mod) return null;
+    let p = doShieldedV2Cache.get(mod);
+    if (!p) {
+      p = ShieldedV2Verifier.create(mod).catch(() => null);
+      doShieldedV2Cache.set(mod, p);
+    }
+    return p;
+  }
+  async syncShieldedV3Verifier() {
+    const mod = this.syncGateModule("v3");
+    if (!mod) return null;
+    let p = doShieldedV3Cache.get(mod);
+    if (!p) {
+      p = ShieldedV3Verifier.create(mod).catch(() => null);
+      doShieldedV3Cache.set(mod, p);
+    }
+    return p;
+  }
+  syncLegacyPinnedKeys() {
+    if (this.env.PINNED_VERIFIER_KEYS && this.env.PINNED_VERIFIER_KEYS.length > 0) {
+      return this.env.PINNED_VERIFIER_KEYS;
+    }
+    const keys = [];
+    if (this.env.PINNED_VK_2_B64) {
+      keys.push({
+        kind: 2,
+        nPublicInputs: 23,
+        artifactKind: "vk",
+        artifact: decodeBase64(this.env.PINNED_VK_2_B64),
+        pinSha256: this.env.PINNED_VK_2_SHA256 ?? ""
+      });
+    }
+    if (this.env.PINNED_VK_8_B64) {
+      keys.push({
+        kind: 8,
+        nPublicInputs: 71,
+        artifactKind: "vk",
+        artifact: decodeBase64(this.env.PINNED_VK_8_B64),
+        pinSha256: this.env.PINNED_VK_8_SHA256 ?? ""
+      });
+    }
+    return keys.length > 0 ? keys : null;
+  }
+  async syncLegacyVerifier() {
+    const mod = this.syncGateModule("v1");
+    const keys = this.syncLegacyPinnedKeys();
+    if (!mod || !keys) return null;
+    const circuitVersion = Number(this.env.CIRCUIT_VERSION ?? String(ACTIVE_CIRCUIT_VERSION));
+    const networkId = Number(this.env.NETWORK_ID ?? "1");
+    const key = `${circuitVersion}|${networkId}|${keys.map((k) => `${k.kind}:${k.nPublicInputs}:${k.pinSha256}:${k.artifact.length}`).join(",")}`;
+    const cached = doLegacyVerifierCache.get(key);
+    if (cached) return cached;
+    const p = CloudProofVerifier.create(mod, { circuitVersion, networkId, keys }).catch(() => null);
+    if (doLegacyVerifierCache.size > 8) doLegacyVerifierCache.clear();
+    doLegacyVerifierCache.set(key, p);
+    return p;
+  }
+  /** Cheap per-block shielded/public verify weight (mirrors the `/v1/sync` CPU budget). */
+  computePeerBlockVerifyWeight(b) {
+    let weight = 0;
+    for (const s of b.shielded_bundles) {
+      const raw = fromHex(s.bytes_hex);
+      if (hasShieldedV2Magic(raw)) {
+        const sb = parseShieldedBundleV2(raw);
+        const policy = checkShieldedV2Policy(sb);
+        if (!policy.ok) throw new LecError("E-1103", policy.message);
+        weight += sb.actionWeight;
+      } else {
+        const sb = parseShieldedBundle(raw);
+        const policy = checkShieldedPolicy(sb);
+        if (!policy.ok) throw new LecError("E-1103", policy.message);
+        weight += sb.actionWeight;
+      }
+    }
+    for (const p of b.public_txs) {
+      const raw = fromHex(p.bytes_hex);
+      if (raw.length > LECT1_MAX_TX_BYTES) {
+        throw new LecError("E-1106", `PAYLOAD_TOO_LARGE: peer block ${b.height} public tx exceeds ${LECT1_MAX_TX_BYTES} B`);
+      }
+      const anyTx = parsePublicTxAny(raw);
+      if (anyTx.family === "lect1" && anyTx.lect1?.kind === LECT1_KIND_SHIELD) {
+        weight += 1 + Math.ceil(anyTx.inputs.length / 4);
+      }
+    }
+    return weight;
+  }
+  /**
+   * Fail-closed verification of peer-supplied block sections before they may be
+   * attested for `syncBranch`/`admitBlock`: Ed25519 public tx signatures, Ed25519
+   * shielded-mint operator signatures and real Groth16 `LECS1`/`LECS2` proofs (pinned
+   * gate wasm, embedded VKs). Nothing is trusted from the peer.
+   */
+  async verifyPeerBlockSections(blocks, meta, faucetOperatorPubkey, opts) {
+    let v1;
+    let v2;
+    let legacy;
+    for (const b of blocks) {
+      if (b.bundles.length > 0) {
+        const parsedBundles = b.bundles.map((x) => parseBundle(fromHex(x.bytes_hex)));
+        assertBlockShape(parsedBundles);
+        if (opts.verifyLegacyBundles) {
+          if (legacy === void 0) legacy = await this.syncLegacyVerifier();
+          if (!legacy) {
+            throw new LecError(
+              "E-1114",
+              `VERIFIER_UNAVAILABLE: no pinned legacy LECB1 verifier available in the DO for peer block ${b.height}`
+            );
+          }
+          for (const pb of parsedBundles) {
+            const ok = await legacy.verifyBundle(pb);
+            if (!ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} legacy bundle rejected by Groth16 gate`);
+          }
+        }
+      }
+      for (const p of b.public_txs) {
+        const anyTx = parsePublicTxAny(fromHex(p.bytes_hex));
+        if (toHex(anyTx.genesisHash) !== meta.genesis_hash.toLowerCase()) {
+          throw new LecError("E-1103", `GENESIS_MISMATCH: peer block ${b.height} public tx genesis_hash`);
+        }
+        const sig = await verifyPublicTxAny(anyTx);
+        if (!sig.ok) {
+          throw new LecError(
+            "E-1103",
+            `PROOF_INVALID: peer block ${b.height} public tx ${sig.reason ?? "Ed25519 signature invalid"}`
+          );
+        }
+      }
+      for (const m of b.shielded_mints) {
+        const rawMint = fromHex(m.bytes_hex);
+        const rec = parseShieldedMintRecord(rawMint);
+        if (!faucetOperatorPubkey) {
+          throw new LecError(
+            "E-1103",
+            `FAUCET_OPERATOR_KEY_UNCONFIGURED: peer block ${b.height} shielded mint cannot be validated without the pinned faucet operator pubkey`
+          );
+        }
+        if (rec.faucetPkHex !== faucetOperatorPubkey.toLowerCase()) {
+          throw new LecError("E-1103", `MINT_OPERATOR_MISMATCH: peer block ${b.height} shielded mint faucet_pk mismatch`);
+        }
+        const v = await verifyShieldedMintRecord(rec, {
+          chainId: meta.chain_id,
+          networkId: meta.network_id,
+          genesisHashHex: meta.genesis_hash,
+          faucetOperatorPubkeyHex: faucetOperatorPubkey
+        });
+        if (!v.ok) {
+          throw new LecError("E-1103", `MINT_SIG_INVALID: peer block ${b.height} shielded mint ${v.reason}`);
+        }
+      }
+      for (const s of b.shielded_bundles) {
+        const raw = fromHex(s.bytes_hex);
+        if (hasShieldedV2Magic(raw)) {
+          const sb = parseShieldedBundleV2(raw);
+          const policy = checkShieldedV2Policy(sb);
+          if (!policy.ok) throw new LecError("E-1103", policy.message);
+          if (v2 === void 0) v2 = await this.syncShieldedV2Verifier();
+          if (!v2) {
+            throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no shielded v2 gate wasm available in the DO for peer sync");
+          }
+          const g2 = v2.verifyBundle(sb);
+          if (!g2.ok) throw shieldedV2GateError(g2);
+        } else {
+          const sb = parseShieldedBundle(raw);
+          const policy = checkShieldedPolicy(sb);
+          if (!policy.ok) throw new LecError("E-1103", policy.message);
+          if (v1 === void 0) v1 = await this.syncShieldedV1Verifier();
+          if (!v1) {
+            throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no shielded gate wasm available in the DO for peer sync");
+          }
+          const g2 = v1.verifyBundle(sb);
+          if (!g2.ok) throw shieldedGateError(g2);
+        }
+      }
+    }
+  }
+  /** Real gate-v3 + Ed25519 authority verification of peer `LECBLK5` MASP v3 items. */
+  async verifyPeerMaspItems(blocks, meta, faucetOperatorPubkey) {
+    let v3;
+    const genesisBytes = fromHex(meta.genesis_hash);
+    for (const b of blocks) {
+      let proofWeight = 0;
+      for (let i = 0; i < b.masp_items.length; i++) {
+        const raw = fromHex(b.masp_items[i].bytes_hex);
+        if (raw.length > MAX_MASP_ITEM_BYTES) {
+          throw new LecError(
+            "E-1106",
+            `PAYLOAD_TOO_LARGE: peer block ${b.height} MASP item ${i} exceeds ${MAX_MASP_ITEM_BYTES} B`
+          );
+        }
+        if (v3 === void 0) v3 = await this.syncShieldedV3Verifier();
+        if (!v3) {
+          throw new LecError("E-1114", "VERIFIER_UNAVAILABLE: no MASP v3 gate wasm available in the DO for peer sync");
+        }
+        if (hasLecma1Magic(raw)) {
+          const lm = parseLecma1(raw);
+          if (lm.op === LECMA1_OP_CREATE_ASSET) {
+            const body = lm.body;
+            proofWeight += body.hasMint ? 2 : 1;
+            if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+              throw new LecError("E-1115", `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+            }
+            const sig = await verifyLecma1Signature(lm, body.creatorOtPk);
+            if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+            const g2 = v3.verifyLecs3(parseLecs3(body.feeBundle));
+            if (!g2.ok) throw shieldedV3GateError(g2);
+            if (body.hasMint) {
+              if (!body.mintBundle) throw new LecError("E-1103", `MASP_V3_WIRE: peer block ${b.height} has_mint=1 requires a mint bundle`);
+              const g3 = v3.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+              if (!g3.ok) throw shieldedV3GateError(g3);
+            }
+          } else if (lm.op === LECMA1_OP_MINT) {
+            const body = lm.body;
+            proofWeight += 1;
+            if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+              throw new LecError("E-1115", `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+            }
+            const asset = this.maspAssetRow(toHex(body.assetId));
+            if (!asset) throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: peer block ${b.height} MASP MINT asset is not registered`);
+            if (asset.mint_authority_pk === null) {
+              throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+            }
+            const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
+            if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+            const g3 = v3.verifyMintNote(parseMintNoteBundle(body.mintBundle));
+            if (!g3.ok) throw shieldedV3GateError(g3);
+          } else if (lm.op === LECMA1_OP_RENOUNCE_MINT || lm.op === LECMA1_OP_TRANSFER_OWNER) {
+            const body = lm.body;
+            const asset = this.maspAssetRow(toHex(body.assetId));
+            if (!asset) throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: peer block ${b.height} LECMA1 asset is not registered`);
+            if (asset.mint_authority_pk === null) {
+              throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+            }
+            const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
+            if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+          } else {
+            throw new LecError("E-1103", `MASP_V3_WIRE: peer block ${b.height} LECMA1 has unknown op ${lm.op}`);
+          }
+        } else if (hasLecs3Magic(raw)) {
+          proofWeight += 1;
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+            throw new LecError("E-1115", `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+          }
+          const g2 = v3.verifyLecs3(parseLecs3(raw));
+          if (!g2.ok) throw shieldedV3GateError(g2);
+        } else if (hasLecm3Magic(raw)) {
+          proofWeight += 1;
+          if (proofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
+            throw new LecError("E-1115", `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proofs > ${MAX_MASP_PROOFS_PER_BLOCK}`);
+          }
+          if (!faucetOperatorPubkey) {
+            throw new LecError(
+              "E-1103",
+              `FAUCET_OPERATOR_KEY_UNCONFIGURED: peer block ${b.height} LECM3 voucher cannot be verified without the pinned faucet operator pubkey`
+            );
+          }
+          const parsed = parseLecm3(raw);
+          const vs = await verifyLecm3VoucherSignature(parsed, {
+            genesisHash: genesisBytes,
+            operatorPubkeyHex: faucetOperatorPubkey
+          });
+          if (!vs.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECM3 ${vs.reason ?? "voucher signature invalid"}`);
+          const g2 = v3.verifyLecm3(parsed, genesisBytes);
+          if (!g2.ok) throw shieldedV3GateError(g2);
+        } else {
+          throw new LecError("E-1103", `BLOCK_WIRE: peer block ${b.height} MASP item ${i} has an unknown magic`);
+        }
+      }
+    }
+  }
+  localSyncBlockToInput(b) {
+    return {
+      header_hex: b.header_hex,
+      bundles: b.bundles ?? [],
+      ...b.public_txs && b.public_txs.length > 0 ? { public_txs: b.public_txs } : {},
+      ...b.shielded_bundles && b.shielded_bundles.length > 0 ? { shielded_bundles: b.shielded_bundles } : {},
+      ...b.shielded_mints && b.shielded_mints.length > 0 ? { shielded_mints: b.shielded_mints.map((m) => ({ bytes_hex: m.bytes_hex, sig_verified: true })) } : {},
+      body_root: b.body_root
+    };
+  }
+  exportedBlockToVerifiedInput(b) {
+    return {
+      header_hex: b.header_hex,
+      bundles: b.bundles,
+      ...b.public_txs.length > 0 ? { public_txs: b.public_txs } : {},
+      ...b.shielded_bundles.length > 0 ? { shielded_bundles: b.shielded_bundles.map((s) => ({ bytes_hex: s.bytes_hex, proof_verified: true })) } : {},
+      ...b.shielded_mints.length > 0 ? { shielded_mints: b.shielded_mints.map((m) => ({ bytes_hex: m.bytes_hex, sig_verified: true })) } : {},
+      ...b.masp_items.length > 0 ? { masp_items: b.masp_items } : {},
+      body_root: b.body_root
+    };
+  }
+  /**
+   * Pull up to `blocksPerTick` new blocks from the selected peer and apply them through
+   * the real admission path (`syncBranch` for legacy branches, `admitBlock` per block for
+   * `LECBLK5` MASP v3 blocks). Returns the number of newly applied blocks.
+   */
+  async pullPeerBranch(best, nowSec, blocksPerTick) {
+    const meta = this.readMeta();
+    const tipHeight = meta.tip_height;
+    const target = Math.min(best.height, tipHeight + blocksPerTick);
+    if (target <= tipHeight) return { applied: 0 };
+    const localHashes = /* @__PURE__ */ new Map();
+    for (const r of queryAll(
+      this.sql,
+      `SELECT height, hash FROM blocks WHERE height <= ?1`,
+      tipHeight
+    )) {
+      localHashes.set(Number(r.height), toHex(toBytes(r.hash)));
+    }
+    let entries;
+    let forkMode = false;
+    if (tipHeight === 0) {
+      const fetched = await this.fetchPeerBlocks(best.url, 1, target, meta);
+      entries = fetched.map((b) => ({ height: b.height, trustedLocal: false, exported: b, actualHash: this.exportedBlockHash(b, meta) }));
+    } else {
+      const probeRange = await this.fetchPeerBlocks(best.url, tipHeight, target, meta);
+      const atTip = probeRange[0];
+      const actualTipHash = this.exportedBlockHash(atTip, meta);
+      if (actualTipHash === meta.tip_hash.toLowerCase()) {
+        const localPrefix = this.getSyncBlocks(1, tipHeight);
+        entries = localPrefix.map((v) => ({
+          height: v.height,
+          trustedLocal: true,
+          view: v,
+          actualHash: localHashes.get(v.height) ?? v.hash.toLowerCase()
+        }));
+        for (const b of probeRange.slice(1)) {
+          entries.push({ height: b.height, trustedLocal: false, exported: b, actualHash: this.exportedBlockHash(b, meta) });
+        }
+      } else {
+        if (target > PEER_SYNC_MAX_FULL_BRANCH_BLOCKS) {
+          throw new LecError(
+            "E-1102",
+            `PEER_SYNC_FORK_TOO_DEEP: peer ${best.url} diverges at height ${tipHeight}; full-branch resync depth ${target} > ${PEER_SYNC_MAX_FULL_BRANCH_BLOCKS}`
+          );
+        }
+        forkMode = true;
+        const fetched = await this.fetchPeerBlocks(best.url, 1, target, meta);
+        const localPrefixViews = /* @__PURE__ */ new Map();
+        for (const v of this.getSyncBlocks(1, tipHeight)) localPrefixViews.set(v.height, v);
+        entries = fetched.map((b) => {
+          const actual = this.exportedBlockHash(b, meta);
+          const trusted = b.height <= tipHeight && localHashes.get(b.height) === actual;
+          return trusted ? { height: b.height, trustedLocal: true, view: localPrefixViews.get(b.height), actualHash: actual } : { height: b.height, trustedLocal: false, exported: b, actualHash: actual };
+        });
+      }
+    }
+    const faucetOperatorPubkey = await resolveFaucetOperatorPubkey(this.env);
+    let weight = 0;
+    let cut = entries.length;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.trustedLocal) continue;
+      const w = this.computePeerBlockVerifyWeight(e.exported);
+      if (weight + w > SYNC_MAX_VERIFY_WEIGHT) {
+        if (e.height <= tipHeight || i === 0) {
+          throw new LecError(
+            "E-1112",
+            `PEER_SYNC_WEIGHT_BUDGET: peer block ${e.height} verify weight ${weight + w} > ${SYNC_MAX_VERIFY_WEIGHT} per tick`
+          );
+        }
+        cut = i;
+        break;
+      }
+      weight += w;
+    }
+    const appliedEntries = entries.slice(0, cut);
+    const untrusted = appliedEntries.filter((e) => !e.trustedLocal && e.exported).map((e) => e.exported);
+    if (untrusted.length === 0) return { applied: 0 };
+    const localHasMasp = queryOne(this.sql, `SELECT 1 AS one FROM masp_txs WHERE height <= ?1 LIMIT 1`, tipHeight) !== null;
+    const anyMaspNew = untrusted.some((b) => b.masp_items.length > 0);
+    if (forkMode) {
+      if (localHasMasp || anyMaspNew) {
+        throw new LecError(
+          "E-1102",
+          "PEER_SYNC_MASP_REORG_UNSUPPORTED: peer branch forks below local tip across MASP v3 (LECBLK5) blocks \u2014 refusing fail-closed"
+        );
+      }
+    } else if (localHasMasp || anyMaspNew) {
+      return { applied: await this.admitPeerMaspExtension(untrusted, meta, nowSec, faucetOperatorPubkey) };
+    }
+    await this.verifyPeerBlockSections(untrusted, meta, faucetOperatorPubkey, { verifyLegacyBundles: false });
+    const branchInputs = appliedEntries.map((e) => {
+      if (e.trustedLocal) return this.localSyncBlockToInput(e.view);
+      if (e.exported.masp_items.length > 0) {
+        throw new LecError("E-1102", "PEER_SYNC_INTERNAL: MASP block reached the legacy syncBranch path");
+      }
+      return this.exportedBlockToVerifiedInput(e.exported);
+    });
+    const res = this.syncBranch(branchInputs, nowSec, {
+      publicSigsVerified: true,
+      faucetOperatorPubkey,
+      ...forkMode ? { allowFinalizedOverride: { peerFinalizedHeight: best.finalized_height } } : {}
+    });
+    return { applied: res.appliedBlocks };
+  }
+  /** MASP v3 (`LECBLK5`) extension: verify + admit each next block through `admitBlock`. */
+  async admitPeerMaspExtension(newBlocks, meta, nowSec, faucetOperatorPubkey) {
+    const MASP_PROOF_WEIGHT_PER_TICK = 4;
+    const kept = [];
+    let proofWeight = 0;
+    for (const b of newBlocks) {
+      let w = 0;
+      for (const it of b.masp_items) {
+        const raw = fromHex(it.bytes_hex);
+        if (hasLecma1Magic(raw)) {
+          const lm = parseLecma1(raw);
+          if (lm.op === LECMA1_OP_CREATE_ASSET) w += lm.body.hasMint ? 2 : 1;
+          else if (lm.op === LECMA1_OP_MINT) w += 1;
+        } else if (hasLecs3Magic(raw) || hasLecm3Magic(raw)) {
+          w += 1;
+        }
+      }
+      if (kept.length > 0 && proofWeight + w > MASP_PROOF_WEIGHT_PER_TICK) break;
+      if (w > MASP_PROOF_WEIGHT_PER_TICK) {
+        throw new LecError("E-1115", `BLOCK_CPU_BUDGET: peer block ${b.height} MASP proof weight ${w} > ${MASP_PROOF_WEIGHT_PER_TICK}`);
+      }
+      proofWeight += w;
+      kept.push(b);
+    }
+    if (kept.length === 0) return 0;
+    if (kept[0].height !== meta.tip_height + 1) {
+      throw new LecError("E-1105", `BAD_PARENT: peer MASP extension starts at ${kept[0].height} != tip+1 (${meta.tip_height + 1})`);
+    }
+    await this.verifyPeerBlockSections(kept, meta, faucetOperatorPubkey, { verifyLegacyBundles: true });
+    await this.verifyPeerMaspItems(kept, meta, faucetOperatorPubkey);
+    let applied = 0;
+    const domain = { genesisHash: meta.genesis_hash, chainId: meta.chain_id };
+    for (const b of kept) {
+      const headerBytes = fromHex(b.header_hex);
+      const h = decodeLightPowHeader(headerBytes);
+      const pow = verifyLightPow(h, headerBytes, domain);
+      const bundles = b.bundles.map((x) => fromHex(x.bytes_hex));
+      const input = {
+        height: b.height,
+        hash: pow.powHashHex,
+        prevHash: toHex(h.prevHash),
+        timestamp: Number(h.timestamp),
+        target: (h.target << 192n).toString(),
+        nonce: h.nonce.toString(),
+        header: headerBytes,
+        bundles: bundles.map((bytes) => ({ bytes, proofVerified: true })),
+        publicTxs: b.public_txs.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
+        shieldedBundles: b.shielded_bundles.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true })),
+        shieldedMints: b.shielded_mints.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
+        maspItems: b.masp_items.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true, sigVerified: true })),
+        bodyRoot: b.body_root,
+        faucetOperatorPubkey,
+        qc: null,
+        transition: null
+      };
+      this.admitBlock(input, nowSec);
+      applied += 1;
+    }
+    return applied;
+  }
+  /** Finalize our freshly synced tip with this node's own validator keys (same QC as the cron). */
+  async finalizeSyncedTip(nowSec) {
+    const meta = this.readMeta();
+    if (meta.tip_height === 0 || meta.tip_height <= meta.finalized_height) return meta.finalized_height;
+    let seeds;
+    try {
+      seeds = deriveValidatorSeeds(this.env);
+    } catch {
+      return null;
+    }
+    if (!seeds) return null;
+    try {
+      const qc = await buildFinalityQc({
+        chainId: meta.chain_id,
+        networkId: meta.network_id,
+        genesisHash: meta.genesis_hash,
+        validatorSetRoot: meta.validator_set_root,
+        height: meta.tip_height,
+        hash: meta.tip_hash,
+        seeds
+      });
+      const pubkeys = await resolveValidatorPubkeys(this.env);
+      const verified = await verifyFinalityQc(qc, {
+        chainId: meta.chain_id,
+        networkId: meta.network_id,
+        genesisHash: meta.genesis_hash,
+        validatorSetRoot: meta.validator_set_root,
+        validatorPubkeys: pubkeys
+      });
+      if (!verified.ok) return null;
+      const res = this.finalizeEpoch(
+        qc.epoch,
+        qc,
+        { height: meta.tip_height, hash: meta.tip_hash },
+        nowSec
+      );
+      return res.finalized_height;
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * Phase 22A — one smart alarm tick of automatic node-to-node sync. Runs only when a
+   * peer source is configured and the smart schedule (`next_attempt_at`, 300 s interval
+   * with exponential backoff up to 900 s on error) is due. Applies at most
+   * `PEER_SYNC_BLOCKS_PER_TICK` (≤ 5) new blocks per tick. Never throws.
+   */
+  async runPeerSync(nowSec) {
+    try {
+      await this.runPeerSyncInner(nowSec);
+    } catch (err) {
+      console.log(
+        JSON.stringify({ event: "peer_sync_unexpected", reason: err instanceof Error ? err.message : String(err) })
+      );
+    }
+  }
+  async runPeerSyncInner(nowSec) {
+    const meta = this.readMeta();
+    const local = this.localSyncIdentity(meta);
+    const fetchImpl = this.peerSyncFetchImpl();
+    const envUrls = parsePeerSyncUrls(this.env.BOOTSTRAP_PEERS, this.env.PEER_SYNC_URLS);
+    const registry = isRegistryUrlUsable(this.env.PEERS_REGISTRY_URL);
+    const storedRows = queryAll(
+      this.sql,
+      `SELECT card, valid_until FROM peer_cards WHERE valid_until >= ?1 ORDER BY updated_at DESC LIMIT ?2`,
+      nowSec,
+      PEER_SYNC_MAX_CANDIDATES
+    );
+    const selfOrigin = normalizeOrigin(this.env.NODE_PUBLIC_URL);
+    const candidates = [];
+    const rejected = [...envUrls.rejected];
+    const addCandidate = (url) => {
+      if (selfOrigin && url === selfOrigin) return;
+      if (!candidates.includes(url) && candidates.length < PEER_SYNC_MAX_CANDIDATES) candidates.push(url);
+    };
+    for (const u of envUrls.urls) addCandidate(u);
+    let registryError = null;
+    if (registry.ok && registry.url) {
+      const r = await fetchJsonBounded(fetchImpl, registry.url, {
+        timeoutMs: PEER_SYNC_REGISTRY_TIMEOUT_MS,
+        maxBytes: PEER_SYNC_REGISTRY_MAX_BYTES
+      });
+      if (!r.ok) {
+        registryError = `registry ${registry.url}: ${r.error ?? "fetch failed"}`;
+      } else {
+        const rawCards = extractRegistryCards(r.body).slice(0, PEER_SYNC_MAX_CANDIDATES * 2);
+        for (const rawCard of rawCards) {
+          const res = await resolveSyncPeerCard(rawCard, { nowSec, local });
+          if (res.ok) addCandidate(res.card.url);
+          else rejected.push({ url: "registry-card", reason: res.reason });
+        }
+      }
+    } else if (registry.reason) {
+      registryError = `registry url rejected: ${registry.reason}`;
+    }
+    for (const row2 of storedRows) {
+      let raw;
+      try {
+        raw = JSON.parse(row2.card);
+      } catch {
+        rejected.push({ url: "stored-card", reason: "invalid JSON" });
+        continue;
+      }
+      const res = await resolveSyncPeerCard(raw, { nowSec, local });
+      if (res.ok) addCandidate(res.card.url);
+      else rejected.push({ url: "stored-card", reason: res.reason });
+    }
+    const configured = candidates.length > 0 || envUrls.rejected.length > 0 || (this.env.PEERS_REGISTRY_URL ?? "").trim() !== "" || storedRows.length > 0;
+    if (!configured) return;
+    const interval = parsePeerSyncIntervalEnv(this.env.PEER_SYNC_INTERVAL_SECONDS);
+    const blocksPerTick = parsePeerSyncBlocksPerTickEnv(this.env.PEER_SYNC_BLOCKS_PER_TICK);
+    const row = this.readPeerSyncRow();
+    if (nowSec < row.next_attempt_at) return;
+    const attemptBase = {
+      ...row,
+      state: "syncing",
+      last_attempt_at: nowSec,
+      next_attempt_at: nowSec + interval
+    };
+    this.writePeerSyncRow(attemptBase);
+    const backoffFor = (failures) => Math.min(PEER_SYNC_MAX_BACKOFF_S, interval * Math.pow(2, Math.min(6, Math.max(0, failures - 1))));
+    if (candidates.length === 0) {
+      const failures = row.consecutive_failures + 1;
+      const msg = (registryError ?? "no usable peer candidates (all rejected by the https/SSRF guard)").slice(0, 400);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        state: "error",
+        last_error: msg,
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures),
+        peer_count: 0,
+        peers: []
+      });
+      return;
+    }
+    const probes = await Promise.all(
+      candidates.map(async (url) => {
+        const r = await fetchJsonBounded(fetchImpl, `${url}/v1/status`, {
+          timeoutMs: PEER_SYNC_PROBE_TIMEOUT_MS,
+          maxBytes: PEER_SYNC_STATUS_MAX_BYTES
+        });
+        if (!r.ok) {
+          const view2 = { url, ok: false, height: null, finalized_height: null, error: r.error ?? `HTTP ${r.status}` };
+          return { ok: false, view: view2 };
+        }
+        const parsed = parsePeerSyncStatus(r.body, local);
+        if (!parsed.ok) {
+          const view2 = { url, ok: false, height: null, finalized_height: null, error: parsed.reason };
+          return { ok: false, view: view2 };
+        }
+        const view = {
+          url,
+          ok: true,
+          height: parsed.info.height,
+          finalized_height: parsed.info.finalized_height,
+          error: null
+        };
+        return { ok: true, view, height: parsed.info.height, finalized_height: parsed.info.finalized_height };
+      })
+    );
+    const peerViews = probes.map((p) => p.view);
+    const healthy = [];
+    for (const p of probes) {
+      if (p.ok) healthy.push({ url: p.view.url, height: p.height, finalized_height: p.finalized_height });
+    }
+    if (healthy.length === 0) {
+      const failures = row.consecutive_failures + 1;
+      const detail = probes.map((p) => `${p.view.url} ${p.ok ? "" : p.view.error ?? "unhealthy"}`).join("; ").slice(0, 340);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        state: "error",
+        last_error: `no healthy peer among ${probes.length}: ${detail}`,
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures),
+        peer_count: 0,
+        peers: peerViews
+      });
+      return;
+    }
+    const best = chooseBestSyncPeer(healthy);
+    const baseState = { peer_count: healthy.length, peers: peerViews, last_attempt_peer: best.url };
+    if (best.height <= meta.tip_height) {
+      this.writePeerSyncRow({
+        ...attemptBase,
+        ...baseState,
+        state: "synced",
+        last_error: null,
+        consecutive_failures: 0,
+        next_attempt_at: nowSec + interval
+      });
+      return;
+    }
+    let applied = 0;
+    try {
+      const res = await this.pullPeerBranch(best, nowSec, blocksPerTick);
+      applied = res.applied;
+    } catch (err) {
+      const failures = row.consecutive_failures + 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.writePeerSyncRow({
+        ...attemptBase,
+        ...baseState,
+        state: "error",
+        last_error: msg.slice(0, 400),
+        last_error_at: nowSec,
+        consecutive_failures: failures,
+        next_attempt_at: nowSec + backoffFor(failures)
+      });
+      return;
+    }
+    await this.finalizeSyncedTip(nowSec);
+    const after = this.readMeta();
+    const behind = after.tip_height < best.height;
+    this.writePeerSyncRow({
+      ...attemptBase,
+      ...baseState,
+      state: behind ? "behind" : "synced",
+      last_sync_at: nowSec,
+      last_sync_peer: best.url,
+      last_sync_height: after.tip_height,
+      last_sync_peer_height: best.height,
+      last_error: null,
+      last_error_at: null,
+      consecutive_failures: 0,
+      next_attempt_at: nowSec + interval
+    });
+    void applied;
+  }
   // ─────────── Safe alarm handler ───────────
   async alarm() {
     const now = this.nowSec();
@@ -19708,6 +20996,7 @@ var ChainDO = class {
         }
       }
     }
+    await this.runPeerSync(nowSec);
     await this.ctx.storage.setAlarm((nowSec + 60) * 1e3);
     return { ran: true, archived, reason: sync.halted === 1 ? "SYNC_HALTED" : "OK" };
   }
@@ -19738,6 +21027,17 @@ var ChainDO = class {
       if (request.method === "GET" && path === "/internal/status") {
         const now = url.searchParams.get("now");
         return jsonResponse(this.getStatus(now ? Number(now) : void 0));
+      }
+      if (request.method === "GET" && path === "/internal/peer-sync/status") {
+        const now = url.searchParams.get("now");
+        const meta = this.readMeta();
+        return jsonResponse({
+          ok: true,
+          chain_id: meta.chain_id,
+          network_id: meta.network_id,
+          genesis_hash: meta.genesis_hash,
+          ...this.getPeerSyncView(now ? Number(now) : void 0)
+        });
       }
       if (request.method === "GET" && path === "/internal/shielded/params") {
         return jsonResponse({
@@ -20310,7 +21610,32 @@ var ChainDO = class {
         );
       }
       if (request.method === "GET" && path === "/internal/sync/blocks") {
-        return jsonResponse({ blocks: this.getSyncBlocks() });
+        const meta = this.readMeta();
+        const fromRaw = url.searchParams.get("from");
+        const toRaw = url.searchParams.get("to");
+        const from = fromRaw === null ? 1 : Number(fromRaw);
+        const to = toRaw === null ? meta.tip_height : Number(toRaw);
+        if (!Number.isSafeInteger(from) || from < 1) throw new LecError("E-1103", "sync/blocks: from must be a positive integer");
+        if (!Number.isSafeInteger(to) || to < from) throw new LecError("E-1103", "sync/blocks: to must be an integer >= from");
+        if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
+          throw new LecError(
+            "E-1106",
+            `PAYLOAD_TOO_LARGE: sync/blocks range ${from}..${to} exceeds ${PEER_SYNC_EXPORT_MAX_BLOCKS} blocks per page`
+          );
+        }
+        const blocks = this.getSyncBlocks(from, Math.min(to, meta.tip_height));
+        return jsonResponse({
+          ok: true,
+          chain_id: meta.chain_id,
+          network_id: meta.network_id,
+          genesis_hash: meta.genesis_hash,
+          tip_height: meta.tip_height,
+          finalized_height: meta.finalized_height,
+          from,
+          to,
+          count: blocks.length,
+          blocks
+        });
       }
       if (request.method === "GET" && path === "/internal/compact") {
         const start = Number(url.searchParams.get("start") ?? "0");
@@ -21326,7 +22651,7 @@ async function finalizeTip(env, nowSec) {
   const out = r.body ?? {};
   return { ok: true, reason: "finalized", height: st.height, finalized_height: out.finalized_height ?? st.height };
 }
-async function handleRequest(request, env, ctx = {}) {
+async function handleRequestInner(request, env, ctx = {}) {
   const t0 = Date.now();
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
@@ -21374,7 +22699,7 @@ async function handleRequest(request, env, ctx = {}) {
       return finalize(jsonResponse2(403, err.toBody(), headerCtx), headerCtx);
     }
     const isHealth = method === "GET" && path === "/health";
-    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/v3/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/masp/assets" || path === "/v1/public/account" || path === "/v1/tokens" || path === "/v1/pools" || path === "/v1/pools/quote" || /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) || /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) || /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) || /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/voucher" || path === "/v1/faucet/shielded" || path === "/v1/tokens/icon" || path === "/v1/checkpoint" || path === "/v1/sync");
+    const isKnownRoute = method === "GET" && (path === "/v1/tip" || path === "/v1/status" || path === "/v1/work" || path === "/v1/miner/template" || path === "/v1/pow" || path === "/v1/peers" || path === "/v1/sync/status" || path === "/v1/sync/blocks" || path === "/v1/compact" || path === "/v1/subtrees" || path === "/v1/value-pools" || path === "/v1/turnstile" || path === "/v1/fee-schedule" || path === "/v1/shielded/params" || path === "/v1/shielded/v3/params" || path === "/v1/shielded/status" || path === "/v1/shielded/leaves" || path === "/v1/masp/assets" || path === "/v1/public/account" || path === "/v1/tokens" || path === "/v1/pools" || path === "/v1/pools/quote" || /^\/v1\/tokens\/[0-9a-f]{64}$/.test(path) || /^\/v1\/tokens\/[0-9a-f]{64}\/icon$/.test(path) || /^\/v1\/tokens\/icon\/[0-9a-f]{64}$/.test(path) || /^\/v1\/balances\/[0-9a-f]{40}$/.test(path) || /^\/v1\/pools\/[0-9a-f]{64}$/.test(path) || /^\/v1\/bundles\/\d+$/.test(path) || /^\/v1\/archive\/receipt\/\d+$/.test(path) || /^\/v1\/headers\/\d+$/.test(path) || path === "/v1/faucet/balance") || method === "POST" && (path === "/v1/submit" || path === "/v1/block" || path === "/v1/faucet" || path === "/v1/faucet/voucher" || path === "/v1/faucet/shielded" || path === "/v1/tokens/icon" || path === "/v1/checkpoint" || path === "/v1/sync");
     const baseCtx = () => {
       const fromEnv = env.GENESIS_HASH ?? headerCtx.genesisHash;
       return buildHeaderContext(env, quota, fromEnv);
@@ -21494,6 +22819,7 @@ async function handleRequest(request, env, ctx = {}) {
       }
       headerCtx = buildHeaderContext(env, quota, String(s.genesis_hash ?? headerCtx.genesisHash));
       const validatorPubkeys = await tryResolveValidatorPubkeys(env) ?? [];
+      const faucetOperatorPubkey = await tryResolveFaucetOperatorPubkey(env);
       const payload = {
         ok: true,
         chain_id: s.chain_id,
@@ -21508,6 +22834,7 @@ async function handleRequest(request, env, ctx = {}) {
         finality_quorum: "5/7",
         validator_count: BOOTSTRAP_VALIDATORS,
         validators: validatorPubkeys.map((pubkey, index) => ({ index, pubkey })),
+        faucet_operator_pubkey: faucetOperatorPubkey,
         public_utxo_supply_lem: s.public_utxo_supply_lem ?? "0",
         faucet_minted_lem: s.faucet_minted_lem ?? "0",
         public_tx_count: s.public_tx_count ?? 0,
@@ -21518,6 +22845,16 @@ async function handleRequest(request, env, ctx = {}) {
         lease_ceiling_ratio: s.lease_ceiling_ratio,
         sync: s.sync,
         peers: s.peers,
+        // Phase 22A — real node-to-node peer sync facts (healthy peer count, state machine,
+        // last sync peer/height/error) straight from the ChainDO `peer_sync_state` row.
+        peer_count: s.peer_count ?? s.peers ?? 0,
+        peer_cards: s.peer_cards ?? 0,
+        peer_sync: s.peer_sync ?? null,
+        sync_state: s.sync_state ?? "disabled",
+        last_sync_at: s.last_sync_at ?? null,
+        last_sync_peer: s.last_sync_peer ?? null,
+        last_sync_height: s.last_sync_height ?? null,
+        last_sync_error: s.last_sync_error ?? null,
         storage_backend: s.storage_backend,
         circuit_version: s.circuit_version,
         pvk_sha256: s.pvk_sha256,
@@ -21592,7 +22929,11 @@ async function handleRequest(request, env, ctx = {}) {
       quota.consume("rows_read", 4);
       const r = await doRpc(env, "/internal/shielded/status");
       if (r.status !== 200) throw mapDoError(r);
-      const body = JSON.stringify({ ...r.body, ok: true });
+      const body = JSON.stringify({
+        ...r.body,
+        ok: true,
+        faucet_operator_pubkey: await tryResolveFaucetOperatorPubkey(env)
+      });
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       const headers = { "Cache-Control": "no-store" };
       return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
@@ -23100,6 +24441,51 @@ async function handleRequest(request, env, ctx = {}) {
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
     }
+    if (method === "GET" && path === "/v1/sync/status") {
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/peer-sync/status?now=${nowOf(env)}`);
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse2(200, r.body, headerCtx, { "Cache-Control": "no-store" }), headerCtx);
+    }
+    if (method === "GET" && path === "/v1/sync/blocks") {
+      const fromRaw = url.searchParams.get("from");
+      const toRaw = url.searchParams.get("to");
+      const from = fromRaw === null ? NaN : Number(fromRaw);
+      const to = toRaw === null ? NaN : Number(toRaw);
+      if (!Number.isSafeInteger(from) || from < 1 || !Number.isSafeInteger(to) || to < from) {
+        throw new LecError("E-1103", "sync/blocks: integer query params from (>= 1) and to (>= from) are required");
+      }
+      if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
+        throw new LecError(
+          "E-1106",
+          `PAYLOAD_TOO_LARGE: sync/blocks range ${from}..${to} exceeds ${PEER_SYNC_EXPORT_MAX_BLOCKS} blocks per page`
+        );
+      }
+      const readLease = await quota.acquire("rows_read");
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume("rows_read", 2);
+      const r = await doRpc(env, `/internal/sync/blocks?from=${from}&to=${to}`);
+      if (r.status !== 200) throw mapDoError(r);
+      const body = JSON.stringify(r.body);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      const headers = { "Cache-Control": "public, max-age=10", ETag: etagFor(body) };
+      if (request.headers.get("if-none-match") === headers.ETag) {
+        return finalize(
+          new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+          headerCtx
+        );
+      }
+      return finalize(makeResponse(200, body, headers, headerCtx), headerCtx);
+    }
     if (method === "POST" && path === "/v1/sync") {
       const ct = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
       if (ct !== "application/json") {
@@ -23682,6 +25068,17 @@ async function handleRequest(request, env, ctx = {}) {
     }
   }
 }
+var STRICT_TRANSPORT_SECURITY = "max-age=31536000; includeSubDomains";
+async function handleRequest(request, env, ctx = {}) {
+  const res = await handleRequestInner(request, env, ctx);
+  try {
+    if (new URL(request.url).protocol === "https:") {
+      res.headers.set("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY);
+    }
+  } catch {
+  }
+  return res;
+}
 function mapDoError(r) {
   const b = r.body ?? {};
   const code = b.error?.lec_code ?? "E-1102";
@@ -23728,6 +25125,9 @@ var worker_default = {
 };
 
 // src/entry.ts
+registerGateModule("v1", gateWasm);
+registerGateModule("v2", gateV2Wasm);
+registerGateModule("v3", gateV3Wasm);
 function withGateModules(env) {
   injectGateWasm(env, gateWasm);
   injectGateV2Wasm(env, gateV2Wasm);

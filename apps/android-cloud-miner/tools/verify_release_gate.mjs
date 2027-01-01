@@ -41,6 +41,39 @@ function check(cond, label, detail = "") {
 const gradle = fs.readFileSync(path.join(ROOT, "app/build.gradle.kts"), "utf8");
 const nsc = fs.readFileSync(path.join(ROOT, "app/src/main/res/xml/network_security_config.xml"), "utf8");
 
+/**
+ * G-7 fix (Phase 23C) — read a single key from `gradle.properties` (java.util.Properties
+ * style: `key=value` / `key: value`, comments `#`/`!`, backslash line continuations).
+ * `app/build.gradle.kts` already honours `lec.bootstrapSpkiPins` from the project's
+ * gradle.properties, so the release gate must read the exact same channel instead of
+ * failing just because the value was not exported as an env var.
+ */
+function readGradleProperty(name) {
+  const propsPath = path.join(ROOT, "gradle.properties");
+  if (!fs.existsSync(propsPath)) return "";
+  const lines = fs.readFileSync(propsPath, "utf8").split(/\r?\n/);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`^\\s*${escaped}\\s*[=:]\\s*(.*)$`);
+  let value = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*[#!]/.test(line)) continue;
+    const m = re.exec(line);
+    if (!m) continue;
+    let v = m[1];
+    while (/\\\s*$/.test(v) && i + 1 < lines.length) {
+      v = v.replace(/\\\s*$/, "");
+      i++;
+      v += lines[i];
+    }
+    value = v.trim();
+  }
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 const urlMatch = /buildConfigField\("String",\s*"POOL_API_DEFAULT_URL",\s*"\\"([^"\\]*)\\""\)/.exec(gradle);
 const url = urlMatch ? urlMatch[1] : "";
 check(
@@ -65,7 +98,17 @@ const argPins = (() => {
   const arg = process.argv.slice(2).find((a) => a.startsWith("--bootstrapSpkiPins="));
   return arg ? arg.slice("--bootstrapSpkiPins=".length) : "";
 })();
-const pinsRaw = (process.env.LEC_BOOTSTRAP_SPKI_PINS ?? argPins ?? "").trim();
+const envPins = (process.env.LEC_BOOTSTRAP_SPKI_PINS ?? process.env.BOOTSTRAP_SPKI_PINS ?? "").trim();
+const gradlePropsPins = readGradleProperty("lec.bootstrapSpkiPins").trim();
+const pinsRaw = envPins || argPins.trim() || gradlePropsPins;
+const pinsSource = envPins
+  ? "env"
+  : argPins.trim()
+    ? "arg"
+    : gradlePropsPins
+      ? "gradle.properties"
+      : "none";
+console.log(`pins source: ${pinsSource}`);
 const pins = pinsRaw
   .split(",")
   .map((s) => s.trim().toLowerCase())
@@ -74,7 +117,7 @@ const uniquePins = [...new Set(pins)];
 check(
   pins.length >= 2,
   "BOOTSTRAP_SPKI_PINS is provisioned with >= 2 pins (current leaf + backup intermediate)",
-  `got ${pins.length} pin(s); supply LEC_BOOTSTRAP_SPKI_PINS (see research/releases/LIVE-SPKI-PINS.txt)`,
+  `got ${pins.length} pin(s); supply LEC_BOOTSTRAP_SPKI_PINS or set lec.bootstrapSpkiPins in gradle.properties (see research/releases/LIVE-SPKI-PINS.txt)`,
 );
 check(
   pins.length > 0 && pins.every((p) => /^[0-9a-f]{64}$/.test(p)),

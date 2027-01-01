@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.lemonz.cloudminer.BuildConfig
 import com.lemonz.cloudminer.core.CloudErrorCodes
 import com.lemonz.cloudminer.core.CloudRole
 import com.lemonz.cloudminer.core.CloudStage
@@ -34,9 +35,12 @@ import com.lemonz.cloudminer.core.HeadlineTone
 import com.lemonz.cloudminer.core.HomeHeadlineKey
 import com.lemonz.cloudminer.core.MyCloudSection
 import com.lemonz.cloudminer.core.OrbStage
+import com.lemonz.cloudminer.core.PeerSyncDisplayRules
+import com.lemonz.cloudminer.core.PeerSyncTone
 import com.lemonz.cloudminer.core.homeHeadlineFa
 import com.lemonz.cloudminer.core.homeHeadlineFor
 import com.lemonz.cloudminer.core.humanAgo
+import com.lemonz.cloudminer.core.isBundleOutdated
 import com.lemonz.cloudminer.core.orbMoodFor
 import com.lemonz.cloudminer.core.registryStateLabel
 import com.lemonz.cloudminer.feature.cloud.CloudUiState
@@ -79,6 +83,15 @@ fun HomeScreen(
     val errorCode = snap.errorCode
     val registryOk = miner?.registryOk
     val finalizing = tip?.finalityState == "FINALIZING" || node?.qcPhase?.equals("finalizing", ignoreCase = true) == true
+    // Phase 23C — one-tap bundle drift + honest peer-sync display.
+    val bundleOutdated = isBundleOutdated(state.persisted.pins?.bundleSha256, BuildConfig.ONE_TAP_BUNDLE_SHA256)
+    val nodeSync = PeerSyncDisplayRules.display(node?.syncState)
+    val nodeSyncTone = when (nodeSync.tone) {
+        PeerSyncTone.OK -> CitrusColors.Mint
+        PeerSyncTone.PROGRESS -> CitrusColors.Lemon
+        PeerSyncTone.WARN -> CitrusColors.Amber
+        PeerSyncTone.NEUTRAL -> CitrusColors.TextLow
+    }
 
     val mood = orbMoodFor(
         stage = OrbStage.MONITOR,
@@ -234,6 +247,24 @@ fun HomeScreen(
         }
 
         // Banners (calm, honest, never an alarming red wall).
+        // Phase 23C — outdated one-tap bundle on the deployed Worker: one-tap update via the
+        // existing idempotent Rerun deploy (no data or keys are wiped).
+        if (bundleOutdated) {
+            InlineNotice(
+                title = "آپدیت جدید نود و ماینر موجوده (شامل سینک خودکار نودها)",
+                body = "باندل روی استقرار تو از این نسخهٔ اپ قدیمی‌تره. با «آپدیت با Rerun deploy» همان نود و ماینر به‌صورت idempotent دوباره آپلود می‌شن؛ هیچ دیتا یا کلیدی پاک نمی‌شه.",
+                tone = CitrusColors.Lemon,
+                icon = "⬆️",
+                action = {
+                    GlowButton(
+                        text = "آپدیت با Rerun deploy",
+                        onClick = { vm.rerunDeploy() },
+                        variant = GlowButtonVariant.PRIMARY,
+                        enHint = "Update with Rerun deploy (idempotent)",
+                    )
+                },
+            )
+        }
         if (offline) {
             InlineNotice(
                 title = "آفلاین",
@@ -299,7 +330,7 @@ fun HomeScreen(
             HeroStatTile(
                 label = "ولیدیتورها",
                 value = node?.validatorCount?.toString() ?: "—",
-                supporting = if (node != null) "همتایان: ${node.peersCount}" else "نقش بدون نود",
+                supporting = if (node != null) "همتایان: ${node.peerCount ?: node.peersCount}" else "نقش بدون نود",
                 tone = CitrusColors.Cyan,
                 modifier = Modifier.weight(1f),
             )
@@ -332,8 +363,7 @@ fun HomeScreen(
                         text = if (paused) "PAUSED" else "ON",
                         tone = if (paused) CitrusColors.Amber else CitrusColors.Mint,
                     )
-                }
-                Spacer(Modifier.height(8.dp))
+                }                Spacer(Modifier.height(8.dp))
                 if (miner == null) {
                     Text(
                         text = "در انتظار اولین پاسخ /status ماینر…",
@@ -389,12 +419,31 @@ fun HomeScreen(
                         color = CitrusColors.TextLow,
                     )
                 } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusChip(
+                            text = if (node == null) "PEER …" else "PEER " + nodeSync.wire.uppercase(),
+                            tone = nodeSyncTone,
+                            pulsing = node != null && nodeSync.wire == PeerSyncDisplayRules.SYNCING,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
                     KeyValueRow("ارتفاع نود", node.height.toString())
                     KeyValueRow("نهایی‌شده", node.finalizedHeight.toString())
                     KeyValueRow(
                         label = "ذخیره‌سازی",
                         value = node.storageBackend.ifBlank { "—" },
                     )
+                    // Phase 22A/23C — honest peer-sync facts from `/v1/status`.
+                    KeyValueRow(
+                        label = "سینک همتاها",
+                        value = nodeSync.labelFa,
+                        valueColor = nodeSyncTone,
+                    )
+                    KeyValueRow(
+                        label = "همتاهای سالم",
+                        value = (node.peerCount ?: node.peersCount).toString(),
+                    )
+                    node.lastSyncHeight?.let { KeyValueRow("آخرین ارتفاع سینک", it.toString()) }
                 }
             }
         }

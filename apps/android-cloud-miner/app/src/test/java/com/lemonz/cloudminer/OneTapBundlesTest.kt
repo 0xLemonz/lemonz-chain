@@ -100,6 +100,38 @@ class OneTapBundlesTest {
     }
 
     @Test
+    fun buildNodeMetadataUsesBakedPeerSyncDefaultsAndAllowsBindingOverride() {
+        val fx = CloudTestSupport.BundleFixture()
+        val baseValues = mapOf(
+            "CHAIN_DO_NAME" to "lec-cloud-2",
+            "LEC_STORAGE" to "do",
+            "NODE_PUBLIC_URL" to "https://lec-node.lec-abcd.workers.dev",
+            "LEASE_CEILING_RATIO" to "0.65",
+            "PEERS_JSON" to "[]",
+            "PEERS_REGISTRY_URL" to "https://lec-edge.lemonz-chain.workers.dev/v1/peers",
+        )
+        val baked = fx.bundle.buildMetadata(fx.bundle.node, baseValues)
+        assertEquals("https://lec-edge.lemonz-chain.workers.dev", CloudTestSupport.bindingText(baked, "BOOTSTRAP_PEERS"))
+        assertEquals(
+            "16b75d8c7bac49a17bac3bdf5694545343565cf6e2631f128d3a78d6cb18726b",
+            CloudTestSupport.bindingText(baked, "FAUCET_OPERATOR_PUBKEY"),
+        )
+        // Phase 23C: a value named after the binding overrides the baked manifest default.
+        val overridden = fx.bundle.buildMetadata(
+            fx.bundle.node,
+            baseValues + mapOf(
+                "BOOTSTRAP_PEERS" to "https://backup-node.lec-abcd.workers.dev",
+                "PEERS_REGISTRY_URL" to "https://backup-node.lec-abcd.workers.dev/v1/peers",
+            ),
+        )
+        assertEquals("https://backup-node.lec-abcd.workers.dev", CloudTestSupport.bindingText(overridden, "BOOTSTRAP_PEERS"))
+        assertEquals(
+            "https://backup-node.lec-abcd.workers.dev/v1/peers",
+            CloudTestSupport.bindingText(overridden, "PEERS_REGISTRY_URL"),
+        )
+    }
+
+    @Test
     fun buildMinerMetadataAlarmBoostAddsDoBindingAndMinerDoMigration() {
         val fx = CloudTestSupport.BundleFixture()
         val values = mapOf(

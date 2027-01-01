@@ -104,6 +104,7 @@ TESTS=(
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/PayoutAddressRulesTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/ReconnectRulesTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/PeerSyncUiTest.kt"
 )
 
 echo "== kotlinc: compiling ${#SRC[@]} core sources + stubs + ${#TESTS[@]} test files =="
@@ -139,6 +140,7 @@ CLASSES=(
   com.lemonz.cloudminer.CloudMonitorTest
   com.lemonz.cloudminer.PayoutAddressRulesTest
   com.lemonz.cloudminer.ReconnectRulesTest
+  com.lemonz.cloudminer.PeerSyncUiTest
 )
 
 echo "== JUnit: running ${#CLASSES[@]} test classes =="

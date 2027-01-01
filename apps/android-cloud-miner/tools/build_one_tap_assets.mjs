@@ -125,6 +125,7 @@ function readWranglerVars() {
     "NETWORK_ID",
     "GENESIS_HASH",
     "CIRCUIT_VERSION",
+    "SHIELDED_ONLY_HEIGHT",
     "PINNED_VK_2_B64",
     "PINNED_VK_2_SHA256",
     "PINNED_VK_8_B64",
@@ -216,6 +217,10 @@ function main() {
     { type: "plain_text", name: "GENESIS_HASH", text: vars.GENESIS_HASH },
     { type: "plain_text", name: "CHAIN_DO_NAME", text: "${CHAIN_DO_NAME}" },
     { type: "plain_text", name: "CIRCUIT_VERSION", text: vars.CIRCUIT_VERSION },
+    // Phase 14C/16: Shielded-Only cutover height (must equal the live network's
+    // SHIELDED_ONLY_HEIGHT=30). Without this binding a fresh one-tap node would keep the
+    // legacy public routes open forever instead of answering 410 E-1116 at height 30.
+    { type: "plain_text", name: "SHIELDED_ONLY_HEIGHT", text: vars.SHIELDED_ONLY_HEIGHT },
     { type: "plain_text", name: "PQ_CAPABILITY_REQUIRED", text: "1" },
     { type: "plain_text", name: "LEC_STORAGE", text: "${LEC_STORAGE}" },
     { type: "plain_text", name: "PVK_SHA256", text: pvkSha256 },

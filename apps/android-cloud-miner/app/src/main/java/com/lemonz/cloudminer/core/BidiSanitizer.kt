@@ -71,3 +71,11 @@ fun sanitizeMemoText(input: String, maxLength: Int = 1024): String = TextSanitiz
 
 /** Alias used by Compose ViewModels (CI run 52851880710 failed here on an unresolved import). */
 fun sanitizeAddressInput(input: String): String = TextSanitizer.sanitizeAddressInput(input)
+
+/**
+ * Wrap an ASCII identifier (zu… address, txid, hash, URL) in a Unicode LTR isolate
+ * (U+2066 … U+2069) so RTL/Persian paragraphs render it left-to-right without reordering
+ * its characters or the trailing ellipsis. This is a display-only wrapper applied AFTER
+ * [stripDangerousBidi] — input sanitizers still strip isolates from untrusted text.
+ */
+fun isolateLtrDisplay(value: String): String = "\u2066$value\u2069"

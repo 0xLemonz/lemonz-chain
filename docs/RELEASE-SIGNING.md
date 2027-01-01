@@ -6,8 +6,8 @@ Until the owner provisions the real values below, the release gates stay **fail-
 
 | Gate / value | Current state | Effect while unprovisioned |
 |---|---|---|
-| `BOOTSTRAP_SPKI_PINS` (`apps/android-cloud-miner/app/build.gradle.kts`) | `""` (empty) | Android app fails closed (`E-0510`); `verify_release_gate.mjs` FAILS tag builds |
-| `<pin digest="SHA-256">` in `network_security_config.xml` | placeholder | `verify_release_gate.mjs` FAILS tag builds |
+| `BOOTSTRAP_SPKI_PINS` (build-time: `-Plec.bootstrapSpkiPins` / `LEC_BOOTSTRAP_SPKI_PINS`) | unset (empty) | Android app fails closed (`E-0510`); `verify_release_gate.mjs` FAILS tag builds |
+| `network_security_config.xml` | system trust only, no pins (Wave 5) | `verify_release_gate.mjs` requires no user CA / no cleartext / no fake pins |
 | Android upload keystore | not in repo | Only a debug-signed APK is produced |
 | Windows Authenticode certificate | none | Windows `.exe` files are unsigned |
 | Linux GPG / minisign key | none | Linux tarball + `SHA256SUMS.txt` are unsigned |
@@ -33,31 +33,36 @@ Until the owner provisions the real values below, the release gates stay **fail-
    Repeat for any additional host you pin (e.g. a pool/relay host). A rotation/backup
    pin is recommended; `verify_release_gate.mjs` requires **at least 2** real pins.
 
-2. Paste the **base64** value(s) into
-   `apps/android-cloud-miner/app/src/main/res/xml/network_security_config.xml`:
+2. `network_security_config.xml` needs **no** `<pin>` edits: Wave 5 removed the fake
+   `gw1.pool.lemonz.example` domain-config. The file must stay system-trust-only with
+   `cleartextTrafficPermitted="false"`, no `<certificates src="user"/>` and no
+   `debug-overrides` (the runtime SPKI pinning happens inside `PinnedTlsTransport` from
+   the signed `/v1/pool/pins` manifest + the bootstrap pins below).
 
-   ```xml
-   <pin digest="SHA-256">REPLACE_WITH_BASE64_SPKI_PIN=</pin>
+3. Supply the **lowercase hex** value(s), comma-separated, **at build time only** — no
+   gradle edit is needed (pins are never committed):
+
+   ```bash
+   # Gradle property (or put `lec.bootstrapSpkiPins=...` in ~/.gradle/gradle.properties)
+   ./gradlew :app:assembleRelease -Plec.bootstrapSpkiPins=<hex1>,<hex2>
+   # or environment variable (also what CI reads from vars/secrets.LEC_BOOTSTRAP_SPKI_PINS)
+   LEC_BOOTSTRAP_SPKI_PINS=<hex1>,<hex2> ./gradlew :app:assembleRelease
    ```
 
-   Remove the `AAAA…` / `BBBB…` placeholder pins.
-
-3. Paste the **lowercase hex** value(s), comma-separated, into `BOOTSTRAP_SPKI_PINS`
-   in `apps/android-cloud-miner/app/build.gradle.kts`:
-
-   ```kotlin
-   buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"<hex1>,<hex2>\"")
-   ```
+   `build.gradle.kts` validates every value strictly (`^[0-9a-f]{64}$`, duplicates
+   collapsed) and fails the build on a malformed pin; empty leaves the safe fail-closed
+   `E-0510` debug default. At least 2 pins (current leaf + backup intermediate) are
+   required by the release gate.
 
 4. Verify the gate passes locally (run from `apps/android-cloud-miner`):
 
    ```bash
-   node tools/verify_release_gate.mjs   # must print: PASS
-   node tools/verify_static.mjs         # must print: 530/530 checks passed
+   LEC_BOOTSTRAP_SPKI_PINS=<hex1>,<hex2> node tools/verify_release_gate.mjs   # must print: PASS
+   node tools/verify_static.mjs         # must print: PASS
    ```
 
    On `refs/tags/v*` pushes the `android-apk` job runs `verify_release_gate.mjs`
-   before building and blocks the release if any placeholder remains.
+   before building and blocks the release if the pins are missing or malformed.
 
 > **Rotation warning.** `lec-edge.lemonz-chain.workers.dev` currently terminates TLS on
 > Cloudflare with a Let's Encrypt leaf certificate that rotates roughly every 90 days.

@@ -103,6 +103,7 @@ class OneTapBundle(
         values: Map<String, String>,
         extraPlainText: Map<String, String> = emptyMap(),
         alarmBoost: Boolean = false,
+        includeMigrations: Boolean = true,
     ): JsonVal {
         val resolvedBindings = ArrayList<JsonVal>()
         val presentNames = HashSet<String>()
@@ -151,7 +152,7 @@ class OneTapBundle(
             )
         }
         fields["bindings"] = JsonVal.Arr(resolvedBindings)
-        if (effectiveMigrations != null) {
+        if (includeMigrations && effectiveMigrations != null) {
             if (effectiveMigrations !is JsonVal.Obj) {
                 throw IllegalArgumentException("migrations must be a JSON object {new_tag,new_sqlite_classes}")
             }
@@ -304,6 +305,14 @@ object OneTapBundles {
             val fo = fi as? JsonVal.Obj ?: throw BundleIntegrityException("$label file entry malformed")
             val path = fo.strOrNull("name") ?: throw BundleIntegrityException("$label file missing name")
             val partName = fo.strOrNull("part") ?: path.substringAfterLast('/')
+            // Hardening: a manifest path can never escape the bundled `one-tap/` asset
+            // directory (no traversal, no absolute/backslash path, no hidden segments).
+            if (!SAFE_ASSET_PATH_RE.matches(path) || path.split('/').any { it == ".." || it == "." }) {
+                throw BundleIntegrityException("unsafe bundle file path: $path")
+            }
+            if (!SAFE_PART_NAME_RE.matches(partName)) {
+                throw BundleIntegrityException("unsafe bundle part name: $partName")
+            }
             val contentType = fo.strOrNull("content_type") ?: throw BundleIntegrityException("$label file missing content_type")
             val sha = requireHex64(fo.strOrNull("sha256"), "$path sha256")
             val declaredSize = (fo.fieldOrNull("size") as? JsonVal.Num)?.value
@@ -345,5 +354,7 @@ object OneTapBundles {
     }
 
     private val HEX64_RE = Regex("^[0-9a-f]{64}$")
+    private val SAFE_ASSET_PATH_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+    private val SAFE_PART_NAME_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     private val HEX = "0123456789abcdef".toCharArray()
 }

@@ -85,6 +85,12 @@ class TokenStore(
 ) {
     fun save(provider: CloudProvider, accountId: String, token: CharArray) {
         if (token.isEmpty()) throw IllegalArgumentException("token must not be empty")
+        // Tokens are ASCII (Cloudflare cf_… / Supabase sbp_…). Rejecting anything outside
+        // printable ASCII prevents the 8-bit truncation in charsToBytes() from silently
+        // storing a corrupted token.
+        if (token.any { it.code < 0x21 || it.code > 0x7E }) {
+            throw IllegalArgumentException("token must be printable ASCII")
+        }
         val plain = charsToBytes(token)
         try {
             val blob = box.seal(plain, KeystoreSecretBox.aad(provider, accountId))

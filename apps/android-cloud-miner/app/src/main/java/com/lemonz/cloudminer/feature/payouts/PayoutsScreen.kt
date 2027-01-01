@@ -27,6 +27,7 @@ import com.lemonz.cloudminer.core.LecFormat
 import com.lemonz.cloudminer.core.PAYOUT_STATE_FINALIZED_QC
 import com.lemonz.cloudminer.core.PAYOUT_STATE_POW_UNFINALIZED
 import com.lemonz.cloudminer.core.PayoutRecord
+import com.lemonz.cloudminer.core.isolateLtrDisplay
 import com.lemonz.cloudminer.feature.dashboard.MinerUiState
 import com.lemonz.cloudminer.feature.dashboard.maskAddress
 import com.lemonz.cloudminer.ui.components.Banner
@@ -114,8 +115,8 @@ fun PayoutsScreen(
                 Column(Modifier.padding(16.dp)) {
                     Text("Last batch flush", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    DotRow("Payout ID", flush.payoutId.take(16) + "…")
-                    DotRow("TxID", flush.txid.take(16) + "…")
+                    DotRow("Payout ID", isolateLtrDisplay(flush.payoutId.take(16) + "…"))
+                    DotRow("TxID", isolateLtrDisplay(flush.txid.take(16) + "…"))
                     DotRow("Total / fee", "${LecFormat.lec(flush.totalLem)} / ${LecFormat.lec(flush.feeLem)}")
                     DotRow("Actions (padded)", "${flush.actionCount}")
                     flush.receipts.forEach { r ->
@@ -158,9 +159,9 @@ private fun PayoutCard(p: PayoutRecord) {
             DotRow("Actions", p.actionCount.toString())
             DotRow("Confirmations", p.confirmations.toString())
             DotRow("Finalized height", p.finalizedHeight?.toString() ?: "not yet (POW_UNFINALIZED)")
-            DotRow("TxID", p.txid.take(16) + "…" + p.txid.takeLast(6))
+            DotRow("TxID", isolateLtrDisplay(p.txid.take(16) + "…" + p.txid.takeLast(6)))
             p.lines.forEach { line ->
-                DotRow("→ ${line.zuAddress.take(8)}…${line.zuAddress.takeLast(6)}", LecFormat.lec(line.amountLem))
+                DotRow("→ ${isolateLtrDisplay(line.zuAddress.take(8) + "…" + line.zuAddress.takeLast(6))}", LecFormat.lec(line.amountLem))
             }
         }
     }

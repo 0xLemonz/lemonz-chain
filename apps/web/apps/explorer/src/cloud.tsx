@@ -15,7 +15,9 @@ import {
   inspectBundleHex,
   shieldedLecPoolTotal,
   type BundleInspection,
+  type CloudBundleAnyResponse,
   type CloudBundleResponse,
+  type CloudBundleUnavailableResponse,
   type CloudHealthResponse,
   type CloudPeerCard,
   type CloudPeersResponse,
@@ -1215,10 +1217,18 @@ export function PeersPanel({
 
 export type BundleFetchResult =
   | { ok: true; bundle: CloudBundleResponse; inspection: BundleInspection }
-  | { ok: false; code: string; notFound?: boolean };
+  | { ok: false; code: string; notFound?: boolean }
+  | { ok: false; code: string; unavailable: true; summary: CloudBundleUnavailableResponse };
 
-export function inspectBundle(bundle: CloudBundleResponse): BundleInspectorResultOk {
-  return { ok: true, bundle, inspection: inspectBundleHex(bundle.data_hex) };
+export function inspectBundle(bundle: CloudBundleAnyResponse): BundleFetchResult {
+  if ((bundle as CloudBundleUnavailableResponse).archive_published === false) {
+    // Phase 17B — the block exists on the canonical chain but its epoch LECB1 note
+    // bundle has not been published yet: keep the real SQLite block summary.
+    const summary = bundle as CloudBundleUnavailableResponse;
+    return { ok: false, code: 'E-0404', unavailable: true, summary };
+  }
+  const b = bundle as CloudBundleResponse;
+  return { ok: true, bundle: b, inspection: inspectBundleHex(b.data_hex) };
 }
 
 export type BundleInspectorResultOk = { ok: true; bundle: CloudBundleResponse; inspection: BundleInspection };
@@ -1240,6 +1250,7 @@ export function BundleInspector({
 }) {
   const insp = result && result.ok ? result.inspection : null;
   const bundle = result && result.ok ? result.bundle : null;
+  const unavailable = result && !result.ok && 'unavailable' in result ? result.summary : null;
   return (
     <SectionCard
       title={lang === 'fa' ? 'بازرسی باندل و رسید آرشیو (/v1/bundles/:height)' : 'Bundle & archive receipt inspector (/v1/bundles/:height)'}
@@ -1277,21 +1288,56 @@ export function BundleInspector({
       </div>
 
       {result && !result.ok ? (
-        result.notFound ? (
+        unavailable ? (
+          <div
+            data-testid="bundle-archive-unpublished"
+            className="mt-3 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-fg">
+                {lang === 'fa'
+                  ? 'بلاک وجود دارد — باندل آرشیو این epoch هنوز منتشر نشده است'
+                  : 'Block exists — archive bundle for this epoch has not been published yet'}
+              </span>
+              <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">
+                {unavailable.reason}
+              </span>
+            </div>
+            <p className="mt-1">
+              {lang === 'fa'
+                ? `ارتفاع ${unavailable.height} روی زنجیرهٔ کانونیک وجود دارد${unavailable.finalized ? ' و نهایی شده است' : ' است'} (نوک فعلی: ${unavailable.tip_height}). باندل LECB1 برای epoch ${unavailable.epoch} (ارتفاع‌های ${unavailable.lo_height}..${unavailable.hi_height}) هنوز در آرشیو منتشر نشده — این خطای شبکه نیست و هیچ بایتی ساخته یا حدس زده نشد.`
+                : `Height ${unavailable.height} exists on the canonical chain${unavailable.finalized ? ' and is finalized' : ''} (current tip: ${unavailable.tip_height}). The LECB1 note bundle for epoch ${unavailable.epoch} (heights ${unavailable.lo_height}..${unavailable.hi_height}) has not been published to the archive yet — this is not a network outage and no bytes were invented.`}
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <StatTile testId="bundle-summary-height" label="height" value={<Mono>{unavailable.height}</Mono>} />
+              <StatTile testId="bundle-summary-epoch" label="epoch" value={<Mono>{unavailable.epoch}</Mono>} />
+              <StatTile testId="bundle-summary-range" label="epoch range" value={<Mono>{unavailable.lo_height}..{unavailable.hi_height}</Mono>} />
+              <StatTile testId="bundle-summary-finalized" label="finalized" value={<Mono>{unavailable.finalized ? 'yes' : 'no'}</Mono>} />
+              <StatTile testId="bundle-summary-tip" label="tip_height" value={<Mono>{unavailable.tip_height}</Mono>} />
+              <StatTile testId="bundle-summary-nct" label="shielded_note_tree_size" value={<Mono>{unavailable.shielded_note_tree_size}</Mono>} />
+            </div>
+            <div className="mt-2">
+              <CopyHash value={unavailable.block_hash} lang={lang} testId="bundle-summary-block-hash" buttonTestId="bundle-summary-block-hash-copy" />
+            </div>
+            <div className="mt-1 break-all font-mono text-[10px] text-fg3" data-testid="bundle-summary-body-root" dir="ltr">
+              body_root {unavailable.body_root}
+            </div>
+          </div>
+        ) : 'notFound' in result && result.notFound ? (
           <div
             data-testid="bundle-none"
             className="mt-3 rounded-card border border-info/40 bg-info/5 p-3 text-xs leading-5 text-fg2"
           >
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-fg">
-                {lang === 'fa' ? 'در این ارتفاع باندل آرشیوی وجود ندارد' : 'No archive bundle at this height'}
+                {lang === 'fa' ? 'در این ارتفاع هنوز بلاکی وجود ندارد' : 'No block at this height yet'}
               </span>
               <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3">E-0404</span>
             </div>
             <p className="mt-1">
               {lang === 'fa'
-                ? 'بلاک‌های فقط-coinbase (مانند ارتفاع ۰) و ارتفاع‌های بیرون از پنجرهٔ آرشیو باندلی ندارند — این خطا نیست و هیچ داده‌ای ساخته نشد.'
-                : 'Coinbase-only blocks (such as height 0) and heights outside the archive window carry no bundle — this is not an outage and nothing was invented.'}
+                ? 'این ارتفاع بالاتر از نوک فعلی زنجیره است، پس هنوز بلاک و باندل آرشیوی ندارد — این خطا نیست و هیچ داده‌ای ساخته نشد.'
+                : 'This height is above the current chain tip, so no block or archive bundle exists yet — this is not an outage and nothing was invented.'}
             </p>
           </div>
         ) : (

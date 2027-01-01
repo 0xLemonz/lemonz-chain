@@ -93,6 +93,16 @@ class TokenStoreTest {
     }
 
     @Test
+    fun nonAsciiTokenIsRejectedInsteadOfBeingTruncated() {
+        try {
+            store.save(CloudProvider.CLOUDFLARE, CloudTestSupport.ACCOUNT_ID, "cf_توکن_۱۲۳".toCharArray())
+            throw AssertionError("expected failure")
+        } catch (_: IllegalArgumentException) {
+        }
+        assertFalse(store.exists(CloudProvider.CLOUDFLARE))
+    }
+
+    @Test
     fun fileSecretStorageRoundtripAndRejectsUnsafeNames() {
         val dir = File(System.getProperty("java.io.tmpdir"), "lec-tokenstore-test-" + System.nanoTime())
         try {

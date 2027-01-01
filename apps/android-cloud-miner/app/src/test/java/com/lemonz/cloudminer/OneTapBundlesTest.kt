@@ -166,4 +166,31 @@ class OneTapBundlesTest {
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", OneTapBundles.sha256Hex(ByteArray(0)))
         assertEquals("abc".toByteArray().size, 3)
     }
+
+    @Test
+    fun includeMigrationsFalseOmitsMigrationsForIdempotentReUpload() {
+        val fx = CloudTestSupport.BundleFixture()
+        val values = mapOf(
+            "CHAIN_DO_NAME" to "lec-cloud-2",
+            "LEC_STORAGE" to "do",
+            "NODE_PUBLIC_URL" to "https://lec-node.lec-abcd.workers.dev",
+            "LEASE_CEILING_RATIO" to "0.65",
+            "PEERS_JSON" to "[]",
+            "PEERS_REGISTRY_URL" to "",
+        )
+        val withMigrations = fx.bundle.buildMetadata(fx.bundle.node, values)
+        assertNotNull(withMigrations.fieldOrNull("migrations"))
+        assertEquals("30", CloudTestSupport.bindingText(withMigrations, "SHIELDED_ONLY_HEIGHT"))
+        val without = fx.bundle.buildMetadata(fx.bundle.node, values, includeMigrations = false)
+        assertEquals(null, without.fieldOrNull("migrations"))
+        assertNotNull(without.fieldOrNull("bindings"))
+    }
+
+    @Test
+    fun manifestPathTraversalIsRejectedFailClosed() {
+        val fx = CloudTestSupport.BundleFixture()
+        val traversalManifest = fx.manifestJson.replace("\"node/worker.mjs\"", "\"../node/worker.mjs\"")
+        assertTrue(traversalManifest != fx.manifestJson)
+        expectBundleError { OneTapBundles.parse(traversalManifest, { fx.assets[it] }, null) }
+    }
 }

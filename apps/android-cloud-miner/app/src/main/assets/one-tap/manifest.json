@@ -22,8 +22,8 @@
         "name": "node/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "41bb7412a0c68ca5b1adc137a0350ac63c059929cd5b2934f4f1941e9137ec6c",
-        "size": 980237
+        "sha256": "2bf25a57d51c9cea078054782e29ac9fd7d2b1008044c20c39632b1ac6234983",
+        "size": 1001916
       },
       {
         "name": "node/gate.wasm",
@@ -77,6 +77,11 @@
         "type": "plain_text",
         "name": "CIRCUIT_VERSION",
         "text": "3"
+      },
+      {
+        "type": "plain_text",
+        "name": "SHIELDED_ONLY_HEIGHT",
+        "text": "30"
       },
       {
         "type": "plain_text",
@@ -159,8 +164,8 @@
         "name": "miner/worker.mjs",
         "part": "worker.mjs",
         "content_type": "application/javascript+module",
-        "sha256": "b29eba0374e5f188b84fec75097f80e9317ce299274a621043347c5082ba4a79",
-        "size": 152340
+        "sha256": "ec486b86d7b71516739f1dba6ffdbf7e2508bc02193f62a9a9f9794efb9565c9",
+        "size": 152887
       }
     ],
     "bindings": [

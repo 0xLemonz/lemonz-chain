@@ -264,6 +264,59 @@ class CloudMonitorTest {
     }
 
     @Test
+    fun liveMinerStatusRegistryPeerCountFallsBackToValidCards() {
+        val fake = CloudTestSupport.FakeTransport {
+            CloudTestSupport.json(
+                200,
+                "{\"ok\":true,\"role\":\"cloud-miner\",\"mode\":\"cron-only\",\"pins\":{\"genesis_hash\":\"${CloudTestSupport.GENESIS}\",\"pvk_sha256\":\"${CloudTestSupport.PVK}\",\"circuit_version\":3}," +
+                    "\"pins_configured\":true,\"peers_json_cards\":0,\"registry_cached_cards\":1,\"valid_cards\":2," +
+                    "\"budget\":{\"hashes_per_invocation\":96,\"cpu_guard_ms\":6}}",
+            )
+        }
+        val m = monitor(fake).fetchMinerStatus(minerUrl)
+        assertTrue(m.pinsMatch)
+        assertEquals(2, m.peersCount)
+    }
+
+    @Test
+    fun notModified304StillRefreshesEdgeHeadersWithJitteredInterval() {
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(
+                    304,
+                    "",
+                    mapOf(
+                        "X-LEC-Load" to "warn",
+                        "X-LEC-Quota" to "read=10;write=20;req=30;solo=5;reset=1900000000",
+                    ),
+                )
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        val out = monitor(fake, random = { 0.5 }).poll(nodeUrl, null, pins, MonitorSnapshot(), minerEnabled = false)
+        assertNull(out.snapshot.errorCode)
+        assertEquals("warn", out.snapshot.edge?.raw)
+        assertEquals(5, out.snapshot.edge?.quota?.soloPct)
+        assertEquals(60_000L, out.snapshot.pollingIntervalMs)
+    }
+
+    @Test
+    fun successfulPollClearsStaleBannerFromPreviousFailure() {
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        val stale = MonitorSnapshot(errorCode = CloudErrorCodes.E_0706, banner = "old failure")
+        val out = monitor(fake).poll(nodeUrl, null, pins, stale, minerEnabled = false)
+        assertNull(out.snapshot.errorCode)
+        assertNull(out.snapshot.banner)
+    }
+
+    @Test
     fun monitorUrlsFollowWorkersDevAllowlist() {
         val m = monitor(CloudTestSupport.FakeTransport { CloudTestSupport.json(200, "{}") })
         assertEquals("https://lec-node.lec-abcd.workers.dev", m.nodeUrl("lec-abcd"))

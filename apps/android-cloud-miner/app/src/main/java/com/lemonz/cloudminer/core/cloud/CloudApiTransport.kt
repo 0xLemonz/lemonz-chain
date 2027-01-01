@@ -155,7 +155,7 @@ class CloudApiTransport(
                     retryable = true,
                 )
             }
-            if (resp.status in 300..399) {
+            if (resp.status in 300..399 && resp.status != 304) {
                 throw CloudApiException(
                     CloudErrorCodes.E_0706,
                     "redirect rejected (HTTP ${resp.status}): redirects are never followed",

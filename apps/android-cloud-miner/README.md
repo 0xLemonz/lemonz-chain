@@ -60,6 +60,23 @@ CI (`.github/workflows/release.yml` → `android-apk`) runs `verify_static.mjs`,
 `assembleDebug`, then the APK gate (`aapt2 dump badging/xmltree/permissions`, SHA-256, size,
 secret/CDN scan; the APK is explicitly **debug-signed** — no release keystore is committed).
 
+### Bootstrap SPKI pins (build-time only — never committed)
+
+`BOOTSTRAP_SPKI_PINS` is empty in the repository (fail-closed `E-0510`). Inject the real pins at
+build time from `research/releases/LIVE-SPKI-PINS.txt` (at least 2: current leaf + backup
+intermediate):
+
+```bash
+./gradlew :app:assembleRelease -Plec.bootstrapSpkiPins=9999ea94…,6ebcefb4…
+# or
+LEC_BOOTSTRAP_SPKI_PINS=9999ea94…,6ebcefb4… ./gradlew :app:assembleRelease
+# release gate (tag builds): reads the same env var or --bootstrapSpkiPins=…
+LEC_BOOTSTRAP_SPKI_PINS=9999ea94…,6ebcefb4… node tools/verify_release_gate.mjs
+```
+
+Malformed values fail the Gradle build; `docs/RELEASE-SIGNING.md` is the canonical checklist.
+In CI the `LEC_BOOTSTRAP_SPKI_PINS` env is wired from repo variable/secret of the same name.
+
 ## Verification on this host (no Android SDK / Gradle)
 
 ### 1) Real Kotlin compiler + JUnit suite (JVM harness)
@@ -71,7 +88,7 @@ tools/run_unit_tests_jvm.sh
 Compiles all pure-JVM core sources (including the Phase 7 `core/cloud/` package: state machine,
 Cloudflare/Supabase REST clients, strict transport, multipart writer, Keystore secret box, token
 store, one-tap bundle verifier, deploy service and token-free monitor) and **all 24 test files** with
-the pinned **Kotlin 2.1.21** compiler and runs **198 JUnit 4.13.2 tests in 22 classes**. Compose UI
+the pinned **Kotlin 2.1.21** compiler and runs **208 JUnit 4.13.2 tests in 22 classes**. Compose UI
 files are not part of this harness (they need AGP/Compose); they are checked structurally by
 `verify_static.mjs` and compiled by CI.
 
@@ -86,7 +103,7 @@ Checks required files, balanced Kotlin delimiters, no PoW symbols, no `TODO`/stu
 `X-LEC-*` / `relay !== gateway` / BYOC / bidi / identity-pin / hardening symbols, the ZK Eclipse locked
 Bezier paths in the drawables, obsidian/citrine palette tokens, no WebView, no hardcoded secrets/CDN,
 no keystore files, backup rules covering every domain, and JS mirrors of the BLAKE3/digest/bech32m
-vectors, X-LEC thresholds and the bidi sanitizer. Current: **528/528 checks PASS**.
+vectors, X-LEC thresholds and the bidi sanitizer. Current: **547/547 checks PASS**.
 
 ## Cloud-LEC Phase 7 — One-Tap Deploy (Wave 2B)
 
@@ -114,4 +131,20 @@ Cloudflare account (and optionally Supabase archive) directly from the phone:
   (`E-0703`, fail-closed); bundle files are SHA-256 verified (`E-0705`, non-retryable).
 * **Assets**: `app/src/main/assets/one-tap/{manifest.json,node/worker.mjs,node/gate.wasm,node/gate_v2.wasm,node/gate_v3.wasm,miner/worker.mjs}`
   are built deterministically from `apps/cloud/` by `node tools/build_one_tap_assets.mjs`, which also
-  keeps `BuildConfig.ONE_TAP_BUNDLE_SHA256` in sync with the manifest SHA-256.
+  keeps `BuildConfig.ONE_TAP_BUNDLE_SHA256` in sync with the manifest SHA-256. The node manifest
+  binds `SHIELDED_ONLY_HEIGHT=30` (Shielded-Only cutover, same as the live edge); a miner-only
+  deploy defaults `PEERS_REGISTRY_URL` to `https://lec-edge.lemonz-chain.workers.dev/v1/peers`
+  so the miner has signed PeerCards; an idempotent rerun that hits Cloudflare 412/10079 retries the
+  upload once without `migrations`.
+
+### Notes (Phase 17A audit)
+
+* The app lands on the **Cloud (One-Tap)** tab. The legacy Dashboard/Leases/Payouts tabs speak the
+  Rust `lec-pool` coordinator API (`/v1/pool/*`); the default `lec-edge` Worker does not host
+  those routes (live probe → 404 `E-0404`), so those tabs fail closed with a clear notice until a
+  `lec-pool` gateway is configured. Nothing token-shaped is ever sent to a non-allowlisted host.
+* `CloudViewModel` stops polling in `onScreenPaused()` and resumes explicitly when the Cloud tab
+  is re-composed while the Activity is already RESUMED; while offline it keeps the last snapshot
+  and retries every 15 s with a single banner instead of error spam.
+* `NEON_MANUAL` archive selection is rejected fail-closed (`archive_neon_manual_unavailable`) — the
+  wizard has no DATABASE_URL input, so the option is shown as "coming soon" rather than faking it.

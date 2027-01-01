@@ -55,6 +55,7 @@ import com.lemonz.cloudminer.core.RiskText
 import com.lemonz.cloudminer.core.StepRecord
 import com.lemonz.cloudminer.core.StepState
 import com.lemonz.cloudminer.core.TokenMode
+import com.lemonz.cloudminer.core.isolateLtrDisplay
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
 import com.lemonz.cloudminer.ui.components.LecCard
@@ -82,6 +83,12 @@ fun CloudFlow(vm: CloudViewModel) {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        // Switching back to the Cloud tab re-composes this screen while the Activity is
+        // already RESUMED (no new ON_RESUME event arrives), so resume explicitly here —
+        // otherwise a monitor paused by onDispose()/ON_PAUSE would never restart polling.
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            vm.onScreenResumed()
+        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             vm.onScreenPaused()
@@ -110,7 +117,10 @@ fun CloudFlow(vm: CloudViewModel) {
                         color = LecColors.TextTertiary,
                     )
                 }
-                StatusPill("Keystore: ${state.securityLabel}", LecColors.Accent)
+                StatusPill(
+                    if (state.offline) "Offline · Keystore: ${state.securityLabel}" else "Keystore: ${state.securityLabel}",
+                    if (state.offline) LecColors.Warning else LecColors.Accent,
+                )
             }
             state.message?.let { msg ->
                 Banner(title = "Cloud", body = msg, color = LecColors.Info)
@@ -121,7 +131,7 @@ fun CloudFlow(vm: CloudViewModel) {
                 is CloudStage.RiskWarning -> RiskWarningScreen(stage, vm)
                 is CloudStage.TokenEntry -> TokenEntryScreen(stage, vm)
                 is CloudStage.ArchiveStage -> ArchiveStageScreen(stage, vm)
-                is CloudStage.LiveDeployWizard -> DeployWizardScreen(stage, vm)
+                is CloudStage.LiveDeployWizard -> DeployWizardScreen(stage, state, vm)
                 is CloudStage.LiveMonitorDashboard -> MonitorDashboardScreen(stage, state, vm)
             }
             Spacer(Modifier.height(16.dp))
@@ -317,9 +327,10 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 OutlinedButton(onClick = { showToken = !showToken }) {
                     Text(if (showToken) "Hide" else "Show")
                 }
-                if (tokenText.isNotEmpty()) {
-                    OutlinedButton(onClick = { vm.clearClipboard() }) { Text("Clear Clipboard") }
-                }
+                // Always available on the token screen: the token is usually pasted from
+                // the clipboard, so the wipe button must remain reachable after the field
+                // has been cleared (previously it disappeared once the field was empty).
+                OutlinedButton(onClick = { vm.clearClipboard() }) { Text("Clear Clipboard") }
             }
 
             stage.errorCode?.let { code ->
@@ -392,34 +403,45 @@ private fun ArchiveStageScreen(stage: CloudStage.ArchiveStage, vm: CloudViewMode
                 { vm.selectArchive(ArchiveChoice.SUPABASE) },
             )
             ArchiveButton(
-                "Neon (دستی) — DATABASE_URL را خودتان paste کنید",
-                "۱GB ظرفیت (~۳٫۶ سال)؛ آدرس اتصال فقط در حافظه.",
-                stage.choice == ArchiveChoice.NEON_MANUAL,
-                { vm.selectArchive(ArchiveChoice.NEON_MANUAL) },
+                "Neon (دستی) — به‌زودی / coming soon",
+                "در این نسخه فعال نیست: ورودی DATABASE_URL و مهاجرت Neon در جادوگر وجود ندارد.",
+                false,
+                {},
+                enabled = false,
             )
         }
     }
 }
 
 @Composable
-private fun ArchiveButton(title: String, subtitle: String, selected: Boolean, onClick: () -> Unit) {
+private fun ArchiveButton(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(value = selected, role = Role.RadioButton) { onClick() },
+            .toggleable(value = selected, enabled = enabled, role = Role.RadioButton) { onClick() },
         color = if (selected) LecColors.Accent.copy(alpha = 0.12f) else LecColors.Surface2,
         border = BorderStroke(1.dp, if (selected) LecColors.Accent else LecColors.BorderSubtle),
         shape = MaterialTheme.shapes.medium,
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text((if (selected) "● " else "○ ") + title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                (if (selected) "● " else "○ ") + title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) LecColors.TextPrimary else LecColors.TextTertiary,
+            )
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = LecColors.TextTertiary)
         }
     }
 }
 
 @Composable
-private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, vm: CloudViewModel) {
+private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, state: CloudUiState, vm: CloudViewModel) {
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -442,11 +464,29 @@ private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, vm: CloudView
                 StepRow(index, rec, stage.running, vm)
             }
             if (stage.steps.all { it.state is StepState.DONE }) {
-                Text(
-                    "همه گام‌ها موفق — در حال ورود به داشبورد زنده…",
-                    color = LecColors.Success,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                if (state.persisted.deploy?.completed != true && !stage.running) {
+                    // Recovered after a restart between the final step and DeployFinished:
+                    // give the user an explicit way out of the wizard into the monitor.
+                    Text(
+                        "همه گام‌ها موفق — برای ورود به داشبورد زنده ادامه دهید.",
+                        color = LecColors.Success,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Button(
+                        onClick = { vm.finishCompletedDeploy() },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LecColors.Accent,
+                            contentColor = LecColors.OnAccent,
+                        ),
+                    ) { Text("ورود به داشبورد / Continue to dashboard") }
+                } else {
+                    Text(
+                        "همه گام‌ها موفق — در حال ورود به داشبورد زنده…",
+                        color = LecColors.Success,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             } else if (!stage.running) {
                 Button(
                     onClick = {
@@ -586,8 +626,12 @@ private fun MonitorDashboardScreen(
             }
             DotRow(
                 "polling",
-                if (snap.pollingStopped) "STOPPED" else "every ${snap.pollingIntervalMs / 1000}s",
-                if (snap.pollingStopped) LecColors.Warning else LecColors.Success,
+                when {
+                    state.offline -> "OFFLINE — retrying every 15s"
+                    snap.pollingStopped -> "STOPPED"
+                    else -> "every ${snap.pollingIntervalMs / 1000}s"
+                },
+                if (state.offline || snap.pollingStopped) LecColors.Warning else LecColors.Success,
             )
             snap.edge?.failoverUrl?.let { DotRow("X-LEC-Failover", it, LecColors.Warning) }
             snap.failoverLog.takeLast(3).forEach { line ->
@@ -620,6 +664,26 @@ private fun MonitorDashboardScreen(
                     m.probeNode?.let { DotRow("probe node", "${it} · ${m.probeLoad ?: "?"} · ${m.probeRttMs ?: "?"} ms") }
                 } else {
                     Text("در انتظار اولین /status ماینر…", color = LecColors.TextTertiary)
+                }
+                if (m != null && m.peersCount == 0) {
+                    Text(
+                        "هیچ PeerCard سالمی پیدا نشد؛ ماینر تا رسیدن registry کار نمی‌کند (PEERS_REGISTRY_URL را چک کنید).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LecColors.Warning,
+                    )
+                }
+            }
+        }
+    }
+
+    state.persisted.pins?.let { pins ->
+        if (!pins.nodeUrl.isNullOrBlank() || !pins.minerUrl.isNullOrBlank()) {
+            LecCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Deployed endpoints", style = MaterialTheme.typography.titleMedium)
+                    pins.nodeUrl?.takeIf { it.isNotBlank() }?.let { DotRow("Node", isolateLtrDisplay(it)) }
+                    pins.minerUrl?.takeIf { it.isNotBlank() }?.let { DotRow("Miner", isolateLtrDisplay(it)) }
+                    DotRow("Bundle", isolateLtrDisplay(pins.bundleSha256.take(16) + "…"))
                 }
             }
         }

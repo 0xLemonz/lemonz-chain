@@ -8,6 +8,32 @@ android {
     namespace = "com.lemonz.cloudminer"
     compileSdk = 36
 
+    // Bootstrap SPKI SHA-256 pins (64-hex, comma-separated) are NEVER committed. They are
+    // injected at build time only, from either:
+    //   * a Gradle property:  -Plec.bootstrapSpkiPins=hex1,hex2
+    //                         (or `lec.bootstrapSpkiPins=...` in ~/.gradle/gradle.properties)
+    //   * or the environment: LEC_BOOTSTRAP_SPKI_PINS=hex1,hex2
+    // Empty ⇒ fail-closed E-0510 on the first /v1/pool/pins fetch (safe debug default).
+    // Every supplied pin is validated strictly so a malformed value can never break the
+    // generated BuildConfig string; duplicates are collapsed.
+    val bootstrapPinsRaw: String = (project.findProperty("lec.bootstrapSpkiPins") as String?)
+        ?: System.getenv("LEC_BOOTSTRAP_SPKI_PINS")
+        ?: ""
+    val bootstrapPins: List<String> = bootstrapPinsRaw
+        .split(',')
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    for (pin in bootstrapPins) {
+        if (!Regex("^[0-9a-f]{64}$").matches(pin)) {
+            throw GradleException(
+                "lec.bootstrapSpkiPins / LEC_BOOTSTRAP_SPKI_PINS contains an invalid SPKI pin " +
+                    "(expected 64 lowercase hex chars): '$pin'",
+            )
+        }
+    }
+    val bootstrapPinsCsv: String = bootstrapPins.joinToString(",")
+
     defaultConfig {
         applicationId = "com.lemonz.cloudminer"
         minSdk = 29
@@ -19,10 +45,12 @@ android {
         // Real live Cloud-LEC edge endpoint (Wave 5, Suçuk #661 — replaces fake gw1.pool.lemonz.example).
         buildConfigField("String", "POOL_API_DEFAULT_URL", "\"https://lec-edge.lemonz-chain.workers.dev\"")
         // Bootstrap SPKI SHA-256 pins (comma-separated hex) for the first /v1/pool/pins fetch.
-        // Provisioned per release; empty ⇒ fail-closed E-0510 until pinning is configured.
-        buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"\"")
+        // Provisioned per release via -Plec.bootstrapSpkiPins / LEC_BOOTSTRAP_SPKI_PINS (see
+        // docs/RELEASE-SIGNING.md and research/releases/LIVE-SPKI-PINS.txt); empty ⇒
+        // fail-closed E-0510 until pinning is configured. Never commit real pins here.
+        buildConfigField("String", "BOOTSTRAP_SPKI_PINS", "\"$bootstrapPinsCsv\"")
         // Cloud-LEC Phase 7 One-Tap bundle pins (assets/one-tap/manifest.json).
-        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"852534d8e1fe322338766b1c91b1b76e233980c9affcff206d44047287c9a4cf\"")
+        buildConfigField("String", "ONE_TAP_BUNDLE_SHA256", "\"f4eaa68c18678d9fe4f35e7fa6c47f2ab8d59e0a1a65947d79d1f5481665c279\"")
         buildConfigField("String", "ONE_TAP_BUNDLE_VERSION", "\"1.0.0\"")
         // Risk acknowledgement text version; must equal RISK_ACK_VERSION in core.
         buildConfigField("String", "RISK_ACK_VERSION", "\"p7.1\"")

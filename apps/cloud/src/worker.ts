@@ -3841,12 +3841,32 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       quota.consume('rows_read', 2);
       const r = await doRpc(env, `/internal/bundles/${height}`);
       if (r.status === 404) {
-        const err = new LecError('E-0404', `bundle for height ${height} not found`);
+        const err = new LecError('E-0404', `bundle for height ${height} not found (no block at this height yet)`);
         const res = jsonResponse(404, err.toBody(), headerCtx, { 'Cache-Control': 'public, max-age=30' });
         await cachePut(env, ctx, canonicalPath, res);
         return finalize(res, headerCtx);
       }
       if (r.status !== 200) throw mapDoError(r);
+      // Phase 17B — honest archive-unpublished summary: the block exists on the canonical
+      // chain (`height <= tip_height`) but no LECB1 note bundle has been published for its
+      // epoch yet. Short TTL (not immutable) so it upgrades to the real bundle later.
+      if ((r.body as { archive_published?: boolean } | null)?.archive_published === false) {
+        const summary = { ...(r.body as Record<string, unknown>), ok: true };
+        const body = JSON.stringify(summary);
+        const headers: Record<string, string> = {
+          'Cache-Control': 'public, max-age=30',
+          ETag: etagFor(body),
+        };
+        if (request.headers.get('if-none-match') === headers.ETag) {
+          return finalize(
+            new Response(null, { status: 304, headers: { ...headers, ...commonHeaderObject(headerCtx) } }),
+            headerCtx,
+          );
+        }
+        const res = makeResponse(200, body, headers, headerCtx);
+        await cachePut(env, ctx, canonicalPath, res);
+        return finalize(res, headerCtx);
+      }
       const data = r.body as {
         height: number;
         epoch: number;

@@ -1635,6 +1635,12 @@ export class ChainDO {
   private readonly adapter: StorageAdapter | null;
   /** Count of data-path (non-ledger) SQL writes; used by adversarial tests. */
   dataWrites = 0;
+  /** Phase 17B (@jack #848) — 2 s memo for `getShieldedStatusView` (fingerprint-keyed). */
+  private shieldedStatusMemo: {
+    key: string;
+    at: number;
+    view: ReturnType<ChainDO['computeShieldedStatusView']>;
+  } | null = null;
 
   constructor(ctx: DurableObjectStateLike, env: ChainDoEnv = {}) {
     this.ctx = ctx;
@@ -2143,6 +2149,17 @@ export class ChainDO {
     return this.ctx.storage.transactionSync(() => {
       // Old-day cleanup keeps the table bounded (only today's rows remain).
       this.sql.exec(`DELETE FROM faucet_voucher_issuance WHERE day_utc <> ?1`, day);
+      // Phase 17B (@jack #843 P2) — explicit duplicate-id guard (clean 409 instead of a raw
+      // SQLite PRIMARY KEY error if a nonce ever repeats).
+      if (
+        queryOne<{ voucher_id: string }>(
+          this.sql,
+          `SELECT voucher_id FROM faucet_voucher_issuance WHERE voucher_id = ?1`,
+          voucherId,
+        )
+      ) {
+        throw new LecError('E-1104', `FAUCET_VOUCHER_DUPLICATE: voucher_id ${voucherId} was already issued`, { httpStatus: 409 });
+      }
       const globalRow = queryOne<{ c: number }>(
         this.sql,
         `SELECT COUNT(*) AS c FROM faucet_voucher_issuance WHERE day_utc = ?1`,
@@ -2370,13 +2387,36 @@ export class ChainDO {
     };
   }
 
-  /** Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending). */
+  /**
+   * Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending).
+   *
+   * Phase 17B (@jack #843 P1) — `masp_pending_cm` reservations AND the pending rows
+   * themselves now expire on the same 3,600 s TTL: a `verified = 1` item that was never
+   * mined used to stay in `masp_pending` forever after its commitment reservation was
+   * deleted (unbounded row growth, permanently inflated `masp_pending_count` and the
+   * 256-row mempool cap). Expiring a row atomically releases its `masp_pending_cm` +
+   * `pending_shielded_nullifiers` reservations; `pending_shielded_nullifiers` rows whose
+   * own `expires_at` elapsed are dropped too (pure-v3 nodes never call the legacy
+   * shielded purge).
+   */
   private purgeExpiredMaspPending(now: number): void {
     this.sql.exec(`DELETE FROM masp_pending_cm WHERE expires_at <= ?1`, now);
-    this.sql.exec(
-      `DELETE FROM masp_pending WHERE verified = 0 AND received_at < ?1`,
-      now - 3600,
+    const cutoff = now - 3600;
+    const stale = queryAll<{ txid_hex: string }>(
+      this.sql,
+      `SELECT txid_hex FROM masp_pending WHERE received_at < ?1`,
+      cutoff,
     );
+    for (const r of stale) {
+      const hex = String(r.txid_hex).toLowerCase();
+      this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, r.txid_hex);
+      this.sql.exec(`DELETE FROM masp_pending_cm WHERE ref = ?1`, `masp:${hex}`);
+      if (isHexOfLength(hex, 32)) {
+        this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, toBlob(fromHex(hex)));
+      }
+    }
+    // Any remaining expired nullifier reservation (legacy LECS1/LECS2 or MASP) is dead.
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE expires_at <= ?1`, now);
   }
 
   /**
@@ -2947,6 +2987,12 @@ export class ChainDO {
         if (sb.poolOut > 0n) {
           const assetIdHex = toHex(sb.assetId);
           if (assetIdHex === LEC_HEX) {
+            // Phase 17B — running in-block LEC pool check (a block can carry 2 MASP items;
+            // each was only checked against the pre-block pool in `parseMaspItem`).
+            const lecPoolNow = this.maspLecPoolLem();
+            if (sb.poolOut > lecPoolNow) {
+              throw new LecError('E-1125', `TURNSTILE_UNDERFLOW: LEC burn ${sb.poolOut.toString()} exceeds LEC pool ${lecPoolNow.toString()}`, { httpStatus: 409 });
+            }
             this.sql.exec(
               `INSERT INTO masp_burns (txid_hex, height, block_hash, asset_id_hex, amount_lem, kind, create_txid_hex, received_at)
                VALUES (?1, ?2, ?3, ?4, ?5, 'burn', NULL, ?6)`,
@@ -3036,6 +3082,24 @@ export class ChainDO {
           const fb = m.feeBundle!;
           const mint = m.mint;
           const initialSupply = body.hasMint ? Number(body.initialSupply) : 0;
+          // Phase 17B — same-block duplicate CREATE guard (clean 4xx instead of a raw
+          // SQLite UNIQUE error that would surface as 500 while still rolling back).
+          if (this.maspAssetRow(val.assetIdHex)) {
+            throw new LecError('E-1121', `ASSET_ID_INVALID: asset_id ${val.assetIdHex.slice(0, 16)}… already exists`);
+          }
+          if (
+            queryOne<{ asset_id_hex: string }>(
+              this.sql,
+              `SELECT asset_id_hex FROM masp_assets WHERE symbol_lc = ?1`,
+              val.symbol.toLowerCase(),
+            )
+          ) {
+            throw new LecError('E-1103', `SYMBOL_TAKEN: symbol ${val.symbol} is already registered`);
+          }
+          // Phase 17B — running in-block LEC pool check for the 5 LEC fee burn.
+          if (FEE_BURN_LEM > this.maspLecPoolLem()) {
+            throw new LecError('E-1125', `TURNSTILE_UNDERFLOW: 5 LEC fee burn exceeds LEC pool ${this.maspLecPoolLem().toString()}`, { httpStatus: 409 });
+          }
           for (const nf of fb.spendNullifiers) insertNf(nf, m.txidHex);
           // 1) 5 LEC fee burn (native LEC, atomic with the create).
           this.sql.exec(
@@ -3118,6 +3182,28 @@ export class ChainDO {
           const pool = this.maspPoolRow(assetIdHex);
           if (!pool) {
             throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: value pool for ${assetIdHex.slice(0, 16)}… is missing`);
+          }
+          // Phase 17B — re-check `max_supply` / `ASSET_MAX_SUPPLY_BASE` against the LIVE
+          // in-block row: two `LECMA1 MINT` items in one block each passed `parseMaspItem`
+          // against the pre-block supply, so together they could exceed the hard cap
+          // (and push `total_supply_u64` above 2^53 exactlyness).
+          const assetNow = this.maspAssetRow(assetIdHex);
+          if (!assetNow) {
+            throw new LecError('E-1103', `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}… is not registered`);
+          }
+          if (assetNow.mint_authority_pk === null) {
+            throw new LecError('E-1122', 'MINT_NOT_AUTHORIZED: mint authority has been renounced', { httpStatus: 403 });
+          }
+          const supplyNow = BigInt(assetNow.total_supply_u64);
+          const maxSupplyNow = BigInt(assetNow.max_supply_u64);
+          if (supplyNow + body.amount > maxSupplyNow) {
+            throw new LecError(
+              'E-1103',
+              `MAX_SUPPLY_EXCEEDED: total_supply ${supplyNow.toString()} + amount ${body.amount.toString()} > max_supply ${maxSupplyNow.toString()}`,
+            );
+          }
+          if (supplyNow + body.amount > ASSET_MAX_SUPPLY_BASE) {
+            throw new LecError('E-1103', 'MAX_SUPPLY_EXCEEDED: total supply would exceed ASSET_MAX_SUPPLY_BASE');
           }
           snapshotPoolUndo(assetIdHex, false);
           this.sql.exec(
@@ -5486,6 +5572,22 @@ export class ChainDO {
   getShieldedStatusView() {
     const m = this.readMeta();
     const now = this.nowSec();
+    // Phase 17B (@jack #848 P1) — `GET /v1/shielded/status` is anonymous and uncached
+    // (`Cache-Control: no-store`), yet each call re-ran the mempool scan: up to 256
+    // `masp_pending` rows parsed with `parseMaspItem()` + legacy shielded pending parse.
+    // A 2 s in-DO memo keyed by a cheap table-count fingerprint turns a flood of status
+    // polls into one scan per state change (and any submit / block changes the key, so
+    // the answer is never stale across a real state transition).
+    const fp = this.shieldedStatusFingerprint(m);
+    if (this.shieldedStatusMemo && this.shieldedStatusMemo.key === fp && now - this.shieldedStatusMemo.at <= 2) {
+      return this.shieldedStatusMemo.view;
+    }
+    const view = this.computeShieldedStatusView(m, now);
+    this.shieldedStatusMemo = { key: fp, at: now, view };
+    return view;
+  }
+
+  private computeShieldedStatusView(m: ChainMeta, now: number) {
     const nct = loadNctState(this.sql);
     const count = (where = '1=1'): number =>
       Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM ${where}`)?.c ?? 0);
@@ -5493,6 +5595,7 @@ export class ChainDO {
     // Phase 16C (C-6) — PUBLIC GET status is strictly read-only: `readOnly: true`
     // makes the MASP pending scan skip every eviction (a read must never write).
     // Eviction runs on `/v1/work`, `submitMaspItem` and `admitBlock` only.
+    // (`getPendingShieldedHex` performs no writes at all — pure read scan.)
     const maspIncludable = this.getPendingMaspHex(now, MAX_MASP_PROOFS_PER_BLOCK, { readOnly: true });
     const lastRow = queryOne<{ h: number | null }>(this.sql, `SELECT MAX(height) AS h FROM shielded_txs`);
     const blockRow = queryOne<{ c: number }>(this.sql, `SELECT COUNT(DISTINCT height) AS c FROM shielded_txs`);
@@ -5500,7 +5603,7 @@ export class ChainDO {
     const shieldTxCount = this.shieldTxCount();
     const shieldPendingCount = count(`pending_public_txs WHERE kind = ${LECT1_KIND_SHIELD} AND verified = 1`);
     const leafBySource = countNctLeavesBySource(this.sql);
-    return {
+    const view = {
       ok: true as const,
       height: m.tip_height,
       // Phase 14H audit — real finality height (matches `/health` / `/v1/status`,
@@ -5584,6 +5687,34 @@ export class ChainDO {
         (leafBySource.coinbase_shielded ?? 0),
       ts: now,
     };
+    return view;
+  }
+
+  /** Cheap state fingerprint for the `getShieldedStatusView` 2 s memo (real table counts). */
+  private shieldedStatusFingerprint(m: ChainMeta): string {
+    const c = (t: string): number =>
+      Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM ${t}`)?.c ?? 0);
+    return [
+      m.tip_height,
+      m.finalized_height,
+      m.note_tree_size,
+      m.shielded_only_height ?? 0,
+      c('shielded_pending'),
+      c('masp_pending'),
+      c('masp_pending_cm'),
+      c('masp_assets'),
+      c('masp_txs'),
+      c('masp_mints'),
+      c('masp_burns'),
+      c('masp_pool_flows'),
+      c('nct_leaves'),
+      c('shielded_nullifiers'),
+      c('valid_anchors'),
+      c('shielded_txs'),
+      c('shielded_minted'),
+      c('pending_shielded_nullifiers'),
+      c('pending_public_txs'),
+    ].join(':');
   }
 
   /** Canonical anchor-history check (`BAD_ANCHOR` ⇒ 422 E-1105). */
@@ -6207,6 +6338,7 @@ export class ChainDO {
     opts: { readOnly?: boolean } = {},
   ): string[] {
     const now = nowSec ?? this.nowSec();
+    if (!opts.readOnly) this.purgeExpiredMaspPending(now);
     const meta = this.readMeta();
     const nextHeight = meta.tip_height + 1;
     if (!this.isMaspV3ActiveAt(nextHeight)) return [];
@@ -6223,6 +6355,12 @@ export class ChainDO {
     const chosenNfs = new Set<string>();
     const chosenCms = new Set<string>();
     let chosenProofWeight = 0;
+    // Phase 17B — running per-asset mint totals so the selected batch itself never
+    // exceeds `max_supply` / `ASSET_MAX_SUPPLY_BASE`, plus chosen CREATE asset ids and
+    // symbols to avoid two same-block creations that would collide on insert.
+    const chosenMintAdds = new Map<string, bigint>();
+    const chosenCreateAssets = new Set<string>();
+    const chosenCreateSymbols = new Set<string>();
     for (const r of rows) {
       if (out.length >= maxCount) break;
       const rowTxidHex = String(r.txid_hex).toLowerCase();
@@ -6258,8 +6396,33 @@ export class ChainDO {
       }
       const { nfs, cms } = this.maspItemNullifiersAndCms(item);
       if (nfs.some((nf) => chosenNfs.has(toHex(nf))) || cms.some((cm) => chosenCms.has(toHex(cm)))) continue;
+      // Phase 17B — running in-batch cap / duplicate checks for LECMA1 items.
+      if (item.kind === 'lecma1' && item.lecma1.op === LECMA1_OP_MINT) {
+        const body = item.lecma1.body as ParsedLecma1Mint;
+        const assetIdHex = toHex(body.assetId);
+        const asset = this.maspAssetRow(assetIdHex);
+        if (!asset || asset.mint_authority_pk === null) continue;
+        const nextTotal =
+          BigInt(asset.total_supply_u64) + (chosenMintAdds.get(assetIdHex) ?? 0n) + body.amount;
+        if (nextTotal > BigInt(asset.max_supply_u64) || nextTotal > ASSET_MAX_SUPPLY_BASE) continue;
+      }
+      if (item.kind === 'lecma1' && item.lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        const val = item.create!;
+        const symbolLc = val.symbol.toLowerCase();
+        if (chosenCreateAssets.has(val.assetIdHex) || chosenCreateSymbols.has(symbolLc)) continue;
+      }
       for (const nf of nfs) chosenNfs.add(toHex(nf));
       for (const cm of cms) chosenCms.add(toHex(cm));
+      if (item.kind === 'lecma1' && item.lecma1.op === LECMA1_OP_MINT) {
+        const body = item.lecma1.body as ParsedLecma1Mint;
+        const assetIdHex = toHex(body.assetId);
+        chosenMintAdds.set(assetIdHex, (chosenMintAdds.get(assetIdHex) ?? 0n) + body.amount);
+      }
+      if (item.kind === 'lecma1' && item.lecma1.op === LECMA1_OP_CREATE_ASSET) {
+        const val = item.create!;
+        chosenCreateAssets.add(val.assetIdHex);
+        chosenCreateSymbols.add(val.symbol.toLowerCase());
+      }
       chosenProofWeight += weight;
       out.push(toHex(raw));
     }
@@ -6866,10 +7029,17 @@ export class ChainDO {
     if (parsedMasp.length > 0) {
       const nfSeen = new Set<string>();
       const cmSeen = new Set<string>();
+      const txSeen = new Set<string>();
       for (const it of shieldedItems) for (const a of it.sb.actions) cmSeen.add(toHex(a.cmOut));
       for (const rec of parsedMints) cmSeen.add(rec.cmHex);
       for (const st of parsedShieldTxs) cmSeen.add(toHex(st.tx.cmOut!));
       for (const m of parsedMasp) {
+        // Phase 17B — duplicate MASP txid inside one block is a clean 409 (was a raw
+        // SQLite PRIMARY KEY error in `masp_txs` rolled back mid-transaction).
+        if (txSeen.has(m.txidHex)) {
+          throw new LecError('E-1104', `DUPLICATE_TXID: MASP v3 item ${m.txidHex.slice(0, 16)}… appears twice in one block`, { httpStatus: 409 });
+        }
+        txSeen.add(m.txidHex);
         const nfs =
           m.kind === 'lecs3'
             ? m.lecs3.spendNullifiers
@@ -6883,13 +7053,17 @@ export class ChainDO {
           }
           nfSeen.add(h);
         }
+        // Phase 17B — include the embedded `MintNoteCircuit` output commitments of
+        // `LECMA1` CREATE(has_mint) / MINT in the in-block duplicate-CM gate (previously
+        // only `feeBundle.outputCms` was scanned, so two mint bundles sharing a cm slipped
+        // past the clean 409 and hit the `nct_leaves_cm_unique` index mid-transaction).
         const cms =
           m.kind === 'lecs3'
             ? m.lecs3.outputCms
             : m.kind === 'lecm3'
               ? [...m.lecm3.cmOut]
-              : m.kind === 'lecma1' && m.feeBundle
-                ? m.feeBundle.outputCms
+              : m.kind === 'lecma1'
+                ? [...(m.feeBundle ? m.feeBundle.outputCms : []), ...(m.mint ? m.mint.cmOut : [])]
                 : [];
         for (const cm of cms) {
           const h = toHex(cm);
@@ -10701,6 +10875,70 @@ export class ChainDO {
     };
   }
 
+  /**
+   * Phase 17B — honest SQLite-backed block summary for `GET /v1/bundles/:height` when
+   * the height exists on the canonical chain (`0 <= height <= tip_height`) but no
+   * `LECB1` epoch note-bundle has been published into `note_bundles` yet.
+   *
+   * Nothing is invented: block hash / body root / finality / NCT size are read from the
+   * real chain tables; the response explicitly says `archive_published: false`.
+   * Returns `null` when the height has no block at all (above tip or missing row).
+   */
+  getBundleUnavailableSummary(height: number): {
+    ok: true;
+    archive_published: false;
+    available: false;
+    height: number;
+    epoch: number;
+    lo_height: number;
+    hi_height: number;
+    tip_height: number;
+    block_hash: string;
+    body_root: string;
+    block_timestamp: number | null;
+    finalized: boolean;
+    shielded_note_tree_size: number;
+    reason: 'ARCHIVE_NOT_PUBLISHED';
+    message: string;
+  } | null {
+    const meta = this.readMeta();
+    if (!Number.isSafeInteger(height) || height < 0 || height > meta.tip_height) return null;
+    let blockHash: string;
+    let bodyRoot: string;
+    let blockTimestamp: number | null = null;
+    if (height === 0) {
+      blockHash = meta.genesis_hash.toLowerCase();
+      bodyRoot = EMPTY_BODY_ROOT_HEX;
+      blockTimestamp = meta.tip_height === 0 ? meta.tip_timestamp : null;
+    } else {
+      const row = this.blockRow(height);
+      if (!row) return null;
+      blockHash = toHex(row.hash);
+      bodyRoot = this.blockBodyRootHex(height);
+      blockTimestamp = Number(row.ts);
+    }
+    const epoch = Math.floor(height / EPOCH_BLOCKS);
+    const lo_height = epoch * EPOCH_BLOCKS;
+    const hi_height = lo_height + EPOCH_BLOCKS - 1;
+    return {
+      ok: true as const,
+      archive_published: false as const,
+      available: false as const,
+      height,
+      epoch,
+      lo_height,
+      hi_height,
+      tip_height: meta.tip_height,
+      block_hash: blockHash,
+      body_root: bodyRoot,
+      block_timestamp: blockTimestamp,
+      finalized: height <= meta.finalized_height,
+      shielded_note_tree_size: loadNctState(this.sql).treeSize,
+      reason: 'ARCHIVE_NOT_PUBLISHED' as const,
+      message: `block ${height} exists on the canonical chain, but the LECB1 note-bundle archive for epoch ${epoch} (heights ${lo_height}..${hi_height}) has not been published yet`,
+    };
+  }
+
   getArchiveReceipt(epoch: number): OutboxReceiptView | null {
     const sync = this.syncState();
     const row =
@@ -11120,8 +11358,13 @@ export class ChainDO {
       if (request.method === 'GET' && bundleM) {
         const height = Number(bundleM[1]);
         const data = this.getBundleForHeight(height);
-        if (!data) throw new LecError('E-0404', `bundle for height ${height} not found`);
-        return jsonResponse(data);
+        if (data) return jsonResponse(data);
+        // Phase 17B — no LECB1 archive bundle for this epoch yet: if the block itself
+        // exists on the canonical chain (`height <= tip_height`), answer the honest
+        // SQLite-backed summary instead of a bare 404.
+        const summary = this.getBundleUnavailableSummary(height);
+        if (summary) return jsonResponse(summary);
+        throw new LecError('E-0404', `bundle for height ${height} not found (no block at this height; tip is ${this.readMeta().tip_height})`);
       }
       const receiptM = /^\/internal\/archive\/receipt\/(\d+)$/.exec(path);
       if (request.method === 'GET' && receiptM) {

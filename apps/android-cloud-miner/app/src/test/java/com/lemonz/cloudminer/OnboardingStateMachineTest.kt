@@ -431,6 +431,18 @@ class OnboardingStateMachineTest {
     }
 
     @Test
+    fun neonManualArchiveIsRejectedFailClosed() {
+        val m = machineAtTokenEntry(CloudRole.NODE)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        assertTrue(m.stage is CloudStage.ArchiveStage)
+        m.dispatch(CloudEvent.SelectArchive(ArchiveChoice.NEON_MANUAL))
+        assertEquals("archive_neon_manual_unavailable", m.lastRejected)
+        assertTrue(m.stage is CloudStage.ArchiveStage)
+        assertEquals(ArchiveChoice.PURE_CF, m.persisted.archive)
+        assertNull(m.persisted.deploy)
+    }
+
+    @Test
     fun monitorUpdatedPreservesTokenAndPolicyFields() {
         val m = machineAtWizard(CloudRole.MINER)
         completeSteps(m)

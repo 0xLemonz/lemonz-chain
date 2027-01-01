@@ -593,7 +593,7 @@ describe('IndexerClient Phase 3 upgrades', () => {
     expect(archiveHaltReason(st)).toBe('ARCHIVE_CONFLICT epoch 3');
     expect(isArchiveHalted({ ok: true, sync: { syncing: false, halted: false, halt_reason: null } })).toBe(false);
     expect((await client.pow()).next_height).toBe(11);
-    expect((await client.bundle(5)).byte_len).toBe(3);
+    expect((await client.bundle(5)) as { byte_len?: number }).toMatchObject({ byte_len: 3 });
     expect((await client.peers()).cards.length).toBe(1);
     expect(calls.map((c) => c.url)).toEqual(['/health', '/v1/status', '/v1/pow', '/v1/bundles/5', '/v1/peers']);
   });

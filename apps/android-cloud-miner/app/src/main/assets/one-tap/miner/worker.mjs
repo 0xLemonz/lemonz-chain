@@ -1341,6 +1341,15 @@ function parseLecm3(bytes) {
 var LECMA1_HEADER_BYTES = 58;
 var LECMA1_SIG_BYTES = 64;
 var LECMA1_TRAILER_BYTES = 4;
+function isValidNewOwnerPk(pk) {
+  if (pk.length !== 32) return false;
+  if (pk.every((b) => b === 0)) return false;
+  const enc = pk.slice();
+  enc[31] = enc[31] & 127;
+  let v = 0n;
+  for (let i = 31; i >= 0; i--) v = v << 8n | BigInt(enc[i]);
+  return v < (1n << 255n) - 19n;
+}
 function parseLecma1(bytes) {
   if (!(bytes instanceof Uint8Array)) throw new LecError("E-1103", "LECMA1_WIRE: tx must be bytes");
   if (bytes.length > LECMA1_MAX_BYTES) {
@@ -1473,6 +1482,12 @@ function parseLecma1(bytes) {
     cursor += 32;
     const newOwnerPk = bytes.slice(cursor, cursor + 32);
     cursor += 32;
+    if (!isValidNewOwnerPk(newOwnerPk)) {
+      throw new LecError(
+        "E-1103",
+        "INVALID_OWNER_KEY: TRANSFER_OWNER new_owner_pk must be a non-zero canonical Ed25519 public key \u2014 use RENOUNCE_MINT to burn mint authority permanently"
+      );
+    }
     body = { assetId, newOwnerPk };
   }
   if (cursor !== bodyEnd) {

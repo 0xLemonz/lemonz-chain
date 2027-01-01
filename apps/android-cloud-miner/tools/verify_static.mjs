@@ -263,6 +263,12 @@ ok(!/<pin digest="SHA-256">AAAAAAAA|<pin digest="SHA-256">BBBBBBBB/.test(nsc) &&
 const appGradle = read("app/build.gradle.kts");
 const appGradleCode = stripSlashComments(appGradle);
 ok(/POOL_API_DEFAULT_URL",\s*"\\"https:\/\/lec-edge\.lemonz-chain\.workers\.dev\\""/.test(appGradleCode), "pool API default URL is the live lec-edge endpoint");
+// Bootstrap SPKI pins must be injected at build time (-Plec.bootstrapSpkiPins / env),
+// never hardcoded, and validated before they are embedded in BuildConfig.
+ok(appGradleCode.includes("lec.bootstrapSpkiPins") && appGradleCode.includes("LEC_BOOTSTRAP_SPKI_PINS"), "BOOTSTRAP_SPKI_PINS build-time injection plumbing (gradle property + env)");
+ok(!/buildConfigField\("String",\s*"BOOTSTRAP_SPKI_PINS",\s*"\\"[0-9a-f]{64}/.test(appGradleCode), "BOOTSTRAP_SPKI_PINS is not hardcoded in gradle");
+ok(/BOOTSTRAP_SPKI_PINS",\s*"\\"\$bootstrapPinsCsv\\""/.test(appGradleCode), "BOOTSTRAP_SPKI_PINS buildConfigField reads the validated pin list");
+ok(appGradleCode.includes("GradleException") && appGradleCode.includes("[0-9a-f]{64}"), "invalid SPKI pin values fail the build");
 ok(/compileSdk\s*=\s*36/.test(appGradleCode), "compileSdk = 36");
 ok(/minSdk\s*=\s*29/.test(appGradleCode), "minSdk = 29");
 ok(/targetSdk\s*=\s*36/.test(appGradleCode), "targetSdk = 36");
@@ -791,6 +797,15 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
   ok(appGradleCode.includes("RISK_ACK_VERSION") && appGradleCode.includes("ONE_TAP_BUNDLE_SHA256"), "gradle buildConfig fields for risk ack + bundle pin");
   ok(appGradleCode.includes("p7.1"), "gradle RISK_ACK_VERSION equals p7.1");
   ok(cloudVm.includes("ONE_TAP_BUNDLE_SHA256"), "ViewModel pins the bundle manifest sha256");
+  // Pass-3 hardening: lifecycle-safe polling, offline handling and stuck-wizard recovery.
+  ok(cloudVm.includes("fun onScreenPaused()") && cloudVm.includes("stopPolling()"), "CloudViewModel stops polling on pause");
+  ok(cloudVm.includes("fun finishCompletedDeploy()") && cloudScreens.includes("finishCompletedDeploy"), "wizard all-DONE recovery button wired");
+  ok(cloudVm.includes("isOnline()") && cloudScreens.includes("state.offline"), "ConnectivityManager offline handling wired");
+  ok(cloudScreens.includes("vm.onScreenResumed()"), "CloudFlow resumes polling when re-composed while RESUMED");
+  ok(cloudSources.includes("DEFAULT_PEERS_REGISTRY_URL"), "miner-only deploy defaults to the live /v1/peers registry");
+  ok(cloudSources.includes("includeMigrations"), "idempotent re-upload migration fallback present");
+  ok(cloudSources.includes("archive_neon_manual_unavailable"), "NEON_MANUAL fake path is rejected fail-closed");
+  ok(!/if \(tokenText\.isNotEmpty\(\)\) \{\s*OutlinedButton\(onClick = \{ vm\.clearClipboard\(\) \}\)/.test(cloudScreens), "Clear Clipboard stays available after the token field clears");
 
   // S-04 / #600: zero logging of tokens/headers in cloud code; no global-key auth.
   ok(!/\bLog\.[a-z]\(|\bprintln\(|HttpLoggingInterceptor/i.test(cloudSources), "no logging calls in cloud sources (#600)");
@@ -852,6 +867,15 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
   const gradleShaMatch = /([0-9a-f]{64})/.exec(gradleShaLine);
   ok(gradleShaMatch && gradleShaMatch[1] === manifestSha, "BuildConfig ONE_TAP_BUNDLE_SHA256 matches manifest sha256", `${manifestSha}`);
   ok(manifest.schema === 1 && manifest.chain_id === "lec-cloud-1" && manifest.circuit_version === 3, "one-tap manifest schema/chain/circuit packed");
+  const nodeBindingList = manifest.node.bindings || [];
+  const shieldedHeight = nodeBindingList.find((b) => b.name === "SHIELDED_ONLY_HEIGHT");
+  ok(!!shieldedHeight && shieldedHeight.type === "plain_text" && shieldedHeight.text === "30", "one-tap node binding SHIELDED_ONLY_HEIGHT=30 (Shielded-Only cutover)");
+  const bundledNodeWorker = read("app/src/main/assets/one-tap/node/worker.mjs");
+  ok(bundledNodeWorker.includes("SHIELDED_ONLY_HEIGHT_IMMUTABLE") && bundledNodeWorker.includes("E-1116"), "bundled node worker carries current MASP v3 / Shielded-Only code");
+  const bundledMinerWorker = read("app/src/main/assets/one-tap/miner/worker.mjs");
+  ok(bundledMinerWorker.includes("MINER_SECRET_SEED") && bundledMinerWorker.includes("PEERS_REGISTRY_URL"), "bundled miner worker carries registry + seed handling");
+  const releaseGate = read("tools/verify_release_gate.mjs");
+  ok(releaseGate.includes("LEC_BOOTSTRAP_SPKI_PINS") && releaseGate.includes("pins.length >= 2"), "release gate requires >=2 build-time SPKI pins (leaf + backup)");
   for (const target of [manifest.node, manifest.miner]) {
     for (const f of target.files) {
       const bytes = fs.readFileSync(path.join(PROJECT_ROOT, "app/src/main/assets/one-tap", f.name));

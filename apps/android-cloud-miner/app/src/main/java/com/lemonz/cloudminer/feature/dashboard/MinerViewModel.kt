@@ -1,6 +1,9 @@
 package com.lemonz.cloudminer.feature.dashboard
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lemonz.cloudminer.BuildConfig
@@ -176,6 +179,16 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
         if (pollJob?.isActive == true) return
         pollJob = viewModelScope.launch(Dispatchers.IO) {
             while (true) {
+                if (!isOnline()) {
+                    // Offline: keep the last cached status, show one calm banner, retry slowly.
+                    if (_ui.value.message?.startsWith("No internet") != true) {
+                        publish(_ui.value.copy(message = "No internet — showing last cached status; retrying…"))
+                    }
+                    delay(15_000L)
+                    continue
+                } else if (_ui.value.message?.startsWith("No internet") == true) {
+                    publish(_ui.value.copy(message = null))
+                }
                 if (!welcomeTried) {
                     welcomeTried = true
                     refreshPinsBlocking()
@@ -210,6 +223,19 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
         // AbortController equivalent: no in-flight OHTTP exchange survives backgrounding.
         com.lemonz.cloudminer.core.MobileFfi.abortOhttpRequest()
         publish(_ui.value.copy(polling = false))
+    }
+
+    /** True when the active network advertises internet capability (ACCESS_NETWORK_STATE). */
+    private fun isOnline(): Boolean {
+        return try {
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
     }
 
     fun refreshNow() = launchIo {
@@ -532,7 +558,7 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
         val BOOTSTRAP_SPKI_PINS: Set<String> = BuildConfig.BOOTSTRAP_SPKI_PINS
             .split(',')
             .map { it.trim().lowercase() }
-            .filter { it.length == 64 }
+            .filter { it.length == 64 && it.all { c -> (c in '0'..'9') || (c in 'a'..'f') } }
             .toSet()
     }
 }

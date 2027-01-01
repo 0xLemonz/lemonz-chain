@@ -55,4 +55,12 @@ class BidiSanitizerTest {
         val clean = TextSanitizer.sanitizeAddressInput("  zud1abc\u202E\u200B  ")
         assertEquals("zud1abc", clean)
     }
+
+    @Test
+    fun ltrIsolateWrapperKeepsAsciiIdentifiersOrderedInRtlText() {
+        val wrapped = com.lemonz.cloudminer.core.isolateLtrDisplay("zud1abc…xyz")
+        assertEquals("\u2066zud1abc…xyz\u2069", wrapped)
+        // Input sanitizers strip isolates from untrusted text; the display wrapper re-adds them.
+        assertEquals("zud1abc…xyz", stripDangerousBidi(wrapped))
+    }
 }

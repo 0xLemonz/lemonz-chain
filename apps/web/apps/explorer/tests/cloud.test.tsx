@@ -299,15 +299,52 @@ describe('BundleInspector (/v1/bundles/:height) — LECB1 receipt + Redacted (Sh
     expect(html).toContain('not attested by /v1/bundles');
   });
 
-  it('P2: shows calm info (no red ErrorCard) when a height carries no archive bundle', () => {
+  it('P2: shows calm info (no red ErrorCard) when a height is above the tip (no block yet)', () => {
     const html = renderToStaticMarkup(
-      <BundleInspector heightInput="0" onHeightInput={noop} onFetch={noop} result={{ ok: false, code: 'E-0404', notFound: true }} lang="en" />,
+      <BundleInspector heightInput="999999" onHeightInput={noop} onFetch={noop} result={{ ok: false, code: 'E-0404', notFound: true }} lang="en" />,
     );
     expect(html).toContain('data-testid="bundle-none"');
-    expect(html).toContain('No archive bundle at this height');
+    expect(html).toContain('No block at this height yet');
+    expect(html).toContain('above the current chain tip');
     expect(html).not.toContain('data-testid="bundle-error"');
     expect(html).not.toContain('ErrorCard');
     expect(html).not.toContain('Sync/indexer unavailable');
+  });
+
+  it('Phase 17B: archive_published=false summary shows real block metadata (not a bare 404)', () => {
+    const result = inspectBundle({
+      ok: true,
+      archive_published: false,
+      available: false,
+      height: 32,
+      epoch: 0,
+      lo_height: 0,
+      hi_height: 59,
+      tip_height: 33,
+      block_hash: 'ab'.repeat(32),
+      body_root: 'cd'.repeat(32),
+      block_timestamp: 1_800_000_000,
+      finalized: true,
+      shielded_note_tree_size: 6,
+      reason: 'ARCHIVE_NOT_PUBLISHED',
+    });
+    expect(result.ok).toBe(false);
+    const html = renderToStaticMarkup(
+      <BundleInspector heightInput="32" onHeightInput={noop} onFetch={noop} result={result} lang="en" />,
+    );
+    expect(html).toContain('data-testid="bundle-archive-unpublished"');
+    expect(html).toContain('Block exists — archive bundle for this epoch has not been published yet');
+    expect(html).toContain('ARCHIVE_NOT_PUBLISHED');
+    expect(html).toContain('Height 32 exists on the canonical chain and is finalized');
+    expect(html).toContain('epoch 0 (heights 0..59)');
+    expect(html).toContain('ab'.repeat(32));
+    expect(html).not.toContain('data-testid="bundle-error"');
+    expect(html).not.toContain('data-testid="bundle-none"');
+    // Persian copy is localized too.
+    const fa = renderToStaticMarkup(
+      <BundleInspector heightInput="32" onHeightInput={noop} onFetch={noop} result={result} lang="fa" />,
+    );
+    expect(fa).toContain('باندل آرشیو این epoch هنوز منتشر نشده است');
   });
 
   it('shows the real error code on failure and disables fetch without a height', () => {

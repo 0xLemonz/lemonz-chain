@@ -85,6 +85,17 @@ class CloudApiTransportTest {
     }
 
     @Test
+    fun allowsNotModified304ButNeverFollowsLocationRedirects() {
+        val fake = CloudTestSupport.FakeTransport {
+            CloudTestSupport.json(304, "", mapOf("X-LEC-Load" to "ok"))
+        }
+        val transport = CloudApiTransport(fake)
+        val resp = transport.execute("GET", "https://lec-node.lec-abcd.workers.dev/v1/tip", emptyMap(), null, null)
+        assertEquals(304, resp.status)
+        assertEquals("ok", resp.header("x-lec-load"))
+    }
+
+    @Test
     fun networkErrorsAreRedactedAndRetryable() {
         val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, "{}") }
         fake.failWith = java.io.IOException("failed Authorization: Bearer supersecrettoken123 sbp_fc_ABCDEF123456 cf_SECRETVALUE99")

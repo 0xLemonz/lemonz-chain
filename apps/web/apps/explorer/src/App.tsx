@@ -26,7 +26,6 @@ import {
   setLocalDecode,
   validateByocNodeUrl,
   viewingKeyFingerprintHex,
-  type CloudBundleResponse,
   type CloudHealthResponse,
   type CloudPeersResponse,
   type CloudPowResponse,
@@ -480,13 +479,15 @@ export default function App() {
     setBundleResult(null);
     try {
       const client = new IndexerClient(transport);
-      const bundle: CloudBundleResponse = await client.bundle(h);
+      const bundle = await client.bundle(h);
+      // Phase 17B — `archive_published: false` summaries become an honest
+      // `unavailable` result (block exists, epoch archive not published yet).
       setBundleResult(inspectBundle(bundle));
     } catch (e) {
       const code = codeOf(e, 'E-0404');
       const status = (e as { status?: number })?.status;
-      // P2: coinbase-only height 0 and 404 heights carry no archive bundle — show calm info.
-      setBundleResult({ ok: false, code, ...(status === 404 || h === 0 ? { notFound: true } : {}) });
+      // 404 ⇒ the height is above the current tip (no block yet): show calm info.
+      setBundleResult({ ok: false, code, ...(status === 404 ? { notFound: true } : {}) });
     }
     setBundleLoading(false);
   };

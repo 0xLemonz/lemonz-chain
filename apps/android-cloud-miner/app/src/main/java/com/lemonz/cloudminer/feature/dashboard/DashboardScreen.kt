@@ -30,6 +30,7 @@ import com.lemonz.cloudminer.R
 import com.lemonz.cloudminer.core.LecFormat
 import com.lemonz.cloudminer.core.LeaseState
 import com.lemonz.cloudminer.core.LoadLevel
+import com.lemonz.cloudminer.core.isolateLtrDisplay
 import com.lemonz.cloudminer.core.sanitizeLabel
 import com.lemonz.cloudminer.core.stripDangerousBidi
 import com.lemonz.cloudminer.ui.components.Banner
@@ -94,7 +95,9 @@ fun DashboardScreen(
             Banner(
                 title = "Transport blocked (fail-closed)",
                 body = "${state.transportBlockedCode}: ${state.errorMessage ?: "no valid pin/config"}. " +
-                    "No requests are sent until the signed pin manifest is refreshed.",
+                    "No requests are sent until the signed pin manifest is refreshed.\n" +
+                    "این تب به سرور pool (lec-pool) نیاز دارد که روی lec-edge پیش‌فرض میزبانی نمی‌شود؛ " +
+                    "برای استقرار ابری/مانیتور زنده از تب Cloud (One-Tap) استفاده کنید.",
                 color = LecColors.Danger,
             )
         }
@@ -309,7 +312,8 @@ private fun StatePill(state: LeaseState) {
 /** Show only prefix + last 6 chars of an address (full value never rendered in logs). */
 fun maskAddress(addr: String): String {
     val clean = stripDangerousBidi(addr)
-    return if (clean.length <= 16) clean else "${clean.take(10)}…${clean.takeLast(6)}"
+    val masked = if (clean.length <= 16) clean else "${clean.take(10)}…${clean.takeLast(6)}"
+    return isolateLtrDisplay(masked)
 }
 
 @Suppress("unused")

@@ -386,6 +386,14 @@ class OnboardingStateMachine(
             stage = CloudStage.RoleSelect
             return
         }
+        // Neon (manual DATABASE_URL paste) has no end-to-end support in the one-tap
+        // deployer (no DATABASE_URL input, no migration step), so selecting it would
+        // produce a node with LEC_STORAGE=neon and no connection string. Fail closed
+        // instead of shipping a hollow path; the UI shows it as "coming soon".
+        if (choice == ArchiveChoice.NEON_MANUAL) {
+            reject("archive_neon_manual_unavailable")
+            return
+        }
         save(persisted.copy(archive = choice))
         if (choice == ArchiveChoice.SUPABASE) {
             stage = CloudStage.TokenEntry(CloudProvider.SUPABASE, TokenMode.SCOPED_RECOMMENDED)

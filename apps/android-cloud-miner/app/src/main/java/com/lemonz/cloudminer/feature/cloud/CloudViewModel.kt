@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +17,7 @@ import com.lemonz.cloudminer.core.CloudApiTransport
 import com.lemonz.cloudminer.core.CloudBudget
 import com.lemonz.cloudminer.core.CloudErrorCodes
 import com.lemonz.cloudminer.core.CloudEvent
+import com.lemonz.cloudminer.core.CloudHostAllowlist
 import com.lemonz.cloudminer.core.CloudMonitor
 import com.lemonz.cloudminer.core.CloudProvider
 import com.lemonz.cloudminer.core.CloudRole
@@ -73,6 +76,7 @@ data class CloudUiState(
     val message: String? = null,
     val securityLabel: String = "…",
     val clipboardClearRequested: Boolean = false,
+    val offline: Boolean = false,
 )
 
 /**
@@ -128,7 +132,20 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
             message = message,
             securityLabel = tokenStore.securityLabel(),
             clipboardClearRequested = machine.clipboardClearRequested,
+            offline = !isOnline(),
         )
+    }
+
+    /** True when the active network advertises internet capability (ACCESS_NETWORK_STATE). */
+    private fun isOnline(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
     }
 
     private fun dispatch(event: CloudEvent, message: String? = null) {
@@ -329,27 +346,139 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun runDeploy(planWizard: CloudStage.LiveDeployWizard) {
-        val service = service() ?: return
-        val ctx = buildContext(planWizard.plan.role, planWizard.plan.archive) ?: return
+        val plan = planWizard.plan
+        var ctx: DeployContext? = null
+        var currentIdx = plan.steps.indexOfFirst { idx ->
+            (machine.stage as? CloudStage.LiveDeployWizard)?.steps?.getOrNull(idx)?.state !is StepState.DONE
+        }
+        if (currentIdx < 0) currentIdx = 0
         try {
-            val plan = planWizard.plan
+            val service = service()
+            if (service == null) {
+                dispatch(
+                    CloudEvent.StepUpdated(
+                        currentIdx,
+                        StepState.FAILED(
+                            CloudErrorCodes.E_0705,
+                            true,
+                            "One-tap bundle failed its integrity check — update the app, then press Retry",
+                        ),
+                    ),
+                )
+                return
+            }
+            val built = buildContext(plan.role, plan.archive)
+            if (built == null) {
+                // buildContext() already published the specific reason; surface it on the
+                // step so the wizard shows a retry affordance instead of staying RUNNING.
+                dispatch(
+                    CloudEvent.StepUpdated(
+                        currentIdx,
+                        StepState.FAILED(
+                            CloudErrorCodes.E_0701,
+                            true,
+                            _ui.value.message ?: "Deploy credentials missing — re-enter the token, then press Retry",
+                        ),
+                    ),
+                )
+                return
+            }
+            ctx = built
+            val activeCtx = built
             for ((index, step) in plan.steps.withIndex()) {
                 val current = machine.stage as? CloudStage.LiveDeployWizard ?: break
                 if (current.steps.getOrNull(index)?.state is StepState.DONE) continue
+                currentIdx = index
                 dispatch(CloudEvent.StepUpdated(index, StepState.RUNNING))
-                val state = withContext(Dispatchers.IO) { service.runStep(step, ctx) }
+                val state = withContext(Dispatchers.IO) { service.runStep(step, activeCtx) }
                 dispatch(CloudEvent.StepUpdated(index, state))
                 if (state is StepState.FAILED) return
             }
             val done = machine.stage as? CloudStage.LiveDeployWizard ?: return
             if (done.steps.all { it.state is StepState.DONE }) {
-                val pins = service.buildPins(ctx)
+                val pins = service.buildPins(activeCtx)
                 dispatch(CloudEvent.DeployFinished(pins))
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A crash/exception mid-step must never leave the wizard stuck in RUNNING.
+            val stageNow = machine.stage as? CloudStage.LiveDeployWizard
+            if (stageNow != null && stageNow.running) {
+                dispatch(
+                    CloudEvent.StepUpdated(
+                        currentIdx,
+                        StepState.FAILED(
+                            CloudErrorCodes.E_0706,
+                            true,
+                            CloudRedactor.redact(e.message ?: "deploy interrupted"),
+                        ),
+                    ),
+                )
+            }
         } finally {
-            ctx.close() // zeroizes tokens, seeds and service_role key
+            ctx?.close() // zeroizes tokens, seeds and service_role key
             publish()
         }
+    }
+
+    /**
+     * Resume edge case: persists every step DONE (e.g. app killed right after the last
+     * step) but `completed=false` was never persisted. Rebuilds the TOFU pins from the
+     * pinned bundle (+ the account subdomain when the token is still available) and hands
+     * the wizard to [CloudEvent.DeployFinished] so the user is not stranded on a
+     * "finishing…" screen with no button.
+     */
+    fun finishCompletedDeploy() {
+        val w = machine.stage as? CloudStage.LiveDeployWizard ?: return
+        if (w.running || w.steps.isEmpty() || !w.steps.all { it.state is StepState.DONE }) return
+        viewModelScope.launch {
+            val pins = try {
+                withContext(Dispatchers.IO) { buildPinsForPersistedDeploy() }
+            } catch (e: Exception) {
+                publish(CloudRedactor.redact(e.message ?: "could not finalize the deploy"))
+                return@launch
+            }
+            dispatch(CloudEvent.DeployFinished(pins))
+        }
+    }
+
+    private fun buildPinsForPersistedDeploy(): DeployedPins {
+        val bundle = cachedBundle ?: loadBundle().also { cachedBundle = it }
+        val persisted = machine.persisted
+        val previous = persisted.pins
+        var nodeUrl = previous?.nodeUrl
+        var minerUrl = previous?.minerUrl
+        val role = persisted.role ?: CloudRole.MINER
+        val accountId = persisted.accountId
+        if (accountId != null && (nodeUrl == null || minerUrl == null)) {
+            val secret = tokenStore.load(CloudProvider.CLOUDFLARE, accountId)
+            if (secret != null) {
+                val chars = secret.copyChars()
+                secret.close()
+                try {
+                    val sub = cf.getSubdomain(chars, accountId)
+                    if (!sub.isNullOrBlank()) {
+                        if (role.hasNode) nodeUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_NODE, sub)
+                        if (role.hasMiner) minerUrl = CloudHostAllowlist.workerUrl(CloudflareApi.SCRIPT_MINER, sub)
+                    }
+                } catch (_: Exception) {
+                    // Best effort: the token-free monitor still opens with whatever URLs exist.
+                } finally {
+                    chars.fill('\u0000')
+                }
+            }
+        }
+        return DeployedPins(
+            genesisHash = bundle.genesisHash,
+            pvkSha256 = bundle.pvkSha256,
+            circuitVersion = bundle.circuitVersion,
+            nodeId = previous?.nodeId,
+            nodeUrl = nodeUrl?.takeIf { role.hasNode },
+            minerUrl = minerUrl?.takeIf { role.hasMiner },
+            bundleSha256 = bundle.manifestSha256,
+            recordedAtMs = System.currentTimeMillis(),
+        )
     }
 
     private fun buildContext(role: CloudRole, archive: ArchiveChoice): DeployContext? {
@@ -410,6 +539,9 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         dispatch(CloudEvent.ConfirmWipeAndRevoke(System.currentTimeMillis()), "Token wiped and revoked locally")
         if (machine.revokeRequested) {
             openUrl(REVOKE_URL_CLOUDFLARE)
+            if (!machine.persisted.supabaseProjectRef.isNullOrBlank()) {
+                openUrl(REVOKE_URL_SUPABASE)
+            }
         }
     }
 
@@ -449,7 +581,12 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleMinerPause() {
         val role = machine.persisted.role ?: return
-        if (!role.hasMiner || !machine.persisted.deployTokenPresent) {
+        if (!role.hasMiner) {
+            dispatch(CloudEvent.ToggleMinerPause(System.currentTimeMillis()))
+            return
+        }
+        if (!machine.persisted.deployTokenPresent) {
+            publish("Deploy token was wiped — re-enter the token to change the cron schedule")
             dispatch(CloudEvent.ToggleMinerPause(System.currentTimeMillis()))
             return
         }
@@ -519,10 +656,24 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
                 val pins = machine.persisted.pins
                 val role = machine.persisted.role ?: CloudRole.MINER
                 val previous = machine.snapshotOrNull() ?: MonitorSnapshot()
+                if (!isOnline()) {
+                    // Offline: keep the last cached status, show one calm banner, retry slowly
+                    // instead of spamming E-0706 errors every poll period.
+                    dispatch(
+                        CloudEvent.MonitorUpdated(
+                            previous.copy(
+                                banner = "No internet — showing last cached status; retrying…",
+                                errorCode = null,
+                            ),
+                        ),
+                    )
+                    delay(OFFLINE_RETRY_MS)
+                    continue
+                }
                 val outcome = withContext(Dispatchers.IO) {
                     monitor.poll(
-                        nodeUrl = pins?.nodeUrl,
-                        minerUrl = pins?.minerUrl,
+                        nodeUrl = if (role.hasNode) pins?.nodeUrl else null,
+                        minerUrl = if (role.hasMiner) pins?.minerUrl else null,
                         pins = pins,
                         previous = previous,
                         paused = false,
@@ -702,6 +853,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val STATE_FILE_NAME = "cloud-onboarding.json"
+        private const val OFFLINE_RETRY_MS = 15_000L
         const val REVOKE_URL_CLOUDFLARE = "https://dash.cloudflare.com/profile/api-tokens"
         const val REVOKE_URL_SUPABASE = "https://supabase.com/dashboard/account/tokens"
     }

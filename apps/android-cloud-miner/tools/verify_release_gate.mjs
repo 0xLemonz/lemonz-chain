@@ -1,15 +1,24 @@
 #!/usr/bin/env node
-// Phase 6 release-readiness gate (Agent #589 / Suçuk #580/#584).
+// Phase 6 / Phase 17 release-readiness gate (Agent #589 / Suçuk #580/#584 / Phase 17A).
 //
-// The debug build intentionally ships with fail-closed PLACEHOLDER values:
-//   - POOL_API_DEFAULT_URL = "https://gw1.pool.lemonz.example"
-//   - BOOTSTRAP_SPKI_PINS  = ""                (fail-closed E-0510 until provisioned)
-//   - network_security_config.xml pins = "AAAA…=" / "BBBB…="
+// The debug build intentionally ships with FAIL-CLOSED defaults:
+//   - BOOTSTRAP_SPKI_PINS = ""  (E-0510 until real pins are injected at build time)
+//   - release signing = unsigned unless the owner's LEC_ANDROID_KEYSTORE_* env is set
 //
-// That is safe for a debug/CI artifact, but a RELEASE APK built with those placeholders
-// would either be unable to connect (fail-closed) or pin fake SPKI hashes. This gate
-// FAILS a tag/release build until real values are provisioned. It is wired into the
-// `android-apk` job for `refs/tags/v*` only, so ordinary main-branch CI stays green.
+// A RELEASE APK built without bootstrap SPKI pins cannot fetch the signed pin manifest
+// from `https://lec-edge.lemonz-chain.workers.dev/v1/pool/pins` (fail-closed E-0510), so
+// this gate FAILS a tag/release build until at least TWO real pins (current leaf +
+// backup intermediate, e.g. from research/releases/LIVE-SPKI-PINS.txt) are supplied at
+// build time through the same channel build.gradle.kts reads:
+//
+//   LEC_BOOTSTRAP_SPKI_PINS=hex1,hex2  node tools/verify_release_gate.mjs
+//   node tools/verify_release_gate.mjs --bootstrapSpkiPins=hex1,hex2
+//
+// It is wired into the `android-apk` job for `refs/tags/v*` only, so ordinary main-branch
+// CI stays green. Wave 5 removed the fake `gw1.pool.lemonz.example` domain + NSC pins
+// (Cloudflare rotates its short-lived certs); the network security config is therefore
+// checked for system-trust-only, no user CAs, no cleartext, no fake pins — the runtime
+// SPKI pinning lives in PinnedTlsTransport (PinnedConfig manifest + BOOTSTRAP_SPKI_PINS).
 //
 // Usage: node tools/verify_release_gate.mjs   (run from apps/android-cloud-miner)
 
@@ -42,41 +51,73 @@ check(
   `got "${url}"`,
 );
 
-const pinsMatch = /buildConfigField\("String",\s*"BOOTSTRAP_SPKI_PINS",\s*"\\"([^"\\]*)\\""\)/.exec(gradle);
-const pinsRaw = pinsMatch ? pinsMatch[1] : "";
-const pins = pinsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+// ---- build-time bootstrap SPKI pins (never hardcoded in gradle) --------------------
 check(
-  pins.length >= 1 && pins.every((p) => /^[0-9a-f]{64}$/.test(p)),
-  "BOOTSTRAP_SPKI_PINS is provisioned (lowercase hex SHA-256 SPKI pins, non-empty)",
-  `got ${pins.length} pin(s)`,
+  gradle.includes("lec.bootstrapSpkiPins") && gradle.includes("LEC_BOOTSTRAP_SPKI_PINS"),
+  "build.gradle.kts reads -Plec.bootstrapSpkiPins / LEC_BOOTSTRAP_SPKI_PINS",
+);
+check(
+  !/buildConfigField\("String",\s*"BOOTSTRAP_SPKI_PINS",\s*"\\"[0-9a-f]{64}/.test(gradle),
+  "BOOTSTRAP_SPKI_PINS is not hardcoded in app/build.gradle.kts",
 );
 
-const domains = [...nsc.matchAll(/<domain[^>]*>([^<]+)<\/domain>/g)].map((m) => m[1].trim());
+const argPins = (() => {
+  const arg = process.argv.slice(2).find((a) => a.startsWith("--bootstrapSpkiPins="));
+  return arg ? arg.slice("--bootstrapSpkiPins=".length) : "";
+})();
+const pinsRaw = (process.env.LEC_BOOTSTRAP_SPKI_PINS ?? argPins ?? "").trim();
+const pins = pinsRaw
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const uniquePins = [...new Set(pins)];
+check(
+  pins.length >= 2,
+  "BOOTSTRAP_SPKI_PINS is provisioned with >= 2 pins (current leaf + backup intermediate)",
+  `got ${pins.length} pin(s); supply LEC_BOOTSTRAP_SPKI_PINS (see research/releases/LIVE-SPKI-PINS.txt)`,
+);
+check(
+  pins.length > 0 && pins.every((p) => /^[0-9a-f]{64}$/.test(p)),
+  "every BOOTSTRAP_SPKI_PINS value is a lowercase 64-hex SHA-256 SPKI pin",
+);
+check(
+  uniquePins.length === pins.length,
+  "BOOTSTRAP_SPKI_PINS contains no duplicate pins",
+  `unique=${uniquePins.length}`,
+);
+
+// ---- network security config (Wave 5: runtime pinning, system trust only) ----------
+const nscCode = nsc.replace(/<!--[\s\S]*?-->/g, "");
+const domains = [...nscCode.matchAll(/<domain[^>]*>([^<]+)<\/domain>/g)].map((m) => m[1].trim());
 check(
   domains.length > 0 && domains.every((d) => !/\.(example|invalid|test|localhost)$/i.test(d)),
-  "network_security_config domain is a real host (not .example)",
+  "network_security_config domains are real hosts (not .example)",
   `domains=${domains.join(",")}`,
 );
-
-const pinTags = [...nsc.matchAll(/<pin\s+digest="SHA-256">([^<]+)<\/pin>/g)].map((m) => m[1].trim());
+check(!/<certificates\s+src="user"/.test(nscCode), "network_security_config trusts no user CAs");
+check(!/debug-overrides/.test(nscCode), "network_security_config has no debug overrides");
+check(/cleartextTrafficPermitted="false"/.test(nscCode), "network_security_config blocks cleartext");
 const fakePin = (p) => /^([A-Za-z0-9])\1+=$/.test(p) || p.startsWith("AAAA") || p.startsWith("BBBB");
-const validB64Pin = (p) => {
-  try {
-    return Buffer.from(p, "base64").length === 32;
-  } catch {
-    return false;
-  }
-};
+const pinTags = [...nscCode.matchAll(/<pin\s+digest="SHA-256">([^<]+)<\/pin>/g)].map((m) => m[1].trim());
 check(
-  pinTags.length >= 2 && pinTags.every((p) => !fakePin(p) && validB64Pin(p)),
-  "network_security_config SPKI pins are real 32-byte base64 hashes (not AAAA…/BBBB…)",
+  pinTags.every((p) => !fakePin(p) && Buffer.from(p, "base64").length === 32),
+  "network_security_config carries no placeholder SPKI pins",
   `pins=${pinTags.length}`,
+);
+const workersCfg = [...nscCode.matchAll(/<domain-config[^>]*>([\s\S]*?)<\/domain-config>/g)]
+  .map((m) => m[1])
+  .find((body) => body.includes(">workers.dev</domain>"));
+check(
+  !!workersCfg && workersCfg.includes('includeSubdomains="true"') && workersCfg.includes('<certificates src="system"') && !workersCfg.includes('src="user"'),
+  "workers.dev domain-config: subdomains + system trust only",
 );
 
 if (failures > 0) {
   console.error(
-    `\nRelease gate FAILED: ${failures} placeholder value(s) remain. Provision the real domain,` +
-      ` SPKI pins (network_security_config.xml + BOOTSTRAP_SPKI_PINS) before tagging a release.`,
+    `\nRelease gate FAILED: ${failures} release-readiness check(s) failed. Build with` +
+      ` real bootstrap SPKI pins, e.g.:\n` +
+      `  LEC_BOOTSTRAP_SPKI_PINS=<leaf-hex>,<intermediate-hex> ./gradlew :app:assembleRelease\n` +
+      `  (or -Plec.bootstrapSpkiPins=<leaf-hex>,<intermediate-hex>; live values: research/releases/LIVE-SPKI-PINS.txt)`,
   );
   process.exit(1);
 }

@@ -681,6 +681,31 @@ export interface CloudBundleResponse {
   data_hex: string;
 }
 
+/**
+ * Phase 17B — `GET /v1/bundles/:height` honest summary when the block exists on the
+ * canonical chain (`height <= tip_height`) but no `LECB1` note-bundle archive has been
+ * published for its epoch yet. Every field is read from real chain SQLite tables.
+ */
+export interface CloudBundleUnavailableResponse {
+  ok: boolean;
+  archive_published: false;
+  available: false;
+  height: number;
+  epoch: number;
+  lo_height: number;
+  hi_height: number;
+  tip_height: number;
+  block_hash: string;
+  body_root: string;
+  block_timestamp: number | null;
+  finalized: boolean;
+  shielded_note_tree_size: number;
+  reason: 'ARCHIVE_NOT_PUBLISHED';
+  message?: string;
+}
+
+export type CloudBundleAnyResponse = CloudBundleResponse | CloudBundleUnavailableResponse;
+
 export interface CloudPeerCard {
   node_id: string;
   url: string;
@@ -1699,8 +1724,12 @@ export class IndexerClient {
   pow(): Promise<CloudPowResponse> {
     return this.getJson('/v1/pow');
   }
-  /** `GET /v1/bundles/:height` — archive receipt + bundle bytes (hex). */
-  bundle(height: number): Promise<CloudBundleResponse> {
+  /**
+   * `GET /v1/bundles/:height` — archive receipt + bundle bytes (hex), or the honest
+   * `archive_published: false` SQLite block summary when the epoch bundle is not yet
+   * published (Phase 17B).
+   */
+  bundle(height: number): Promise<CloudBundleAnyResponse> {
     assertNonNegativeInt('height', height);
     return this.getJson(`/v1/bundles/${encodeURIComponent(String(height))}`);
   }

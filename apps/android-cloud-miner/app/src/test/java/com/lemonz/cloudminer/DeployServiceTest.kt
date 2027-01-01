@@ -34,9 +34,11 @@ class DeployServiceTest {
         var accounts403: Boolean = false,
         var tokenStatus: String = "active",
         var throwOnVerify: Boolean = false,
+        var migrationAlreadyApplied: Boolean = false,
     ) {
         val sleeps = ArrayList<Long>()
         var createSubdomainCalls = 0
+        var migrationRejected = false
         val fake = CloudTestSupport.FakeTransport { call -> route(call) }
         val transport = CloudApiTransport(fake)
         val cf = CloudflareApi(transport, sleep = { sleeps.add(it) }, clock = { 5_000L })
@@ -92,7 +94,10 @@ class DeployServiceTest {
                     url.endsWith("/schedules") && call.method == "PUT" -> CloudTestSupport.cfOk("[]")
                     url.endsWith("/schedules") -> CloudTestSupport.cfOk("[]")
                     url.contains("/workers/scripts/") && call.method == "PUT" -> {
-                        if (uploadStatus != 200) CloudTestSupport.cfErr(uploadStatus, 0, "upload rejected")
+                        if (migrationAlreadyApplied && !migrationRejected && body.contains("\"migrations\"")) {
+                            migrationRejected = true
+                            CloudTestSupport.cfErr(412, 10079, "Invalid migrations: tag already applied")
+                        } else if (uploadStatus != 200) CloudTestSupport.cfErr(uploadStatus, 0, "upload rejected")
                         else CloudTestSupport.cfOk("{\"id\":\"script\",\"etag\":\"etag-1\"}")
                     }
                     call.method == "DELETE" -> CloudTestSupport.cfOk("{}")
@@ -214,6 +219,13 @@ class DeployServiceTest {
         assertEquals("[{\"cron\":\"* * * * *\"}]", CloudTestSupport.bodyText(sched))
         // monitor probes are token-free
         assertTrue(h.callsTo(".workers.dev").all { it.authUsed == null })
+        // miner-only deploy points at the live network's /v1/peers registry so the
+        // miner actually has a signed PeerCard to mine against.
+        assertTrue(uploadBody.contains(DeployService.DEFAULT_PEERS_REGISTRY_URL))
+        // pins record only the deployed target.
+        val pins = h.service.buildPins(ctx)
+        assertEquals(null, pins.nodeUrl)
+        assertTrue(pins.minerUrl!!.endsWith(".workers.dev"))
     }
 
     @Test
@@ -230,6 +242,10 @@ class DeployServiceTest {
         assertTrue(body.contains("\"new_sqlite_classes\":[\"ChainDO\"]"))
         assertTrue(body.contains("\"new_tag\":\"v1\""))
         assertTrue(body.contains("\"NODE_PUBLIC_URL\""))
+        assertTrue(body.contains("\"SHIELDED_ONLY_HEIGHT\""))
+        val nodePins = h.service.buildPins(ctx)
+        assertEquals(null, nodePins.minerUrl)
+        assertTrue(nodePins.nodeUrl!!.endsWith(".workers.dev"))
         val secrets = CloudTestSupport.parseJsonBody(h.callsTo("/secrets-bulk").single()) as JsonVal.Obj
         val nodeKey = (secrets.fields["secrets"] as JsonVal.Obj).fields["NODE_KEY"] as JsonVal.Obj
         assertEquals("secret_text", (nodeKey.fields["type"] as JsonVal.Str).value)
@@ -458,6 +474,19 @@ class DeployServiceTest {
         assertTrue(failed.retryable)
         assertTrue(failed.code.startsWith("E-"))
         assertFalse(failed.code == CloudErrorCodes.E_0705)
+    }
+
+    @Test
+    fun rerunAfterMigrationTagAppliedRetriesUploadWithoutMigrations() {
+        val h = Harness(migrationAlreadyApplied = true)
+        val plan = DeployPlan.forRole(CloudRole.NODE, ArchiveChoice.PURE_CF)
+        val rec = runAll(h, plan, h.context(CloudRole.NODE))
+        assertTrue(rec.completed)
+        val uploads = h.callsTo("/workers/scripts/lec-node").filter { it.method == "PUT" && !it.url.endsWith("/schedules") }
+        assertEquals(2, uploads.size)
+        assertTrue(CloudTestSupport.bodyText(uploads[0]).contains("\"migrations\""))
+        assertFalse(CloudTestSupport.bodyText(uploads[1]).contains("\"migrations\""))
+        assertTrue(CloudTestSupport.bodyText(uploads[1]).contains("\"bindings\""))
     }
 
     @Test

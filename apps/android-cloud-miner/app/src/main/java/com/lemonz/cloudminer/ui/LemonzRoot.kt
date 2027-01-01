@@ -65,7 +65,11 @@ private val TABS = listOf(
 @Composable
 fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
     val state by vm.ui.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Land on the live Cloud-LEC One-Tap flow (tab 4). The legacy Dashboard/Leases/Payouts
+    // tabs speak the `lec-pool` coordinator API (`/v1/pool/*`), which the default
+    // `lec-edge` Worker does not host (404), so opening on them would show a blocked
+    // transport banner to a first-time user.
+    var tab by rememberSaveable { mutableIntStateOf(4) }
     // Privacy lock: backgrounding (ON_STOP) hides the session behind a uniform veil until
     // the user explicitly taps to unlock (FLAG_SECURE masks the app switcher too). No grace
     // window: the camera/QR exception is simply not needed because nothing scans in-app.

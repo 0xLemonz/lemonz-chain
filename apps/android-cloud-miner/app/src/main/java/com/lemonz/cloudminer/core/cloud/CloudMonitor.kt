@@ -168,9 +168,15 @@ class CloudMonitor(
         val cpuGuard = (o.fieldOrNull("cpu_guard_ms") as? JsonVal.Num)?.value?.toInt()
             ?: (budget?.fieldOrNull("cpu_guard_ms") as? JsonVal.Num)?.value?.toInt()
             ?: CloudBudget.CPU_GUARD_MS
-        val peers = (o.fieldOrNull("peers_count") as? JsonVal.Num)?.value?.toInt()
-            ?: (o.fieldOrNull("peers_json_cards") as? JsonVal.Num)?.value?.toInt()
-            ?: 0
+        val peersCountField = (o.fieldOrNull("peers_count") as? JsonVal.Num)?.value?.toInt()
+        val peersJsonCards = (o.fieldOrNull("peers_json_cards") as? JsonVal.Num)?.value?.toInt()
+        val validCards = (o.fieldOrNull("valid_cards") as? JsonVal.Num)?.value?.toInt()
+        val registryCached = (o.fieldOrNull("registry_cached_cards") as? JsonVal.Num)?.value?.toInt()
+        // Live miner-entry `/status` reports the registry cache in `valid_cards` /
+        // `registry_cached_cards` while `peers_json_cards` is 0 (the one-tap miner uses a
+        // registry URL, not static PEERS_JSON) — surface the real usable peer count.
+        val peers = peersCountField
+            ?: (if (peersJsonCards != null && peersJsonCards > 0) peersJsonCards else validCards ?: registryCached ?: peersJsonCards ?: 0)
         return MinerSnapshot(
             ok = o.boolOrNull("ok") ?: false,
             regime = o.strOrNull("regime") ?: o.strOrNull("mode") ?: "cron",
@@ -211,6 +217,10 @@ class CloudMonitor(
         var snapshot = previous.copy(
             lastPollAtMs = now,
             budget = previous.budget ?: CloudBudget.estimate(CloudRole.BOTH, false),
+            // A fresh poll starts clean: stale banner/error from an earlier failure must
+            // not stick forever after the node recovers (failoverLog keeps the history).
+            errorCode = null,
+            banner = null,
         )
         var failoverTo: String? = null
 
@@ -225,10 +235,18 @@ class CloudMonitor(
                 }
                 if (!tipResp.notModified) {
                     snapshot = snapshot.copy(tip = tipResp.tip ?: snapshot.tip, edge = edge)
+                } else {
+                    // 304 keeps the cached tip body but the X-LEC-* edge headers are fresh.
+                    snapshot = snapshot.copy(edge = edge)
                 }
                 val status = fetchNodeStatus(nodeUrl)
                 if (pins != null && !pinsMatch(status, pins)) {
-                    return PollOutcome(pinMismatch(snapshot.copy(node = status), "node pins do not match the deployed pins"), null)
+                    val detail = if (!status.ok) {
+                        "node reports ok=false (fail-closed)"
+                    } else {
+                        "node pins do not match the deployed pins"
+                    }
+                    return PollOutcome(pinMismatch(snapshot.copy(node = status), detail), null)
                 }
                 snapshot = snapshot.copy(node = status)
                 val decision = EdgeHeaders.pollingDecision(edge, POLL_BASE_MS, random)

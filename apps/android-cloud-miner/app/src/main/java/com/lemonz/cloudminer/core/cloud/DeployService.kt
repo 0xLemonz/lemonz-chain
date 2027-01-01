@@ -165,8 +165,12 @@ class DeployService(
         pvkSha256 = bundle.pvkSha256,
         circuitVersion = bundle.circuitVersion,
         nodeId = ctx.minerId,
-        nodeUrl = ctx.nodeUrl,
-        minerUrl = ctx.minerUrl,
+        // Role-filtered: a miner-only deploy never creates lec-node, and a node-only
+        // deploy never creates lec-cloud-miner. Leaving the other URL in the pins makes
+        // the token-free monitor poll a Worker that does not exist (error banner on every
+        // cycle), so only deployed targets are recorded.
+        nodeUrl = ctx.nodeUrl?.takeIf { ctx.role.hasNode },
+        minerUrl = ctx.minerUrl?.takeIf { ctx.role.hasMiner },
         bundleSha256 = bundle.manifestSha256,
         recordedAtMs = clock(),
     )
@@ -346,29 +350,64 @@ class DeployService(
                 val ref = ctx.supabaseProjectRef
                 if (!ref.isNullOrBlank()) extra["SUPABASE_URL"] = "https://$ref.supabase.co"
             }
-            val metadata = bundle.buildMetadata(
-                bundle.node,
-                nodeBindingValues(ctx, nodeUrl),
+            uploadTarget(
+                ctx = ctx,
+                scriptName = CloudflareApi.SCRIPT_NODE,
+                target = bundle.node,
+                values = nodeBindingValues(ctx, nodeUrl),
                 extraPlainText = extra,
                 alarmBoost = false,
             )
-            cf.uploadWorker(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_NODE, metadata, bundle.node.moduleParts())
             details.add("${CloudflareApi.SCRIPT_NODE} → $nodeUrl")
         }
         if (ctx.role.hasMiner) {
-            val metadata = bundle.buildMetadata(
-                bundle.miner,
-                minerBindingValues(ctx, nodeUrl),
+            uploadTarget(
+                ctx = ctx,
+                scriptName = CloudflareApi.SCRIPT_MINER,
+                target = bundle.miner,
+                values = minerBindingValues(ctx, nodeUrl),
                 extraPlainText = emptyMap(),
                 alarmBoost = ctx.alarmBoost,
             )
-            cf.uploadWorker(ctx.cfToken, ctx.accountId, CloudflareApi.SCRIPT_MINER, metadata, bundle.miner.moduleParts())
             details.add("${CloudflareApi.SCRIPT_MINER} → $minerUrl")
         }
         if (details.isEmpty()) {
             return StepState.FAILED(CloudErrorCodes.E_0706, false, "no deploy target selected")
         }
         return StepState.DONE(details.joinToString("; "))
+    }
+
+    /**
+     * Uploads one Worker script; when Cloudflare answers 412/10079 (the Durable Object
+     * migration tag was already applied by an earlier deploy — the normal "Rerun deploy"
+     * and resume case), re-uploads once with `migrations` omitted so the idempotent rerun
+     * succeeds instead of failing with a non-retryable E-0702.
+     */
+    private fun uploadTarget(
+        ctx: DeployContext,
+        scriptName: String,
+        target: BundleTarget,
+        values: Map<String, String>,
+        extraPlainText: Map<String, String>,
+        alarmBoost: Boolean,
+    ) {
+        val metadata = bundle.buildMetadata(target, values, extraPlainText, alarmBoost)
+        try {
+            cf.uploadWorker(ctx.cfToken, ctx.accountId, scriptName, metadata, target.moduleParts())
+        } catch (e: CloudApiException) {
+            if (e.code == CloudErrorCodes.E_0702 && e.httpStatus == 412) {
+                val withoutMigrations = bundle.buildMetadata(
+                    target,
+                    values,
+                    extraPlainText,
+                    alarmBoost,
+                    includeMigrations = false,
+                )
+                cf.uploadWorker(ctx.cfToken, ctx.accountId, scriptName, withoutMigrations, target.moduleParts())
+            } else {
+                throw e
+            }
+        }
     }
 
     private fun stepConfigure(ctx: DeployContext): StepState {
@@ -569,6 +608,11 @@ class DeployService(
         val explicit = ctx.peersRegistryUrl?.trim().orEmpty()
         if (explicit.isNotEmpty()) return explicit
         if (ctx.role.hasNode && !nodeUrl.isNullOrBlank()) return "${nodeUrl.trimEnd('/')}/v1/peers"
+        // Miner-only deploy: the miner needs at least one signed PeerCard to find a work
+        // node. Point it at the live network's self-signed /v1/peers registry (same
+        // genesis/pvk pins as the bundled manifest); without it PEERS_JSON=[] and the
+        // miner would never mine a single share.
+        if (ctx.role.hasMiner) return DEFAULT_PEERS_REGISTRY_URL
         return ""
     }
 
@@ -594,5 +638,8 @@ class DeployService(
     companion object {
         /** Exact detail of the MIGRATE step when the storage contract check passed (INV-7). */
         const val CONTRACT_OK_DETAIL: String = "contract_ok"
+
+        /** Live self-signed PeerCard registry for miner-only one-tap deploys. */
+        const val DEFAULT_PEERS_REGISTRY_URL: String = "https://lec-edge.lemonz-chain.workers.dev/v1/peers"
     }
 }

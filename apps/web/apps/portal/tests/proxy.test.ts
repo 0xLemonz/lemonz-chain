@@ -558,6 +558,7 @@ describe('/downloads/* — 302 redirects to the published v0.1.0-testnet GitHub 
       expect(res.headers.get('content-type')).toBeNull();
       expect(res.headers.get('cache-control')).toBe('no-store');
       expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000; includeSubDomains');
       await res.body?.cancel();
     }
   });
@@ -595,6 +596,7 @@ describe('/downloads/* — 302 redirects to the published v0.1.0-testnet GitHub 
       expect(res.headers.get('content-type')).toContain('application/json');
       expect(res.headers.get('content-type')).not.toContain('text/html');
       expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000; includeSubDomains');
       const body = (await res.json()) as {
         ok: boolean;
         error: { lec_code: string; message: string; releases: string; release: string };
@@ -615,6 +617,7 @@ describe('/downloads/* — 302 redirects to the published v0.1.0-testnet GitHub 
     expect(res.status).toBe(405);
     expect(res.headers.get('allow')).toBe('GET, HEAD');
     expect(res.headers.get('content-type')).toContain('application/json');
+    expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000; includeSubDomains');
     const body = (await res.json()) as { ok: boolean; error: { lec_code: string } };
     expect(body.ok).toBe(false);
     expect(body.error.lec_code).toBe('E-0405');

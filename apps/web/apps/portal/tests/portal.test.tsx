@@ -139,6 +139,11 @@ describe('Portal sections', () => {
     expect(html).not.toContain('data-testid="downloads-not-published"');
     expect(html).toContain('data-testid="downloads-release-tag"');
     expect(html).toContain('v0.1.0-testnet');
+    // Phase 24C — honest APK version note (v1.0.0 inside the v0.1.0-testnet release).
+    expect(html).toContain('data-testid="downloads-apk-version-note"');
+    expect(html).toContain('v1.0.0');
+    expect(html).toContain('v1+v2+v3');
+    expect(html).toContain('SHA256SUMS.txt.asc');
     expect(html).toContain('https://github.com/0xLemonz/lemonz-chain/releases/tag/v0.1.0-testnet');
     expect(html).toContain('34B4 2791 6F5A C155 AB1B 134C E33D 89AB D59A 5368');
     expect(html).toContain('E33D89ABD59A5368');

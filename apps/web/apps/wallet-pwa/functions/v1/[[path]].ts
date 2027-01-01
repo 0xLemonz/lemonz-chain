@@ -47,6 +47,9 @@ export const LIVE_INDEXER_BASE = 'https://lec-edge.lemonz-chain.workers.dev';
 export const LIVE_PROXY_HEADERS = {
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
+  // Phase 24C (@bob #893 & @sucuk #895) — Pages Functions responses bypass `_headers`,
+  // so the proxy sets HSTS itself (same 1-year policy as `_headers`).
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
   'referrer-policy': 'no-referrer',
   'cross-origin-resource-policy': 'same-origin',
   // Wave 5 security checklist (Bob #710 / Suçuk #711): proxied responses stay out of
@@ -1334,6 +1337,7 @@ async function handleIconGet(target: string, fetchImpl: typeof fetch, timeoutMs:
         'content-type': ct === 'image/webp' ? 'image/webp' : 'image/png',
         'cache-control': 'public, max-age=31536000, immutable',
         'content-security-policy': "sandbox; default-src 'none'",
+        'strict-transport-security': 'max-age=31536000; includeSubDomains',
         'x-content-type-options': 'nosniff',
         'cross-origin-resource-policy': 'same-origin',
         'referrer-policy': 'no-referrer',

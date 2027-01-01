@@ -255,6 +255,8 @@ var LecError = class extends Error {
   httpStatus;
   retryAfterSeconds;
   extraHeaders;
+  /** Optional per-error `name` override (e.g. `MALFORMED_QUERY` on a 400 E-1103 query error). */
+  errorNameOverride;
   constructor(lecCode, message, opts = {}) {
     super(message, opts.cause === void 0 ? void 0 : { cause: opts.cause });
     this.name = "LecError";
@@ -262,11 +264,12 @@ var LecError = class extends Error {
     this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[lecCode];
     this.retryAfterSeconds = opts.retryAfterSeconds;
     this.extraHeaders = opts.headers ?? {};
+    this.errorNameOverride = opts.nameOverride;
   }
   toBody() {
     return {
       ok: false,
-      error: { lec_code: this.lecCode, name: ERROR_NAME[this.lecCode], message: this.message }
+      error: { lec_code: this.lecCode, name: this.errorNameOverride ?? ERROR_NAME[this.lecCode], message: this.message }
     };
   }
 };
@@ -10931,7 +10934,8 @@ var MASP_SCHEMA_STATEMENTS = [
     kind TEXT NOT NULL,
     raw BLOB NOT NULL CHECK(length(raw) <= 4096),
     received_at INTEGER NOT NULL,
-    verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1))
+    verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)),
+    signer_pk_hex TEXT
   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS masp_pending_cm (
     cm BLOB PRIMARY KEY CHECK(length(cm) = 32),
@@ -11716,6 +11720,7 @@ var ChainDO = class {
     this.ensureColumn("blocks", "block_id", "block_id BLOB");
     this.ensureColumn("shielded_txs", "bundle_version", "bundle_version INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("shielded_pending", "bundle_version", "bundle_version INTEGER NOT NULL DEFAULT 1");
+    this.ensureColumn("masp_pending", "signer_pk_hex", "signer_pk_hex TEXT");
     this.sql.exec(
       `INSERT INTO sync_state (id, syncing, lease_until, last_ok_seq, halted, halt_reason)
        VALUES (1, 0, NULL, NULL, 0, NULL) ON CONFLICT(id) DO NOTHING`
@@ -12307,10 +12312,10 @@ var ChainDO = class {
     };
   }
   /**
-   * Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending).
+   * Purge expired MASP v3 pending reservations (TTL 259,200 s = 72 h).
    *
    * Phase 17B (@jack #843 P1) — `masp_pending_cm` reservations AND the pending rows
-   * themselves now expire on the same 3,600 s TTL: a `verified = 1` item that was never
+   * themselves now expire on the same 259,200 s (72 h) TTL: a `verified = 1` item that was never
    * mined used to stay in `masp_pending` forever after its commitment reservation was
    * deleted (unbounded row growth, permanently inflated `masp_pending_count` and the
    * 256-row mempool cap). Expiring a row atomically releases its `masp_pending_cm` +
@@ -12688,6 +12693,19 @@ var ChainDO = class {
     };
   }
   /**
+   * Phase 24C — signer pubkey stored with a `masp_pending` row (null for non-LECMA1):
+   * `creator_ot_pk` for CREATE_ASSET, the current `mint_authority_pk` for the ops that
+   * require mint authority (MINT / RENOUNCE_MINT / TRANSFER_OWNER).
+   */
+  maspPendingSignerHex(item) {
+    if (item.kind !== "lecma1") return null;
+    if (item.lecma1.op === LECMA1_OP_CREATE_ASSET) {
+      return toHex(item.lecma1.body.creatorOtPk);
+    }
+    const assetIdHex = toHex(item.lecma1.body.assetId);
+    return this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+  }
+  /**
    * Phase 14C — enqueue one proof-verified MASP v3 item (`POST /internal/submit-masp`).
    * Mirrors `submitShieldedV2Bundle`: cheap policy + pending reservations (`masp_pending`,
    * `masp_pending_cm`, `pending_shielded_nullifiers`), idempotent on duplicate txid.
@@ -12734,12 +12752,14 @@ var ChainDO = class {
       if (pendingCount >= 256) {
         throw new LecError("E-1107", "NODE_PAUSED: MASP v3 mempool full (256 pending items)");
       }
+      const signerPkHex = this.maspPendingSignerHex(item);
       this.sql.exec(
-        `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+        `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified, signer_pk_hex) VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
         item.txidHex,
         item.kind,
         toBlob(bytes),
-        now
+        now,
+        signerPkHex
       );
       const nullifiers = item.kind === "lecs3" ? item.lecs3.spendNullifiers : item.kind === "lecma1" && item.feeBundle ? item.feeBundle.spendNullifiers : [];
       const cms = item.kind === "lecs3" ? item.lecs3.outputCms : item.kind === "lecm3" ? [...item.lecm3.cmOut] : item.kind === "lecma1" ? [
@@ -12830,6 +12850,34 @@ var ChainDO = class {
       for (const cm of cms) {
         ctx.removedPendingCms.add(toHex(cm));
         this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1 AND ref = ?2`, toBlob(cm), `masp:${txidHex}`);
+      }
+    };
+    const blockTxidSet = new Set(parsedMasp.map((it) => it.txidHex));
+    const evictStaleMaspAssetQueue = (assetIdHex) => {
+      const target = assetIdHex.toLowerCase();
+      const pendingRows = queryAll(
+        this.sql,
+        `SELECT txid_hex, raw FROM masp_pending WHERE kind = 'lecma1'`
+      );
+      for (const r of pendingRows) {
+        const rowHex = String(r.txid_hex).toLowerCase();
+        if (blockTxidSet.has(rowHex)) continue;
+        let itemBytes;
+        try {
+          itemBytes = toBytes(r.raw);
+        } catch {
+          continue;
+        }
+        if (!hasLecma1Magic(itemBytes)) continue;
+        let lmPending;
+        try {
+          lmPending = parseLecma1(itemBytes);
+        } catch {
+          continue;
+        }
+        if (lmPending.op === LECMA1_OP_CREATE_ASSET) continue;
+        if (toHex(lmPending.body.assetId) !== target) continue;
+        this.evictMaspPendingRow(rowHex);
       }
     };
     for (const m of parsedMasp) {
@@ -13032,6 +13080,14 @@ var ChainDO = class {
           if (assetNow.mint_authority_pk === null) {
             throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
           }
+          const mintSignerHex = m.signerPkHex?.toLowerCase() ?? null;
+          if (mintSignerHex === null || mintSignerHex !== assetNow.mint_authority_pk.toLowerCase()) {
+            throw new LecError(
+              "E-1122",
+              "MINT_NOT_AUTHORIZED: MINT signer does not match the current mint authority",
+              { httpStatus: 403 }
+            );
+          }
           const supplyNow = BigInt(assetNow.total_supply_u64);
           const maxSupplyNow = BigInt(assetNow.max_supply_u64);
           if (supplyNow + body.amount > maxSupplyNow) {
@@ -13077,6 +13133,21 @@ var ChainDO = class {
           dropPending(m.txidHex, mint.cmOut);
         } else if (lm.op === LECMA1_OP_RENOUNCE_MINT) {
           const assetIdHex = toHex(lm.body.assetId);
+          const assetNow = this.maspAssetRow(assetIdHex);
+          if (!assetNow) {
+            throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}\u2026 is not registered`);
+          }
+          if (assetNow.mint_authority_pk === null) {
+            throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+          }
+          const renounceSignerHex = m.signerPkHex?.toLowerCase() ?? null;
+          if (renounceSignerHex === null || renounceSignerHex !== assetNow.mint_authority_pk.toLowerCase()) {
+            throw new LecError(
+              "E-1122",
+              "MINT_NOT_AUTHORIZED: RENOUNCE_MINT signer does not match the current mint authority",
+              { httpStatus: 403 }
+            );
+          }
           this.sql.exec(`UPDATE masp_assets SET mint_authority_pk = NULL WHERE asset_id_hex = ?1`, assetIdHex);
           this.sql.exec(
             `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'renounce_mint', ?2, ?3, ?4)`,
@@ -13086,18 +13157,35 @@ var ChainDO = class {
             ctx.now
           );
           dropPending(m.txidHex, []);
+          evictStaleMaspAssetQueue(assetIdHex);
         } else if (lm.op === LECMA1_OP_TRANSFER_OWNER) {
           const b = lm.body;
+          const assetIdHex = toHex(b.assetId);
           if (b.newOwnerPk.length !== 32 || b.newOwnerPk.every((x) => x === 0)) {
             throw new LecError(
               "E-1103",
               "INVALID_OWNER_KEY: TRANSFER_OWNER new_owner_pk must not be all-zero \u2014 use RENOUNCE_MINT to burn mint authority permanently"
             );
           }
+          const assetNow = this.maspAssetRow(assetIdHex);
+          if (!assetNow) {
+            throw new LecError("E-1103", `UNKNOWN_MASP_ASSET: asset_id ${assetIdHex.slice(0, 16)}\u2026 is not registered`);
+          }
+          if (assetNow.mint_authority_pk === null) {
+            throw new LecError("E-1122", "MINT_NOT_AUTHORIZED: mint authority has been renounced", { httpStatus: 403 });
+          }
+          const transferSignerHex = m.signerPkHex?.toLowerCase() ?? null;
+          if (transferSignerHex === null || transferSignerHex !== assetNow.mint_authority_pk.toLowerCase()) {
+            throw new LecError(
+              "E-1122",
+              "MINT_NOT_AUTHORIZED: TRANSFER_OWNER signer does not match the current mint authority",
+              { httpStatus: 403 }
+            );
+          }
           this.sql.exec(
             `UPDATE masp_assets SET mint_authority_pk = ?1 WHERE asset_id_hex = ?2`,
             toHex(b.newOwnerPk),
-            toHex(b.assetId)
+            assetIdHex
           );
           this.sql.exec(
             `INSERT INTO masp_txs (txid_hex, kind, height, raw, received_at) VALUES (?1, 'transfer_owner', ?2, ?3, ?4)`,
@@ -13107,6 +13195,7 @@ var ChainDO = class {
             ctx.now
           );
           dropPending(m.txidHex, []);
+          evictStaleMaspAssetQueue(assetIdHex);
         }
       }
     }
@@ -15896,7 +15985,7 @@ var ChainDO = class {
     const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
     const rows = queryAll(
       this.sql,
-      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT 256`
+      `SELECT txid_hex, raw, signer_pk_hex FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT 256`
     );
     const out = [];
     const chosenNfs = /* @__PURE__ */ new Set();
@@ -15908,6 +15997,7 @@ var ChainDO = class {
     for (const r of rows) {
       if (out.length >= maxCount) break;
       const rowTxidHex = String(r.txid_hex).toLowerCase();
+      const rowSignerHex = r.signer_pk_hex ? String(r.signer_pk_hex).toLowerCase() : null;
       const raw = toBytes(r.raw);
       if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) {
         if (!opts.readOnly) this.evictMaspPendingRow(rowTxidHex);
@@ -15923,6 +16013,14 @@ var ChainDO = class {
       if (item.txidHex !== rowTxidHex) {
         if (!opts.readOnly) this.evictMaspPendingRow(rowTxidHex);
         continue;
+      }
+      if (item.kind === "lecma1" && item.lecma1.op !== LECMA1_OP_CREATE_ASSET) {
+        const assetIdHex = toHex(item.lecma1.body.assetId);
+        const expectedSigner = this.maspAssetRow(assetIdHex)?.mint_authority_pk ?? null;
+        if (expectedSigner === null || rowSignerHex === null || rowSignerHex !== expectedSigner.toLowerCase()) {
+          if (!opts.readOnly) this.evictMaspPendingRow(rowTxidHex);
+          continue;
+        }
       }
       const weight = maspItemProofWeight(item);
       if (chosenProofWeight + weight > maxCount) continue;
@@ -16144,7 +16242,11 @@ var ChainDO = class {
       if (!mi.proofVerified) {
         throw new LecError("E-1103", `PROOF_NOT_VERIFIED: MASP v3 item ${i} has no edge gate-v3 attestation`);
       }
-      parsedMasp.push(this.parseMaspItem(mi.bytes, { atHeight: candidate.height, now }));
+      const parsedItem = this.parseMaspItem(mi.bytes, { atHeight: candidate.height, now });
+      if (parsedItem.kind === "lecma1" && mi.signerPkHex !== void 0) {
+        parsedItem.signerPkHex = mi.signerPkHex === null ? null : mi.signerPkHex.toLowerCase();
+      }
+      parsedMasp.push(parsedItem);
     }
     const maspProofWeight = parsedMasp.reduce((sum, it) => sum + maspItemProofWeight(it), 0);
     if (maspProofWeight > MAX_MASP_PROOFS_PER_BLOCK) {
@@ -19024,11 +19126,12 @@ var ChainDO = class {
         );
         if (pendingCount >= 256) break;
         this.sql.exec(
-          `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+          `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified, signer_pk_hex) VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
           item.txidHex,
           item.kind,
           toBlob(raw),
-          now
+          now,
+          this.maspPendingSignerHex(item)
         );
         for (const cm of cms) {
           this.sql.exec(
@@ -20119,8 +20222,10 @@ var ChainDO = class {
     const row = this.readPeerSyncRow();
     const cfg = this.peerSyncConfigured(now);
     const meta = this.readMeta();
+    const syncState = cfg.configured ? row.state === "disabled" ? "behind" : row.state : "disabled";
     return {
-      sync_state: cfg.configured ? row.state === "disabled" ? "behind" : row.state : "disabled",
+      sync_state: syncState,
+      ...syncState === "disabled" ? { sync_disabled_reason: "no_peers_configured" } : {},
       last_attempt_at: row.last_attempt_at,
       last_attempt_peer: row.last_attempt_peer,
       last_sync_at: row.last_sync_at,
@@ -20395,11 +20500,17 @@ var ChainDO = class {
       }
     }
   }
-  /** Real gate-v3 + Ed25519 authority verification of peer `LECBLK5` MASP v3 items. */
+  /**
+   * Real gate-v3 + Ed25519 authority verification of peer `LECBLK5` MASP v3 items.
+   * Phase 24C: returns the verified LECMA1 signer pubkey per item (aligned with input
+   * blocks) so `admitBlock` can enforce the live-authority equality in `applyMaspItems`.
+   */
   async verifyPeerMaspItems(blocks, meta, faucetOperatorPubkey) {
     let v3;
     const genesisBytes = fromHex(meta.genesis_hash);
+    const signers = [];
     for (const b of blocks) {
+      const blockSigners = new Array(b.masp_items.length).fill(null);
       let proofWeight = 0;
       for (let i = 0; i < b.masp_items.length; i++) {
         const raw = fromHex(b.masp_items[i].bytes_hex);
@@ -20423,6 +20534,7 @@ var ChainDO = class {
             }
             const sig = await verifyLecma1Signature(lm, body.creatorOtPk);
             if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+            blockSigners[i] = toHex(body.creatorOtPk);
             const g2 = v3.verifyLecs3(parseLecs3(body.feeBundle));
             if (!g2.ok) throw shieldedV3GateError(g2);
             if (body.hasMint) {
@@ -20443,6 +20555,7 @@ var ChainDO = class {
             }
             const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
             if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+            blockSigners[i] = asset.mint_authority_pk.toLowerCase();
             const g3 = v3.verifyMintNote(parseMintNoteBundle(body.mintBundle));
             if (!g3.ok) throw shieldedV3GateError(g3);
           } else if (lm.op === LECMA1_OP_RENOUNCE_MINT || lm.op === LECMA1_OP_TRANSFER_OWNER) {
@@ -20454,6 +20567,7 @@ var ChainDO = class {
             }
             const sig = await verifyLecma1Signature(lm, fromHex(asset.mint_authority_pk));
             if (!sig.ok) throw new LecError("E-1103", `PROOF_INVALID: peer block ${b.height} LECMA1 ${sig.reason ?? "signature invalid"}`);
+            blockSigners[i] = asset.mint_authority_pk.toLowerCase();
           } else {
             throw new LecError("E-1103", `MASP_V3_WIRE: peer block ${b.height} LECMA1 has unknown op ${lm.op}`);
           }
@@ -20487,7 +20601,9 @@ var ChainDO = class {
           throw new LecError("E-1103", `BLOCK_WIRE: peer block ${b.height} MASP item ${i} has an unknown magic`);
         }
       }
+      signers.push(blockSigners);
     }
+    return signers;
   }
   localSyncBlockToInput(b) {
     return {
@@ -20644,10 +20760,12 @@ var ChainDO = class {
       throw new LecError("E-1105", `BAD_PARENT: peer MASP extension starts at ${kept[0].height} != tip+1 (${meta.tip_height + 1})`);
     }
     await this.verifyPeerBlockSections(kept, meta, faucetOperatorPubkey, { verifyLegacyBundles: true });
-    await this.verifyPeerMaspItems(kept, meta, faucetOperatorPubkey);
+    const maspSigners = await this.verifyPeerMaspItems(kept, meta, faucetOperatorPubkey);
     let applied = 0;
     const domain = { genesisHash: meta.genesis_hash, chainId: meta.chain_id };
-    for (const b of kept) {
+    for (let keptIdx = 0; keptIdx < kept.length; keptIdx++) {
+      const b = kept[keptIdx];
+      const signersForBlock = maspSigners[keptIdx] ?? [];
       const headerBytes = fromHex(b.header_hex);
       const h = decodeLightPowHeader(headerBytes);
       const pow = verifyLightPow(h, headerBytes, domain);
@@ -20664,7 +20782,12 @@ var ChainDO = class {
         publicTxs: b.public_txs.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
         shieldedBundles: b.shielded_bundles.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true })),
         shieldedMints: b.shielded_mints.map((x) => ({ bytes: fromHex(x.bytes_hex), sigVerified: true })),
-        maspItems: b.masp_items.map((x) => ({ bytes: fromHex(x.bytes_hex), proofVerified: true, sigVerified: true })),
+        maspItems: b.masp_items.map((x, itemIdx) => ({
+          bytes: fromHex(x.bytes_hex),
+          proofVerified: true,
+          sigVerified: true,
+          signerPkHex: signersForBlock[itemIdx] ?? null
+        })),
         bodyRoot: b.body_root,
         faucetOperatorPubkey,
         qc: null,
@@ -21403,6 +21526,7 @@ var ChainDO = class {
             throw new LecError("E-1103", `QC_INVALID: ${verifiedQc.reason ?? "quorum not met"} (${verifiedQc.count}/${verifiedQc.required})`);
           }
         }
+        const maspSignerHexes = new Array((c.masp_items ?? []).length).fill(null);
         for (let i = 0; i < (c.masp_items ?? []).length; i++) {
           const mi = c.masp_items[i];
           if (typeof mi?.bytes_hex !== "string") continue;
@@ -21432,6 +21556,7 @@ var ChainDO = class {
           if (!sig.ok) {
             throw new LecError("E-1103", `PROOF_INVALID: LECMA1 masp_items[${i}] ${sig.reason ?? "authority signature invalid"}`);
           }
+          maspSignerHexes[i] = toHex(signerPk);
         }
         const result = this.admitBlock(
           {
@@ -21468,7 +21593,12 @@ var ChainDO = class {
                     `MASP_V3_NOT_VERIFIED: block masp item ${idx} never passed the edge gate-v3 wasm (not in masp_pending)`
                   );
                 }
-                return { bytes: rawItem, proofVerified: true, sigVerified: mi.sig_verified === true || localVerified };
+                return {
+                  bytes: rawItem,
+                  proofVerified: true,
+                  sigVerified: mi.sig_verified === true || localVerified,
+                  signerPkHex: maspSignerHexes[idx] ?? null
+                };
               });
             })(),
             bodyRoot: c.body_root,
@@ -24459,7 +24589,11 @@ async function handleRequestInner(request, env, ctx = {}) {
       const from = fromRaw === null ? NaN : Number(fromRaw);
       const to = toRaw === null ? NaN : Number(toRaw);
       if (!Number.isSafeInteger(from) || from < 1 || !Number.isSafeInteger(to) || to < from) {
-        throw new LecError("E-1103", "sync/blocks: integer query params from (>= 1) and to (>= from) are required");
+        throw new LecError(
+          "E-1103",
+          "MALFORMED_QUERY: sync/blocks: integer query params from (>= 1) and to (>= from) are required",
+          { nameOverride: "MALFORMED_QUERY" }
+        );
       }
       if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
         throw new LecError(

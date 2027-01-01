@@ -109,7 +109,11 @@ describe('Phase 23A — GET /v1/sync/status is wired through the real Worker ent
     // Invalid range must hit the real route's own validation (400 E-1103), not 404.
     const blocks = await worker.fetch(get('/v1/sync/blocks?from=0&to=1'), env);
     expect(blocks.status).toBe(400);
-    expect(((await blocks.json()) as { error: { lec_code: string } }).error.lec_code).toBe('E-1103');
+    const blocksErr = ((await blocks.json()) as { error: { lec_code: string; name: string; message: string } }).error;
+    expect(blocksErr.lec_code).toBe('E-1103');
+    // Phase 24C — invalid query is named MALFORMED_QUERY (no longer misleading PROOF_INVALID).
+    expect(blocksErr.name).toBe('MALFORMED_QUERY');
+    expect(blocksErr.message).toMatch(/MALFORMED_QUERY/);
     const unknown = await worker.fetch(get('/v1/sync/nope'), env);
     expect(unknown.status).toBe(404);
     const err = (await unknown.json()) as { error: { lec_code: string; message: string } };

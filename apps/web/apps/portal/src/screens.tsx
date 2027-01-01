@@ -396,6 +396,11 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
             ? 'لینک‌های زیر مستقیم به فایل‌های واقعی همین انتشار در GitHub Releases می‌روند؛ مسیر /downloads/<نام‌فایل> هم ۳۰۲ به همان فایل می‌دهد.'
             : 'The links below go directly to the real assets of this GitHub Release; the /downloads/<filename> route also 302-redirects to the exact asset.'}
         </p>
+        <p className="mt-1.5" data-testid="downloads-apk-version-note">
+          {fa
+            ? 'نام APK نسخهٔ v1.0.0 است و داخل همین ریلیز v0.1.0-testnet منتشر شده؛ اصالت آن را از طریق امضای اندروید v1+v2+v3 و فایل امضاشدهٔ SHA256SUMS.txt.asc بررسی کنید.'
+            : 'The APK is versioned v1.0.0 and published inside this v0.1.0-testnet release; verify its authenticity via the Android v1+v2+v3 signature and the signed SHA256SUMS.txt.asc file.'}
+        </p>
         <p className="mt-1.5" data-testid="downloads-gpg-fingerprint">
           {fa ? 'اثر انگشت کلید GPG (Ed25519): ' : 'GPG key fingerprint (Ed25519): '}
           <bdi dir="ltr" className="font-mono text-[11px] text-fg">

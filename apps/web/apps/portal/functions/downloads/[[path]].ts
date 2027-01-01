@@ -48,6 +48,8 @@ export function releaseAssetUrl(name: ReleaseAsset): string {
 const SECURITY_HEADERS = {
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
+  // Phase 24C (@bob #893 & @sucuk #895) — Pages Functions bypass `_headers`.
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
   'referrer-policy': 'no-referrer',
   'x-robots-tag': 'noindex, nofollow',
 } as const;

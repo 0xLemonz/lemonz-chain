@@ -69,7 +69,7 @@ describe('wallet-pwa sw.js — fixed-name .wasm is network-first, hashed assets 
     const sw = makeSw(async () => {
       fetchCalls += 1;
       if (!online) throw new Error('offline');
-      return new Response(version, { status: 200 });
+      return new Response(version, { status: 200, headers: { 'content-type': 'application/wasm' } });
     });
     sw.listeners.install!({ request: null as any, respondWith: () => undefined, waitUntil: () => undefined } as never);
     await tick();
@@ -93,6 +93,33 @@ describe('wallet-pwa sw.js — fixed-name .wasm is network-first, hashed assets 
     online = false;
     const offline = await dispatch(sw.listeners, req);
     expect(await offline!.text()).toBe('v2');
+  });
+
+  it('Phase 24C: a 200 text/html response on a .wasm path is never cached (no cache poisoning)', async () => {
+    let mode: 'wasm' | 'html' = 'wasm';
+    const sw = makeSw(async () => {
+      if (mode === 'html') {
+        return new Response('<html>deploy fallback</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('wasm-bytes-v1', { status: 200, headers: { 'content-type': 'application/wasm' } });
+    });
+    const req = reqOf('/prover/lec_shielded_prover_wasm_bg.wasm');
+    // Prime the cache with a real wasm response.
+    expect(await (await dispatch(sw.listeners, req))!.text()).toBe('wasm-bytes-v1');
+    await tick();
+    expect(await sw.store.get(new URL(req.url).href)!.clone().text()).toBe('wasm-bytes-v1');
+
+    // Server now answers 200 text/html at the same .wasm URL: the SW passes it through
+    // but must NOT overwrite the cached wasm copy.
+    mode = 'html';
+    expect(await (await dispatch(sw.listeners, req))!.text()).toBe('<html>deploy fallback</html>');
+    await tick();
+    const cached = sw.store.get(new URL(req.url).href)!;
+    expect(cached.headers.get('content-type')).toContain('wasm');
+    expect(await cached.clone().text()).toBe('wasm-bytes-v1');
   });
 
   it('content-hashed /assets/* stays cache-first (repeat request never hits network)', async () => {

@@ -124,6 +124,8 @@ var LecError = class extends Error {
   httpStatus;
   retryAfterSeconds;
   extraHeaders;
+  /** Optional per-error `name` override (e.g. `MALFORMED_QUERY` on a 400 E-1103 query error). */
+  errorNameOverride;
   constructor(lecCode, message, opts = {}) {
     super(message, opts.cause === void 0 ? void 0 : { cause: opts.cause });
     this.name = "LecError";
@@ -131,11 +133,12 @@ var LecError = class extends Error {
     this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[lecCode];
     this.retryAfterSeconds = opts.retryAfterSeconds;
     this.extraHeaders = opts.headers ?? {};
+    this.errorNameOverride = opts.nameOverride;
   }
   toBody() {
     return {
       ok: false,
-      error: { lec_code: this.lecCode, name: ERROR_NAME[this.lecCode], message: this.message }
+      error: { lec_code: this.lecCode, name: this.errorNameOverride ?? ERROR_NAME[this.lecCode], message: this.message }
     };
   }
 };

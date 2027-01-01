@@ -315,3 +315,24 @@ describe('Phase 16D — proxy allowlist contract (router usage ↔ functions/v1/
     });
   }
 });
+
+describe('Phase 24C — HSTS on Functions proxy responses (Pages Functions bypass `_headers`)', () => {
+  const HSTS = 'max-age=31536000; includeSubDomains';
+  for (const app of APPS) {
+    it(`${app.name}: forwarded 200 and local error responses carry Strict-Transport-Security`, async () => {
+      const ok = await app.proxy(new Request(`${APP_ORIGIN}/v1/tip`, { method: 'GET' }), {
+        fetchImpl: mockJsonFetch().fetchImpl,
+        upstreamBase: UPSTREAM_BASE,
+      });
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get('strict-transport-security')).toBe(HSTS);
+
+      const bad = await app.proxy(new Request(`${APP_ORIGIN}/not-v1`, { method: 'GET' }), {
+        fetchImpl: mockJsonFetch().fetchImpl,
+        upstreamBase: UPSTREAM_BASE,
+      });
+      expect(bad.status).toBe(400);
+      expect(bad.headers.get('strict-transport-security')).toBe(HSTS);
+    });
+  }
+});

@@ -518,11 +518,19 @@ export class LecError extends Error {
   readonly httpStatus: number;
   readonly retryAfterSeconds: number | undefined;
   readonly extraHeaders: Record<string, string>;
+  /** Optional per-error `name` override (e.g. `MALFORMED_QUERY` on a 400 E-1103 query error). */
+  readonly errorNameOverride: string | undefined;
 
   constructor(
     lecCode: LecErrorCode,
     message: string,
-    opts: { retryAfterSeconds?: number; headers?: Record<string, string>; cause?: unknown; httpStatus?: number } = {},
+    opts: {
+      retryAfterSeconds?: number;
+      headers?: Record<string, string>;
+      cause?: unknown;
+      httpStatus?: number;
+      nameOverride?: string;
+    } = {},
   ) {
     super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'LecError';
@@ -530,12 +538,13 @@ export class LecError extends Error {
     this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[lecCode];
     this.retryAfterSeconds = opts.retryAfterSeconds;
     this.extraHeaders = opts.headers ?? {};
+    this.errorNameOverride = opts.nameOverride;
   }
 
   toBody(): ApiErrorBody {
     return {
       ok: false,
-      error: { lec_code: this.lecCode, name: ERROR_NAME[this.lecCode], message: this.message },
+      error: { lec_code: this.lecCode, name: this.errorNameOverride ?? ERROR_NAME[this.lecCode], message: this.message },
     };
   }
 }

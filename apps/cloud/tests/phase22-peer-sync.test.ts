@@ -416,6 +416,14 @@ describe('Phase 22A — fresh node at height 0 auto-syncs from lec-edge (≤ 5 b
     expect(A.tdo.sql.countDataWrites()).toBe(before);
     const st = await httpJson(A, 'GET', '/v1/status');
     expect(st.body).toMatchObject({ sync_state: 'disabled', peers: 0, peer_count: 0, last_sync_at: null, last_sync_height: null });
+    // Phase 24C (@bob #893) — GET /v1/sync/status explains WHY sync is disabled.
+    const ss = await httpJson(A, 'GET', '/v1/sync/status');
+    expect(ss.status).toBe(200);
+    expect(ss.body).toMatchObject({
+      ok: true,
+      sync_state: 'disabled',
+      sync_disabled_reason: 'no_peers_configured',
+    });
   });
 });
 

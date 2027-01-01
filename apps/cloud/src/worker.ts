@@ -3618,7 +3618,11 @@ async function handleRequestInner(request: Request, env: WorkerEnv, ctx: WorkerC
       const from = fromRaw === null ? NaN : Number(fromRaw);
       const to = toRaw === null ? NaN : Number(toRaw);
       if (!Number.isSafeInteger(from) || from < 1 || !Number.isSafeInteger(to) || to < from) {
-        throw new LecError('E-1103', 'sync/blocks: integer query params from (>= 1) and to (>= from) are required');
+        throw new LecError(
+          'E-1103',
+          'MALFORMED_QUERY: sync/blocks: integer query params from (>= 1) and to (>= from) are required',
+          { nameOverride: 'MALFORMED_QUERY' },
+        );
       }
       if (to - from + 1 > PEER_SYNC_EXPORT_MAX_BLOCKS) {
         throw new LecError(

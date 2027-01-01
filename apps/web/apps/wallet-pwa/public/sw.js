@@ -48,11 +48,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   // Fixed-name binaries (proving wasm etc.): network-first, cache fallback, refresh on 200.
+  // Phase 24C (@sucuk #895) — only cache a real `200` whose content-type contains `wasm`;
+  // a deploy-time `200 text/html` fallback page must never poison the proving-wasm cache.
   if (url.pathname.endsWith('.wasm')) {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && res.status === 200 && ct.includes('wasm')) {
             const copy = res.clone();
             caches.open(CACHE).then((c) => c.put(req, copy));
           }

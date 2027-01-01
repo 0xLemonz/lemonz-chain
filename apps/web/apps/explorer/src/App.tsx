@@ -41,6 +41,7 @@ import {
   type PoolView,
   type TipResponse,
   type TokenView,
+  type MaspAssetView,
   type TransportConfig,
   type ValuePools,
 } from '@lec/core';
@@ -80,7 +81,7 @@ import {
   type BundleFetchResult,
 } from './cloud';
 import { EXPLORER_NAV, parseExplorerRoute } from './routing';
-import { TokensPoolsPanel } from './tokens';
+import { MaspAssetsCard, TokensPoolsPanel } from './tokens';
 
 export const DEFAULT_TRANSPORT: TransportConfig = { mode: 'live' };
 
@@ -156,6 +157,11 @@ export default function App() {
   const [tokensError, setTokensError] = useState<string | null>(null);
   const [poolsListStatus, setPoolsListStatus] = useState<LoadStatus>('idle');
   const [poolsListError, setPoolsListError] = useState<string | null>(null);
+  // Phase 14C — live public MASP v3 asset registry (`GET /v1/masp/assets`, turnstile only).
+  const [maspAssets, setMaspAssets] = useState<MaspAssetView[]>([]);
+  const [maspAssetsStatus, setMaspAssetsStatus] = useState<LoadStatus>('idle');
+  const [maspAssetsError, setMaspAssetsError] = useState<string | null>(null);
+  const [maspPendingCount, setMaspPendingCount] = useState<number | null>(null);
 
   const [decodeKind, setDecodeKind] = useState<DecodeKind>('compact-tx');
   const [decodeInput, setDecodeInput] = useState('');
@@ -252,6 +258,10 @@ export default function App() {
     setPoolsListError(code);
     setTokensStatus('error');
     setPoolsListStatus('error');
+    setMaspAssets([]);
+    setMaspPendingCount(null);
+    setMaspAssetsError(code);
+    setMaspAssetsStatus('error');
   }, []);
 
   const fetchAll = useCallback(async () => {
@@ -365,6 +375,21 @@ export default function App() {
       if (isAbortError(e)) return;
       setShieldedParams(null);
       setShieldedParamsError(fetchErrorCode(e, 'E-0404'));
+    }
+
+    // ---- Phase 14C: /v1/masp/assets (public MASP v3 asset registry, turnstile only) ----
+    try {
+      const res = await client.maspAssets();
+      setMaspAssets(Array.isArray(res.assets) ? res.assets : []);
+      setMaspPendingCount(typeof res.pending_count === 'number' ? res.pending_count : null);
+      setMaspAssetsError(null);
+      setMaspAssetsStatus('ok');
+    } catch (e) {
+      if (isAbortError(e)) return;
+      setMaspAssets([]);
+      setMaspPendingCount(null);
+      setMaspAssetsError(fetchErrorCode(e, 'E-0404'));
+      setMaspAssetsStatus('error');
     }
 
     setLastUpdatedAt(Date.now());
@@ -1101,16 +1126,26 @@ export default function App() {
       {route.name === 'dex' ? <ExplorerDexCard lang={lang} portalUrl={PORTAL_URL} /> : null}
 
       {route.name === 'tokens' ? (
-        <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="explorer-shielded-only-notice">
-          <div className="text-sm font-semibold text-fg">
-            {lang === 'fa' ? 'توکن‌های خصوصی MASP v3' : 'Private MASP v3 tokens'}
-          </div>
-          <p className="mt-2 leading-5 text-fg3">
-            {lang === 'fa'
-              ? 'زنجیره Shielded-Only است: فهرست عمومی توکن‌ها و AMM شفاف حذف شده‌اند. هر توکن خصوصی با کارخانهٔ LECMA1 در کیف‌پول ساخته می‌شود و موجودی‌ها فقط به‌صورت یادداشت‌های محرمانهٔ cm3 در استخر MASP هستند؛ فقط کل عرضه/سقف (turnstile) و رویداد ساخت دارایی عمومی است.'
-              : 'The chain is Shielded-Only: the public token list and transparent AMM are removed. Private tokens are created with the LECMA1 factory in the wallet and balances exist only as private cm3 shielded notes in the MASP pool; only total/max supply (turnstile) and the asset-creation event are public.'}
-          </p>
-        </section>
+        <div className="space-y-4">
+          <section className="rounded-card border border-borderSubtle bg-surface1 p-4 text-xs text-fg2" data-testid="explorer-shielded-only-notice">
+            <div className="text-sm font-semibold text-fg">
+              {lang === 'fa' ? 'توکن‌های خصوصی MASP v3' : 'Private MASP v3 tokens'}
+            </div>
+            <p className="mt-2 leading-5 text-fg3">
+              {lang === 'fa'
+                ? 'زنجیره Shielded-Only است: فهرست عمومی توکن‌ها و AMM شفاف حذف شده‌اند. هر توکن خصوصی با کارخانهٔ LECMA1 در کیف‌پول ساخته می‌شود و موجودی‌ها فقط به‌صورت یادداشت‌های محرمانهٔ cm3 در استخر MASP هستند؛ فقط کل عرضه/سقف (turnstile) و رویداد ساخت دارایی عمومی است.'
+                : 'The chain is Shielded-Only: the public token list and transparent AMM are removed. Private tokens are created with the LECMA1 factory in the wallet and balances exist only as private cm3 shielded notes in the MASP pool; only total/max supply (turnstile) and the asset-creation event are public.'}
+            </p>
+          </section>
+          <MaspAssetsCard
+            lang={lang}
+            assets={maspAssets}
+            status={maspAssetsStatus}
+            errorCode={maspAssetsError}
+            pendingCount={maspPendingCount}
+            onRetry={() => void fetchAll()}
+          />
+        </div>
       ) : null}
 
       {route.name === 'mempool' ? <ExplorerMempoolCard lang={lang} onHome={() => navigate({ name: 'home' })} /> : null}

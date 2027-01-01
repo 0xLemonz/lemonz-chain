@@ -249,6 +249,7 @@ import {
   LECMA1_OP_TRANSFER_OWNER,
   LECS3_K2_BYTES,
   MAX_MASP_ASSETS,
+  MAX_MASP_ITEM_BYTES,
   SHIELDED_FAUCET_DRIP_LEM as MASP_V3_FAUCET_DRIP_LEM,
   VK2_V3_SHA256,
   VK_MINT_V3_SHA256,
@@ -2144,6 +2145,55 @@ export class ChainDO {
     };
   }
 
+  /**
+   * Phase 14C — public asset registry view (`GET /v1/masp/assets`): ONLY the public
+   * anti-inflation turnstile metadata of registered MASP v3 assets. Never returns the
+   * creator key (`creator_ot_pk`), the mint authority pubkey (`mint_authority_pk`),
+   * creation salt, metadata hash, icon, txid inputs or any note/amount detail.
+   * `pending_count` is the aggregate number of verified MASP v3 items waiting in the
+   * mempool (count only — no asset id, txid or owner).
+   */
+  listMaspAssets() {
+    const now = this.nowSec();
+    const rows = queryAll<{
+      asset_id_hex: string;
+      name: string;
+      symbol: string;
+      decimals: number;
+      max_supply_u64: number;
+      total_supply_u64: number;
+      mint_authority_pk: string | null;
+      created_height: number;
+      txid: string;
+    }>(
+      this.sql,
+      `SELECT asset_id_hex, name, symbol, decimals, max_supply_u64, total_supply_u64,
+              mint_authority_pk, created_height, txid
+         FROM masp_assets ORDER BY created_height ASC, asset_id_hex ASC LIMIT ?1`,
+      MAX_MASP_ASSETS,
+    );
+    const pendingCount = Number(
+      queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0,
+    );
+    return {
+      ok: true as const,
+      assets: rows.map((r) => ({
+        asset_id: String(r.asset_id_hex).toLowerCase(),
+        symbol: String(r.symbol),
+        name: String(r.name),
+        decimals: Number(r.decimals),
+        total_supply: String(r.total_supply_u64),
+        max_supply: String(r.max_supply_u64),
+        mint_enabled: r.mint_authority_pk !== null && r.mint_authority_pk !== undefined,
+        created_height: Number(r.created_height),
+        txid: String(r.txid).toLowerCase(),
+      })),
+      count: rows.length,
+      pending_count: pendingCount,
+      ts: now,
+    };
+  }
+
   /** Purge expired MASP v3 pending reservations (TTL 3,600 s mirrors legacy pending). */
   private purgeExpiredMaspPending(now: number): void {
     this.sql.exec(`DELETE FROM masp_pending_cm WHERE expires_at <= ?1`, now);
@@ -2622,10 +2672,9 @@ export class ChainDO {
         toBlob(nf),
       );
       if (holder) {
-        const holderHex = toHex(toBytes(holder.txid));
-        if (holderHex !== txidHex) {
-          this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, holderHex);
-          this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, toBlob(toBytes(holder.txid)));
+        const holderTxid = toBytes(holder.txid);
+        if (toHex(holderTxid) !== txidHex) {
+          this.evictPendingHolder(holderTxid);
         }
       }
       this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(nf));
@@ -4890,6 +4939,8 @@ export class ChainDO {
     // Phase 8B Wave 3: verified, currently-includable `LECS1` shielded bundles the
     // next block should pack (≤ 2 bundles, total action weight ≤ 8), oldest first.
     const shieldedHex = this.getPendingShieldedHex(now);
+    // Phase 14C: verified, includable MASP v3 items the next `LECBLK5` block should pack.
+    const maspHex = this.getPendingMaspHex(now);
     return {
       ...pw,
       pvk_sha256: m.pvk_sha256,
@@ -4900,12 +4951,15 @@ export class ChainDO {
       note_tree_size: m.note_tree_size,
       nullifier_tree_size: m.nullifier_tree_size,
       // Phase 8 Wave 2A: verified pending LECT1 txs the next block should pack.
+      // Phase 14C: `masp_hex` carries verified MASP v3 items (LECS3/LECM3/LECMA1) for LECBLK5.
       pending: {
         public_hex: this.getPendingPublicHex(8),
         public_count: this.verifiedPublicPendingCount(m.tip_height),
         shielded_hex: shieldedHex,
         shielded_count: shieldedHex.length,
         shielded_mints_hex: this.getPendingShieldedMintsHex(),
+        masp_hex: maspHex,
+        masp_count: maspHex.length,
       },
     };
   }
@@ -5195,6 +5249,7 @@ export class ChainDO {
       masp_lec_pool_lem: this.maspLecPoolLem().toString(),
       masp_asset_count: this.maspAssetCount(),
       masp_pending_count: count(`masp_pending WHERE verified = 1`),
+      masp_pending_includable: this.getPendingMaspHex(now).length,
       masp_tx_count: count('masp_txs'),
       masp_leaf_count:
         (leafBySource.masp_tx ?? 0) +
@@ -5762,6 +5817,90 @@ export class ChainDO {
       if (exitAmount > 0n) poolRemaining -= exitAmount;
       for (const nf of spendNullifiers) chosenNf.add(toHex(nf));
       weight += actionWeight;
+      out.push(toHex(raw));
+    }
+    return out;
+  }
+
+  /** Spend nullifiers + output commitments of one parsed MASP v3 item. */
+  private maspItemNullifiersAndCms(item: ParsedMaspItem): { nfs: Uint8Array[]; cms: Uint8Array[] } {
+    if (item.kind === 'lecs3') {
+      return { nfs: [...item.lecs3.spendNullifiers], cms: [...item.lecs3.outputCms] };
+    }
+    if (item.kind === 'lecm3') {
+      return { nfs: [], cms: [...item.lecm3.cmOut] };
+    }
+    return {
+      nfs: item.feeBundle ? [...item.feeBundle.spendNullifiers] : [],
+      cms: item.feeBundle ? [...item.feeBundle.outputCms] : [],
+    };
+  }
+
+  /**
+   * Phase 14C — drop one pending flow that lost a reservation race: delete the pending
+   * row plus every reservation it still holds (`masp_pending_cm`,
+   * `pending_shielded_nullifiers`, legacy `pending_cm`, `shielded_pending`). Keeps the
+   * pending tables free of stale rows that could never be included again.
+   */
+  private evictPendingHolder(holderTxid: Uint8Array): void {
+    const hex = toHex(holderTxid);
+    this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, hex);
+    this.sql.exec(`DELETE FROM masp_pending_cm WHERE ref = ?1`, `masp:${hex}`);
+    this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(holderTxid));
+    this.sql.exec(`DELETE FROM pending_cm WHERE ref = ?1`, `stx:${hex}`);
+    this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE txid = ?1`, toBlob(holderTxid));
+  }
+
+  /**
+   * Phase 14C — verified, currently-includable MASP v3 items for `GET /v1/work` →
+   * `pending.masp_hex` (oldest first, ≤ `MAX_MASP_PROOFS_PER_BLOCK = 2`, ≤ 4,096 B each).
+   *
+   * Mirrors `getPendingShieldedHex`: every offered item is re-validated against chain
+   * state at the next block height (`parseMaspItem`: canonical anchors, unspent
+   * nullifiers, fresh commitments, deadline, asset registry/supply, voucher nonces) so
+   * a `LECBLK5` block built purely from this list passes `admitBlock`. Stale rows
+   * (spent nullifier, reorged anchor, expired deadline, already mined, taken symbol,
+   * reservation conflict) are skipped, never offered; two selected items never share a
+   * nullifier or commitment (an in-block PK collision would roll back the whole block).
+   */
+  getPendingMaspHex(nowSec?: number, limit = MAX_MASP_PROOFS_PER_BLOCK): string[] {
+    const now = nowSec ?? this.nowSec();
+    const meta = this.readMeta();
+    const nextHeight = meta.tip_height + 1;
+    if (!this.isMaspV3ActiveAt(nextHeight)) return [];
+    const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
+    const rows = queryAll<{ txid_hex: string; raw: unknown }>(
+      this.sql,
+      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT ?1`,
+      Math.max(maxCount * 8, 16),
+    );
+    const out: string[] = [];
+    const chosenNfs = new Set<string>();
+    const chosenCms = new Set<string>();
+    for (const r of rows) {
+      if (out.length >= maxCount) break;
+      const raw = toBytes(r.raw);
+      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+      let item: ParsedMaspItem;
+      try {
+        item = this.parseMaspItem(raw, { atHeight: nextHeight, now });
+      } catch {
+        continue;
+      }
+      if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+      if (
+        queryOne<{ txid_hex: string }>(
+          this.sql,
+          `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`,
+          item.txidHex,
+        )
+      ) {
+        continue;
+      }
+      const { nfs, cms } = this.maspItemNullifiersAndCms(item);
+      if (nfs.some((nf) => chosenNfs.has(toHex(nf))) || cms.some((cm) => chosenCms.has(toHex(cm)))) continue;
+      for (const nf of nfs) chosenNfs.add(toHex(nf));
+      for (const cm of cms) chosenCms.add(toHex(cm));
       out.push(toHex(raw));
     }
     return out;
@@ -6874,7 +7013,7 @@ export class ChainDO {
             if (holder) {
               const holderTxid = toBytes(holder.txid);
               if (toHex(holderTxid) !== sbTxidHex) {
-                this.sql.exec(`DELETE FROM shielded_pending WHERE txid = ?1`, toBlob(holderTxid));
+                this.evictPendingHolder(holderTxid);
               }
             }
             this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf = ?1`, toBlob(a.nf));
@@ -6988,6 +7127,23 @@ export class ChainDO {
           removedPendingCms: removedCms,
         });
         leafIndex = nfRef.v;
+        // Evict any OTHER pending MASP v3 flow that still held a reservation on an
+        // admitted commitment (its `masp:txid` ref is not one of the items just applied
+        // — those were already dropped by `applyMaspItems`), then drop the reservations.
+        const admittedMaspCms = new Set<string>();
+        for (const r of maspLeafRecords) admittedMaspCms.add(toHex(r.cm));
+        const leftoverCmRows = queryAll<{ cm: unknown; ref: string }>(
+          this.sql,
+          `SELECT cm, ref FROM masp_pending_cm`,
+        );
+        for (const r of leftoverCmRows) {
+          if (!admittedMaspCms.has(toHex(toBytes(r.cm)))) continue;
+          const ref = String(r.ref);
+          if (ref.startsWith('masp:')) {
+            const holderHex = ref.slice('masp:'.length);
+            if (isHexOfLength(holderHex, 32)) this.evictPendingHolder(fromHex(holderHex));
+          }
+        }
         for (const r of maspLeafRecords) {
           this.sql.exec(`DELETE FROM masp_pending_cm WHERE cm = ?1`, toBlob(r.cm));
         }
@@ -7209,7 +7365,8 @@ export class ChainDO {
         verified_pending:
           Number(pending?.c ?? 0) +
           this.verifiedPublicPendingCount(m.tip_height) +
-          this.getPendingShieldedHex(this.nowSec()).length,
+          this.getPendingShieldedHex(this.nowSec()).length +
+          this.getPendingMaspHex(this.nowSec()).length,
         oldest_received_at:
           pending?.oldest !== null && pending?.oldest !== undefined ? Number(pending.oldest) : null,
       },
@@ -8603,6 +8760,7 @@ export class ChainDO {
     const orphanedTipHashes: string[] = [];
     let requeuedTxs = 0;
     let requeuedShielded = 0;
+    let requeuedMasp = 0;
     let shieldRequeued = 0;
     let shieldRequeueDropped = 0;
     this.ctx.storage.transactionSync(() => {
@@ -9117,6 +9275,14 @@ export class ChainDO {
       // no longer exists (orphaned by this reorg); surviving + requeued rows stay.
       this.purgeExpiredPendingCm(now);
       rollbackShieldedState(this.sql, forkHeight);
+      // Phase 14C — capture orphaned MASP v3 items (`masp_txs` above the fork) before
+      // the rollback deletes those rows: includable ones are re-queued into
+      // `masp_pending` below (mirror of the shielded-bundle requeue).
+      const orphanMaspRows = queryAll<{ txid_hex: string; raw: unknown }>(
+        this.sql,
+        `SELECT txid_hex, raw FROM masp_txs WHERE height > ?1 ORDER BY height ASC, rowid ASC`,
+        forkHeight,
+      );
       // Phase 14C — roll back every MASP v3 table above the fork (pool undo restore /
       // created-asset delete / mint·burn·nonce·tx rows). Runs after the shielded rollback
       // (nullifiers + leaves) inside the same unwind transaction.
@@ -9127,6 +9293,60 @@ export class ChainDO {
       forkMeta.shielded_pool_supply_lem = this.shieldedPoolSupplyLem().toString();
       forkMeta.total_burned_lem = this.totalBurnedLem().toString();
       this.replaceMeta(forkMeta);
+      // Phase 14C — requeue orphaned MASP v3 items that are still includable on the
+      // surviving branch: canonical anchors, nullifiers unspent, commitments not already
+      // leaves, deadline still open at the fork height + 1 (`parseMaspItem` is fail-closed).
+      for (const r of orphanMaspRows) {
+        const raw = toBytes(r.raw);
+        if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+        let item: ParsedMaspItem;
+        try {
+          item = this.parseMaspItem(raw, { atHeight: forkHeight + 1, now });
+        } catch {
+          continue;
+        }
+        if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+        const { nfs, cms } = this.maspItemNullifiersAndCms(item);
+        if (nfs.some((nf) => simShieldedNf.has(toHex(nf)))) continue;
+        if (cms.some((cm) => simLeafCms.has(toHex(cm)) || simShieldedMintCms.has(toHex(cm)))) continue;
+        if (
+          queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_pending WHERE txid_hex = ?1`, item.txidHex) ||
+          queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, item.txidHex)
+        ) {
+          continue;
+        }
+        const pendingCount = Number(
+          queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM masp_pending WHERE verified = 1`)?.c ?? 0,
+        );
+        if (pendingCount >= 256) break;
+        this.sql.exec(
+          `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, ?2, ?3, ?4, 1)`,
+          item.txidHex,
+          item.kind,
+          toBlob(raw),
+          now,
+        );
+        for (const cm of cms) {
+          this.sql.exec(
+            `INSERT INTO masp_pending_cm (cm, ref, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(cm) DO UPDATE SET ref = excluded.ref, expires_at = excluded.expires_at`,
+            toBlob(cm),
+            `masp:${item.txidHex}`,
+            now + 3600,
+          );
+        }
+        for (const nf of nfs) {
+          this.sql.exec(
+            `INSERT INTO pending_shielded_nullifiers (nf, txid, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(nf) DO UPDATE SET txid = excluded.txid, expires_at = excluded.expires_at`,
+            toBlob(nf),
+            toBlob(item.txidBytes),
+            now + 3600,
+          );
+        }
+        requeuedMasp += 1;
+        this.dataWrites += 1 + cms.length + nfs.length;
+      }
     });
 
     let appliedBlocks = 0;
@@ -9177,7 +9397,46 @@ export class ChainDO {
     }
     this.sql.exec(`DELETE FROM pending_shielded_nullifiers WHERE nf IN (SELECT nf FROM shielded_nullifiers)`);
     this.sql.exec(`DELETE FROM shielded_pending WHERE txid IN (SELECT txid FROM shielded_txs)`);
+    // Phase 14C — drop MASP v3 pending rows that conflict with the new canonical branch
+    // (nullifier spent / commitment already an NCT leaf / txid just mined by the suffix)
+    // and release their reservations so the work list never offers an un-includable item.
+    const maspPendingAfter = queryAll<{ txid_hex: string; raw: unknown }>(
+      this.sql,
+      `SELECT txid_hex, raw FROM masp_pending`,
+    );
+    for (const r of maspPendingAfter) {
+      const hex = String(r.txid_hex).toLowerCase();
+      if (!isHexOfLength(hex, 32)) {
+        this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, r.txid_hex);
+        continue;
+      }
+      if (queryOne<{ txid_hex: string }>(this.sql, `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`, hex)) {
+        this.evictPendingHolder(fromHex(hex));
+        continue;
+      }
+      let nfs: Uint8Array[];
+      let cms: Uint8Array[];
+      try {
+        const item = this.parseMaspItem(toBytes(r.raw), {
+          atHeight: this.readMeta().tip_height + 1,
+          now,
+        });
+        const parsed = this.maspItemNullifiersAndCms(item);
+        nfs = parsed.nfs;
+        cms = parsed.cms;
+      } catch {
+        this.evictPendingHolder(fromHex(hex));
+        continue;
+      }
+      const spent = nfs.some(
+        (nf) =>
+          queryOne<{ nf: unknown }>(this.sql, `SELECT nf FROM shielded_nullifiers WHERE nf = ?1`, toBlob(nf)) !== null,
+      );
+      const leaf = cms.some((cm) => nctLeafExists(this.sql, cm));
+      if (spent || leaf) this.evictPendingHolder(fromHex(hex));
+    }
     requeuedTxs += requeuedShielded;
+    requeuedTxs += requeuedMasp;
 
     const after = this.readMeta();
     const afterBodyRoot = this.blockBodyRootHex(after.tip_height);
@@ -10415,6 +10674,9 @@ export class ChainDO {
       if (request.method === 'GET' && path === '/internal/work') {
         const count = Number(url.searchParams.get('count') ?? LWMA1_N + 1);
         return jsonResponse(this.getWorkView(Number.isFinite(count) ? count : LWMA1_N + 1));
+      }
+      if (request.method === 'GET' && path === '/internal/masp/assets') {
+        return jsonResponse(this.listMaspAssets());
       }
       if (request.method === 'GET' && path === '/internal/watchdog') {
         return jsonResponse({ ok: true, watchdog: this.getWatchdog() });

@@ -467,6 +467,33 @@ export interface ShieldedStatusResponse {
   ts?: number;
 }
 
+/**
+ * Phase 14C — public MASP v3 asset registry view (`GET /v1/masp/assets`).
+ * Turnstile metadata ONLY: `asset_id`, `symbol`, `name`, `decimals`, `total_supply`,
+ * `max_supply`, `mint_enabled`, `created_height`, `txid`. Never carries owner keys,
+ * note data or amounts.
+ */
+export interface MaspAssetView {
+  asset_id: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  total_supply: string;
+  max_supply: string;
+  mint_enabled: boolean;
+  created_height: number;
+  txid: string;
+}
+
+export interface MaspAssetsResponse {
+  ok: boolean;
+  assets: MaspAssetView[];
+  count?: number;
+  /** Aggregate number of verified MASP v3 items waiting in the mempool (count only). */
+  pending_count?: number;
+  ts?: number;
+}
+
 /** `GET /v1/shielded/v3/params` — Phase 14C pinned MASP v3 params + cutover view. */
 export interface ShieldedV3ParamsResponse {
   ok: boolean;
@@ -1422,6 +1449,15 @@ export class IndexerClient {
   /** `GET /v1/shielded/v3/params` — pinned MASP v3 hashes, domains, caps and cutover view. */
   shieldedV3Params(opts: IndexerRequestOptions = {}): Promise<ShieldedV3ParamsResponse> {
     return this.getJson<ShieldedV3ParamsResponse>('/v1/shielded/v3/params', opts);
+  }
+
+  /**
+   * `GET /v1/masp/assets` — public registry of registered MASP v3 private assets
+   * (turnstile metadata only: asset_id, symbol, name, decimals, total/max supply,
+   * mint_enabled, created_height, txid + aggregate pending_count).
+   */
+  maspAssets(opts: IndexerRequestOptions = {}): Promise<MaspAssetsResponse> {
+    return this.getJson<MaspAssetsResponse>('/v1/masp/assets', opts);
   }
 
   /**

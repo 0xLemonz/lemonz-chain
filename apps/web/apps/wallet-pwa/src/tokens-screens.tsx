@@ -198,6 +198,8 @@ interface AssetRow {
   spendable: bigint;
   pending: bigint;
   noteCount: number;
+  /** Creator key exists in the encrypted vault but no live cm3 note row for this asset yet. */
+  createdOnly?: boolean;
 }
 
 export function TokensScreen(props: TokensScreenProps) {
@@ -243,7 +245,10 @@ export function TokensScreen(props: TokensScreenProps) {
   );
 }
 
-function aggregateAssets(notes: readonly ShieldedNoteRecord[]): AssetRow[] {
+function aggregateAssets(
+  notes: readonly ShieldedNoteRecord[],
+  creatorKeys: readonly CreatorKeyRecord[] = [],
+): AssetRow[] {
   const map = new Map<string, AssetRow>();
   for (const n of notes) {
     if (n.status === 'spent') continue;
@@ -265,12 +270,38 @@ function aggregateAssets(notes: readonly ShieldedNoteRecord[]): AssetRow[] {
     }
     map.set(n.asset_id_hex, cur);
   }
+  // A token created with `LECMA1 CREATE_ASSET` (has_mint = 0) has a creator key in the
+  // encrypted vault before any cm3 note exists: show it honestly (0 balance, no notes
+  // yet) instead of hiding it behind "No private token yet". `CreatorKeyRecord` carries
+  // only asset_id_hex, seed_hex, creator_ot_pk_hex + optional symbol/decimals/max_supply/
+  // created_at — never invent fields it does not have.
+  for (const key of creatorKeys) {
+    if (!key.asset_id_hex || key.asset_id_hex === LEC_ASSET_ID_HEX) continue;
+    const existing = map.get(key.asset_id_hex);
+    if (existing) {
+      if ((existing.symbol === 'TOKEN' || !existing.symbol) && key.symbol && key.symbol.trim().length > 0) {
+        existing.symbol = key.symbol;
+      }
+      continue;
+    }
+    const symbol =
+      key.symbol && key.symbol.trim().length > 0 ? key.symbol : `${key.asset_id_hex.slice(0, 10)}…`;
+    map.set(key.asset_id_hex, {
+      assetIdHex: key.asset_id_hex,
+      symbol,
+      decimals: typeof key.decimals === 'number' ? key.decimals : 0,
+      spendable: 0n,
+      pending: 0n,
+      noteCount: 0,
+      createdOnly: true,
+    });
+  }
   return [...map.values()];
 }
 
 function PrivateAssetsCard({ lang, notes, creatorKeys }: TokensScreenProps) {
   const fa = lang === 'fa';
-  const rows = useMemo(() => aggregateAssets(notes), [notes]);
+  const rows = useMemo(() => aggregateAssets(notes, creatorKeys), [notes, creatorKeys]);
   return (
     <SectionCard
       title={fa ? 'دارایی‌های خصوصی MASP v3' : 'Private MASP v3 assets'}
@@ -309,10 +340,16 @@ function PrivateAssetsCard({ lang, notes, creatorKeys }: TokensScreenProps) {
                 <div className="font-mono text-xs tabular-nums text-fg" dir="ltr" data-testid="token-asset-spendable">
                   {formatUnitsPlain(r.spendable, r.decimals)}
                 </div>
-                <div className="text-[10px] text-fg3">
-                  {fa ? `${r.noteCount} یادداشت خصوصی` : `${r.noteCount} private note${r.noteCount === 1 ? '' : 's'}`}
-                  {r.pending > 0n ? (fa ? ' · در انتظار' : ' · pending') : ''}
-                </div>
+                {r.createdOnly ? (
+                  <div className="text-[10px] text-fg3" data-testid="token-asset-created-only">
+                    {fa ? 'ساخته‌شده · هنوز یادداشت ضرب‌شده‌ای ندارد' : 'Created · no minted notes yet'}
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-fg3">
+                    {fa ? `${r.noteCount} یادداشت خصوصی` : `${r.noteCount} private note${r.noteCount === 1 ? '' : 's'}`}
+                    {r.pending > 0n ? (fa ? ' · در انتظار' : ' · pending') : ''}
+                  </div>
+                )}
               </div>
             </li>
           ))}

@@ -1256,7 +1256,13 @@ function fromCache(hit: Response, ctx: HeaderContext, request: Request): Respons
  * safe to expose with `Access-Control-Allow-Origin: *`. Write routes, faucet, tx/
  * bundle reads and miner work stay same-origin only.
  */
-export const PUBLIC_CORS_GET_PATHS: readonly string[] = ['/health', '/v1/tip', '/v1/status', '/v1/peers'];
+export const PUBLIC_CORS_GET_PATHS: readonly string[] = [
+  '/health',
+  '/v1/tip',
+  '/v1/status',
+  '/v1/peers',
+  '/v1/masp/assets',
+];
 
 export function isPublicCorsGet(method: string, path: string): boolean {
   return method.toUpperCase() === 'GET' && PUBLIC_CORS_GET_PATHS.includes(path);
@@ -1335,6 +1341,9 @@ interface PowWindowBody {
     shielded_hex?: string[];
     shielded_count?: number;
     shielded_mints_hex?: string[];
+    /** Phase 14C — verified MASP v3 items (`LECS3` / `LECM3` / `LECMA1`) for `LECBLK5`. */
+    masp_hex?: string[];
+    masp_count?: number;
   };
 }
 
@@ -1540,6 +1549,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           path === '/v1/shielded/v3/params' ||
           path === '/v1/shielded/status' ||
           path === '/v1/shielded/leaves' ||
+          path === '/v1/masp/assets' ||
           path === '/v1/public/account' ||
           path === '/v1/tokens' ||
           path === '/v1/pools' ||
@@ -1828,6 +1838,23 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       if (r.status !== 200) throw mapDoError(r);
       headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
       return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'no-store' }), headerCtx);
+    }
+    // ---- GET /v1/masp/assets — Phase 14C public MASP v3 asset registry (turnstile only) ----
+    // Read-only public metadata for registered private assets (`LECMA1 CREATE_ASSET`):
+    // asset_id, symbol, name, decimals, total_supply, max_supply, mint_enabled,
+    // created_height, txid + aggregate pending_count. Zero owner key / note / amount
+    // detail (the DO view selects public columns only).
+    if (method === 'GET' && path === '/v1/masp/assets') {
+      const readLease = await quota.acquire('rows_read');
+      if (!readLease.ok) {
+        headerCtx = baseCtx();
+        return breakerResponse(readLease, headerCtx);
+      }
+      quota.consume('rows_read', 4);
+      const r = await doRpc(env, '/internal/masp/assets');
+      if (r.status !== 200) throw mapDoError(r);
+      headerCtx = buildHeaderContext(env, quota, headerCtx.genesisHash);
+      return finalize(jsonResponse(200, r.body, headerCtx, { 'Cache-Control': 'public, max-age=2' }), headerCtx);
     }
     // ---- POST /v1/faucet/voucher — Phase 14C MASP v3 faucet voucher (D-12) ----
     // Client-blind: returns `{nonce, value_lem, expiry_height, faucet_pk, voucher_sig}`
@@ -2923,6 +2950,8 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
           public_hex: Array.isArray(wt.pending?.public_hex) ? wt.pending.public_hex : [],
           shielded_hex: Array.isArray(wt.pending?.shielded_hex) ? wt.pending.shielded_hex : [],
           shielded_mints_hex: Array.isArray(wt.pending?.shielded_mints_hex) ? wt.pending.shielded_mints_hex : [],
+          masp_hex: Array.isArray(wt.pending?.masp_hex) ? wt.pending.masp_hex : [],
+          masp_count: Array.isArray(wt.pending?.masp_hex) ? wt.pending.masp_hex.length : 0,
         },
         ts: now,
       };

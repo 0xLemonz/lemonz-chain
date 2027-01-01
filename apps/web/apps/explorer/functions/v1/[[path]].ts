@@ -43,6 +43,12 @@ export const ALLOWED_SHIELDED_GET_PATHS: readonly string[] = [
 ];
 
 /**
+ * Phase 14C — public MASP v3 asset registry GET routes allowed through the explorer
+ * proxy (turnstile metadata only; zero owner/amount data).
+ */
+export const ALLOWED_MASP_GET_PATHS: readonly string[] = ['/v1/masp/assets'];
+
+/**
  * Phase 14D — Shielded-Only chain (`410 GONE E-1116 SHIELDED_ONLY_CHAIN`).
  * Deprecated public read routes are refused honestly in the explorer proxy.
  */
@@ -396,6 +402,15 @@ function validatePathAndQuery(url: URL): { path: string; search: string } | Resp
       if (qErr) return qErr;
     } else if (url.search !== '') {
       return jsonError(400, 'E-0903', 'query string is not allowed on /v1/shielded/*');
+    }
+  }
+  // Phase 14C — public MASP v3 registry allowlist (strict allowlist, no query string).
+  if (url.pathname.startsWith('/v1/masp/')) {
+    if (!ALLOWED_MASP_GET_PATHS.includes(url.pathname)) {
+      return jsonError(404, 'E-0404', `masp route ${url.pathname} is not proxied`);
+    }
+    if (url.search !== '') {
+      return jsonError(400, 'E-0903', 'query string is not allowed on /v1/masp/*');
     }
   }
   // Phase 14D — Shielded-Only: deprecated public Pool/Turnstile/Tokens/AMM reads ⇒ 410 E-1116.

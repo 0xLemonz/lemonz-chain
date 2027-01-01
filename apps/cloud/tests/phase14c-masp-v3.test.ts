@@ -918,10 +918,15 @@ describe('Phase 14C — LECMA1 CREATE_ASSET (atomic 5 LEC fee burn + create_asse
     expect(nodeRootUnchanged(A.tdo.sql, rootBefore)).toBe(true);
     expect(A.doObj.maspLecPoolLem()).toBe(10n * LEC_UNIT);
     expect(A.doObj.maspBurnLem()).toBe(0n);
-    // asset_id + fee nullifier are reusable on the surviving branch (re-submit accepted)
+    // asset_id + fee nullifier are reusable on the surviving branch. Phase 14C live-fix:
+    // the orphaned MASP v3 item was re-queued into `masp_pending` with its reservations
+    // by the reorg, so re-submitting the same bytes is idempotent-quiet (`duplicate:
+    // true`, no double apply) and the item is includable again without a fresh submit.
     const resubmit = await submitV3(A, lecma1Create, LECMA1_MEDIA_TYPE);
     expect(resubmit.status, JSON.stringify(resubmit.body)).toBe(202);
-    expect(resubmit.body?.duplicate).toBeUndefined();
+    expect(resubmit.body?.duplicate).toBe(true);
+    expect(count(A.tdo.sql, 'masp_assets')).toBe(0);
+    expect(count(A.tdo.sql, 'masp_pending', `verified = 1`)).toBe(1);
   });
 
   it('a mined LECMA1 cannot be replayed: resubmission is idempotent-quiet (duplicate: true, no double apply)', async () => {

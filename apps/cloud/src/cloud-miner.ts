@@ -59,6 +59,16 @@ import {
   parseShieldedMintRecord,
 } from './shielded-mint';
 import {
+  LECMA1_MAX_BYTES,
+  MAX_MASP_PROOFS_PER_BLOCK,
+  hasLecma1Magic,
+  hasLecm3Magic,
+  hasLecs3Magic,
+  parseLecma1,
+  parseLecm3,
+  parseLecs3,
+} from './shielded-v3';
+import {
   assertAllowedRegistryUrl,
   selectWorkNode,
   shouldFailover,
@@ -109,6 +119,8 @@ export interface WorkInfo {
   pendingShielded?: Uint8Array[];
   /** Phase 8B Wave 7C-3: validated `LECSM1` shielded-mint records to pack into a `LECBLK4` block. */
   pendingShieldedMints?: Uint8Array[];
+  /** Phase 14C: validated MASP v3 items (`LECS3` / `LECM3` / `LECMA1`, ≤ 2) to pack into a `LECBLK5` block. */
+  pendingMasp?: Uint8Array[];
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -284,6 +296,39 @@ export function parseWorkBody(
       if (out.length > 0) pendingShieldedMints = out;
     }
   }
+  // Phase 14C — optional `pending.masp_hex` — verified MASP v3 items (`LECS3` 420 B /
+  // `LECM3` 388 B / `LECMA1` ≤ 4,096 B) to pack into a `LECBLK5` block. Cheap canonical
+  // shape gate: valid hex, ≤ LECMA1_MAX_BYTES, exact magic + strict parse, at most
+  // MAX_MASP_PROOFS_PER_BLOCK (2) items. The edge gate-v3 wasm re-verifies every proof
+  // at `POST /v1/block` admission.
+  let pendingMasp: Uint8Array[] | undefined;
+  if (pend !== null && typeof pend === 'object' && !Array.isArray(pend)) {
+    const arr = (pend as Record<string, unknown>).masp_hex;
+    if (Array.isArray(arr)) {
+      const out: Uint8Array[] = [];
+      for (const item of arr.slice(0, 16)) {
+        if (out.length >= MAX_MASP_PROOFS_PER_BLOCK) break;
+        if (typeof item !== 'string' || item.length < 2 || item.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(item)) continue;
+        if (item.length / 2 > LECMA1_MAX_BYTES) continue;
+        let bytes: Uint8Array;
+        try {
+          bytes = fromHex(item);
+        } catch {
+          continue;
+        }
+        try {
+          if (hasLecs3Magic(bytes)) parseLecs3(bytes);
+          else if (hasLecm3Magic(bytes)) parseLecm3(bytes);
+          else if (hasLecma1Magic(bytes)) parseLecma1(bytes);
+          else continue;
+        } catch {
+          continue;
+        }
+        out.push(bytes);
+      }
+      if (out.length > 0) pendingMasp = out;
+    }
+  }
   return {
     chain_id,
     network_id,
@@ -308,6 +353,7 @@ export function parseWorkBody(
     ...(pendingPublic ? { pendingPublic } : {}),
     ...(pendingShielded ? { pendingShielded } : {}),
     ...(pendingShieldedMints ? { pendingShieldedMints } : {}),
+    ...(pendingMasp ? { pendingMasp } : {}),
   };
 }
 
@@ -726,13 +772,20 @@ export async function runMinerTick(deps: MinerTickDeps): Promise<MinerTickResult
       };
     }
     const minedHeader: LightPowHeader = { ...header, nonce: solve.nonce };
-    const wire = encodeBlockWire(
-      minedHeader,
-      [],
-      work.pendingPublic ?? [],
-      work.pendingShielded ?? [],
-      work.pendingShieldedMints ?? [],
-    );
+    // Phase 14C — `LECBLK5` carries MASP v3 items only (no legacy sections). Pack the
+    // verified pending MASP items whenever present; otherwise keep the legacy LECBLK4 /
+    // LECBLK3 / LECBLK2 / LECBLK1 wire selection byte-identical.
+    const pendingMasp = work.pendingMasp ?? [];
+    const wire =
+      pendingMasp.length > 0
+        ? encodeBlockWire(minedHeader, [], [], [], [], pendingMasp)
+        : encodeBlockWire(
+            minedHeader,
+            [],
+            work.pendingPublic ?? [],
+            work.pendingShielded ?? [],
+            work.pendingShieldedMints ?? [],
+          );
     const post = await postBlock(new URL(node.card.url).origin, wire, deps.minerId, {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     });

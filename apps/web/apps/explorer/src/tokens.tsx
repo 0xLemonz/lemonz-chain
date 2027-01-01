@@ -13,9 +13,11 @@ import {
   formatTokenAmount,
   shortAssetId,
   type Lang,
+  type MaspAssetView,
   type PoolView,
   type TokenView,
 } from '@lec/core';
+import { CopyHash } from '@lec/ui';
 
 export function ExplorerTokenIdenticon({ assetId, size = 36 }: { assetId: string; size?: number }) {
   const cells = useMemo(() => {
@@ -56,6 +58,129 @@ export function ExplorerTokenLogo({ assetId, iconUrl, size = 36 }: { assetId: st
     );
   }
   return <ExplorerTokenIdenticon assetId={assetId} size={size} />;
+}
+
+/**
+ * Phase 14C — Explorer `/tokens` live list of registered MASP v3 private assets
+ * (`GET /v1/masp/assets`). Shows ONLY public turnstile metadata (asset_id, symbol,
+ * name, total/max supply, creation height, mint authority state) with honest
+ * loading / empty / error states — never owner keys, note data or amounts.
+ */
+export function MaspAssetsCard({
+  lang,
+  assets,
+  status,
+  errorCode,
+  pendingCount,
+  onRetry,
+}: {
+  lang: Lang;
+  assets: MaspAssetView[];
+  status: 'idle' | 'loading' | 'ok' | 'error';
+  errorCode: string | null;
+  pendingCount?: number | null;
+  onRetry: () => void;
+}) {
+  const fa = lang === 'fa';
+  const loading = status === 'idle' || status === 'loading';
+  return (
+    <SectionCard
+      title={fa ? 'دارایی‌های خصوصی ثبت‌شده (MASP v3)' : 'Registered private MASP v3 assets'}
+      subtitle={
+        fa
+          ? 'زنده از /v1/masp/assets — فقط فرادادهٔ عمومی ضدتورم: شناسه، نماد، نام، عرضه/سقف (turnstile) و ارتفاع ساخت. هیچ کلید مالک یا یادداشتی افشا نمی‌شود.'
+          : 'Live from /v1/masp/assets — public anti-inflation metadata only: asset_id, symbol, name, total/max supply (turnstile) and creation height. No owner key or note is ever exposed.'
+      }
+      testId="explorer-masp-assets-card"
+    >
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <Button variant="secondary" onClick={onRetry} data-testid="explorer-masp-assets-refresh">
+          {fa ? 'به‌روزرسانی' : 'Refresh'}
+        </Button>
+        {loading ? (
+          <span className="text-xs text-fg3" data-testid="explorer-masp-assets-loading">
+            {fa ? 'در حال بارگذاری…' : 'Loading…'}
+          </span>
+        ) : null}
+        {typeof pendingCount === 'number' && pendingCount > 0 ? (
+          <span
+            className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3"
+            data-testid="explorer-masp-pending-count"
+          >
+            {fa ? `${pendingCount} مورد MASP در صف` : `${pendingCount} pending MASP item${pendingCount === 1 ? '' : 's'}`}
+          </span>
+        ) : null}
+      </div>
+      {errorCode ? (
+        <div data-testid="explorer-masp-assets-error">
+          <ErrorCard code={errorCode} lang={lang} />
+        </div>
+      ) : null}
+      {!errorCode && !loading && assets.length === 0 ? (
+        <div
+          className="rounded-card border border-borderSubtle bg-canvas p-4 text-sm text-fg2"
+          data-testid="explorer-masp-assets-empty"
+        >
+          {fa ? 'هنوز هیچ دارایی خصوصی MASP v3 ثبت نشده است.' : 'No private MASP v3 asset has been registered on-chain yet.'}
+        </div>
+      ) : null}
+      {!errorCode && assets.length > 0 ? (
+        <ul className="space-y-2" data-testid="explorer-masp-assets-list">
+          {assets.map((a) => (
+            <li
+              key={a.asset_id}
+              data-testid={`explorer-masp-asset-${a.asset_id}`}
+              className="flex flex-wrap items-center gap-3 rounded-card border border-borderSubtle bg-canvas p-3"
+            >
+              <ExplorerTokenIdenticon assetId={a.asset_id} size={36} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-sm font-bold text-fg" data-testid="explorer-masp-asset-symbol">
+                    {a.symbol}
+                  </span>
+                  <span
+                    className="rounded-chip border border-borderSubtle px-1.5 py-0.5 font-mono text-[10px] text-fg3"
+                    data-testid="explorer-masp-asset-mint"
+                  >
+                    {a.mint_enabled
+                      ? fa
+                        ? 'اختیار ضرب باقی است'
+                        : 'mint authority present'
+                      : fa
+                        ? 'ضرب دائماً لغو شده'
+                        : 'mint renounced'}
+                  </span>
+                </div>
+                <div className="truncate text-xs text-fg3" data-testid="explorer-masp-asset-name">
+                  {a.name}
+                </div>
+                <div className="mt-0.5 min-w-0">
+                  <CopyHash
+                    value={a.asset_id}
+                    lang={lang}
+                    truncate
+                    testId="explorer-masp-asset-id"
+                    buttonTestId="explorer-masp-asset-id-copy"
+                  />
+                  <span className="sr-only" data-testid="explorer-masp-asset-id-full">
+                    {a.asset_id}
+                  </span>
+                </div>
+              </div>
+              <div className="text-end text-xs" dir="ltr">
+                <div className="font-mono text-fg" data-testid="explorer-masp-asset-turnstile">
+                  {formatTokenAmount(a.total_supply, a.decimals)} / {formatTokenAmount(a.max_supply, a.decimals)}
+                </div>
+                <div className="font-mono text-fg3" data-testid="explorer-masp-asset-created-height">
+                  created #{a.created_height}
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </SectionCard>
+  );
 }
 
 function TrustBadge({ official, lang }: { official: boolean; lang: Lang }) {

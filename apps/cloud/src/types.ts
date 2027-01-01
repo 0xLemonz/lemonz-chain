@@ -244,9 +244,10 @@ export const ALARM_BOOST_MAX_PER_DAY = 2_880;
 export const MINER_GUARD_CRON = '*/15 * * * *';
 export const MAX_PROBES = 3;
 export const PROBE_TIMEOUT_MS = 3000;
-// 16 KiB: a work body may carry up to 8 public_hex + 2 shielded_hex (LECS1) +
-// 4 shielded_mints_hex (144 B records) — 4 KiB truncated legitimate work JSON.
-export const MAX_WORK_RESPONSE_BYTES = 16 * 1024;
+// 32 KiB: a work body may carry up to 8 public_hex + 2 shielded_hex (LECS1) +
+// 4 shielded_mints_hex (144 B records) + up to 2 `pending.masp_hex` MASP v3 items
+// (`LECMA1` ≤ 4,096 B each ⇒ 16 KiB of hex) — 16 KiB truncated legitimate work JSON.
+export const MAX_WORK_RESPONSE_BYTES = 32 * 1024;
 export const PEER_SELECT_NOISE_WEIGHT = 0.35;
 export const PEER_SELECT_EWMA_WEIGHT = 0.25;
 export const WORK_CACHE_TTL_SECONDS = 2;

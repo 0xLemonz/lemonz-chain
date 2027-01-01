@@ -62,6 +62,7 @@ import com.lemonz.cloudminer.core.CloudRole
 import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.EdgeHeaders
+import com.lemonz.cloudminer.core.MonitorSnapshot
 import com.lemonz.cloudminer.core.PayoutAddressRules
 import com.lemonz.cloudminer.core.RiskText
 import com.lemonz.cloudminer.core.ShieldedAddressValidator

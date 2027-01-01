@@ -527,11 +527,27 @@ export interface CreateAssetFeePlanArgs {
  * live and verified on chain).
  */
 export function buildLecma1CreateFeeWitness(args: CreateAssetFeePlanArgs): Lecma1CreateResult {
+  // G-13 — refuse a zero shielded owner key BEFORE building the witness (the fee-change /
+  // dummy outputs go to `staticOwnerPkHex`; an all-zero owner makes them unspendable and
+  // wastes the 5 LEC burn). Fail closed before any proof work.
+  const staticOwnerCheck = frBytes(args.staticOwnerPkHex, 'owner_pk');
+  if (staticOwnerCheck.value === 0n) {
+    throw new ShieldedV3WitnessError(
+      'E-1103',
+      'owner_pk is all-zero (000…000) — refusing to build the CREATE_ASSET witness before proving; no fee is burned',
+    );
+  }
   const nameBytes = new TextEncoder().encode(args.name);
   const symbolBytes = new TextEncoder().encode(args.symbol);
   const descriptionBytes = new TextEncoder().encode(args.description);
   // creator_ot_pk = raw 32-byte Ed25519 public key derived from the seed (caller passes pk hex).
   const creatorOtPk = hexToBytesV3(args.creatorOtPkHex, 32, 'creator_ot_pk');
+  if (creatorOtPk.every((b) => b === 0)) {
+    throw new ShieldedV3WitnessError(
+      'E-1103',
+      'creator_ot_pk is all-zero (000…000) — refusing to build the CREATE_ASSET witness (token authority key must not be zero)',
+    );
+  }
   const creationSalt = hexToBytesV3(args.creationSaltHex, 32, 'creation_salt');
   const genesisHash = hexToBytesV3(args.genesisHashHex, 32, 'genesis_hash');
   const chainIdHash = chainIdHashOfV3(args.chainId);

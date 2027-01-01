@@ -36,6 +36,12 @@ describe('portal public/_headers — no conflicting Cache-Control merge (#842)',
     expect(wildcard!.lines.some((l) => /^Content-Security-Policy:/i.test(l))).toBe(true);
   });
 
+  it('G-5: `/*` sends HSTS (1 year + includeSubDomains)', () => {
+    const wildcard = rule('/*');
+    expect(wildcard).toBeDefined();
+    expect(wildcard!.lines).toContain('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+  });
+
   it('`/` and `/index.html` are no-store; `/assets/*` is immutable', () => {
     expect(rule('/')!.lines).toContain('Cache-Control: no-store');
     expect(rule('/index.html')!.lines).toContain('Cache-Control: no-store');

@@ -127,7 +127,7 @@ import {
   type ShieldedSubmitUiState,
   type VoucherFaucetUiState,
 } from './screens';
-import { DEFAULT_WALLET_NETWORK_ID } from './network';
+import { DEFAULT_WALLET_NETWORK_ID, WALLET_NETWORK_OPTIONS, isLiveWalletNetwork, walletNetworkOptionLabel } from './network';
 import {
   SHIELDED_MINT_LABEL,
   deriveShieldedIdentityFromPhrase,
@@ -3039,17 +3039,28 @@ export default function App() {
             <h2 className="mb-3 text-sm font-semibold text-fg">
               {lang === 'fa' ? 'شبکه' : 'Network'}
             </h2>
-            <Field label={lang === 'fa' ? 'شبکه' : 'Network'}>
+            <Field
+              label={lang === 'fa' ? 'شبکه' : 'Network'}
+              hint={
+                lang === 'fa'
+                  ? 'فقط testnet (zut) بک‌اند زنده دارد؛ mainnet/devnet/regtest فقط قالب آدرس‌اند و هنوز غیرفعال‌اند.'
+                  : 'Only testnet (zut) has a live backend; mainnet/devnet/regtest are address-format previews only and are disabled.'
+              }
+            >
               <select
                 className={inputClass}
                 value={networkId}
-                onChange={(e) => setNetworkId(Number(e.target.value) as NetworkId)}
+                onChange={(e) => {
+                  const next = Number(e.target.value) as NetworkId;
+                  if (isLiveWalletNetwork(next)) setNetworkId(next);
+                }}
                 data-testid="network-select"
               >
-                <option value={0x4c}>mainnet (zu)</option>
-                <option value={0x54}>testnet (zut)</option>
-                <option value={0x44}>devnet (zud)</option>
-                <option value={0x52}>regtest (zur)</option>
+                {WALLET_NETWORK_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id} disabled={!opt.live}>
+                    {walletNetworkOptionLabel(opt, lang)}
+                  </option>
+                ))}
               </select>
             </Field>
           </section>

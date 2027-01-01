@@ -353,6 +353,87 @@ describe('Phase 16F (BUG-B) — CREATE_ASSET keeps the 2 LEC fee-change note in 
     expect(vault.calls[vault.calls.length - 1]!.size).toBe(2);
     expect(vault.calls.every((c) => c.mode === 'updater')).toBe(true);
   });
+
+  it('G-13: rejects an all-zero shielded owner_pk before building the CREATE_ASSET witness (no proof, submit or vault write)', async () => {
+    const zeroOwner = '0'.repeat(64);
+    const lecNote: ShieldedNoteRecord = {
+      cm_hex: FEE_NOTE_CM_HEX,
+      value_lem: FEE_NOTE_VALUE_LEM,
+      rho_hex: '01'.repeat(32),
+      rcm_hex: '02'.repeat(32),
+      owner_pk_hex: zeroOwner,
+      leaf_index: 0,
+      height: 1,
+      status: 'confirmed',
+      note_version: 3,
+    };
+    const vault = makeStatefulNotesVault([lecNote]);
+    const savedKeys: unknown[] = [];
+    const submitted: Uint8Array[] = [];
+    const transport = {
+      trustState: 'ok',
+      fetch: async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/v1/submit')) submitted.push(new Uint8Array(init?.body as Uint8Array));
+        return jsonResponse({ ok: true, txid: 'ef'.repeat(32) }, 202);
+      },
+    };
+    const liveNode = {
+      ok: true,
+      height: 1,
+      finalized_height: 1,
+      epoch: 0,
+      qc_phase: 'ok',
+      load: 'ok',
+      genesis_hash: 'aa'.repeat(32),
+      chain_id: 'lec-cloud-1',
+    } as unknown as CloudStatusResponse;
+
+    const c = mount(
+      <TokensScreen
+        lang="en"
+        transport={transport as never}
+        liveNode={liveNode}
+        notes={[lecNote]}
+        shieldedIdentity={{ nkHex: '11'.repeat(32), ownerPkHex: zeroOwner }}
+        otAddresses={[]}
+        creatorKeys={[]}
+        onApplyNotes={vault.apply}
+        onSaveCreatorKey={async (k) => {
+          savedKeys.push(k);
+          return true;
+        }}
+        onFetchLeaves={async () =>
+          ({
+            leaves: [{ leaf_index: 0, cm_hex: FEE_NOTE_CM_HEX, height: 1, source: 'mint' }],
+            noteRoot: '22'.repeat(32),
+          }) as never}
+        onStatusRefresh={() => {}}
+        blocked={false}
+        initialSubTab="create"
+        networkId={0x54}
+      />,
+    );
+
+    act(() => setNativeValue(c.querySelector('[data-testid="token-create-name"]') as HTMLInputElement, 'Zero Owner'));
+    act(() => setNativeValue(c.querySelector('[data-testid="token-create-symbol"]') as HTMLInputElement, 'ZERO'));
+    act(() => setNativeValue(c.querySelector('[data-testid="token-create-decimals"]') as HTMLInputElement, '0'));
+    act(() => setNativeValue(c.querySelector('[data-testid="token-create-max-supply"]') as HTMLInputElement, '1000'));
+
+    await waitFor(() => {
+      const btn = c.querySelector('[data-testid="token-create-button"]') as HTMLButtonElement | null;
+      return btn !== null && btn.disabled === false;
+    });
+    click(c.querySelector('[data-testid="token-create-button"]'));
+    await waitFor(() => c.querySelector('[data-testid="token-create-error"]') !== null);
+
+    const errText = c.querySelector('[data-testid="token-create-error"]')?.textContent ?? '';
+    expect(errText).toContain('E-1103');
+    expect(errText.toLowerCase()).toContain('all-zero');
+    expect(hoisted.witnessBuilds).toBe(0);
+    expect(savedKeys).toHaveLength(0);
+    expect(submitted).toHaveLength(0);
+    expect(vault.calls).toHaveLength(0);
+  });
 });
 
 // ═════════════════════════════ 2) BUG-C [P3] ═════════════════════════════

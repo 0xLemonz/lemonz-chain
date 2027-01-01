@@ -677,6 +677,16 @@ function CreatePrivateTokenCard({
   const onCreate = async () => {
     if (!formOk || !shieldedIdentity || !feeNote || maxSupplyUnits === null) return;
     if (busy) return;
+    // G-13 — fail closed on a zero/invalid shielded owner_pk BEFORE any icon upload, vault
+    // write or proof work: the fee change output would be unspendable and the 5 LEC burn lost.
+    const ownerPkHex = String(shieldedIdentity.ownerPkHex ?? '').trim().toLowerCase();
+    if (ownerPkHex === '0'.repeat(64)) {
+      setPhase('error');
+      setMessage(
+        'E-1103 — shielded owner_pk is all-zero (000…000); refusing to build the CREATE_ASSET proof before any fee is burned (zero-key change output would be unspendable).',
+      );
+      return;
+    }
     let witness: Uint8Array | null = null;
     setMessage(null);
     setResult(null);
@@ -705,7 +715,9 @@ function CreatePrivateTokenCard({
       nonce &= (1n << 62n) - 1n;
       if (nonce === 0n) nonce = 1n;
 
-      // 2) Optional icon upload — ONLY after the explicit privacy warning is accepted.
+      // 2) Optional icon: metadata goes into the create digest now, but the upload itself
+      //    happens AFTER the proof succeeds (G-13) so a failed proof never leaves an orphan
+      //    icon on /v1/tokens/icon. The explicit privacy ack is still enforced before any work.
       let iconMime = 0;
       let iconSha256Hex: string | null = null;
       if (icon) {
@@ -714,17 +726,6 @@ function CreatePrivateTokenCard({
             'E-1103',
             'accept the icon-upload privacy warning first, or remove the icon to use the local Identicon only',
           );
-        }
-        setIconBusy(true);
-        try {
-          const res = await transport.fetch('/v1/tokens/icon', {
-            method: 'POST',
-            headers: { Accept: 'application/json', 'Content-Type': icon.mime },
-            body: icon.bytes as unknown as BodyInit,
-          });
-          if (!res.ok) throw new ShieldedV3WitnessError('E-0404', `icon upload failed (HTTP ${res.status})`);
-        } finally {
-          setIconBusy(false);
         }
         iconMime = icon.mime === 'image/png' ? 1 : 2;
         iconSha256Hex = icon.sha256Hex;
@@ -781,6 +782,30 @@ function CreatePrivateTokenCard({
           /* detached */
         }
         witness = null;
+      }
+
+      // 5b) G-13 — upload the optional icon only after the proof succeeded (no orphan on
+      //     proof failure) and verify the content-addressed SHA-256 returned by the server.
+      if (icon) {
+        setIconBusy(true);
+        try {
+          const res = await transport.fetch('/v1/tokens/icon', {
+            method: 'POST',
+            headers: { Accept: 'application/json', 'Content-Type': icon.mime },
+            body: icon.bytes as unknown as BodyInit,
+          });
+          if (!res.ok) throw new ShieldedV3WitnessError('E-0404', `icon upload failed (HTTP ${res.status})`);
+          const body = (await res.json().catch(() => null)) as { icon?: { sha256?: unknown } } | null;
+          const returnedSha = typeof body?.icon?.sha256 === 'string' ? body.icon.sha256.toLowerCase() : '';
+          if (!/^[0-9a-f]{64}$/.test(returnedSha) || returnedSha !== icon.sha256Hex.toLowerCase()) {
+            throw new ShieldedV3WitnessError(
+              'E-1109',
+              `icon upload SHA-256 mismatch: server ${returnedSha ? `${returnedSha.slice(0, 16)}…` : '(missing)'} != local ${icon.sha256Hex.slice(0, 16)}…`,
+            );
+          }
+        } finally {
+          setIconBusy(false);
+        }
       }
 
       // 6) Sign + submit the LECMA1 CREATE_ASSET envelope (contains the fee bundle).
@@ -1316,6 +1341,9 @@ function ManageTokensCard({
       if (op === LECMA1_OP_TRANSFER_OWNER) {
         newOwnerPkHex = (transferTo[key.asset_id_hex] ?? '').trim().toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(newOwnerPkHex)) throw new Error('new owner pk must be 64-hex (32 bytes)');
+        if (newOwnerPkHex === '0'.repeat(64)) {
+          throw new Error('new owner pk must not be all-zero (000…000) — use Renounce mint to permanently burn mint authority');
+        }
       }
       const tx = await encodeSignedLecma1OwnerOp({
         op,

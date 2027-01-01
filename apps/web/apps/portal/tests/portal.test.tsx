@@ -247,6 +247,31 @@ describe('Portal sections', () => {
     expect(html).toContain(MASP_V3_PINS.gateV3WasmSha256);
     expect(html).toContain('single-party testnet setup (NOT mainnet MPC ceremony)');
   });
+  it('G-4: parameters card honestly states coinbase rewards are not enforced on the current testnet', () => {
+    const en = renderToStaticMarkup(<ParametersSection lang="en" />);
+    expect(en).toContain('data-testid="parameters-reward-honesty"');
+    expect(en).toContain('not yet enforced on-chain');
+    expect(en).toContain('non-paying');
+    expect(en).toContain('mainnet design parameters');
+    expect(en).toContain('testnet faucet');
+    const fa = renderToStaticMarkup(<ParametersSection lang="fa" />);
+    expect(fa).toContain('data-testid="parameters-reward-honesty"');
+    expect(fa).toContain('پارامترهای طراحی مین‌نت');
+    expect(fa).toContain('فعال نیست');
+  });
+  it('G-6: Android requirements do not claim a foreground service and state mining runs only on Cloudflare Workers', () => {
+    const android = DOWNLOADS.find((d) => d.platform === 'android');
+    expect(android).toBeDefined();
+    expect(android!.requirements).not.toContain('foreground service');
+    expect(android!.requirements).toContain('no Android services');
+    expect(android!.requirements).toContain('Cloudflare Workers');
+    expect(android!.requirements).toContain('no hashing/solver in app');
+    const html = renderToStaticMarkup(<DownloadsSection lang="en" />);
+    expect(html).not.toContain('foreground service');
+    expect(html).toContain('Cloudflare Workers');
+    const faHtml = renderToStaticMarkup(<DownloadsSection lang="fa" />);
+    expect(faHtml).not.toContain('foreground service');
+  });
 });
 
 describe('DexPanel', () => {

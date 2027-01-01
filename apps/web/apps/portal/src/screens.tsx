@@ -215,7 +215,7 @@ export const DOWNLOADS: DownloadArtifact[] = [
     ],
     buildFromSource: 'cd apps/android-cloud-miner && ./gradlew assembleRelease',
     requirements:
-      'Android 10+ (minSdk 29, targetSdk 36) · foreground service · battery-optimization exemption optional · no hashing/solver in app',
+      'Android 10+ (minSdk 29, targetSdk 36) · no Android services (neither foreground nor background) · no hashing/solver in app — mining runs only on Cloudflare Workers · battery-optimization exemption optional',
   },
   {
     platform: 'linux',
@@ -765,6 +765,14 @@ export function ParametersSection({ lang }: { lang: Lang }) {
           </div>
         ))}
       </dl>
+      <div
+        className="mt-3 rounded-card border border-warning/40 bg-warning/5 p-3 text-[11px] leading-5 text-fg2"
+        data-testid="parameters-reward-honesty"
+      >
+        {lang === 'fa'
+          ? 'شفاف‌سازی: روی تست‌نت فعلی Cloud-LEC، پاداش بلاک/Coinbase هنوز به‌صورت on-chain فعال نیست و ماینینگ ابری فعلاً non-paying است؛ صدور LEC فقط از فاست تست‌نت انجام می‌شود. مقادیر «پاداش اولیهٔ بلاک»، «انتشار دنباله» و «بلوغ Coinbase» پارامترهای طراحی مین‌نت (Consensus v1 reference) هستند و در زنجیرهٔ زندهٔ تست‌نت اجرا نمی‌شوند.'
+          : 'Honesty note: on the current Cloud-LEC testnet, block/coinbase rewards are not yet enforced on-chain and cloud mining is currently non-paying — LEC issuance comes only from the testnet faucet. “Initial block reward”, “Tail emission” and “Coinbase maturity” are mainnet design parameters (Consensus v1 reference) and are not enforced on the live testnet.'}
+      </div>
       <div className="mt-3 rounded-card border border-borderSubtle bg-canvas p-3" data-testid="parameters-v3-pins">
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-fg">

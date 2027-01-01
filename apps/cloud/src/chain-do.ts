@@ -251,6 +251,7 @@ import {
   MAX_MASP_ASSETS,
   MAX_MASP_ITEM_BYTES,
   SHIELDED_FAUCET_DRIP_LEM as MASP_V3_FAUCET_DRIP_LEM,
+  SHIELDED_V3_CIRCUIT_VERSION,
   VK2_V3_SHA256,
   VK_MINT_V3_SHA256,
   checkLecm3FaucetPolicy,
@@ -1377,6 +1378,21 @@ function maspItemProofWeight(item: ParsedMaspItem): number {
     if (item.lecma1.op === LECMA1_OP_MINT) return 1;
   }
   return 0;
+}
+
+/**
+ * Phase 14H audit — a `parseMaspItem` rejection that may clear on its own (another
+ * pending item must be mined first: nullifier/commitment reservation conflict, or a
+ * pool underflow that a pending mint can top up) keeps its `masp_pending` row queued.
+ * Every other rejection is a hard state rejection at `tip_height + 1` ⇒ evicted.
+ */
+function isTransientMaspPendingError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('reserved by a pending transaction') ||
+    msg.includes('reserved by pending MASP flow') ||
+    msg.includes('TURNSTILE_UNDERFLOW')
+  );
 }
 
 export interface BlockCandidateInput {
@@ -5328,6 +5344,9 @@ export class ChainDO {
     const count = (where = '1=1'): number =>
       Number(queryOne<{ c: number }>(this.sql, `SELECT COUNT(*) AS c FROM ${where}`)?.c ?? 0);
     const includable = this.getPendingShieldedHex(now);
+    // Also runs the stale-MASP eviction pass, so `masp_pending_count` below counts
+    // the post-eviction queue (never rows that can no longer be included).
+    const maspIncludable = this.getPendingMaspHex(now);
     const lastRow = queryOne<{ h: number | null }>(this.sql, `SELECT MAX(height) AS h FROM shielded_txs`);
     const blockRow = queryOne<{ c: number }>(this.sql, `SELECT COUNT(DISTINCT height) AS c FROM shielded_txs`);
     const ts = this.turnstileView();
@@ -5337,7 +5356,12 @@ export class ChainDO {
     return {
       ok: true as const,
       height: m.tip_height,
+      // Phase 14H audit — real finality height (matches `/health` / `/v1/status`,
+      // never null on a live node) + explicit active circuit versions.
+      finalized_height: m.finalized_height,
       shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+      active_shielded_versions: [SHIELDED_CIRCUIT_VERSION, SHIELDED_V2_CIRCUIT_VERSION, SHIELDED_V3_CIRCUIT_VERSION],
+      masp_circuit_version: SHIELDED_V3_CIRCUIT_VERSION,
       shielded_domain_id: SHIELDED_DOMAIN_ID,
       // Live canonical shielded state (BN254 Poseidon1 NCT, depth 32).
       shielded_note_tree_size: nct.treeSize,
@@ -5399,7 +5423,7 @@ export class ChainDO {
       masp_lec_pool_lem: this.maspLecPoolLem().toString(),
       masp_asset_count: this.maspAssetCount(),
       masp_pending_count: count(`masp_pending WHERE verified = 1`),
-      masp_pending_includable: this.getPendingMaspHex(now).length,
+      masp_pending_includable: maspIncludable.length,
       masp_tx_count: count('masp_txs'),
       masp_leaf_count:
         (leafBySource.masp_tx ?? 0) +
@@ -6011,10 +6035,19 @@ export class ChainDO {
    * Mirrors `getPendingShieldedHex`: every offered item is re-validated against chain
    * state at the next block height (`parseMaspItem`: canonical anchors, unspent
    * nullifiers, fresh commitments, deadline, asset registry/supply, voucher nonces) so
-   * a `LECBLK5` block built purely from this list passes `admitBlock`. Stale rows
-   * (spent nullifier, reorged anchor, expired deadline, already mined, taken symbol,
-   * reservation conflict) are skipped, never offered; two selected items never share a
-   * nullifier or commitment (an in-block PK collision would roll back the whole block).
+   * a `LECBLK5` block built purely from this list passes `admitBlock`. Two selected items
+   * never share a nullifier or commitment (an in-block PK collision would roll back the
+   * whole block).
+   *
+   * Phase 14H audit — Head-of-Line Poisoning fix: a queued row that is **hard-invalid**
+   * at `tip_height + 1` (expired deadline, anchor outside the window, already-spent
+   * nullifier, commitment already a leaf, used voucher nonce, renounced mint authority,
+   * exceeded max_supply / symbol taken / asset cap, already mined, malformed) can never
+   * become includable again and is evicted here (`masp_pending` + `masp_pending_cm` +
+   * `pending_shielded_nullifiers`). Without this, the scan window would keep returning
+   * only stale rows and the block producer would see an empty `pending.masp_hex` forever.
+   * Rows whose rejection is transient (`reserved by a pending transaction` / pool
+   * underflow that a pending mint can top up) stay queued untouched.
    */
   getPendingMaspHex(nowSec?: number, limit = MAX_MASP_PROOFS_PER_BLOCK): string[] {
     const now = nowSec ?? this.nowSec();
@@ -6022,10 +6055,12 @@ export class ChainDO {
     const nextHeight = meta.tip_height + 1;
     if (!this.isMaspV3ActiveAt(nextHeight)) return [];
     const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
+    // The verified queue is capped at 256 rows (`submitMaspItem`) — one bounded scan
+    // walks past any stale prefix until enough includable items are found (or the queue
+    // is exhausted) while evicting hard-invalid rows on the way.
     const rows = queryAll<{ txid_hex: string; raw: unknown }>(
       this.sql,
-      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT ?1`,
-      Math.max(maxCount * 8, 16),
+      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT 256`,
     );
     const out: string[] = [];
     const chosenNfs = new Set<string>();
@@ -6033,15 +6068,23 @@ export class ChainDO {
     let chosenProofWeight = 0;
     for (const r of rows) {
       if (out.length >= maxCount) break;
+      const rowTxidHex = String(r.txid_hex).toLowerCase();
       const raw = toBytes(r.raw);
-      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) {
+        this.evictMaspPendingRow(rowTxidHex);
+        continue;
+      }
       let item: ParsedMaspItem;
       try {
         item = this.parseMaspItem(raw, { atHeight: nextHeight, now });
-      } catch {
+      } catch (err) {
+        if (!isTransientMaspPendingError(err)) this.evictMaspPendingRow(rowTxidHex);
         continue;
       }
-      if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+      if (item.txidHex !== rowTxidHex) {
+        this.evictMaspPendingRow(rowTxidHex);
+        continue;
+      }
       // Phase 14F — never offer a combination whose Groth16 proof weight exceeds the
       // block budget (e.g. CREATE has_mint=1 = 2 proofs + any other proof).
       const weight = maspItemProofWeight(item);
@@ -6053,6 +6096,7 @@ export class ChainDO {
           item.txidHex,
         )
       ) {
+        this.evictMaspPendingRow(item.txidHex);
         continue;
       }
       const { nfs, cms } = this.maspItemNullifiersAndCms(item);
@@ -6063,6 +6107,16 @@ export class ChainDO {
       out.push(toHex(raw));
     }
     return out;
+  }
+
+  /** Evict one `masp_pending` row by its stored txid hex (malformed hex ⇒ row-only delete). */
+  private evictMaspPendingRow(txidHex: string): void {
+    const hex = txidHex.toLowerCase();
+    if (isHexOfLength(hex, 32)) {
+      this.evictPendingHolder(fromHex(hex));
+    } else {
+      this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, txidHex);
+    }
   }
 
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */

@@ -338,6 +338,9 @@ export interface HomeShieldedSummary {
   legacyConfirmedLem?: bigint;
 }
 
+/** Honest live-registry state of a MASP v3 private asset. */
+export type MaspAssetLiveStatus = 'live' | 'pending' | 'created';
+
 /** One private MASP v3 asset held as shielded notes (aggregated locally from the vault). */
 export interface HomeAssetSummary {
   /** 32-byte LE Fr hex asset tag (`asset_id`). */
@@ -349,6 +352,16 @@ export interface HomeAssetSummary {
   /** Pending units in this asset. */
   pending: bigint;
   noteCount: number;
+  /** Registry state from `GET /v1/masp/assets` (Live / Pending / Created). */
+  status?: MaspAssetLiveStatus;
+  /** Optional turnstile metadata from the live registry. */
+  name?: string;
+  totalSupply?: string;
+  maxSupply?: string;
+  createdHeight?: number;
+  txid?: string | null;
+  /** True when this wallet holds the one-time creator key for the asset. */
+  hasCreatorKey?: boolean;
 }
 
 export interface HomeBalanceTile {
@@ -525,7 +538,13 @@ export function HomeScreen({
       >
         <div className="mb-2 flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-fg">{fa ? 'دارایی‌های خصوصی MASP v3' : 'Private MASP v3 assets'}</h2>
-          <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 text-[10px] text-fg3">v3 MASP</span>
+          <span className="rounded-chip border border-borderSubtle px-1.5 py-0.5 text-[10px] text-fg3">
+            {tokenAssets.length > 0
+              ? fa
+                ? `${tokenAssets.length} دارایی`
+                : `${tokenAssets.length} asset${tokenAssets.length === 1 ? '' : 's'}`
+              : 'v3 MASP'}
+          </span>
         </div>
         {tokenAssets.length === 0 ? (
           <p className="text-[11px] leading-5 text-fg3" data-testid="masp-assets-empty">
@@ -535,31 +554,96 @@ export function HomeScreen({
           </p>
         ) : (
           <ul className="space-y-1.5" data-testid="masp-assets-list">
-            {tokenAssets.map((asset) => (
-              <li
-                key={asset.assetIdHex}
-                data-testid="masp-asset-row"
-                data-asset-id={asset.assetIdHex}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-field border border-borderSubtle bg-canvas px-2.5 py-1.5"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-fg">{asset.symbol}</div>
-                  <div className="break-all font-mono text-[10px] text-fg3" dir="ltr">
-                    {asset.assetIdHex.slice(0, 16)}…{asset.assetIdHex.slice(-8)}
+            {tokenAssets.map((asset) => {
+              const assetId = asset.assetIdHex.toLowerCase();
+              const status: MaspAssetLiveStatus =
+                asset.status ??
+                (asset.noteCount > 0 || asset.spendable > 0n || asset.pending > 0n ? 'live' : 'created');
+              const badgeLabel =
+                status === 'live'
+                  ? fa
+                    ? 'زنده'
+                    : 'Live'
+                  : status === 'pending'
+                    ? fa
+                      ? 'در انتظار · منتظر بلاک بعدی'
+                      : 'Pending · awaiting next block'
+                    : fa
+                      ? 'ساخته‌شده · هنوز یادداشت ضرب‌شده‌ای ندارد'
+                      : 'Created · no minted notes yet';
+              const badgeClass =
+                status === 'live'
+                  ? 'border-success/50 bg-success/10 text-success'
+                  : status === 'pending'
+                    ? 'border-warning/50 bg-warning/10 text-warning'
+                    : 'border-borderSubtle bg-surface2 text-fg3';
+              let supplyLine: string | null = null;
+              if (asset.totalSupply !== undefined) {
+                try {
+                  const total = formatUnits(BigInt(asset.totalSupply), asset.decimals);
+                  const max = asset.maxSupply !== undefined ? formatUnits(BigInt(asset.maxSupply), asset.decimals) : null;
+                  supplyLine = max !== null ? `${total} / ${max}` : total;
+                } catch {
+                  supplyLine = null;
+                }
+              }
+              return (
+                <li
+                  key={assetId}
+                  data-testid="masp-asset-row"
+                  data-asset-id={assetId}
+                  data-status={status}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-field border border-borderSubtle bg-canvas px-2.5 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-fg">{asset.symbol}</span>
+                      <span
+                        data-testid="masp-asset-badge"
+                        data-status={status}
+                        className={cx(
+                          'inline-flex max-w-full items-center rounded-chip border px-1.5 py-0.5 text-[10px] font-semibold',
+                          badgeClass,
+                        )}
+                      >
+                        {badgeLabel}
+                      </span>
+                    </div>
+                    <bdi
+                      dir="ltr"
+                      data-testid="masp-asset-id"
+                      title={assetId}
+                      className="mt-0.5 block break-all font-mono text-[10px] text-fg3"
+                    >
+                      {assetId.slice(0, 16)}…{assetId.slice(-8)}
+                    </bdi>
+                    {supplyLine !== null ? (
+                      <div className="mt-0.5 text-[10px] text-fg3" data-testid="masp-asset-supply">
+                        {fa ? 'عرضه' : 'Supply'}{' '}
+                        <bdi dir="ltr" className="font-mono tabular-nums">
+                          {supplyLine}
+                        </bdi>
+                      </div>
+                    ) : null}
                   </div>
-                </div>
-                <div className="text-right">
-                  <div className="font-mono text-xs tabular-nums text-fg" dir="ltr" data-testid="masp-asset-spendable">
-                    {formatUnits(asset.spendable, asset.decimals)}
+                  <div className="text-right">
+                    <div className="font-mono text-xs tabular-nums text-fg" dir="ltr" data-testid="masp-asset-spendable">
+                      {formatUnits(asset.spendable, asset.decimals)}
+                    </div>
+                    <div className="text-[10px] text-fg3" data-testid="masp-asset-notes">
+                      {fa
+                        ? `${asset.noteCount} یادداشت خصوصی`
+                        : `${asset.noteCount} private note${asset.noteCount === 1 ? '' : 's'}`}
+                    </div>
+                    {asset.pending > 0n ? (
+                      <div className="text-[10px] text-warning" data-testid="masp-asset-pending-amount">
+                        {formatUnits(asset.pending, asset.decimals)} {fa ? 'در انتظار' : 'pending'}
+                      </div>
+                    ) : null}
                   </div>
-                  <div className="text-[10px] text-fg3">
-                    {fa
-                      ? `${asset.noteCount} یادداشت خصوصی`
-                      : `${asset.noteCount} private note${asset.noteCount === 1 ? '' : 's'}`}
-                  </div>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -1419,8 +1503,8 @@ export function ByocNodeSwitcher({
         label={lang === 'fa' ? 'آدرس نود BYOC' : 'BYOC node URL'}
         hint={
           lang === 'fa'
-            ? 'مثال: https://lec-node.example.workers.dev یا http://127.0.0.1:8787'
-            : 'e.g. https://lec-node.example.workers.dev or http://127.0.0.1:8787'
+            ? 'مثال: https://node.your-domain.org یا http://127.0.0.1:8787'
+            : 'e.g. https://node.your-domain.org or http://127.0.0.1:8787'
         }
         error={
           invalid
@@ -1439,7 +1523,7 @@ export function ByocNodeSwitcher({
           dir="ltr"
           spellCheck={false}
           autoComplete="off"
-          placeholder="https://lec-node.example.workers.dev"
+          placeholder="https://node.your-domain.org"
           value={value}
           onChange={(e) => onChange(e.target.value)}
           data-testid="byoc-node-url"
@@ -1616,6 +1700,7 @@ export type ShieldedSendPhase =
   | 'submitting_lecs2'
   | 'submitting_lecs3'
   | 'submitting_lecm3'
+  | 'submitting_lecma1'
   | 'done'
   | 'error'
   | 'cancelled';
@@ -1725,6 +1810,7 @@ const SHIELDED_SEND_BUSY_PHASES: readonly ShieldedSendPhase[] = [
   'submitting_lecs2',
   'submitting_lecs3',
   'submitting_lecm3',
+  'submitting_lecma1',
 ];
 
 export function isShieldedSendBusyPhase(phase: ShieldedSendPhase): boolean {
@@ -1751,6 +1837,8 @@ function shieldedStageLabel(phase: ShieldedSendPhase, fa: boolean): string {
       return fa ? 'در حال ارسال باندل LECS3 به /v1/submit…' : 'Submitting LECS3 bundle to /v1/submit…';
     case 'submitting_lecm3':
       return fa ? 'در حال ارسال باندل LECM3 به /v1/submit…' : 'Submitting LECM3 bundle to /v1/submit…';
+    case 'submitting_lecma1':
+      return fa ? 'در حال ارسال پاکت LECMA1 به /v1/submit…' : 'Submitting LECMA1 envelope to /v1/submit…';
     case 'done':
       return fa ? 'ارسال محرمانه پذیرفته شد' : 'Shielded send accepted';
     case 'cancelled':
@@ -1791,6 +1879,7 @@ export function ShieldedSendCard({
   const selected = assets.find((a) => a.assetIdHex === (f.assetIdHex ?? LEC_ASSET_ID_HEX)) ?? assets[0]!;
   const isLec = selected.assetIdHex === LEC_ASSET_ID_HEX;
   const amountLem = isLec ? parseShieldedAmountLem(f.amountText) : parseAssetUnits(f.amountText, selected.decimals);
+  const amountPositive = amountLem !== null && amountLem > 0n;
   const recipientTrim = f.recipient.trim();
   // Phase 14F (F-W-1) — accept BOTH v2 shielded address forms: static `zu21…` and one-time `zuot1…`
   // (legacy Halo2 `zut1…`/`zu1…` stay rejected here, matching the message below).
@@ -1799,14 +1888,18 @@ export function ShieldedSendCard({
   const recipientAddrLike = /^(zu21|zuot1)[a-z0-9]{20,}$/i.test(recipientTrim);
   const recipientValid = recipientAddrLike || (recipientFr !== null && recipientFr > 0n);
   const sendBusy = f.sendBusy === true || isShieldedSendBusyPhase(f.sendState.phase);
+  // A token present in the wallet (e.g. from creatorKeys) with 0 minted notes is still a
+  // real MASP v3 asset: keep it selectable and explain honestly why Send is disabled.
+  const hasNonLecAsset = assets.some((a) => a.assetIdHex !== LEC_ASSET_ID_HEX);
+  const selectedZeroToken = !isLec && selected.spendable === 0n && selected.noteCount === 0;
   const canSend =
     SHIELDED_PROVER_WASM_BUNDLED &&
     !blocked &&
     !sendBusy &&
     !!f.ownerPkHex &&
     recipientValid &&
-    amountLem !== null &&
-    selected.spendable >= amountLem;
+    amountPositive &&
+    selected.spendable >= amountLem!;
   const pkg = f.sendState.recipientPackage;
   const pkgJson = pkg ? JSON.stringify(pkg) : '';
   return (
@@ -1856,7 +1949,7 @@ export function ShieldedSendCard({
           ? 'کارمزد ۰ · باقی‌مانده به خودت برمی‌گردد · گیرنده با آدرس یک‌بارمصرف (zuot1…) یا کلید owner_pk دریافت می‌کند. اثبات واقعی Groth16 در همین مرورگر ساخته می‌شود؛ فرستنده، گیرنده، مبلغ و نوع توکن روی زنجیره پنهان است. یادداشت‌های قدیمی v1/v2 هم با شاخهٔ is_legacy خودکار خرج و به v3 ارتقا می‌یابند.'
           : 'Fee 0 · change goes back to you · the recipient receives with a one-time address (zuot1…) or their owner_pk. A real Groth16 proof is built in this browser; sender, receiver, amount and asset type stay hidden on chain. Legacy v1/v2 notes are spent through the is_legacy branch and auto-upgrade to v3.'}
       </p>
-      {assets.length > 1 ? (
+      {hasNonLecAsset || assets.length > 1 ? (
         <div className="mt-2">
           <Field label={fa ? 'دارایی' : 'Asset'}>
             <select
@@ -1865,14 +1958,25 @@ export function ShieldedSendCard({
               onChange={(e) => f.onAssetIdHex?.(e.target.value)}
               data-testid="shielded-send-asset"
             >
-              {assets.map((a) => (
-                <option key={a.assetIdHex} value={a.assetIdHex}>
-                  {a.symbol} — {formatUnitsPlain(a.spendable, a.decimals)}
-                </option>
-              ))}
+              {assets.map((a) => {
+                const zeroToken = a.assetIdHex !== LEC_ASSET_ID_HEX && a.spendable === 0n && a.noteCount === 0;
+                return (
+                  <option key={a.assetIdHex} value={a.assetIdHex}>
+                    {a.symbol} — {formatUnitsPlain(a.spendable, a.decimals)}
+                    {zeroToken ? (fa ? ' (ابتدا Mint یا دریافت کنید)' : ' (mint or receive first)') : ''}
+                  </option>
+                );
+              })}
             </select>
           </Field>
         </div>
+      ) : null}
+      {selectedZeroToken ? (
+        <p className="mt-1 text-[11px] leading-5 text-warning" data-testid="shielded-send-zero-balance-hint">
+          {fa
+            ? `${selected.symbol} هنوز یادداشت تأییدشده‌ای ندارد — ابتدا از بخش «مدیریت مالکیت» Mint کن یا انتقال دریافت کن. تا آن زمان ارسال غیرفعال است.`
+            : `${selected.symbol} has no confirmed notes yet — mint it in Owner controls or receive a transfer first. Send stays disabled at 0 balance.`}
+        </p>
       ) : null}
       <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <Field
@@ -1917,7 +2021,7 @@ export function ShieldedSendCard({
             : 'Recipient must be a zuot1…/zu2… address or a canonical owner_pk (64 hex chars).'}
         </p>
       ) : null}
-      {f.amountText.trim() && amountLem === null ? (
+      {f.amountText.trim() && !amountPositive ? (
         <p className="mt-1 text-[11px] text-danger" data-testid="shielded-send-amount-error">
           {fa
             ? `مبلغ باید عددی مثبت با حداکثر ${selected.decimals} اعشار باشد.`
@@ -1931,7 +2035,7 @@ export function ShieldedSendCard({
             : `Insufficient spendable balance (${formatUnitsPlain(selected.spendable, selected.decimals)} ${selected.symbol}).`}
         </p>
       ) : null}
-      {confirmedCount === 0 ? (
+      {confirmedCount === 0 && !selectedZeroToken ? (
         <p className="mt-1 text-[11px] text-fg3" data-testid="shielded-send-no-notes">
           {fa
             ? 'هنوز یادداشت تأییدشده‌ای نداری — از فاوست محرمانه ووچر (۱۰ LEC) بگیر و پس از استخراج بلاک «به‌روزرسانی برگه‌ها» را بزن.'

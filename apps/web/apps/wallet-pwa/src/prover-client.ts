@@ -144,7 +144,7 @@ export class ShieldedProverClient {
 
       const copy = new Uint8Array(witness);
       const req: ProverRequestMsg =
-        version === 'lecs3' || version === 'lecm3' || version === 'lecs2' || version === 'lecs1'
+        version === 'lecs3' || version === 'lecm3' || version === 'mint_note' || version === 'lecs2' || version === 'lecs1'
           ? { id, type: 'prove', version: version === 'lecs2' ? 2 : version === 'lecs1' ? 1 : 3, circuit: version, witness: copy.buffer }
           : { id, type: 'prove', version, witness: copy.buffer };
       try {
@@ -177,7 +177,7 @@ export class ShieldedProverClient {
 export interface ProveAndSubmitArgs {
   client: ShieldedProverClient;
   witness: Uint8Array;
-  /** Circuit of the witness (`1` LECW1→LECS1, `2` LECW2→LECS2, `'lecs3'` LECW3/LECW3F→LECS3, `'lecm3'` LEMW3→LECM3). */
+  /** Circuit of the witness (`1` LECW1→LECS1, `2` LECW2→LECS2, `'lecs3'` LECW3/LECW3F→LECS3, `'lecm3'` LEMW3→LECM3, `'mint_note'` generic LEMW3→264 B embedded mint bundle). */
   version?: 1 | 2 | ProverCircuit;
   /** POST the bundle to `/v1/submit` (application/lecs1 | lecs2 | lecunshield2, NO retry). */
   submit: (bundle: Uint8Array) => Promise<unknown>;
@@ -197,6 +197,7 @@ export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promi
   const isV2 = version === 2 || version === 'lecs2';
   const isV3 = version === 'lecs3';
   const isMint = version === 'lecm3';
+  const isMintNote = version === 'mint_note';
   const progress = (p: ProverProgress): void => {
     args.onProgress({ ...p, elapsedMs: now() - start });
   };
@@ -211,13 +212,15 @@ export async function proveAndSubmitShielded<T>(args: ProveAndSubmitArgs): Promi
       /* detached */
     }
   }
-  const submitting: ProverStage | ProverStageV2 = isMint
-    ? 'submitting_lecm3'
-    : isV3
-      ? 'submitting_lecs3'
-      : isV2
-        ? 'submitting_lecs2'
-        : 'submitting_lecs1';
+  const submitting: ProverStage | ProverStageV2 = isMintNote
+    ? 'submitting_lecma1'
+    : isMint
+      ? 'submitting_lecm3'
+      : isV3
+        ? 'submitting_lecs3'
+        : isV2
+          ? 'submitting_lecs2'
+          : 'submitting_lecs1';
   progress({ stage: submitting, elapsedMs: now() - start });
   const response = (await args.submit(bundle)) as T;
   return { bundle, response };

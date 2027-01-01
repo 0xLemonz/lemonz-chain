@@ -20,12 +20,9 @@ import {
   type CloudStatusResponse,
   type EdgeTelemetry,
   type Lang,
-  type PoolQuoteResponse,
-  type PoolView,
   type TipResponse,
   type TransportConfig,
 } from '@lec/core';
-import { PortalAmmSection } from './amm';
 import {
   Icon,
   LoadBadge,
@@ -99,17 +96,6 @@ export default function App() {
   const [dexState, dispatchDex] = useReducer(dexReducer, initialDexState);
   const [dexQuote, setDexQuote] = useState<DexQuote | null>(null);
   const [dexError, setDexError] = useState<{ code: string; message: string } | null>(null);
-  // Phase 10 Wave 2B — live AMM pools + quote (read-only; signing happens in Wallet).
-  const [ammPools, setAmmPools] = useState<PoolView[]>([]);
-  const [ammPoolsLoading, setAmmPoolsLoading] = useState(false);
-  const [ammPoolsError, setAmmPoolsError] = useState<string | null>(null);
-  const [ammPairId, setAmmPairId] = useState('');
-  const [ammDirection, setAmmDirection] = useState<0 | 1>(0);
-  const [ammAmount, setAmmAmount] = useState('');
-  const [ammSlippageBps, setAmmSlippageBps] = useState(50);
-  const [ammQuote, setAmmQuote] = useState<PoolQuoteResponse | null>(null);
-  const [ammQuoteLoading, setAmmQuoteLoading] = useState(false);
-  const [ammQuoteError, setAmmQuoteError] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.lang = lang === 'fa' ? 'fa' : 'en';
@@ -271,59 +257,10 @@ export default function App() {
     setByocValidating(false);
   };
 
-  const refreshAmmPools = useCallback(async () => {
-    if (transport.trustState === 'blocked') {
-      setAmmPools([]);
-      setAmmPoolsError('E-0501');
-      return;
-    }
-    setAmmPoolsLoading(true);
-    try {
-      const res = await new IndexerClient(transport).listPools({ limit: 100 });
-      const list = Array.isArray(res.pools) ? res.pools : [];
-      setAmmPools(list);
-      setAmmPoolsError(null);
-      setAmmPairId((prev) => (list.some((p) => p.pair_id === prev) ? prev : list[0]?.pair_id ?? ''));
-    } catch (e) {
-      if (isAbortError(e)) return;
-      setAmmPools([]);
-      setAmmPoolsError(fetchErrorCode(e, 'E-0404'));
-    }
-    setAmmPoolsLoading(false);
-  }, [transport]);
-
-  // Phase 14D — Shielded-Only: no public pool list (/v1/pools is 410 E-1116).
-
-  const handleAmmQuote = async () => {
-    setAmmQuoteError('E-1116');
-    setAmmQuote(null);
-    return;
-    // eslint-disable-next-line no-unreachable
-    setAmmQuote(null);
-    const poolId = ammPairId || ammPools[0]?.pair_id || '';
-    const amt = ammAmount.trim();
-    if (!/^[0-9a-f]{64}$/.test(poolId)) {
-      setAmmQuoteError('E-0404');
-      return;
-    }
-    if (!/^\d{1,17}$/.test(amt) || BigInt(amt) <= 0n) {
-      setAmmQuoteError('E-1103');
-      return;
-    }
-    setAmmQuoteLoading(true);
-    try {
-      const q = await new IndexerClient(transport).quoteSwap(poolId, ammDirection, amt);
-      setAmmQuote(q);
-    } catch (e) {
-      if (isAbortError(e)) {
-        setAmmQuoteLoading(false);
-        return;
-      }
-      setAmmQuoteError(fetchErrorCode(e, 'E-0404'));
-    }
-    setAmmQuoteLoading(false);
-  };
-
+  // Phase 14D/14H — Shielded-Only: the legacy transparent AMM pool list/quote UI is
+  // removed (`/v1/pools` + `/v1/pools/quote` answer `410 E-1116`). No dead AMM state or
+  // E-0501/E-1116 placeholder errors are kept here; the `/dex` route shows the honest
+  // `portal-shielded-only-amm-notice` + the private MASP v3 intent panel instead.
   const handleQuote = () => {
     setDexError(null);
     setDexQuote(null);
@@ -591,7 +528,7 @@ export default function App() {
             ) : null}
             {draft.mode === 'byoc' ? (
               <Field label="BYOC node URL (https)">
-                <input className={inputClass} dir="ltr" placeholder="https://lec-node.example.workers.dev" value={draft.byocNodeUrl ?? ''} onChange={(e) => setDraft({ ...draft, byocNodeUrl: e.target.value })} data-testid="portal-byoc-url" />
+                <input className={inputClass} dir="ltr" placeholder="https://node.your-domain.org" value={draft.byocNodeUrl ?? ''} onChange={(e) => setDraft({ ...draft, byocNodeUrl: e.target.value })} data-testid="portal-byoc-url" />
               </Field>
             ) : null}
             {draft.mode === 'ohttp' ? (

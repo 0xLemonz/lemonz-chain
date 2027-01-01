@@ -52,6 +52,7 @@ import {
   type Lect1PlanResult,
   type Lect1SpendableUtxo,
   type LecWasm,
+  type MaspAssetView,
   type NetworkId,
   type OnboardingAction,
   type OnboardingState,
@@ -81,7 +82,6 @@ import {
   parseWalletVaultBodyHex,
   probePrfSupport,
   recoveryWordCount,
-  requestVaultPersistence,
   retireOneTimeAddress,
   validateVaultRecord,
   type EncryptedVaultRecord,
@@ -225,10 +225,24 @@ interface SendAssetRow {
   spendable: bigint;
   pending: bigint;
   noteCount: number;
+  hasCreatorKey?: boolean;
+  status?: 'live' | 'pending' | 'created';
+  name?: string;
+  totalSupply?: string;
+  maxSupply?: string;
+  createdHeight?: number;
+  txid?: string | null;
 }
 
-/** Aggregate private MASP v3 token notes (non-LEC assets) for Home / Send. */
-function aggregateAssetsFromNotes(notes: readonly ShieldedNoteRecord[]): SendAssetRow[] {
+/**
+ * Aggregate private MASP v3 token balances (non-LEC assets) for Home / Send from local
+ * notes + encrypted `creatorKeys` + the live `/v1/masp/assets` registry metadata.
+ */
+function aggregateAssetsFromNotes(
+  notes: readonly ShieldedNoteRecord[],
+  creatorKeys: readonly CreatorKeyRecord[] = [],
+  maspAssets: readonly MaspAssetView[] = [],
+): SendAssetRow[] {
   const map = new Map<string, SendAssetRow>();
   for (const n of notes) {
     if (n.status === 'spent') continue;
@@ -257,7 +271,105 @@ function aggregateAssetsFromNotes(notes: readonly ShieldedNoteRecord[]): SendAss
     }
     map.set(key, cur);
   }
+  // Tokens created locally (LECMA1 CREATE_ASSET) live in the encrypted creatorKeys before
+  // any minted cm3 note exists — keep them visible with an honest 0 balance.
+  for (const key of creatorKeys) {
+    if (!key.asset_id_hex || key.asset_id_hex === LEC_ASSET_ID_HEX) continue;
+    const id = key.asset_id_hex.toLowerCase();
+    const existing = map.get(id);
+    if (existing) {
+      existing.hasCreatorKey = true;
+      if ((existing.symbol === 'TOKEN' || !existing.symbol) && key.symbol && key.symbol.trim().length > 0) {
+        existing.symbol = key.symbol;
+      }
+      continue;
+    }
+    const symbol = key.symbol && key.symbol.trim().length > 0 ? key.symbol : `${id.slice(0, 10)}…`;
+    map.set(id, {
+      assetIdHex: id,
+      symbol,
+      decimals: typeof key.decimals === 'number' ? key.decimals : 0,
+      spendable: 0n,
+      pending: 0n,
+      noteCount: 0,
+      hasCreatorKey: true,
+    });
+  }
+  const registry = new Map(maspAssets.map((a) => [a.asset_id.toLowerCase(), a]));
+  for (const row of map.values()) {
+    const reg = registry.get(row.assetIdHex);
+    if (!reg) continue;
+    if ((row.symbol === 'TOKEN' || !row.symbol) && reg.symbol) row.symbol = reg.symbol;
+    if (row.noteCount === 0 && row.pending === 0n && typeof reg.decimals === 'number') row.decimals = reg.decimals;
+    row.name = reg.name;
+    row.totalSupply = reg.total_supply;
+    row.maxSupply = reg.max_supply;
+    row.createdHeight = reg.created_height;
+    row.txid = reg.txid;
+  }
   return [...map.values()];
+}
+
+/**
+ * Home directory rows: local notes + creator keys + live `/v1/masp/assets` registry.
+ * Badge semantics: `live` (in registry and minted/held), `created` (in registry with 0
+ * supply and no minted notes yet), `pending` (creator key exists locally but the asset
+ * is not in the mined registry yet — awaiting the next block).
+ */
+function buildHomeAssetRows(
+  notes: readonly ShieldedNoteRecord[],
+  creatorKeys: readonly CreatorKeyRecord[],
+  maspAssets: readonly MaspAssetView[],
+  registrySynced: boolean,
+): HomeAssetSummary[] {
+  const rows = aggregateAssetsFromNotes(notes, creatorKeys, maspAssets);
+  const registry = new Map(maspAssets.map((a) => [a.asset_id.toLowerCase(), a]));
+  const seen = new Set(rows.map((r) => r.assetIdHex));
+  for (const reg of maspAssets) {
+    const id = reg.asset_id.toLowerCase();
+    if (!id || id === LEC_ASSET_ID_HEX || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      assetIdHex: id,
+      symbol: reg.symbol || `${id.slice(0, 10)}…`,
+      decimals: typeof reg.decimals === 'number' ? reg.decimals : 0,
+      spendable: 0n,
+      pending: 0n,
+      noteCount: 0,
+      name: reg.name,
+      totalSupply: reg.total_supply,
+      maxSupply: reg.max_supply,
+      createdHeight: reg.created_height,
+      txid: reg.txid,
+    });
+  }
+  return rows.map((row) => {
+    const reg = registry.get(row.assetIdHex);
+    const hasNotes = row.noteCount > 0 || row.pending > 0n;
+    let status: 'live' | 'pending' | 'created';
+    if (reg) {
+      status = hasNotes || BigInt(reg.total_supply || '0') > 0n ? 'live' : 'created';
+    } else if (registrySynced && row.hasCreatorKey && row.noteCount === 0) {
+      status = 'pending';
+    } else {
+      status = hasNotes ? 'live' : 'created';
+    }
+    return {
+      assetIdHex: row.assetIdHex,
+      symbol: row.symbol,
+      decimals: row.decimals,
+      spendable: row.spendable,
+      pending: row.pending,
+      noteCount: row.noteCount,
+      status,
+      ...(row.name !== undefined ? { name: row.name } : {}),
+      ...(row.totalSupply !== undefined ? { totalSupply: row.totalSupply } : {}),
+      ...(row.maxSupply !== undefined ? { maxSupply: row.maxSupply } : {}),
+      ...(row.createdHeight !== undefined ? { createdHeight: row.createdHeight } : {}),
+      ...(row.txid !== undefined ? { txid: row.txid } : {}),
+      ...(row.hasCreatorKey ? { hasCreatorKey: true } : {}),
+    };
+  });
 }
 
 function isLecNote(n: ShieldedNoteRecord): boolean {
@@ -265,6 +377,27 @@ function isLecNote(n: ShieldedNoteRecord): boolean {
     return assetTagOfNote(n) === 0n;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Best-effort, fire-and-forget `navigator.storage.persist()` request so mobile/Safari ITP
+ * does not evict the encrypted IndexedDB vault. Never throws and never rejects — safe in
+ * SSR, vitest/jsdom, and browsers without the Storage API.
+ */
+export function requestStoragePersistence(): void {
+  try {
+    const nav = (globalThis as { navigator?: { storage?: { persist?: () => Promise<boolean> } } }).navigator;
+    const storage = nav?.storage;
+    if (!storage || typeof storage.persist !== 'function') return;
+    const res = storage.persist();
+    if (res && typeof (res as Promise<boolean>).catch === 'function') {
+      (res as Promise<boolean>).catch(() => {
+        /* best effort — persistence is advisory */
+      });
+    }
+  } catch {
+    /* non-browser env or blocked storage — ignore */
   }
 }
 
@@ -432,6 +565,12 @@ export default function App() {
   creatorKeysRef.current = creatorKeys;
   // Phase 14D — MASP v3 params, selected send asset, voucher faucet state.
   const [v3Params, setV3Params] = useState<ShieldedV3ParamsResponse | null>(null);
+  // Phase 15 Package B — live `/v1/masp/assets` registry (fail-soft; Home still works offline).
+  const [maspAssets, setMaspAssets] = useState<MaspAssetView[]>([]);
+  const [maspAssetsSynced, setMaspAssetsSynced] = useState(false);
+  const maspAssetsSeqRef = useRef(0);
+  const maspAssetsRef = useRef<MaspAssetView[]>([]);
+  maspAssetsRef.current = maspAssets;
   const [sendAssetIdHex, setSendAssetIdHex] = useState<string>(LEC_ASSET_ID_HEX);
   const [voucherFaucetState, setVoucherFaucetState] = useState<VoucherFaucetUiState>({ phase: 'idle' });
   const [voucherFaucetBusy, setVoucherFaucetBusy] = useState(false);
@@ -579,6 +718,25 @@ export default function App() {
 
   // Phase 14D — no public account / public faucet polling: the chain is Shielded-Only.
 
+  /**
+   * Phase 15 Package B — fail-soft `GET /v1/masp/assets` fetch. Offline / rate-limited
+   * (429) / 5xx never breaks Home: the last known registry is kept and local rows stay
+   * visible with honest local badges instead of a fabricated "Pending" claim.
+   */
+  const refreshMaspAssets = async (): Promise<void> => {
+    if (transport.trustState === 'blocked') return;
+    const seq = ++maspAssetsSeqRef.current;
+    try {
+      const res = await new IndexerClient(transport).maspAssets();
+      if (maspAssetsSeqRef.current !== seq) return;
+      setMaspAssets(Array.isArray(res.assets) ? res.assets : []);
+      setMaspAssetsSynced(true);
+    } catch (e) {
+      if (maspAssetsSeqRef.current !== seq) return;
+      if (!isAbortError(e)) setMaspAssetsSynced(false);
+    }
+  };
+
   // Phase 8B Wave 5 — live Shielded pool status (`/v1/shielded/status`) + pinned params (`/v1/shielded/params`).
   const refreshShielded = async (): Promise<void> => {
     if (transport.trustState === 'blocked') {
@@ -615,6 +773,7 @@ export default function App() {
     } catch {
       setV3Params(null);
     }
+    await refreshMaspAssets();
     setShieldedLoading(false);
   };
 
@@ -893,6 +1052,7 @@ export default function App() {
       // Phase 9B — receipt at a one-time address ⇒ mark used + auto-rotate (local).
       await reconcileOneTimeOnNotes(shieldedNotesRef.current);
       setShieldedNotesSynced(true);
+      void refreshMaspAssets();
       return { ok: true, matched: sync.matched };
     } catch (e) {
       if (isAbortError(e)) return { ok: false, code: 'E-0404' };
@@ -988,7 +1148,7 @@ export default function App() {
     }
     const assetHex = (sendAssetIdHex || LEC_ASSET_ID_HEX).toLowerCase();
     const isLecAsset = assetHex === LEC_ASSET_ID_HEX;
-    const assetRows = aggregateAssetsFromNotes(shieldedNotesRef.current);
+    const assetRows = aggregateAssetsFromNotes(shieldedNotesRef.current, creatorKeysRef.current, maspAssetsRef.current);
     const selected = isLecAsset ? null : assetRows.find((a) => a.assetIdHex === assetHex) ?? null;
     const decimals = isLecAsset ? 8 : selected?.decimals ?? 0;
     const amount = isLecAsset ? parseShieldedAmountLem(shieldedSendAmount) : parseAssetUnits(shieldedSendAmount, decimals);
@@ -2044,7 +2204,7 @@ export default function App() {
       walletRef.current = account;
       const zu0 = account.zu_address(0);
       setupPublicIdentity(phrase);
-      void requestVaultPersistence();
+      requestStoragePersistence();
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
         '',
@@ -2094,7 +2254,7 @@ export default function App() {
       walletRef.current = account;
       const zu0 = account.zu_address(0);
       setupPublicIdentity(phrase);
-      void requestVaultPersistence();
+      requestStoragePersistence();
       const bodyHex = encodeWalletVaultBodyHex({ v: 2, network: networkId, history: [], phrase, addressCount: 1, shieldedNotes: [] });
       const vaultHandle = wasm.LecVault.create(
         BigInt(Math.floor(Date.now() / 1000)),
@@ -2438,7 +2598,7 @@ export default function App() {
         await store.save(record);
         setStoredRecord(record);
         setVaultPersisted(true);
-        void requestVaultPersistence();
+        requestStoragePersistence();
         return true;
       } catch {
         return false;
@@ -2493,7 +2653,7 @@ export default function App() {
       passphraseRef.current = passphrase;
       setNetworkId(net);
       setupPublicIdentity(body.phrase);
-      void requestVaultPersistence();
+      requestStoragePersistence();
       const count = Math.max(1, Math.min(64, body.addressCount || 1));
       const loadedNotes = body.shieldedNotes ?? [];
       setShieldedNotes(loadedNotes);
@@ -2585,6 +2745,8 @@ export default function App() {
     otNextIndexRef.current = 0;
     setCreatorKeys([]);
     creatorKeysRef.current = [];
+    setMaspAssets([]);
+    setMaspAssetsSynced(false);
     setVoucherFaucetState({ phase: 'idle' });
     otAutoKeyRef.current = null;
     setOneTimeMessage(null);
@@ -2631,14 +2793,18 @@ export default function App() {
     const hv = wasmVaultRef.current;
     if (!hv) return;
     setVaultErrorCode(null);
+    let failed = false;
     try {
       const err = fn(hv);
       if (err) {
         setVaultErrorCode(err);
+        failed = true;
       }
     } catch (e) {
       setVaultErrorCode(extractCode(e, 'E-0701'));
+      failed = true;
     }
+    if (!failed && hv.is_unlocked()) requestStoragePersistence();
     refreshVaultInfo();
   };
 
@@ -2843,15 +3009,13 @@ export default function App() {
     legacyConfirmedCount: legacyConfirmed.length,
     legacyConfirmedLem: legacyConfirmed.reduce((sum, n) => sum + BigInt(n.value_lem), 0n),
   };
-  const assetRows = aggregateAssetsFromNotes(shieldedNotes);
-  const homeAssets: HomeAssetSummary[] = assetRows.map((a) => ({
-    assetIdHex: a.assetIdHex,
-    symbol: a.symbol,
-    decimals: a.decimals,
-    spendable: a.spendable,
-    pending: a.pending,
-    noteCount: a.noteCount,
-  }));
+  const assetRows = aggregateAssetsFromNotes(shieldedNotes, creatorKeys, maspAssets);
+  const homeAssets: HomeAssetSummary[] = buildHomeAssetRows(
+    shieldedNotes,
+    creatorKeys,
+    maspAssets,
+    maspAssetsSynced,
+  );
   const sendAssets: ShieldedAssetOption[] = [
     {
       assetIdHex: LEC_ASSET_ID_HEX,
@@ -3176,12 +3340,14 @@ export default function App() {
           shieldedIdentity={shieldedIdentity ? { nkHex: shieldedIdentity.nkHex, ownerPkHex: shieldedIdentity.ownerPkHex } : null}
           otAddresses={otAddresses}
           creatorKeys={creatorKeys}
+          maspAssets={maspAssetsSynced ? maspAssets : undefined}
           onApplyNotes={applyShieldedNotes}
           onSaveCreatorKey={handleSaveCreatorKey}
           onFetchLeaves={fetchAllShieldedLeaves}
           onStatusRefresh={() => void refreshShielded()}
           blocked={trustState === 'blocked'}
           initialSubTab={tokenSubTab}
+          networkId={networkId}
         />
       ) : null}
 
@@ -3310,7 +3476,7 @@ export default function App() {
                   <input
                     className={inputClass}
                     dir="ltr"
-                    placeholder="https://lec-node.example.workers.dev"
+                    placeholder="https://node.your-domain.org"
                     value={draftTransport.byocNodeUrl ?? ''}
                     onChange={(e) => setDraftTransport({ ...draftTransport, byocNodeUrl: e.target.value })}
                     data-testid="byoc-url"
@@ -3323,7 +3489,7 @@ export default function App() {
                     <input
                       className={inputClass}
                       dir="ltr"
-                      placeholder="https://gw.example.workers.dev"
+                      placeholder="https://gateway.your-domain.org"
                       value={draftTransport.ohttpGateway ?? ''}
                       onChange={(e) => setDraftTransport({ ...draftTransport, ohttpGateway: e.target.value })}
                       data-testid="ohttp-gateway"
@@ -3335,7 +3501,7 @@ export default function App() {
                     <input
                       className={inputClass}
                       dir="ltr"
-                      placeholder="https://relay.example.workers.dev"
+                      placeholder="https://relay.your-domain.org"
                       value={draftTransport.ohttpRelay ?? ''}
                       onChange={(e) => setDraftTransport({ ...draftTransport, ohttpRelay: e.target.value })}
                       data-testid="ohttp-relay"

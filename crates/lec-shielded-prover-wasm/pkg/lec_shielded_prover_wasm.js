@@ -372,6 +372,25 @@ export function prove_lecs3(witness) {
 }
 
 /**
+ * Prove a generic `LEMW3` mint witness (368 B, arbitrary asset_id / pool_in /
+ * auth_digest) → canonical 264-byte embedded `LECMA1` mint bundle (real CSPRNG
+ * `MintNoteCircuit` proof, self-verified against `vk_mint_v3`).
+ * @param {Uint8Array} witness
+ * @returns {Uint8Array}
+ */
+export function prove_mint_note(witness) {
+    const ptr0 = passArray8ToWasm0(witness, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.prove_mint_note(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
  * Prove a canonical K = 2 `LECW1` witness (2,555 B) → canonical 404-byte `LECS1`
  * bundle (real CSPRNG Groth16 proof, internally self-verified).
  * @param {Uint8Array} witness_lecw1
@@ -685,6 +704,19 @@ export function verify_lecs3(bundle) {
     const ptr0 = passArray8ToWasm0(bundle, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.verify_lecs3(ptr0, len0);
+    return ret !== 0;
+}
+
+/**
+ * Local self-check of a 264-byte embedded `LECMA1` mint bundle against the embedded
+ * pinned `vk_mint_v3` (strict parse + 6 public inputs + Groth16 pairing check).
+ * @param {Uint8Array} bundle
+ * @returns {boolean}
+ */
+export function verify_mint_note(bundle) {
+    const ptr0 = passArray8ToWasm0(bundle, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.verify_mint_note(ptr0, len0);
     return ret !== 0;
 }
 

@@ -36,9 +36,9 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     const wasmSize = statSync(wasmPath).size;
     const pkSize = statSync(pkPath).size;
     expect(wasmSize).toBe(PROVER_WASM_BYTES);
-    expect(wasmSize).toBe(1_424_691);
+    expect(wasmSize).toBe(1_435_327);
     expect(sha256File(wasmPath)).toBe(PROVER_WASM_SHA256_PIN);
-    expect(PROVER_WASM_SHA256_PIN).toBe('a95c6c48a519d25cee8b6c29ee43f0d4a32783dabd45fe7d2fb9f4efc569f04f');
+    expect(PROVER_WASM_SHA256_PIN).toBe('f80a9003dd8f841e97bd3a1b09f71a3430559717c8dab5be73e949595235cbc7');
     expect(wasmSize).toBeLessThan(MAX_CF_PAGES_ASSET_BYTES);
     expect(pkSize).toBe(PK2_COMPRESSED_BYTES);
     expect(pkSize).toBe(7_496_816);
@@ -73,6 +73,8 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
       'prover_version_v2',
       'prove_lecs3',
       'prove_lecm3',
+      'prove_mint_note',
+      'verify_mint_note',
       'verify_lecs3',
       'verify_lecm3',
       'prover_init_pk_v3',

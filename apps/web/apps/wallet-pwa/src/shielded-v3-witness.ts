@@ -8,7 +8,9 @@
  *             receiver, amount AND asset type; spends either a v3 `cm3` note or a
  *             legacy v1/v2 LEC note via the circuit's `is_legacy` branch;
  *  - `LECW3F` (2,859 B) 5 LEC fee-burn for `LECMA1 CREATE_ASSET`;
- *  - `LEMW3`  (368 B)   faucet voucher mint (`POST /v1/faucet/voucher` → `LECM3`).
+ *  - `LEMW3`  (368 B)   faucet voucher mint (`POST /v1/faucet/voucher` → `LECM3`) or
+ *                       generic private-token mint (`LECMA1 MINT` / `CREATE has_mint`
+ *                       → 264 B embedded `MintNoteCircuit` bundle via `prove_mint_note`).
  *
  * Every builder fails closed: confirmed note + canonical leaf list + rebuilt
  * depth-32 root must match the chain `note_root` before any proof is attempted.
@@ -30,8 +32,12 @@ import {
   encodeLecma1Envelope,
   lecma1SigningDigest,
   encodeLecma1SimpleBody,
+  encodeLecma1MintBody,
+  lecma1MintBodyDigest,
+  computeMintExtV3,
   diversifierToFrHex,
   LECMA1_OP_CREATE_ASSET,
+  LECMA1_OP_MINT,
   LECMA1_OP_RENOUNCE_MINT,
   LECMA1_OP_TRANSFER_OWNER,
   assetIdFromTag,
@@ -516,8 +522,9 @@ export interface CreateAssetFeePlanArgs {
 
 /**
  * Assemble the `LECW3F` fee-burn witness + `LECMA1 CREATE_ASSET` body fields
- * (has_mint = 0 — `initial_supply = 0`, fully supported; `has_mint = 1` needs the
- * generic `MintNoteCircuit` bundle verifier which is `501` on the live edge).
+ * (has_mint = 0 — `initial_supply = 0`, fully supported; private tokens are minted
+ * afterwards in Owner controls through `LECMA1 MINT` + `prove_mint_note`, which is
+ * live and verified on chain).
  */
 export function buildLecma1CreateFeeWitness(args: CreateAssetFeePlanArgs): Lecma1CreateResult {
   const nameBytes = new TextEncoder().encode(args.name);
@@ -729,6 +736,175 @@ export async function encodeSignedLecma1OwnerOp(args: {
     genesisHash,
     networkId: 0x54,
     expiryHeight: 0n,
+    body,
+    signature: sig,
+  });
+}
+
+
+// ───────────────────────────── Generic LECMA1 MINT (MintNoteCircuit) ─────────────────────────────
+
+export interface BuildLecma1MintWitnessArgs {
+  /** 32-byte LE canonical Fr asset id (non-zero). */
+  assetIdHex: string;
+  /** Whole minted amount in base token units (`0 < amount <= u64`). */
+  amount: bigint;
+  /** Recipient owner_pk (32-byte LE canonical Fr; static `zu21…` or one-time `zuot1…` pk_d). */
+  recipientOwnerPkHex: string;
+  /** Chain id string (hashed with `LEC_CHAIN_ID_V1\0` into `chain_id_hash`). */
+  chainId: string;
+  /** Chain genesis hash (32-byte hex). */
+  genesisHashHex: string;
+  assetSymbol?: string;
+  assetDecimals?: number;
+  /** LECMA1 envelope expiry height (`0` = none). Must match the signed envelope. */
+  expiryHeight?: bigint;
+  nowSec?: number;
+}
+
+export interface Lecma1MintResult {
+  /** Exact 368 B `LEMW3` mint witness for `prove_mint_note` (wipe after proving). */
+  witness: Uint8Array;
+  assetIdHex: string;
+  assetTag: bigint;
+  amount: bigint;
+  /** Public `ext_mint(genesis, mint_body_digest, asset_id, amount)` (< 2^253). */
+  extDataHash: bigint;
+  /** Unsigned body digest mixed into `ext_mint`. */
+  mintBodyDigest: Uint8Array;
+  expiryHeight: bigint;
+  networkId: number;
+  chainIdHashHex: string;
+  genesisHashHex: string;
+  /** Pending `cm3` note (output 0) to pre-save in the encrypted vault BEFORE `POST /v1/submit`. */
+  note: ShieldedNoteRecord;
+}
+
+/**
+ * Build the generic `LEMW3` witness + pending minted `cm3` note for `LECMA1 MINT`
+ * (op 2). Output 0 carries the full `amount` to `recipientOwnerPkHex`; output 1 is a
+ * 0-value padding output required by the two-output `MintNoteCircuit`. Minted notes
+ * carry `rho_out = 0`, so the stored note uses `rho_hex = 0`.
+ *
+ * `ext_data_hash = ext_mint(genesis_hash, mint_body_digest, asset_id, amount)` — the
+ * exact binding `checkLecma1MintPolicy` recomputes on the cloud.
+ */
+export function buildLecma1MintWitness(args: BuildLecma1MintWitnessArgs): Lecma1MintResult {
+  if (args.amount <= 0n || args.amount > 0xffffffffffffffffn) {
+    throw new ShieldedV3WitnessError('E-1103', 'mint amount must be a positive u64');
+  }
+  const assetId = hexToBytesV3(args.assetIdHex, 32, 'asset_id');
+  const assetTag = frBytes(args.assetIdHex, 'asset_id').value;
+  if (assetTag === 0n) {
+    throw new ShieldedV3WitnessError('E-1121', 'asset_id must not be zero (reserved for native LEC)');
+  }
+  const recipientPk = frBytes(args.recipientOwnerPkHex, 'recipient owner_pk').value;
+  if (recipientPk === 0n) {
+    throw new ShieldedV3WitnessError('E-1103', 'recipient owner_pk must not be zero');
+  }
+  const genesisHash = hexToBytesV3(args.genesisHashHex, 32, 'genesis_hash');
+  const chainIdHash = chainIdHashOfV3(args.chainId);
+  const networkId = 0x54;
+  const expiryHeight = args.expiryHeight ?? 0n;
+  const mintBodyDigest = lecma1MintBodyDigest({
+    chainIdHash,
+    genesisHash,
+    networkId,
+    expiryHeight,
+    assetId,
+    amount: args.amount,
+  });
+  const extDataHash = computeMintExtV3(genesisHash, mintBodyDigest, assetId, args.amount);
+  const rcm0Hex = randomFrHex();
+  const rcm1Hex = randomFrHex();
+  const rcm0 = leHexToFrCanonical(rcm0Hex)!;
+  const rcm1 = leHexToFrCanonical(rcm1Hex)!;
+  // Minted notes always have rho = 0; cm3 = P(0x11, [asset_tag, value, owner_pk, 0, rcm]).
+  const cm0 = hashCm3(assetTag, args.amount, recipientPk, 0n, rcm0);
+  hashCm3(assetTag, 0n, recipientPk, 0n, rcm1);
+  const witness = encodeLemw3({
+    poolIn: args.amount,
+    assetId,
+    genesisHash,
+    authDigest: mintBodyDigest,
+    nonce: 0n,
+    expiryHeight,
+    faucetPk: new Uint8Array(32),
+    voucherSig: new Uint8Array(64),
+    outputs: [
+      { value: args.amount, ownerPk: recipientPk, rcm: rcm0 },
+      { value: 0n, ownerPk: recipientPk, rcm: rcm1 },
+    ],
+  });
+  const nowSec = args.nowSec ?? Math.floor(Date.now() / 1000);
+  const note = makeNote({
+    cm: cm0,
+    value: args.amount,
+    rhoHex: ZERO_HEX,
+    rcmHex: rcm0Hex,
+    ownerPkHex: frToLeHex(recipientPk),
+    assetTag,
+    source: 'mint_v3',
+    nowSec,
+    assetSymbol: args.assetSymbol,
+    assetDecimals: args.assetDecimals,
+  });
+  return {
+    witness,
+    assetIdHex: frToLeHex(assetTag),
+    assetTag,
+    amount: args.amount,
+    extDataHash,
+    mintBodyDigest,
+    expiryHeight,
+    networkId,
+    chainIdHashHex: bytesToHex(chainIdHash),
+    genesisHashHex: args.genesisHashHex.toLowerCase(),
+    note,
+  };
+}
+
+export interface Lecma1MintTxArgs {
+  assetIdHex: string;
+  amount: bigint;
+  mintBundle: Uint8Array;
+  chainId: string;
+  genesisHashHex: string;
+  expiryHeight?: bigint;
+  sign: (digest: Uint8Array) => Promise<Uint8Array>;
+}
+
+/** Encode + sign the final `LECMA1 MINT` (op 2) envelope. */
+export async function encodeSignedLecma1Mint(args: Lecma1MintTxArgs): Promise<Uint8Array> {
+  if (args.amount <= 0n || args.amount > 0xffffffffffffffffn) {
+    throw new ShieldedV3WitnessError('E-1103', 'mint amount must be a positive u64');
+  }
+  const assetId = hexToBytesV3(args.assetIdHex, 32, 'asset_id');
+  const body = encodeLecma1MintBody({ assetId, amount: args.amount, mintBundle: args.mintBundle });
+  const chainIdHash = chainIdHashOfV3(args.chainId);
+  const genesisHash = hexToBytesV3(args.genesisHashHex, 32, 'genesis_hash');
+  const expiryHeight = args.expiryHeight ?? 0n;
+  const unsigned = encodeLecma1Envelope({
+    op: LECMA1_OP_MINT,
+    chainIdHash,
+    genesisHash,
+    networkId: 0x54,
+    expiryHeight,
+    body,
+    signature: new Uint8Array(64),
+  });
+  const canonical = unsigned.slice(0, unsigned.length - 68);
+  const digest = lecma1SigningDigest(LECMA1_OP_MINT, canonical);
+  const sig = await args.sign(digest);
+  if (!(sig instanceof Uint8Array) || sig.length !== 64) {
+    throw new ShieldedV3WitnessError('E-1103', 'Ed25519 signature must be 64 B');
+  }
+  return encodeLecma1Envelope({
+    op: LECMA1_OP_MINT,
+    chainIdHash,
+    genesisHash,
+    networkId: 0x54,
+    expiryHeight,
     body,
     signature: sig,
   });

@@ -113,6 +113,13 @@ export function prove_lecs2(witness: Uint8Array): Uint8Array;
 export function prove_lecs3(witness: Uint8Array): Uint8Array;
 
 /**
+ * Prove a generic `LEMW3` mint witness (368 B, arbitrary asset_id / pool_in /
+ * auth_digest) → canonical 264-byte embedded `LECMA1` mint bundle (real CSPRNG
+ * `MintNoteCircuit` proof, self-verified against `vk_mint_v3`).
+ */
+export function prove_mint_note(witness: Uint8Array): Uint8Array;
+
+/**
  * Prove a canonical K = 2 `LECW1` witness (2,555 B) → canonical 404-byte `LECS1`
  * bundle (real CSPRNG Groth16 proof, internally self-verified).
  */
@@ -216,6 +223,12 @@ export function verify_lecs2(bundle: Uint8Array): boolean;
 export function verify_lecs3(bundle: Uint8Array): boolean;
 
 /**
+ * Local self-check of a 264-byte embedded `LECMA1` mint bundle against the embedded
+ * pinned `vk_mint_v3` (strict parse + 6 public inputs + Groth16 pairing check).
+ */
+export function verify_mint_note(bundle: Uint8Array): boolean;
+
+/**
  * Hash the embedded `vk2_shielded.bin` and compare with the pinned SHA-256.
  */
 export function verify_vk_pin(): void;
@@ -270,6 +283,7 @@ export interface InitOutput {
     readonly prove_lecs1: (a: number, b: number) => [number, number, number, number];
     readonly prove_lecs2: (a: number, b: number) => [number, number, number, number];
     readonly prove_lecs3: (a: number, b: number) => [number, number, number, number];
+    readonly prove_mint_note: (a: number, b: number) => [number, number, number, number];
     readonly prover_drop_pk: (a: number) => void;
     readonly prover_drop_pk_v2: (a: number) => void;
     readonly prover_drop_pk_v3: (a: number) => void;
@@ -287,6 +301,7 @@ export interface InitOutput {
     readonly verify_lecs1: (a: number, b: number) => number;
     readonly verify_lecs2: (a: number, b: number) => number;
     readonly verify_lecs3: (a: number, b: number) => number;
+    readonly verify_mint_note: (a: number, b: number) => number;
     readonly verify_vk_pin: () => [number, number];
     readonly verify_vk_pin_v2: () => [number, number];
     readonly verify_vk_pin_v3: (a: number) => [number, number];

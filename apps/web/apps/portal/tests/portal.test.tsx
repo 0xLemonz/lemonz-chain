@@ -140,6 +140,13 @@ describe('Portal sections', () => {
     expect(html).toContain('Ed25519');
     expect(html).toContain('Sigstore/SLSA');
     expect(html).toContain('no hashing/PoW solver');
+    // Phase 14H audit — honest single-party testnet badge near the download area.
+    expect(html).toContain('data-testid="downloads-testnet-badge"');
+    expect(html).toContain('Testnet — single-party setup');
+    expect(html).toContain('do not use real funds');
+    const faDownloads = renderToStaticMarkup(<DownloadsSection lang="fa" />);
+    expect(faDownloads).toContain('data-testid="downloads-testnet-badge"');
+    expect(faDownloads).toContain('Testnet — single-party setup');
     // P0-2: no fake /downloads/*.apk links (which used to return 200 SPA HTML); honest pending card.
     expect(html).toContain('data-testid="downloads-not-published"');
     expect(html).toContain('https://github.com/0xLemonz/lemonz-chain/releases');

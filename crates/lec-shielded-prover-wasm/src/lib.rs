@@ -55,6 +55,7 @@ pub mod error;
 pub mod keys;
 pub mod lecm3;
 pub mod lecs1;
+pub mod mint_note;
 pub mod lecs2;
 pub mod lecs3;
 pub mod pk_store;
@@ -101,6 +102,10 @@ pub use witness_v2::{
     encode_lecw2_k2, parse_lecw2_k2, wipe_action_witness_v2, ParsedWitnessV2,
     LECW2_ACTION_BYTES, LECW2_HEADER_BYTES, LECW2_K2_BYTES, LECW2_KIND_K2, LECW2_MAGIC,
     LECW2_VERSION,
+};
+pub use mint_note::{
+    encode_mint_note, parse_mint_note, verify_mint_note, verify_mint_note_result, ParsedMintNote,
+    LECS3_MAX_SUPPLY_LEM, MINT_NOTE_BYTES,
 };
 pub use lecm3::{
     check_lecm3_faucet_policy, compute_lecm3_txid, decode_genesis_hash_hex, encode_lecm3, parse_lecm3,
@@ -612,6 +617,112 @@ pub fn prove_lecm3(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
             "E-1113",
             "PROOF_INVALID",
             "generated LECM3 bundle failed the local self-check against the pinned vk_mint_v3",
+        ));
+    }
+    Ok(bundle)
+}
+
+/// **Prove a generic `MintNoteCircuit` mint witness** (`LEMW3` 368 B, any canonical
+/// `asset_id` — including private tokens — any `pool_in > 0`, arbitrary
+/// `auth_digest`) into a **canonical 264-byte embedded `LECMA1` mint bundle**
+/// (`pool_in | proof | cm_out_0 | cm_out_1 | asset_id | ext_data_hash`), using the
+/// **same pinned** `pk_mint_v3_compressed.bin` (`c1544699…`) / `vk_mint_v3`
+/// (`66cb9bee…b30f`) as the faucet `prove_lecm3` path.
+///
+/// Unlike [`prove_lecm3`] (faucet voucher policy only: `asset_id == 0^32`,
+/// `pool_in == 1,000,000,000`), this proves arbitrary token mints: the public
+/// `ext_data_hash` is `ext_mint(genesis_hash, auth_digest, asset_id, pool_in)`.
+/// Every private output witness is wiped right after proving, and the generated
+/// bundle is self-verified against the embedded `vk_mint_v3` before returning.
+///
+/// Errors: `E-1109 PK_NOT_INITIALIZED / VK_PIN_MISMATCH`, `E-1113 WITNESS_INVALID /
+/// VALUE_BALANCE / UNSATISFIABLE / RNG_UNAVAILABLE / PROOF_INVALID`.
+pub fn prove_mint_note(witness: &[u8]) -> Result<Vec<u8>, ProverError> {
+    pk_store_v3::verify_vk_pin_v3(pk_store_v3::SLOT_MINT)?;
+    preflight_csprng()?;
+
+    let mut raw = witness.to_vec();
+    let parsed_result = parse_lemw3(&raw);
+    raw.zeroize();
+    let mut parsed = parsed_result
+        .map_err(|e| ProverError::new("E-1113", e.kind, e.detail))?;
+
+    let pool_in = parsed.pool_in;
+    let asset_id = parsed.asset_id;
+    let asset_tag = parsed.asset_tag;
+    let ext = compute_mint_ext_hash_v3(
+        &parsed.genesis_hash,
+        &parsed.auth_digest,
+        &parsed.asset_id,
+        parsed.pool_in,
+    );
+    let outputs = parsed.outputs.clone();
+    parsed.wipe();
+
+    let mut circuit = MintNoteCircuit::new(
+        domain_id_mint(),
+        asset_tag,
+        Fr::from(pool_in),
+        ext,
+        asset_tag,
+        outputs,
+    );
+
+    let mut rng = OsCsprng;
+    let proof = pk_store_v3::with_pk_v3(pk_store_v3::SLOT_MINT, |pk| {
+        prove_mint_v3(pk, &circuit, &mut rng).map_err(|e| match e {
+            ProveError::Unsatisfiable => ProverError::new(
+                "E-1113",
+                "UNSATISFIABLE",
+                "witness does not satisfy MintNoteCircuit (constraint check failed)",
+            ),
+            ProveError::Synthesis(s) => {
+                ProverError::new("E-1113", "UNSATISFIABLE", format!("witness synthesis failed: {s}"))
+            }
+        })
+    })?;
+    let public_inputs = circuit.public_inputs();
+    if public_inputs.len() != 6 {
+        return Err(ProverError::new(
+            "E-1113",
+            "UNSATISFIABLE",
+            format!(
+                "MintNoteCircuit produced {} public inputs, expected 6",
+                public_inputs.len()
+            ),
+        ));
+    }
+    let cm_out_0 = circuit.cm_out[0];
+    let cm_out_1 = circuit.cm_out[1];
+    for out in circuit.outputs.iter_mut() {
+        wipe_fr_v3(&mut out.value);
+        wipe_fr_v3(&mut out.owner_pk);
+        wipe_fr_v3(&mut out.rcm);
+    }
+
+    let mut proof_bytes = serialize_proof(&proof);
+    if proof_bytes.len() != 128 {
+        return Err(ProverError::new(
+            "E-1113",
+            "UNSATISFIABLE",
+            format!("proof serialized to {} B, expected 128 B", proof_bytes.len()),
+        ));
+    }
+    let bundle_result = mint_note::encode_mint_note(
+        pool_in,
+        &proof_bytes,
+        &cm_out_0,
+        &cm_out_1,
+        &asset_id,
+        &ext,
+    );
+    proof_bytes.zeroize();
+    let bundle = bundle_result?;
+    if !mint_note::verify_mint_note(&bundle) {
+        return Err(ProverError::new(
+            "E-1113",
+            "PROOF_INVALID",
+            "generated embedded mint bundle failed the local self-check against the pinned vk_mint_v3",
         ));
     }
     Ok(bundle)

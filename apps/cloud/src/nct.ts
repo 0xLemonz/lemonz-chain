@@ -271,15 +271,19 @@ export const NCT_SCHEMA_STATEMENTS: readonly string[] = [
     tree_size INTEGER NOT NULL
   ) WITHOUT ROWID`,
   // Phase 8B Wave 7C-3 — every appended BN254 note commitment (leaf cell) with its
-  // provenance (`mint` = client-blind shielded faucet mint record, `shielded_tx` =
-  // `LECS1` bundle `cm_out`, `shield` = Phase 9 `LECT1 kind=3` deposit). Rolled back
+  // provenance. Phase 14C extended the CHECK vocabulary to all MASP v3 sources
+  // (`masp_tx` = LECS3 outputs, `mint_v3` = LECM3 faucet / LECMA1 mint outputs,
+  // `swap_lp` / `coinbase_shielded` reserved) so a brand-new DB created purely from
+  // this base DDL accepts the same values as `migrateNctLeavesForMasp()`. Legacy
+  // sources: `mint` = client-blind shielded faucet mint record, `shielded_tx` =
+  // `LECS1` bundle `cm_out`, `shield` = Phase 9 `LECT1 kind=3` deposit. Rolled back
   // with the NCT on reorg (`height > forkHeight`). `UNIQUE(cm)` (nct_leaves_cm_unique)
   // closes Faerie-Gold: one commitment can only ever occupy one leaf position.
   `CREATE TABLE IF NOT EXISTS nct_leaves (
     leaf_index INTEGER PRIMARY KEY,
     cm BLOB NOT NULL CHECK(length(cm) = 32),
     height INTEGER NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield')),
+    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield','masp_tx','mint_v3','swap_lp','coinbase_shielded')),
     txid BLOB NOT NULL CHECK(length(txid) = 32)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`,

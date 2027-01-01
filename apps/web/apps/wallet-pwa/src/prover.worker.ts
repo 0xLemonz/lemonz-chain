@@ -34,6 +34,7 @@ import {
   LECS2_K2_BUNDLE_BYTES,
   LECM3_BUNDLE_BYTES,
   LECS3_K2_BUNDLE_BYTES,
+  MINT_NOTE_BUNDLE_BYTES,
   LEMW3_WITNESS_BYTES,
   PK2_CACHE_NAME,
   PK2_CACHE_URL,
@@ -399,7 +400,7 @@ const V3_SLOT_CFG: readonly V3SlotCfg[] = [
 ];
 
 function v3SlotOf(circuit: ProverCircuit): number | null {
-  if (circuit === 'lecm3') return 1;
+  if (circuit === 'lecm3' || circuit === 'mint_note') return 1;
   if (circuit === 'lecs3') return 0;
   return null;
 }
@@ -558,6 +559,19 @@ async function handleProve(msg: ProverRequestMsg): Promise<void> {
       emit('proving_groth16');
       bundle = mod.prove_lecm3(witnessView);
       expectedBundleBytes = LECM3_BUNDLE_BYTES;
+    } else if (circuit === 'mint_note') {
+      if (typeof mod.prove_mint_note !== 'function') {
+        throw new ProverError('E-1109', 'PROVER_MINT_NOTE_UNAVAILABLE: this prover wasm has no prove_mint_note export');
+      }
+      if (witnessView.length !== LEMW3_WITNESS_BYTES) {
+        throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LEMW3_WITNESS_BYTES} B LEMW3, got ${witnessView.length} B`);
+      }
+      if (String.fromCharCode(...witnessView.subarray(0, 5)) !== 'LEMW3') {
+        throw new ProverError('E-1113', 'WITNESS_INVALID: bad LEMW3 magic');
+      }
+      emit('proving_groth16');
+      bundle = mod.prove_mint_note(witnessView);
+      expectedBundleBytes = MINT_NOTE_BUNDLE_BYTES;
     } else if (circuit === 'lecs2') {
       if (witnessView.length !== LECW2_K2_WITNESS_BYTES) {
         throw new ProverError('E-1113', `WITNESS_INVALID: expected ${LECW2_K2_WITNESS_BYTES} B, got ${witnessView.length} B`);

@@ -31,6 +31,7 @@ export const LECM3_BYTES = 388;
 export const LECS3_MAX_BUNDLE_BYTES = 512;
 export const LECM3_MAX_BUNDLE_BYTES = 512;
 export const LECMA1_MAX_BYTES = 4096;
+export const LECMA1_EMBEDDED_MINT_BYTES = 264;
 
 export const LECW3_MAGIC = 'LECW3';
 export const LECW3F_MAGIC = 'LECW3F';
@@ -448,6 +449,130 @@ export function lecma1SigningDigest(op: number, canonicalBytes: Uint8Array): Uin
   const domain = LECMA1_OP_DOMAIN[op];
   if (!domain) throw new ShieldedV3Error('E-1103', `unknown LECMA1 op ${op}`);
   return sha256(concatBytes([ascii(domain), canonicalBytes]));
+}
+
+// ───────────────────────────── embedded mint bundle (264 B) + LECMA1 MINT ─────────────────────────────
+
+/**
+ * `mint_body_digest = SHA-256("LEC_MASP_MINT_BODY_V3\0" ‖ chain_id_hash[8] ‖
+ * genesis_hash[32] ‖ network_id ‖ u64le(expiry) ‖ asset_id[32] ‖ u64le(amount))` — the
+ * `auth_digest` mixed into `ext_mint` for a `LECMA1 MINT` (op 2) bundle.
+ * Bit-for-bit identical to `lecma1MintBodyDigest` in `apps/cloud/src/shielded-v3.ts`.
+ */
+export function lecma1MintBodyDigest(args: {
+  chainIdHash: Uint8Array;
+  genesisHash: Uint8Array;
+  networkId: number;
+  expiryHeight: bigint;
+  assetId: Uint8Array;
+  amount: bigint;
+}): Uint8Array {
+  if (args.chainIdHash.length !== 8) throw new ShieldedV3Error('E-1103', 'chain_id_hash must be 8 B');
+  if (args.genesisHash.length !== 32) throw new ShieldedV3Error('E-1103', 'genesis_hash must be 32 B');
+  if (args.assetId.length !== 32) throw new ShieldedV3Error('E-1103', 'asset_id must be 32 B');
+  return sha256(
+    concatBytes([
+      ascii('LEC_MASP_MINT_BODY_V3\0'),
+      args.chainIdHash,
+      args.genesisHash,
+      Uint8Array.of(args.networkId & 0xff),
+      u64le(args.expiryHeight),
+      args.assetId,
+      u64le(args.amount),
+    ]),
+  );
+}
+
+/** Encode a `LECMA1 MINT` (op 2) op body: `asset_id[32] | amount u64le | mint_len u32le (= 264) | mint_bundle[264]`. */
+export function encodeLecma1MintBody(args: {
+  assetId: Uint8Array;
+  amount: bigint;
+  mintBundle: Uint8Array;
+}): Uint8Array {
+  if (args.assetId.length !== 32) throw new ShieldedV3Error('E-1103', 'asset_id must be 32 B');
+  if (args.mintBundle.length !== LECMA1_EMBEDDED_MINT_BYTES) {
+    throw new ShieldedV3Error(
+      'E-1103',
+      `mint_bundle must be ${LECMA1_EMBEDDED_MINT_BYTES} B, got ${args.mintBundle.length} B`,
+    );
+  }
+  const len = new Uint8Array(4);
+  writeU32LE(len, 0, args.mintBundle.length);
+  return concatBytes([args.assetId, u64le(args.amount), len, args.mintBundle]);
+}
+
+/**
+ * Encode a canonical 264-byte embedded `MintNoteCircuit` bundle inside `LECMA1`:
+ * `pool_in u64le(8) | proof(128) | cm_out_0[32] | cm_out_1[32] | asset_id[32] |
+ * ext_data_hash[32]`. Bit-for-bit identical to `encodeMintNoteBundle` in
+ * `apps/cloud/src/shielded-v3.ts`.
+ */
+export function encodeMintNoteBundle(args: {
+  poolIn: bigint;
+  proof: Uint8Array;
+  cmOut: readonly [Uint8Array, Uint8Array];
+  assetId: Uint8Array;
+  extDataHash: bigint | Uint8Array;
+}): Uint8Array {
+  if (args.proof.length !== 128) throw new ShieldedV3Error('E-1103', 'proof must be 128 B');
+  if (args.cmOut[0].length !== 32 || args.cmOut[1].length !== 32) {
+    throw new ShieldedV3Error('E-1103', 'cm_out must be 32 B');
+  }
+  if (args.assetId.length !== 32) throw new ShieldedV3Error('E-1103', 'asset_id must be 32 B');
+  if (args.poolIn <= 0n || args.poolIn > 0xffffffffffffffffn) {
+    throw new ShieldedV3Error('E-1103', 'pool_in must be a positive u64');
+  }
+  const ext = typeof args.extDataHash === 'bigint' ? frToLe32(args.extDataHash) : args.extDataHash.slice();
+  if (ext.length !== 32) throw new ShieldedV3Error('E-1103', 'ext_data_hash must be 32 B');
+  const out = new Uint8Array(LECMA1_EMBEDDED_MINT_BYTES);
+  writeU64LE(out, 0, args.poolIn);
+  out.set(args.proof, 8);
+  out.set(args.cmOut[0], 136);
+  out.set(args.cmOut[1], 168);
+  out.set(args.assetId, 200);
+  out.set(ext, 232);
+  return out;
+}
+
+export interface ParsedMintNoteHead {
+  poolIn: bigint;
+  proof: Uint8Array;
+  cmOut: [Uint8Array, Uint8Array];
+  assetId: Uint8Array;
+  extDataHash: Uint8Array;
+}
+
+/** Strict header parse of a 264-byte embedded mint bundle (mirrors `parseMintNoteBundle`). */
+export function parseMintNoteHead(bytes: Uint8Array): ParsedMintNoteHead {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== LECMA1_EMBEDDED_MINT_BYTES) {
+    throw new ShieldedV3Error(
+      'E-1103',
+      `embedded mint bundle must be exactly ${LECMA1_EMBEDDED_MINT_BYTES} B`,
+    );
+  }
+  const poolIn = readU64LE(bytes, 0);
+  if (poolIn <= 0n || poolIn > LECS3_MAX_SUPPLY_LEM) {
+    throw new ShieldedV3Error('E-1103', 'embedded mint pool_in out of range');
+  }
+  const cm0 = bytes.slice(136, 168);
+  const cm1 = bytes.slice(168, 200);
+  const assetId = bytes.slice(200, 232);
+  const extDataHash = bytes.slice(232, 264);
+  if ((extDataHash[31]! & 0xe0) !== 0) {
+    throw new ShieldedV3Error('E-1103', 'mint ext_data_hash must be < 2^253');
+  }
+  for (const [label, word] of [['cm_out_0', cm0], ['cm_out_1', cm1], ['asset_id', assetId], ['ext_data_hash', extDataHash]] as const) {
+    if (leHexToFrCanonical(toHexLower(word)) === null) {
+      throw new ShieldedV3Error('E-1103', `mint ${label} is not a canonical BN254 Fr`);
+    }
+  }
+  return {
+    poolIn,
+    proof: bytes.slice(8, 136),
+    cmOut: [cm0, cm1],
+    assetId,
+    extDataHash,
+  };
 }
 
 // ───────────────────────────── LECW3 / LECW3F / LEMW3 witness codecs ─────────────────────────────

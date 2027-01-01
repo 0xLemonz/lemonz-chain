@@ -831,7 +831,7 @@ export default function App() {
                 <input
                   className={inputClass}
                   dir="ltr"
-                  placeholder="https://lec-node.example.workers.dev"
+                  placeholder="https://node.your-domain.org"
                   value={draft.byocNodeUrl ?? ''}
                   onChange={(e) => setDraft({ ...draft, byocNodeUrl: e.target.value })}
                   data-testid="explorer-byoc-url"
@@ -844,7 +844,7 @@ export default function App() {
                   <input
                     className={inputClass}
                     dir="ltr"
-                    placeholder="https://gw.example.workers.dev"
+                    placeholder="https://gateway.your-domain.org"
                     value={draft.ohttpGateway ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpGateway: e.target.value })}
                     data-testid="explorer-ohttp-gateway"
@@ -857,7 +857,7 @@ export default function App() {
                   <input
                     className={inputClass}
                     dir="ltr"
-                    placeholder="https://relay.example.workers.dev"
+                    placeholder="https://relay.your-domain.org"
                     value={draft.ohttpRelay ?? ''}
                     onChange={(e) => setDraft({ ...draft, ohttpRelay: e.target.value })}
                     data-testid="explorer-ohttp-relay"

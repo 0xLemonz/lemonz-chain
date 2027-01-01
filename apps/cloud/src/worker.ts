@@ -26,8 +26,10 @@
  *   Access-Control-Expose-Headers (Agent #551) · X-Robots-Tag: noindex, nofollow
  *   X-Content-Type-Options: nosniff · Referrer-Policy: no-referrer
  *   Cross-Origin-Resource-Policy: same-origin · Access-Control-Allow-Origin: * ONLY on the
- *   credential-free public read-only GET allowlist (/health, /v1/tip, /v1/status, /v1/peers);
- *   every write / faucet / tx / work route stays same-origin with zero ACAO (Wave 6 / P1-4).
+ *   credential-free public read-only GET allowlist (`PUBLIC_CORS_GET_PATHS`: /health,
+ *   /v1/tip, /v1/status, /v1/peers, /v1/shielded/status, /v1/shielded/v3/params,
+ *   /v1/masp/assets); every write / faucet / tx / work route and every retired legacy route
+ *   (/v1/tokens, /v1/pools, /v1/public/*) stays same-origin with zero ACAO (Wave 6 / P1-4).
  *
  * Sensitive query params (`viewkey`, `seed`, …) are rejected fail-closed with
  * 400 and never logged. Logs only contain method, pathname, status, duration.
@@ -1258,12 +1260,22 @@ function fromCache(hit: Response, ctx: HeaderContext, request: Request): Respons
  * verify) may read cross-origin. They carry no credentials, cookies or secrets and are
  * safe to expose with `Access-Control-Allow-Origin: *`. Write routes, faucet, tx/
  * bundle reads and miner work stay same-origin only.
+ *
+ * Phase 14H audit — explicit rule: ONLY credential-free read-only GETs on this exact
+ * list get `ACAO: *`. The three Shielded-Only public read surfaces
+ * (`/v1/shielded/status`, `/v1/shielded/v3/params`, `/v1/masp/assets`) are on it so
+ * any dapp domain can read them; retired legacy reads (`/v1/tokens`, `/v1/pools`,
+ * `/v1/public/*`, `/v1/faucet/*`) are NOT on it (they answer `410 E-1116` after
+ * `SHIELDED_ONLY_HEIGHT` and stay same-origin). No test pins `ACAO: null` on these
+ * three shielded GET routes; `worker.test.ts` pins the allowlist behavior.
  */
 export const PUBLIC_CORS_GET_PATHS: readonly string[] = [
   '/health',
   '/v1/tip',
   '/v1/status',
   '/v1/peers',
+  '/v1/shielded/status',
+  '/v1/shielded/v3/params',
   '/v1/masp/assets',
 ];
 
@@ -1503,7 +1515,8 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
 
   try {
     // CORS capability for this request: only credential-free GETs on the public
-    // read-only allowlist (/health, /v1/tip, /v1/status, /v1/peers).
+    // read-only allowlist (`PUBLIC_CORS_GET_PATHS`: /health, /v1/tip, /v1/status,
+    // /v1/peers, /v1/shielded/status, /v1/shielded/v3/params, /v1/masp/assets).
     const hasCredentials = Boolean(request.headers.get('authorization') || request.headers.get('cookie'));
     corsReadable = isPublicCorsGet(method, path) && !hasCredentials;
 
@@ -1653,7 +1666,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
     // The DO is authoritative (`/internal/cutover`): at/after `SHIELDED_ONLY_HEIGHT` every
     // legacy route answers `410 GONE` with `E-1116 SHIELDED_ONLY_CHAIN`.
     const legacyGatedGet =
-      (path === '/v1/public/account' || path === '/v1/faucet/balance') && method === 'GET';
+      (path === '/v1/public/account' || path === '/v1/faucet/balance' || path === '/v1/tokens') && method === 'GET';
     const legacyGatedPost =
       (path === '/v1/faucet' || path === '/v1/faucet/shielded') && method === 'POST';
     if (legacyGatedGet || legacyGatedPost) {

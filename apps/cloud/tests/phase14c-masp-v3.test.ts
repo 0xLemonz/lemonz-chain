@@ -23,7 +23,7 @@ import {
   type WorkerEnv,
 } from '../src/worker';
 import { ChainDO, type ChainDoEnv } from '../src/chain-do';
-import { InMemoryEdgeCache, InProcessDoNamespace, makeTestDo, type TestDo } from './helpers/node-sql';
+import { InMemoryEdgeCache, InProcessDoNamespace, makeTestDo, NodeSqlStorage, type TestDo } from './helpers/node-sql';
 import { headerForTip, mineHeader, bytes32 } from './helpers/block-builder';
 import { compileGateWasm } from './helpers/groth16-fixtures';
 import { computeBodyRootHex, encodeBlockWire, lwma1NextTarget } from '../src/light-pow';
@@ -93,7 +93,7 @@ import {
   LECT1_VERSION,
   LecError,
 } from '../src/types';
-import { countNctLeavesBySource, loadNctState, nctRootHex, recordNctLeaf } from '../src/nct';
+import { NCT_SCHEMA_STATEMENTS, countNctLeavesBySource, loadNctState, nctRootHex, recordNctLeaf } from '../src/nct';
 import { sha256, toBlob, toHex, utf8Encode, fromHex } from '../src/crypto';
 import { frToLeHex, frToLe32, le32ToFrCanonical } from '../src/poseidon-bn254';
 import { chainIdHashOf } from '../src/tokens';
@@ -1240,5 +1240,227 @@ describe('Phase 14C — SHIELDED_ONLY_HEIGHT cutover (410 E-1116) + Mahdi Q-8 pe
     expect(res.body?.voucher_sign_message).toBe(toHex(voucherSignMessageV3(vd)));
     expect(res.body?.voucher_sig).toMatch(/^[0-9a-f]{128}$/);
     expect(res.body?.faucet_pk).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+// ═════════════════════════════ 9) Phase 14H audit Package A ═════════════════════════════
+
+describe('Phase 14H audit Package A — status accuracy, MASP pending eviction, fresh-DB DDL, retired /v1/tokens', () => {
+  it('GET /v1/shielded/status reports the real finalized_height (matches /health) + active_shielded_versions / masp_circuit_version', async () => {
+    const node = await makeNode();
+    // A non-zero finalized height proves the field is read from chain_meta (not hardcoded).
+    node.doObj.replaceMeta({ ...node.doObj.readMeta(), finalized_height: 7 });
+    const health = await httpJson('GET', '/health', undefined, {}, node.env);
+    expect(health.status).toBe(200);
+    expect(health.body?.finalized_height).toBe(7);
+    const st = await httpJson('GET', '/v1/shielded/status', undefined, {}, node.env);
+    expect(st.status).toBe(200);
+    expect(st.body?.height).toBe(0);
+    expect(st.body?.finalized_height).toBe(7);
+    expect(st.body?.finalized_height).toBe(health.body?.finalized_height);
+    expect(st.body?.active_shielded_versions).toEqual([1, 2, 3]);
+    expect(st.body?.masp_circuit_version).toBe(3);
+    // Backward-compatible field stays as published.
+    expect(st.body?.shielded_circuit_version).toBe(1);
+    // CORS rule: the three Shielded-Only public read surfaces are readable cross-origin
+    // (credential-free GET) with ACAO: * — consistent with /health and /v1/masp/assets.
+    for (const p of ['/v1/shielded/status', '/v1/shielded/v3/params', '/v1/masp/assets']) {
+      const cross = await handleRequest(
+        new Request(`${ORIGIN}${p}`, { method: 'GET', headers: { Origin: 'https://lemonz-explorer-6zt.pages.dev' } }),
+        node.env,
+      );
+      expect(cross.status, p).toBe(200);
+      expect(cross.headers.get('access-control-allow-origin'), p).toBe('*');
+      expect(cross.headers.get('cross-origin-resource-policy'), p).toBe('cross-origin');
+    }
+  });
+
+  it('evicts a masp_pending row that became hard-invalid at tip_height+1 (spent nullifier) and frees all reservations', async () => {
+    const node = await makeNode();
+    const p = parseLecs3(lecs3TransferLec);
+    seedAnchor(node, toHex(p.actions[0]!.anchor));
+    expect((await submitV3(node, lecs3TransferLec, LECS3_MEDIA_TYPE)).status).toBe(202);
+    expect(count(node.tdo.sql, 'masp_pending', 'verified = 1')).toBe(1);
+    expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(2);
+    expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBe(1);
+    // Chain state changes: the spend nullifier is now spent on chain (another block).
+    node.tdo.sql.exec(
+      `INSERT INTO shielded_nullifiers (nf, height, block_hash, leaf_index) VALUES (?1, 1, ?2, 0)`,
+      toBlob(p.spendNullifiers[0]!),
+      toBlob(new Uint8Array(32)),
+    );
+    const w = await httpJson('GET', '/v1/work', undefined, { 'x-lec-miner-id': 'ab'.repeat(8) }, node.env);
+    expect(w.status).toBe(200);
+    expect(w.body?.pending?.masp_hex).toEqual([]);
+    expect(w.body?.pending?.masp_count).toBe(0);
+    // Row + masp_pending_cm + pending_shielded_nullifiers were all evicted.
+    expect(count(node.tdo.sql, 'masp_pending')).toBe(0);
+    expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(0);
+    expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBe(0);
+    const st = await httpJson('GET', '/v1/shielded/status', undefined, {}, node.env);
+    expect(st.body?.masp_pending_count).toBe(0);
+    expect(st.body?.masp_pending_includable).toBe(0);
+  });
+
+  it('evicts a masp_pending row whose anchor left the window (BAD_ANCHOR) — reservation cleanup included', async () => {
+    const node = await makeNode();
+    const p = parseLecs3(lecs3TransferLec);
+    seedAnchor(node, toHex(p.actions[0]!.anchor));
+    expect((await submitV3(node, lecs3TransferLec, LECS3_MEDIA_TYPE)).status).toBe(202);
+    // Anchor history is rolled back / no longer canonical.
+    node.tdo.sql.exec(`DELETE FROM valid_anchors WHERE anchor = ?1`, toHex(p.actions[0]!.anchor).toLowerCase());
+    expect(node.doObj.getPendingMaspHex(node.now.value)).toEqual([]);
+    expect(count(node.tdo.sql, 'masp_pending')).toBe(0);
+    expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(0);
+    expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBe(0);
+  });
+
+  it('head-of-line poisoning fix: 20 older invalid rows are evicted and the valid pending item is still offered', async () => {
+    const node = await makeNode();
+    const p = parseLecs3(lecs3TransferLec);
+    seedAnchor(node, toHex(p.actions[0]!.anchor));
+    expect((await submitV3(node, lecs3TransferLec, LECS3_MEDIA_TYPE)).status).toBe(202);
+    const validHex = toHex(lecs3TransferLec);
+    const validTxid = toHex(computeLecs3Txid(lecs3TransferLec));
+    // 20 garbage verified rows older than the valid item (pre-fix the LIMIT 16 scan
+    // only saw garbage and returned an empty pending.masp_hex forever).
+    for (let i = 0; i < 20; i++) {
+      node.tdo.sql.exec(
+        `INSERT INTO masp_pending (txid_hex, kind, raw, received_at, verified) VALUES (?1, 'lecs3', ?2, ?3, 1)`,
+        toHex(sha256(utf8Encode(`hol-poison-${i}`))),
+        toBlob(new Uint8Array(32)),
+        NOW - 1000 + i,
+      );
+    }
+    const w = await httpJson('GET', '/v1/work', undefined, { 'x-lec-miner-id': 'ab'.repeat(8) }, node.env);
+    expect(w.status).toBe(200);
+    expect(w.body?.pending?.masp_hex).toEqual([validHex]);
+    expect(w.body?.pending?.masp_count).toBe(1);
+    expect(count(node.tdo.sql, 'masp_pending', 'verified = 1')).toBe(1);
+    expect(count(node.tdo.sql, 'masp_pending', `txid_hex = '${validTxid}'`)).toBe(1);
+  });
+
+  it('keeps a masp_pending row on a transient reservation conflict (no eviction) and offers it once the conflict clears', async () => {
+    const node = await makeNode();
+    const p = parseLecs3(lecs3TransferLec);
+    seedAnchor(node, toHex(p.actions[0]!.anchor));
+    expect((await submitV3(node, lecs3TransferLec, LECS3_MEDIA_TYPE)).status).toBe(202);
+    const nf = p.spendNullifiers[0]!;
+    const txidBytes = computeLecs3Txid(lecs3TransferLec);
+    const other = sha256(utf8Encode('other-pending-flow'));
+    // Another pending flow temporarily reserves the same nullifier (unexpired).
+    node.tdo.sql.exec(
+      `UPDATE pending_shielded_nullifiers SET txid = ?1 WHERE nf = ?2`,
+      toBlob(other),
+      toBlob(nf),
+    );
+    expect(node.doObj.getPendingMaspHex(node.now.value)).toEqual([]);
+    expect(count(node.tdo.sql, 'masp_pending', 'verified = 1')).toBe(1);
+    expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(2);
+    expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBe(1);
+    // Reservation conflict clears → the pending item is includable again.
+    node.tdo.sql.exec(
+      `UPDATE pending_shielded_nullifiers SET txid = ?1 WHERE nf = ?2`,
+      toBlob(txidBytes),
+      toBlob(nf),
+    );
+    expect(node.doObj.getPendingMaspHex(node.now.value)).toEqual([toHex(lecs3TransferLec)]);
+  });
+
+  it('a rejected block submission leaves the valid masp_pending item + reservations untouched', async () => {
+    const node = await makeNode();
+    const p = parseLecs3(lecs3TransferLec);
+    seedAnchor(node, toHex(p.actions[0]!.anchor));
+    expect((await submitV3(node, lecs3TransferLec, LECS3_MEDIA_TYPE)).status).toBe(202);
+    const win = node.doObj.getPowWindow();
+    const tip = win.tip;
+    node.now.value = Math.max(node.now.value + 60, win.tip.timestamp + 1);
+    const expectedTarget = lwma1NextTarget(BigInt(win.tip.tip_target), win.window.map((r) => BigInt(r.timestamp)));
+    const header = headerForTip(tip, {
+      networkId: win.chain.network_id,
+      circuitVersion: win.chain.circuit_version,
+      target: expectedTarget,
+      timestamp: BigInt(Math.max(tip.timestamp + 1, node.now.value)),
+      minerPk: bytes32('miner'),
+      payoutAddrHash: bytes32('payout'),
+    });
+    const mined = await mineHeader(header, { genesisHash: win.chain.genesis_hash, chainId: win.chain.chain_id });
+    const badHash = (mined.hashHex.startsWith('00') ? 'ff' : '00') + mined.hashHex.slice(2);
+    expect(() =>
+      node.doObj.admitBlock(
+        {
+          height: 1,
+          hash: badHash,
+          prevHash: tip.hash,
+          timestamp: Number(mined.header.timestamp),
+          target: (mined.header.target << 192n).toString(),
+          nonce: mined.header.nonce.toString(),
+          header: mined.bytes,
+          bundles: [],
+          maspItems: [{ bytes: lecs3TransferLec, proofVerified: true }],
+          bodyRoot: computeBodyRootHex([], [], [], [], [lecs3TransferLec]),
+        },
+        node.now.value + 120,
+      ),
+    ).toThrow();
+    expect(node.doObj.readMeta().tip_height).toBe(0);
+    expect(count(node.tdo.sql, 'masp_pending', 'verified = 1')).toBe(1);
+    expect(count(node.tdo.sql, 'masp_pending_cm')).toBe(2);
+    expect(count(node.tdo.sql, 'pending_shielded_nullifiers')).toBe(1);
+    expect(node.doObj.getWorkView().pending.masp_hex).toEqual([toHex(lecs3TransferLec)]);
+  });
+
+  it('fresh-DB NCT_SCHEMA_STATEMENTS accepts masp_tx / mint_v3 / swap_lp / coinbase_shielded nct_leaves.source values', () => {
+    const sql = new NodeSqlStorage();
+    for (const stmt of NCT_SCHEMA_STATEMENTS) sql.exec(stmt);
+    const insert = (i: number, source: string): void => {
+      sql.exec(
+        `INSERT INTO nct_leaves (leaf_index, cm, height, source, txid) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        i,
+        toBlob(sha256(utf8Encode(`fresh-cm-${i}`))),
+        i,
+        source,
+        toBlob(sha256(utf8Encode(`fresh-tx-${i}`))),
+      );
+    };
+    // Legacy + MASP v3 vocabulary all accepted by the base DDL (no migration needed).
+    insert(0, 'mint');
+    insert(1, 'shielded_tx');
+    insert(2, 'shield');
+    insert(3, 'masp_tx');
+    insert(4, 'mint_v3');
+    insert(5, 'swap_lp');
+    insert(6, 'coinbase_shielded');
+    // recordNctLeaf works against the fresh base DDL too (masp_tx + mint_v3).
+    recordNctLeaf(sql, {
+      leafIndex: 7,
+      cm: sha256(utf8Encode('fresh-record-masp-tx')),
+      height: 7,
+      source: 'masp_tx',
+      txid: sha256(utf8Encode('fresh-record-masp-tx-txid')),
+    });
+    recordNctLeaf(sql, {
+      leafIndex: 8,
+      cm: sha256(utf8Encode('fresh-record-mint-v3')),
+      height: 8,
+      source: 'mint_v3',
+      txid: sha256(utf8Encode('fresh-record-mint-v3-txid')),
+    });
+    expect(() => insert(9, 'bogus_source')).toThrow(/CHECK/i);
+    const bySource = countNctLeavesBySource(sql);
+    expect(bySource.masp_tx).toBe(2);
+    expect(bySource.mint_v3).toBe(2);
+    sql.close();
+  });
+
+  it('GET /v1/tokens answers 410 E-1116 at/after SHIELDED_ONLY_HEIGHT and stays 200 before it', async () => {
+    const open = await makeNode({}, { SHIELDED_ONLY_HEIGHT: '5' });
+    const before = await httpJson('GET', '/v1/tokens', undefined, {}, open.env);
+    expect(before.status).toBe(200);
+    const cut = await makeNode({}, { SHIELDED_ONLY_HEIGHT: '1' });
+    const after = await httpJson('GET', '/v1/tokens', undefined, {}, cut.env);
+    expect(after.status).toBe(410);
+    expect(after.body?.error?.lec_code).toBe('E-1116');
+    expect(after.body?.error?.name).toBe('SHIELDED_ONLY_CHAIN');
   });
 });

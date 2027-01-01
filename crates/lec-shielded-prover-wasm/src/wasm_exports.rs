@@ -319,6 +319,21 @@ pub fn verify_lecs3(bundle: &[u8]) -> bool {
     crate::lecs3::verify_lecs3(bundle)
 }
 
+/// Prove a generic `LEMW3` mint witness (368 B, arbitrary asset_id / pool_in /
+/// auth_digest) → canonical 264-byte embedded `LECMA1` mint bundle (real CSPRNG
+/// `MintNoteCircuit` proof, self-verified against `vk_mint_v3`).
+#[wasm_bindgen]
+pub fn prove_mint_note(witness: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::prove_mint_note(witness).map_err(to_js)
+}
+
+/// Local self-check of a 264-byte embedded `LECMA1` mint bundle against the embedded
+/// pinned `vk_mint_v3` (strict parse + 6 public inputs + Groth16 pairing check).
+#[wasm_bindgen]
+pub fn verify_mint_note(bundle: &[u8]) -> bool {
+    crate::mint_note::verify_mint_note(bundle)
+}
+
 /// Local self-check of a `LECM3` faucet voucher bundle against the embedded pinned
 /// `vk_mint_v3` + faucet policy for `genesis_hash_hex` (64 hex chars).
 #[wasm_bindgen]

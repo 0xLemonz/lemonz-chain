@@ -13,7 +13,7 @@
  *     `CPU_GUARD_MS = 6` measured from `solveStartMs` — the instant solving
  *     begins, right after `/v1/work` is fetched & validated — checked every 16
  *     hashes (network I/O never burns the 6 ms CPU solve budget);
- *  5. if `pow_hash < target << 192` → `POST /v1/block` (`LECBLK1`, ≤64 KiB) with
+ *  5. if `pow_hash < target << 192` → `POST /v1/block` (`LECBLK1..5`, ≤64 KiB) with
  *     `AbortSignal.timeout(3000)`, `redirect: 'error'`, `credentials: 'omit'`;
  *  6. failover (max 3 nodes per tick) on 503/429/timeout/limit/shed; 409 E-1105
  *     (stale parent) ends the tick without failover. Zero retry on the same node.
@@ -559,7 +559,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
   return new TextDecoder().decode(buf.subarray(0, Math.min(buf.length, maxBytes)));
 }
 
-/** `POST /v1/block` with the canonical `LECBLK1` wire. */
+/** `POST /v1/block` with the canonical `LECBLK1..5` wire. */
 export async function postBlock(
   origin: string,
   wire: Uint8Array,

@@ -10292,15 +10292,19 @@ var NCT_SCHEMA_STATEMENTS = [
     tree_size INTEGER NOT NULL
   ) WITHOUT ROWID`,
   // Phase 8B Wave 7C-3 — every appended BN254 note commitment (leaf cell) with its
-  // provenance (`mint` = client-blind shielded faucet mint record, `shielded_tx` =
-  // `LECS1` bundle `cm_out`, `shield` = Phase 9 `LECT1 kind=3` deposit). Rolled back
+  // provenance. Phase 14C extended the CHECK vocabulary to all MASP v3 sources
+  // (`masp_tx` = LECS3 outputs, `mint_v3` = LECM3 faucet / LECMA1 mint outputs,
+  // `swap_lp` / `coinbase_shielded` reserved) so a brand-new DB created purely from
+  // this base DDL accepts the same values as `migrateNctLeavesForMasp()`. Legacy
+  // sources: `mint` = client-blind shielded faucet mint record, `shielded_tx` =
+  // `LECS1` bundle `cm_out`, `shield` = Phase 9 `LECT1 kind=3` deposit. Rolled back
   // with the NCT on reorg (`height > forkHeight`). `UNIQUE(cm)` (nct_leaves_cm_unique)
   // closes Faerie-Gold: one commitment can only ever occupy one leaf position.
   `CREATE TABLE IF NOT EXISTS nct_leaves (
     leaf_index INTEGER PRIMARY KEY,
     cm BLOB NOT NULL CHECK(length(cm) = 32),
     height INTEGER NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield')),
+    source TEXT NOT NULL CHECK(source IN ('mint','shielded_tx','shield','masp_tx','mint_v3','swap_lp','coinbase_shielded')),
     txid BLOB NOT NULL CHECK(length(txid) = 32)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS nct_leaves_height ON nct_leaves(height)`,
@@ -11252,6 +11256,10 @@ function maspItemProofWeight(item) {
     if (item.lecma1.op === LECMA1_OP_MINT) return 1;
   }
   return 0;
+}
+function isTransientMaspPendingError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("reserved by a pending transaction") || msg.includes("reserved by pending MASP flow") || msg.includes("TURNSTILE_UNDERFLOW");
 }
 function cumulativeFromBytes(v) {
   const hex = toHex(toBytes(v));
@@ -14601,6 +14609,7 @@ var ChainDO = class {
     const nct = loadNctState(this.sql);
     const count = (where = "1=1") => Number(queryOne(this.sql, `SELECT COUNT(*) AS c FROM ${where}`)?.c ?? 0);
     const includable = this.getPendingShieldedHex(now);
+    const maspIncludable = this.getPendingMaspHex(now);
     const lastRow = queryOne(this.sql, `SELECT MAX(height) AS h FROM shielded_txs`);
     const blockRow = queryOne(this.sql, `SELECT COUNT(DISTINCT height) AS c FROM shielded_txs`);
     const ts = this.turnstileView();
@@ -14610,7 +14619,12 @@ var ChainDO = class {
     return {
       ok: true,
       height: m.tip_height,
+      // Phase 14H audit — real finality height (matches `/health` / `/v1/status`,
+      // never null on a live node) + explicit active circuit versions.
+      finalized_height: m.finalized_height,
       shielded_circuit_version: SHIELDED_CIRCUIT_VERSION,
+      active_shielded_versions: [SHIELDED_CIRCUIT_VERSION, SHIELDED_V2_CIRCUIT_VERSION, SHIELDED_V3_CIRCUIT_VERSION],
+      masp_circuit_version: SHIELDED_V3_CIRCUIT_VERSION,
       shielded_domain_id: SHIELDED_DOMAIN_ID,
       // Live canonical shielded state (BN254 Poseidon1 NCT, depth 32).
       shielded_note_tree_size: nct.treeSize,
@@ -14672,7 +14686,7 @@ var ChainDO = class {
       masp_lec_pool_lem: this.maspLecPoolLem().toString(),
       masp_asset_count: this.maspAssetCount(),
       masp_pending_count: count(`masp_pending WHERE verified = 1`),
-      masp_pending_includable: this.getPendingMaspHex(now).length,
+      masp_pending_includable: maspIncludable.length,
       masp_tx_count: count("masp_txs"),
       masp_leaf_count: (leafBySource.masp_tx ?? 0) + (leafBySource.mint_v3 ?? 0) + (leafBySource.swap_lp ?? 0) + (leafBySource.coinbase_shielded ?? 0),
       ts: now
@@ -15243,10 +15257,19 @@ var ChainDO = class {
    * Mirrors `getPendingShieldedHex`: every offered item is re-validated against chain
    * state at the next block height (`parseMaspItem`: canonical anchors, unspent
    * nullifiers, fresh commitments, deadline, asset registry/supply, voucher nonces) so
-   * a `LECBLK5` block built purely from this list passes `admitBlock`. Stale rows
-   * (spent nullifier, reorged anchor, expired deadline, already mined, taken symbol,
-   * reservation conflict) are skipped, never offered; two selected items never share a
-   * nullifier or commitment (an in-block PK collision would roll back the whole block).
+   * a `LECBLK5` block built purely from this list passes `admitBlock`. Two selected items
+   * never share a nullifier or commitment (an in-block PK collision would roll back the
+   * whole block).
+   *
+   * Phase 14H audit — Head-of-Line Poisoning fix: a queued row that is **hard-invalid**
+   * at `tip_height + 1` (expired deadline, anchor outside the window, already-spent
+   * nullifier, commitment already a leaf, used voucher nonce, renounced mint authority,
+   * exceeded max_supply / symbol taken / asset cap, already mined, malformed) can never
+   * become includable again and is evicted here (`masp_pending` + `masp_pending_cm` +
+   * `pending_shielded_nullifiers`). Without this, the scan window would keep returning
+   * only stale rows and the block producer would see an empty `pending.masp_hex` forever.
+   * Rows whose rejection is transient (`reserved by a pending transaction` / pool
+   * underflow that a pending mint can top up) stay queued untouched.
    */
   getPendingMaspHex(nowSec, limit = MAX_MASP_PROOFS_PER_BLOCK) {
     const now = nowSec ?? this.nowSec();
@@ -15256,8 +15279,7 @@ var ChainDO = class {
     const maxCount = Math.max(1, Math.min(Math.floor(limit), MAX_MASP_PROOFS_PER_BLOCK));
     const rows = queryAll(
       this.sql,
-      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT ?1`,
-      Math.max(maxCount * 8, 16)
+      `SELECT txid_hex, raw FROM masp_pending WHERE verified = 1 ORDER BY received_at ASC, txid_hex ASC LIMIT 256`
     );
     const out = [];
     const chosenNfs = /* @__PURE__ */ new Set();
@@ -15265,15 +15287,23 @@ var ChainDO = class {
     let chosenProofWeight = 0;
     for (const r of rows) {
       if (out.length >= maxCount) break;
+      const rowTxidHex = String(r.txid_hex).toLowerCase();
       const raw = toBytes(r.raw);
-      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) continue;
+      if (raw.length === 0 || raw.length > MAX_MASP_ITEM_BYTES) {
+        this.evictMaspPendingRow(rowTxidHex);
+        continue;
+      }
       let item;
       try {
         item = this.parseMaspItem(raw, { atHeight: nextHeight, now });
-      } catch {
+      } catch (err) {
+        if (!isTransientMaspPendingError(err)) this.evictMaspPendingRow(rowTxidHex);
         continue;
       }
-      if (item.txidHex !== String(r.txid_hex).toLowerCase()) continue;
+      if (item.txidHex !== rowTxidHex) {
+        this.evictMaspPendingRow(rowTxidHex);
+        continue;
+      }
       const weight = maspItemProofWeight(item);
       if (chosenProofWeight + weight > maxCount) continue;
       if (queryOne(
@@ -15281,6 +15311,7 @@ var ChainDO = class {
         `SELECT txid_hex FROM masp_txs WHERE txid_hex = ?1`,
         item.txidHex
       )) {
+        this.evictMaspPendingRow(item.txidHex);
         continue;
       }
       const { nfs, cms } = this.maspItemNullifiersAndCms(item);
@@ -15291,6 +15322,15 @@ var ChainDO = class {
       out.push(toHex(raw));
     }
     return out;
+  }
+  /** Evict one `masp_pending` row by its stored txid hex (malformed hex ⇒ row-only delete). */
+  evictMaspPendingRow(txidHex) {
+    const hex = txidHex.toLowerCase();
+    if (isHexOfLength(hex, 32)) {
+      this.evictPendingHolder(fromHex(hex));
+    } else {
+      this.sql.exec(`DELETE FROM masp_pending WHERE txid_hex = ?1`, txidHex);
+    }
   }
   /** Mark a queued bundle as proof-verified (called by the edge Groth16 gate). */
   markBundleVerified(txidHex) {
@@ -20754,6 +20794,8 @@ var PUBLIC_CORS_GET_PATHS = [
   "/v1/tip",
   "/v1/status",
   "/v1/peers",
+  "/v1/shielded/status",
+  "/v1/shielded/v3/params",
   "/v1/masp/assets"
 ];
 function isPublicCorsGet(method, path) {
@@ -20989,7 +21031,7 @@ async function handleRequest(request, env, ctx = {}) {
     }
     quota.consume("requests", 1);
     headerCtx = baseCtx();
-    const legacyGatedGet = (path === "/v1/public/account" || path === "/v1/faucet/balance") && method === "GET";
+    const legacyGatedGet = (path === "/v1/public/account" || path === "/v1/faucet/balance" || path === "/v1/tokens") && method === "GET";
     const legacyGatedPost = (path === "/v1/faucet" || path === "/v1/faucet/shielded") && method === "POST";
     if (legacyGatedGet || legacyGatedPost) {
       await assertLegacyEndpointOpen(env, `${method} ${path}`);

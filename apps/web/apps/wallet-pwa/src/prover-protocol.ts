@@ -45,9 +45,9 @@ export const PK2_V2_UNCOMPRESSED_BYTES = 15_377_904;
 export const LECW2_K2_WITNESS_BYTES = 2667;
 /** Exact canonical K=2 `LECS2` v2 bundle size (228 + 2 × 128). */
 export const LECS2_K2_BUNDLE_BYTES = 484;
-/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 + Phase 14B v3 exports). */
-export const PROVER_WASM_SHA256_PIN = 'a95c6c48a519d25cee8b6c29ee43f0d4a32783dabd45fe7d2fb9f4efc569f04f';
-export const PROVER_WASM_BYTES = 1_424_691;
+/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 + Phase 14B v3 + Phase 14F generic `prove_mint_note` exports). */
+export const PROVER_WASM_SHA256_PIN = 'f80a9003dd8f841e97bd3a1b09f71a3430559717c8dab5be73e949595235cbc7';
+export const PROVER_WASM_BYTES = 1_435_327;
 /** Cache API slot for the v2 uncompressed pk frame (separate namespace from v1). */
 export const PK2_V2_CACHE_NAME = 'lec-shielded-prover-v2';
 export const PK2_V2_CACHE_URL = '/__lec-prover-cache/pk2-v2-shielded-uncompressed';
@@ -75,15 +75,17 @@ export const PK_MINT_V3_CACHE_URL = '/__lec-prover-cache/pk-mint-v3-uncompressed
 export const LECW3_K2_WITNESS_BYTES = 2795;
 export const LECW3F_K2_WITNESS_BYTES = 2859;
 export const LEMW3_WITNESS_BYTES = 368;
-/** Exact canonical v3 bundle sizes: 420 B `LECS3`, 388 B `LECM3`. */
+/** Exact canonical v3 bundle sizes: 420 B `LECS3`, 388 B `LECM3`, 264 B embedded mint bundle. */
 export const LECS3_K2_BUNDLE_BYTES = 420;
 export const LECM3_BUNDLE_BYTES = 388;
-export type ProverCircuit = 'lecs1' | 'lecs2' | 'lecs3' | 'lecm3';
+/** Exact canonical embedded `LECMA1` `MintNoteCircuit` bundle size (`prove_mint_note`). */
+export const MINT_NOTE_BUNDLE_BYTES = 264;
+export type ProverCircuit = 'lecs1' | 'lecs2' | 'lecs3' | 'lecm3' | 'mint_note';
 
 /** The real stages of a browser shielded flow (plus done/error on the UI). */
 export type ProverStage = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs1';
 /** v2 / v3 (LECS2 / LECS3 / LECM3) add their own submit stage labels. */
-export type ProverStageV2 = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2' | 'submitting_lecs3' | 'submitting_lecm3';
+export type ProverStageV2 = 'downloading_pk' | 'preparing_witness' | 'proving_groth16' | 'submitting_lecs2' | 'submitting_lecs3' | 'submitting_lecm3' | 'submitting_lecma1';
 
 export interface ProverProgress {
   stage: ProverStage | ProverStageV2;
@@ -173,7 +175,7 @@ export interface ProverRequestMsg {
   type: 'prove';
   /** Legacy circuit selector: 1 (`LECW1` → `LECS1`, default) or 2 (`LECW2` → `LECS2`). */
   version?: 1 | 2 | 3;
-  /** Phase 14D — explicit circuit selector (`lecs3` = LECW3/LECW3F → LECS3, `lecm3` = LEMW3 → LECM3). */
+  /** Phase 14D — explicit circuit selector (`lecs3` = LECW3/LECW3F → LECS3, `lecm3` = LEMW3 → LECM3, `mint_note` = generic LEMW3 → 264 B embedded mint bundle). */
   circuit?: ProverCircuit;
   /** 2,555 B `LECW1`, 2,667 B `LECW2`, 2,795/2,859 B `LECW3`/`LECW3F` or 368 B `LEMW3` witness. */
   witness: ArrayBuffer;
@@ -249,6 +251,8 @@ export interface ProverWasmModule {
   prover_drop_pk_v3(slot: number): void;
   prove_lecs3(witness: Uint8Array): Uint8Array;
   prove_lecm3(witness: Uint8Array): Uint8Array;
+  prove_mint_note(witness: Uint8Array): Uint8Array;
   verify_lecs3(bundle: Uint8Array): boolean;
   verify_lecm3(bundle: Uint8Array, genesis_hash_hex: string): boolean;
+  verify_mint_note(bundle: Uint8Array): boolean;
 }

@@ -204,6 +204,19 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
       testId="downloads-section"
     >
       <div
+        data-testid="downloads-testnet-badge"
+        className="mb-3 flex flex-wrap items-center gap-2 rounded-card border border-accent/40 bg-accent/10 p-2.5 text-xs text-fg2"
+      >
+        <span className="rounded-chip border border-accent/50 bg-accent/15 px-2 py-0.5 font-mono text-[10px] font-bold text-accent">
+          Testnet — single-party setup
+        </span>
+        <span className="leading-5">
+          {lang === 'fa'
+            ? 'این تست‌نت با راه‌اندازی تک‌طرفه اجرا می‌شود (مراسم MPC برای مین‌نت هنوز انجام نشده) — از پول واقعی استفاده نکن.'
+            : 'This testnet runs on a single-party setup (the mainnet MPC ceremony has not happened yet) — do not use real funds.'}
+        </span>
+      </div>
+      <div
         data-testid="downloads-not-published"
         className="mb-4 rounded-card border border-warning/40 bg-warning/5 p-3 text-xs leading-5 text-fg2"
       >
@@ -1088,7 +1101,7 @@ export function ByocNodePanel({
     >
       <Field
         label={lang === 'fa' ? 'آدرس نود BYOC' : 'BYOC node URL'}
-        hint={lang === 'fa' ? 'مثال: https://lec-node.example.workers.dev' : 'e.g. https://lec-node.example.workers.dev'}
+        hint={lang === 'fa' ? 'مثال: https://node.your-domain.org' : 'e.g. https://node.your-domain.org'}
         error={
           invalid
             ? validation.reason === 'insecure'
@@ -1106,7 +1119,7 @@ export function ByocNodePanel({
           dir="ltr"
           spellCheck={false}
           autoComplete="off"
-          placeholder="https://lec-node.example.workers.dev"
+          placeholder="https://node.your-domain.org"
           value={url}
           onChange={(e) => onUrl(e.target.value)}
           data-testid="byoc-node-url"

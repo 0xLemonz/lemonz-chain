@@ -420,3 +420,92 @@ fn v3_real_prove_and_verify_mint_bundle() {
     let lecs2 = read_fixture("lecs2_k2_zz.bin");
     assert!(verify_lecs2(&lecs2));
 }
+
+#[test]
+fn v3_real_prove_and_verify_generic_mint_note_token_bundle() {
+    prover_drop_pk_v3(SLOT_MINT);
+    let pk_path = repo_path("research/params/proving_key/pk_mint_v3_compressed.bin");
+    let compressed = fs::read(&pk_path).expect("pk_mint_v3_compressed.bin");
+    assert_eq!(compressed.len(), PK_MINT_V3_BYTES);
+    assert_eq!(sha256_hex(&compressed), PK_MINT_V3_SHA256);
+    prover_init_pk_v3(SLOT_MINT, &compressed, true).expect("init mint slot");
+
+    // `verify_mint_note` accepts the cloud Phase 14F fixture (LECMA1 MINT op 2) and
+    // rejects single-bit tampering in proof / cm / asset / ext and zero pool_in.
+    let lemon = fs::read(repo_path("apps/cloud/tests/fixtures/masp-v3/mint_note_lemon.bin"))
+        .expect("mint_note_lemon.bin");
+    assert_eq!(lemon.len(), MINT_NOTE_BYTES);
+    assert!(verify_mint_note(&lemon));
+    for pos in [8usize, 136, 168, 200, 232] {
+        let mut t = lemon.clone();
+        t[pos] ^= 0x01;
+        assert!(!verify_mint_note(&t), "tamper at {pos} must be rejected");
+    }
+    let mut zero_pool = lemon.clone();
+    zero_pool[0..8].fill(0);
+    assert!(!verify_mint_note(&zero_pool));
+    let mut bad_ext = lemon.clone();
+    bad_ext[263] |= 0x20; // top 3 bits must be zero (< 2^253)
+    assert!(!verify_mint_note(&bad_ext));
+    assert!(!verify_mint_note(&lemon[..MINT_NOTE_BYTES - 1]));
+
+    // Generic token mint witness (`asset_id != 0`, pool_in = 1,000, auth = create_digest).
+    let token_w = hex_fixture("lemw3_token.hex");
+    assert_eq!(token_w.len(), 368);
+    let t1 = Instant::now();
+    let bundle = prove_mint_note(&token_w).expect("prove generic mint note (token)");
+    let prove_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(bundle.len(), MINT_NOTE_BYTES);
+    assert!(verify_mint_note(&bundle));
+    assert_eq!(u64::from_le_bytes(bundle[0..8].try_into().unwrap()), 1_000);
+    assert_eq!(&bundle[200..232], &token_w[16..48]);
+    let genesis: [u8; 32] = token_w[48..80].try_into().unwrap();
+    let auth: [u8; 32] = token_w[80..112].try_into().unwrap();
+    let asset_id: [u8; 32] = token_w[16..48].try_into().unwrap();
+    let expected_ext =
+        lec_groth16_shielded::v3::compute_mint_ext_hash_v3(&genesis, &auth, &asset_id, 1_000);
+    assert_eq!(
+        &bundle[232..264],
+        &lec_groth16_shielded::fr_to_le_bytes(&expected_ext)
+    );
+    // Fresh CSPRNG randomness → proofs differ only in the 128 proof bytes.
+    let bundle2 = prove_mint_note(&token_w).expect("prove generic mint note #2");
+    assert!(verify_mint_note(&bundle2));
+    assert_ne!(&bundle[8..136], &bundle2[8..136]);
+    assert_eq!(&bundle[136..264], &bundle2[136..264]);
+    // cm_out_0 recomputed natively from the token witness outputs.
+    let cm0_expected = lec_groth16_shielded::v3::mint_note_cm(
+        lec_groth16_shielded::v3::ext::asset_tag_from_id(&asset_id).unwrap(),
+        ark_bn254::Fr::from(600u64),
+        lec_groth16_shielded::parse_public_input(&token_w[232..264]).unwrap(),
+        lec_groth16_shielded::parse_public_input(&token_w[264..296]).unwrap(),
+    );
+    assert_eq!(
+        &bundle[136..168],
+        &lec_groth16_shielded::fr_to_le_bytes(&cm0_expected)
+    );
+
+    // The faucet LEMW3 witness also proves through the generic path.
+    let faucet_w = hex_fixture("lemw3_faucet.hex");
+    let fb = prove_mint_note(&faucet_w).expect("prove generic mint note (faucet)");
+    assert_eq!(fb.len(), MINT_NOTE_BYTES);
+    assert!(verify_mint_note(&fb));
+    assert_eq!(
+        u64::from_le_bytes(fb[0..8].try_into().unwrap()),
+        lec_groth16_shielded::v3::ext::SHIELDED_FAUCET_DRIP_LEM
+    );
+    assert!(fb[200..232].iter().all(|&b| b == 0));
+
+    // Output sum mismatch / truncated witness fail closed before proving.
+    let mut bad_sum = token_w.clone();
+    bad_sum[224..232].copy_from_slice(&999u64.to_le_bytes());
+    assert_eq!(prove_mint_note(&bad_sum).unwrap_err().kind, "VALUE_BALANCE");
+    assert_eq!(
+        prove_mint_note(&token_w[..360]).unwrap_err().kind,
+        "WITNESS_INVALID"
+    );
+
+    prover_drop_pk_v3(SLOT_MINT);
+    assert!(prove_mint_note(&token_w).is_err());
+    println!("native generic mint_note prove timing: {prove_ms:.0} ms (264 B bundle)");
+}

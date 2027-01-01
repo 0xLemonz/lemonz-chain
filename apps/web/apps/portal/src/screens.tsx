@@ -198,19 +198,19 @@ export const DOWNLOADS: DownloadArtifact[] = [
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.apk',
         label: 'APK',
         size: '61.9 MB',
-        sha256Prefix: 'dd8559d72069',
+        sha256Prefix: '20ef249ab40f',
       },
       {
         filename: 'lemonz-cloud-miner-android-v1.0.0-testnet-signed.STATUS.txt',
         label: 'Signing status',
-        size: '3.8 KB',
-        sha256Prefix: '4edf0fea72cb',
+        size: '4.4 KB',
+        sha256Prefix: 'ca31c0283590',
       },
     ],
     notes: [
       'v1 + v2 + v3 APK signature verified (apksig 8.7.3)',
-      'Built from commit 31c6175 (debug-mode build, re-signed)',
-      'BOOTSTRAP_SPKI_PINS pending owner config — /v1/pool/pins fails closed (E-0510) until injected',
+      'Built from commit d0cf979 (debug-mode build, re-signed)',
+      '3 live SPKI pins injected (leaf + YE1 + Root YE) in BuildConfig.BOOTSTRAP_SPKI_PINS — verified inside dex',
       'NOT a Google Play upload key — do not publish to Google Play',
     ],
     buildFromSource: 'cd apps/android-cloud-miner && ./gradlew assembleRelease',
@@ -268,7 +268,10 @@ export interface WebBundle {
   filename: string;
   sig: string;
   size: string;
-  sha256Prefix: string;
+  /** Exact 12-hex SHA-256 prefix of the uploaded release zip. Omitted when the bundle would hash itself (Portal). */
+  sha256Prefix?: string;
+  /** Generic SHA-256 pointer (used instead of sha256Prefix for the Portal's own zip to avoid a hash cycle). */
+  shaNote?: string;
   note: string;
 }
 
@@ -280,8 +283,8 @@ export const WEB_BUNDLES: WebBundle[] = [
     filename: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip',
     sig: 'lemonz-wallet-pwa-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '22.0 MB',
-    sha256Prefix: '293eece908d4',
-    note: 'Built from commit f382068 · ?v=f80a9003 prover cache-bust · must-revalidate',
+    sha256Prefix: '4f6287cee081',
+    note: 'Built from commit 60fb22e · ?v=f80a9003 prover cache-bust · must-revalidate',
   },
   {
     slug: 'explorer',
@@ -290,8 +293,8 @@ export const WEB_BUNDLES: WebBundle[] = [
     filename: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip',
     sig: 'lemonz-explorer-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '1.2 MB',
-    sha256Prefix: '2c79ae1c061c',
-    note: 'Static build · zero external CDN',
+    sha256Prefix: 'a1ef0a1ea487',
+    note: 'Built from commit 60fb22e · Static build · zero external CDN',
   },
   {
     slug: 'portal',
@@ -300,8 +303,8 @@ export const WEB_BUNDLES: WebBundle[] = [
     filename: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip',
     sig: 'lemonz-portal-v0.1.0-shielded-only-web-dist.zip.asc',
     size: '1.2 MB',
-    sha256Prefix: '3775f073e4fc',
-    note: 'This site (static build) · zero external CDN',
+    shaNote: 'SHA-256 listed in signed SHA256SUMS.txt',
+    note: 'This site (static build) · rebuilt after 60fb22e · zero external CDN',
   },
 ];
 
@@ -310,7 +313,10 @@ export interface VerificationFile {
   filename: string;
   label: string;
   size: string;
-  sha256Prefix: string;
+  /** Exact SHA-256 prefix when the file is not part of the manifest cycle. */
+  sha256Prefix?: string;
+  /** Generic pointer for self-referential files (SHA256SUMS.txt and its .asc signature). */
+  shaNote?: string;
 }
 
 export const VERIFICATION_FILES: VerificationFile[] = [
@@ -318,15 +324,15 @@ export const VERIFICATION_FILES: VerificationFile[] = [
     slug: 'sha256sums',
     filename: 'SHA256SUMS.txt',
     label: 'Signed checksum manifest',
-    size: '1.3 KB',
-    sha256Prefix: 'b031ffc4fee2',
+    size: '9 entries',
+    shaNote: 'verify with sha256sum -c SHA256SUMS.txt',
   },
   {
     slug: 'sha256sums-sig',
     filename: 'SHA256SUMS.txt.asc',
     label: 'GPG signature over SHA256SUMS.txt',
     size: '228 B',
-    sha256Prefix: 'b0e036d55704',
+    shaNote: 'detached Ed25519 signature (check with gpg --verify)',
   },
   {
     slug: 'gpg-pubkey',
@@ -542,9 +548,21 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
                 <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
                   {w.size}
                 </span>
-                <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
-                  SHA-256 {w.sha256Prefix}…
-                </span>
+                {w.sha256Prefix ? (
+                  <span className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono">
+                    SHA-256 {w.sha256Prefix}…
+                  </span>
+                ) : (
+                  <a
+                    href={releaseAssetUrl('SHA256SUMS.txt')}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-chip border border-borderSubtle bg-canvas px-1.5 py-0.5 font-mono text-accent hover:underline"
+                    data-testid={`download-web-sha-note-${w.slug}`}
+                  >
+                    {w.shaNote ?? 'SHA-256 listed in SHA256SUMS.txt'}
+                  </a>
+                )}
               </div>
               <p className="mt-1.5 text-[11px] leading-4 text-fg3">{w.note}</p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -594,7 +612,8 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
                 </span>
                 <span className="text-[10px] text-fg3">{v.label}</span>
                 <span className="ms-auto font-mono text-[10px] text-fg3">
-                  {v.size} · SHA-256 {v.sha256Prefix}…
+                  {v.size} ·{' '}
+                  {v.sha256Prefix ? `SHA-256 ${v.sha256Prefix}…` : (v.shaNote ?? 'see SHA256SUMS.txt')}
                 </span>
               </a>
             </li>
@@ -635,15 +654,15 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
           <li>
             {fa ? (
               <>
-                چک‌سام را با <code dir="ltr">sha256sum -c SHA256SUMS.txt</code> بسنج؛ این مانیفست دو
-                فایل قدیمی <code dir="ltr">NOT-RELEASE-READY</code> را هم فهرست می‌کند که عمداً
-                بارگذاری نشده‌اند، پس فقط همان دو «missing» گزارش می‌شوند.
+                چک‌سام را با <code dir="ltr">sha256sum -c SHA256SUMS.txt</code> بسنج؛ این مانیفست امضاشده
+                هر ۹ فایل ریلیز را فهرست می‌کند و همه <code dir="ltr">OK</code> می‌شوند (هیچ فایل
+                <code dir="ltr">NOT-RELEASE-READY</code> در آن نیست).
               </>
             ) : (
               <>
                 Check checksums with <code dir="ltr">sha256sum -c SHA256SUMS.txt</code>; the signed
-                manifest also lists two old <code dir="ltr">NOT-RELEASE-READY</code> debug files that
-                are deliberately not uploaded, so only those two are reported missing.
+                manifest lists all 9 release files and every one reports <code dir="ltr">OK</code>
+                (no old <code dir="ltr">NOT-RELEASE-READY</code> entries remain).
               </>
             )}
           </li>
@@ -654,8 +673,8 @@ export function DownloadsSection({ lang }: { lang: Lang }) {
           </li>
           <li>
             {fa
-              ? 'اندروید: APK با کلید تست‌نت خودامضا شده (نه کلید Google Play)؛ BOOTSTRAP_SPKI_PINS هنوز تنظیم نشده و هیچ الگوریتم هش/PoW در اپ نیست.'
-              : 'Android: the APK is signed with a self-signed testnet key (not a Google Play key); BOOTSTRAP_SPKI_PINS is still pending owner config, and the app contains no hashing/PoW solver.'}
+              ? 'اندروید: APK با کلید تست‌نت خودامضا شده (نه کلید Google Play)؛ سه پین زندهٔ SPKI (leaf + YE1 + Root YE) داخل BuildConfig.BOOTSTRAP_SPKI_PINS تزریق و در dex تأیید شده‌اند و هیچ الگوریتم هش/PoW در اپ نیست.'
+              : 'Android: the APK is signed with a self-signed testnet key (not a Google Play key); the three live SPKI pins (leaf + YE1 + Root YE) are injected into BuildConfig.BOOTSTRAP_SPKI_PINS and verified in the dex, and the app contains no hashing/PoW solver.'}
           </li>
           <li>
             {fa

@@ -13,6 +13,7 @@ import {
   archiveHaltReason,
   evaluatePeerCard,
   inspectBundleHex,
+  shieldedLecPoolTotal,
   type BundleInspection,
   type CloudBundleResponse,
   type CloudHealthResponse,
@@ -357,8 +358,21 @@ export function NodeStatusCard({
               />
               <StatTile
                 testId="node-shielded-pool-supply"
-                label="shielded_pool_supply_lem"
-                value={lecFromLem(status?.shielded_pool_supply_lem) !== null ? <Mono>{lecFromLem(status?.shielded_pool_supply_lem)} LEC</Mono> : dash}
+                label={status?.total_shielded_lec_lem !== undefined ? 'total_shielded_lec_lem' : 'shielded_pool_supply_lem'}
+                hint={
+                  status?.total_shielded_lec_lem !== undefined
+                    ? lang === 'fa'
+                      ? 'کل استخر خصوصی LEC شامل MASP v3 (مقدار قدیمی فقط v1/v2 بود)'
+                      : 'MASP-inclusive total shielded LEC pool (the legacy field was v1/v2 only)'
+                    : undefined
+                }
+                value={
+                  lecFromLem(shieldedLecPoolTotal(status)) !== null ? (
+                    <Mono>{lecFromLem(shieldedLecPoolTotal(status))} LEC</Mono>
+                  ) : (
+                    dash
+                  )
+                }
               />
               <StatTile
                 testId="node-shielded-leaf-count"
@@ -460,8 +474,9 @@ export function ShieldedPanel({
       ? status.shielded_note_root
       : null;
   // Phase 8B Wave 7C-4 — live shielded-faucet supply formatted in LEC (never invented).
+  // Phase 16D — prefer the MASP-inclusive `total_shielded_lec_lem` when reported.
   const supplyLemText = (() => {
-    const raw = status?.shielded_pool_supply_lem;
+    const raw = shieldedLecPoolTotal(status);
     if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
     try {
       return `${formatLem(BigInt(raw))} LEC`;
@@ -596,7 +611,14 @@ export function ShieldedPanel({
             />
             <StatTile
               testId="shielded-pool-supply"
-              label="shielded_pool_supply_lem"
+              label={status.total_shielded_lec_lem !== undefined ? 'total_shielded_lec_lem' : 'shielded_pool_supply_lem'}
+              hint={
+                status.total_shielded_lec_lem !== undefined
+                  ? fa
+                    ? 'کل استخر خصوصی LEC شامل MASP v3'
+                    : 'MASP-inclusive total shielded LEC pool'
+                  : undefined
+              }
               value={supplyLemText !== null ? <Mono>{supplyLemText}</Mono> : dash}
             />
             <StatTile
@@ -757,14 +779,17 @@ export function TurnstileCard({
   const totalIn = pick(status?.total_shielded_in_lem, pools?.total_shielded_in_lem);
   const faucetMinted = pick(status?.shielded_faucet_minted_lem, pools?.shielded_faucet_minted_lem);
   const totalOut = pick(status?.total_unshielded_out_lem, pools?.total_unshielded_out_lem);
-  const poolBalance = pick(status?.shielded_pool_supply_lem, pools?.shielded_pool_supply_lem);
+  // Phase 16D — keep the legacy v1/v2 balance for the negative-conservation check, and
+  // display the MASP-inclusive `total_shielded_lec_lem` when the node reports it.
+  const legacyPoolBalance = pick(status?.shielded_pool_supply_lem, pools?.shielded_pool_supply_lem);
+  const poolBalance = pick(status?.total_shielded_lec_lem, pools?.total_shielded_lec_lem) ?? legacyPoolBalance;
   const shieldCount = pick(status?.public_to_shielded_count, pools?.public_to_shielded_count) ?? pick(status?.shield_tx_count, pools?.shield_tx_count);
   const turnstileOk = pick(status?.turnstile_ok, pools?.turnstile_ok);
   const violationFlag = pick(status?.turnstile_violation, pools?.turnstile_violation);
   const rootV1 = pick(status?.turnstile_root_v1, pools?.turnstile_root_v1);
   const loaded = status !== null || pools !== null;
 
-  const poolBig = parseLemSigned(poolBalance);
+  const poolBig = parseLemSigned(legacyPoolBalance);
   const poolNegative = poolBig !== null && poolBig < 0n;
   const isViolation = violationFlag === true || poolNegative || turnstileOk === false;
   const isOk = !isViolation && turnstileOk === true;
@@ -837,8 +862,8 @@ export function TurnstileCard({
           </div>
           <p className="mt-2 text-[11px] leading-5 text-fg3" data-testid="turnstile-formula">
             {fa
-              ? 'تراز: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance'
-              : 'Balance: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance'}
+              ? 'تراز v1/v2: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance؛ با فعال بودن MASP v3 موجودی نمایش‌داده‌شده total_shielded_lec_lem (شامل استخر MASP) است.'
+              : 'v1/v2 balance: Faucet Shielded Minted + Total Shielded In − Total Unshielded Out = Current Pool Balance; with MASP v3 the displayed balance is total_shielded_lec_lem (includes the MASP pool).'}
           </p>
           {typeof rootV1 === 'string' && /^[0-9a-fA-F]{64}$/.test(rootV1) ? (
             <div className="mt-2 rounded-field border border-borderSubtle bg-canvas p-2 text-[11px]">

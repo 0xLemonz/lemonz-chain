@@ -23,6 +23,7 @@ import {
   deriveMinerKeys,
   encodeEmptyBlockWire,
   encodeHeader,
+  encodeMaspBlockWire,
   hashForNonce,
   parseBlockHeaderBytes,
   parseMinerWork,
@@ -36,6 +37,29 @@ import {
 const GENESIS = 'ab'.repeat(32);
 const PVK = 'cd'.repeat(32);
 const ORIGIN = 'https://portal.example';
+
+/** Build a cheap structurally-valid MASP v3 item (magic + exact size + u32 total_len trailer). */
+function makeMaspItem(kind: 'LECS3' | 'LECM3' | 'LECMA1' = 'LECM3'): Uint8Array {
+  const size = kind === 'LECS3' ? 420 : kind === 'LECM3' ? 388 : 200;
+  const out = new Uint8Array(size);
+  for (let i = 0; i < kind.length; i++) out[i] = kind.charCodeAt(i);
+  new DataView(out.buffer).setUint32(size - 4, size, true);
+  return out;
+}
+
+function findSolutionFor(start: { prefixBytes: Uint8Array; target: string; nonceBase: string }): { nonce: bigint; hash: Uint8Array } {
+  const base = new Blake3Hasher().update(start.prefixBytes);
+  const target256 = BigInt(start.target) << 192n;
+  let nonce = BigInt(start.nonceBase);
+  let found: { nonce: bigint; hash: Uint8Array } | null = null;
+  for (let round = 0; round < 200 && !found; round++) {
+    const res = solveBatch(base, nonce, 512, target256);
+    if (res.found) found = res.found;
+    nonce += BigInt(res.hashes);
+  }
+  if (!found) throw new Error('no PoW solution found');
+  return found;
+}
 
 class FakeWorker implements MinerWorkerLike {
   messages: unknown[] = [];
@@ -296,6 +320,54 @@ describe('browser miner solver — canonical header, BLAKE3 prefix, LECBLK1 wire
       pinMismatch: true,
     });
     expect(parseMinerWork(null)).toMatchObject({ ok: false });
+  });
+
+  it('Phase 16D: parseMinerWork reads pending.masp_hex and fails closed on malformed items (zero silent drops)', () => {
+    const item = bytesToHex(makeMaspItem('LECS3'));
+    const ok = parseMinerWork(workBody({ pending: { masp_hex: [item] } }), { nowSec: 0 });
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect(ok.work.pendingMaspHex).toEqual([item]);
+    // No pending section ⇒ empty list (still valid).
+    const none = parseMinerWork(workBody(), { nowSec: 0 });
+    expect(none.ok).toBe(true);
+    if (none.ok) expect(none.work.pendingMaspHex).toEqual([]);
+    // Empty masp_hex ⇒ empty list.
+    const empty = parseMinerWork(workBody({ pending: { masp_hex: [] } }), { nowSec: 0 });
+    expect(empty.ok).toBe(true);
+    if (empty.ok) expect(empty.work.pendingMaspHex).toEqual([]);
+    // Malformed inputs fail closed — never silently dropped.
+    expect(parseMinerWork(workBody({ pending: { masp_hex: ['zz'] } }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'bad_pending_masp_hex' });
+    expect(parseMinerWork(workBody({ pending: { masp_hex: 'not-an-array' } }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'bad_pending_masp_hex' });
+    expect(parseMinerWork(workBody({ pending: [] }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'bad_pending' });
+    expect(parseMinerWork(workBody({ pending: { masp_hex: ['aa'.repeat(10)] } }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'bad_pending_masp_magic' });
+    const badShape = makeMaspItem('LECM3');
+    badShape[badShape.length - 4] = (badShape[badShape.length - 4] ?? 0) ^ 0xff; // break total_len trailer
+    expect(parseMinerWork(workBody({ pending: { masp_hex: [bytesToHex(badShape)] } }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'bad_pending_masp_shape' });
+    expect(parseMinerWork(workBody({ pending: { masp_hex: [item, item, item] } }), { nowSec: 0 })).toMatchObject({ ok: false, reason: 'too_many_pending_masp_items' });
+  });
+
+  it('Phase 16D: encodeMaspBlockWire emits the canonical LECBLK5 layout (magic | header | count | items | total)', () => {
+    const header = new Uint8Array(CLOUD_HEADER_BYTES).fill(7);
+    const item = makeMaspItem('LECM3');
+    const wire = encodeMaspBlockWire(header, [item]);
+    expect(wire.length).toBe(7 + 316 + 1 + 4 + item.length + 4);
+    expect(new TextDecoder().decode(wire.slice(0, 7))).toBe('LECBLK5');
+    expect(bytesToHex(wire.slice(7, 7 + 316))).toBe(bytesToHex(header));
+    const dv = new DataView(wire.buffer);
+    expect(wire[323]).toBe(1); // masp_count
+    expect(dv.getUint32(324, true)).toBe(item.length);
+    expect(bytesToHex(wire.slice(328, 328 + item.length))).toBe(bytesToHex(item));
+    expect(dv.getUint32(wire.length - 4, true)).toBe(wire.length);
+    // Two items (max proof budget).
+    const two = encodeMaspBlockWire(header, [item, makeMaspItem('LECS3')]);
+    expect(two[323]).toBe(2);
+    expect(two.length).toBe(7 + 316 + 1 + (4 + item.length) + (4 + 420) + 4);
+    // Rejects non-canonical / invalid inputs.
+    expect(() => encodeMaspBlockWire(header, [])).toThrow();
+    expect(() => encodeMaspBlockWire(header, [item, item, item])).toThrow();
+    expect(() => encodeMaspBlockWire(header, [new Uint8Array(420)])).toThrow();
+    expect(() => encodeMaspBlockWire(new Uint8Array(10), [item])).toThrow();
   });
 
   it('sameOriginUrl refuses cross-origin URLs', () => {
@@ -567,6 +639,46 @@ describe('MinerController — default OFF, user gesture, presets & auto-pause', 
     expect(new DataView(headerBytes.buffer).getBigUint64(308, true)).toBe(found!.nonce);
     expect(h.ctrl.blocksAccepted).toBe(1);
     expect(h.ctrl.hashes).toBeGreaterThanOrEqual(1);
+  });
+
+  it('Phase 16D: /v1/work with pending.masp_hex ⇒ submits a LECBLK5 block carrying the items', async () => {
+    const item = makeMaspItem('LECM3');
+    const h = harness({
+      workResponse: () => jsonRes(workBody({ pending: { masp_hex: [bytesToHex(item)] } }), { headers: OK_HEADERS }),
+    });
+    await h.ctrl.arm('low');
+    const w = h.workers[0]!;
+    const start = w.messages.find((m) => (m as { type: string }).type === 'start') as {
+      prefixBytes: Uint8Array;
+      target: string;
+      nonceBase: string;
+    };
+    const found = findSolutionFor(start);
+    w.emit({ type: 'found', nonce: found.nonce.toString(), hash: bytesToHex(found.hash) });
+    await flush();
+    expect(h.blockCalls).toBe(1);
+    const call = h.calls.find((c) => c.url.endsWith('/v1/block'))!;
+    const wire = call.init!.body as Uint8Array;
+    expect(new TextDecoder().decode(wire.slice(0, 7))).toBe('LECBLK5');
+    expect(wire[323]).toBe(1);
+    const dv = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+    expect(dv.getUint32(324, true)).toBe(item.length);
+    expect(bytesToHex(wire.slice(328, 328 + item.length))).toBe(bytesToHex(item));
+    expect(dv.getUint32(wire.length - 4, true)).toBe(wire.length);
+    const headerBytes = wire.slice(7, 7 + 316);
+    expect(new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength).getBigUint64(308, true)).toBe(found.nonce);
+    expect(h.ctrl.blocksAccepted).toBe(1);
+  });
+
+  it('Phase 16D: malformed pending.masp_hex pauses with bad_work (fail-closed, no silent drop, no block POST)', async () => {
+    const h = harness({
+      workResponse: () => jsonRes(workBody({ pending: { masp_hex: ['deadbeef'] } }), { headers: OK_HEADERS }),
+    });
+    await h.ctrl.arm('low');
+    expect(h.ctrl.state).toBe('paused_pressure');
+    expect(h.ctrl.pauseReason).toBe('bad_work:bad_pending_masp_magic');
+    expect(h.workers).toHaveLength(0);
+    expect(h.blockCalls).toBe(0);
   });
 
   it('POST 409 (stale parent) refreshes work; 503/429 with load limit pauses', async () => {

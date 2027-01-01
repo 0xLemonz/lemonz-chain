@@ -283,6 +283,24 @@ describe('P0 — POST /v1/block proxy (browser WebWorker miner block submission)
     ...extra,
   });
 
+  /** Minimal well-formed LECBLK5 wire: magic(7) | header(316) | count(1) | (u32 len | item)* | total_len(u32 LE). */
+  const makeLecblk5Wire = (items: Uint8Array[]): Uint8Array => {
+    const total = 7 + 316 + 1 + 4 + items.reduce((n, it) => n + 4 + it.length, 0);
+    const out = new Uint8Array(total);
+    'LECBLK5'.split('').forEach((ch, i) => (out[i] = ch.charCodeAt(0)));
+    let off = 7 + 316;
+    out[off++] = items.length;
+    const dv = new DataView(out.buffer);
+    for (const it of items) {
+      dv.setUint32(off, it.length, true);
+      off += 4;
+      out.set(it, off);
+      off += it.length;
+    }
+    dv.setUint32(off, total, true);
+    return out;
+  };
+
   const blockRequest = (init: { headers?: Record<string, string>; body?: BodyInit | null; url?: string } = {}) =>
     makeRequest(`${init.url ?? PORTAL_ORIGIN}/v1/block`, {
       method: 'POST',
@@ -452,6 +470,62 @@ describe('P0 — POST /v1/block proxy (browser WebWorker miner block submission)
     badMagic[0] = 0x58;
     const wrong = await handleProxy(blockRequest({ body: badMagic as unknown as BodyInit }), { fetchImpl });
     expect(wrong.status).toBe(400);
+    expect(called).toBe(false);
+  });
+
+  it('Phase 16D: forwards a valid LECBLK5 (MASP v3) block wire from the browser miner', async () => {
+    const item = new Uint8Array(388);
+    'LECM3'.split('').forEach((ch, i) => (item[i] = ch.charCodeAt(0)));
+    const wire = makeLecblk5Wire([item]);
+    let seenBody: Uint8Array | null = null;
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenBody = init?.body as Uint8Array;
+      return jsonUpstream({ ok: true, status: 'accepted' }, 202);
+    }) as typeof fetch;
+    const res = await handleProxy(blockRequest({ body: wire as unknown as BodyInit }), { fetchImpl });
+    expect(res.status).toBe(202);
+    expect(seenBody).not.toBeNull();
+    expect(Array.from(seenBody!)).toEqual(Array.from(wire));
+    expect(new TextDecoder().decode(seenBody!.slice(0, 7))).toBe('LECBLK5');
+  });
+
+  it('Phase 16D: rejects malformed LECBLK5 wires (zero count / >2 items / bad trailer / bad item magic / overrun) ⇒ 400 E-1103', async () => {
+    let called = false;
+    const fetchImpl = (async () => {
+      called = true;
+      return jsonUpstream({});
+    }) as typeof fetch;
+    const item = new Uint8Array(388);
+    'LECM3'.split('').forEach((ch, i) => (item[i] = ch.charCodeAt(0)));
+    const badItem = new Uint8Array(388);
+    'XXXXX'.split('').forEach((ch, i) => (badItem[i] = ch.charCodeAt(0)));
+
+    const zeroCount = makeLecblk5Wire([item]);
+    zeroCount[7 + 316] = 0;
+    const badTrailer = makeLecblk5Wire([item]);
+    new DataView(badTrailer.buffer).setUint32(badTrailer.length - 4, badTrailer.length + 1, true);
+    const tooMany = makeLecblk5Wire([item]);
+    tooMany[7 + 316] = 3;
+    const cases: Array<{ name: string; wire: Uint8Array }> = [
+      { name: 'zero count', wire: zeroCount },
+      { name: 'bad trailer', wire: badTrailer },
+      { name: '>2 items', wire: tooMany },
+      { name: 'bad item magic', wire: makeLecblk5Wire([badItem]) },
+    ];
+    // Declared item length larger than the remaining body (overrun): craft manually.
+    const overrun = new Uint8Array(7 + 316 + 1 + 4 + 4 + 4);
+    'LECBLK5'.split('').forEach((ch, i) => (overrun[i] = ch.charCodeAt(0)));
+    overrun[7 + 316] = 1;
+    const odv = new DataView(overrun.buffer);
+    odv.setUint32(7 + 316 + 1, 5000, true); // > 4096 and overruns
+    odv.setUint32(overrun.length - 4, overrun.length, true);
+    cases.push({ name: 'overrun length', wire: overrun });
+
+    for (const c of cases) {
+      const res = await handleProxy(blockRequest({ body: c.wire as unknown as BodyInit }), { fetchImpl });
+      expect(res.status, c.name).toBe(400);
+      expect(((await res.json()) as { error: { lec_code: string } }).error.lec_code, c.name).toBe('E-1103');
+    }
     expect(called).toBe(false);
   });
 

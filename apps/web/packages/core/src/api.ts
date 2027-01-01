@@ -84,6 +84,8 @@ export interface ValuePools {
   /** Phase 9 Wave 2A — honest Turnstile fields (real tables only, never the projection). */
   projection_note?: string;
   shielded_pool_supply_lem?: string;
+  /** Phase 16C/16D — MASP-inclusive total shielded LEC pool (`shielded_pool_supply_lem + masp_lec_pool_lem`). */
+  total_shielded_lec_lem?: string;
   shielded_mint_count?: number;
   shield_tx_count?: number;
   public_to_shielded_count?: number;
@@ -388,6 +390,8 @@ export interface CloudStatusResponse {
   shielded_only_active?: boolean;
   shielded_only_height?: number;
   shielded_pool_supply_lem?: string;
+  /** Phase 16C/16D — MASP-inclusive total shielded LEC pool (prefer when present). */
+  total_shielded_lec_lem?: string;
   shielded_leaf_count?: number;
   burned_public_supply_lem?: string;
   active_public_supply_lem?: string;
@@ -418,6 +422,8 @@ export interface ShieldedStatusResponse {
   shielded_pending_nullifier_reservations?: number;
   /** Phase 8B Wave 7C-3 — real shielded-faucet supply / mint / leaf counters. */
   shielded_pool_supply_lem?: string;
+  /** Phase 16C/16D — MASP-inclusive total shielded LEC pool (prefer when present). */
+  total_shielded_lec_lem?: string;
   shielded_mint_count?: number;
   shielded_pending_mint_count?: number;
   shielded_pending_mint_includable?: number;
@@ -847,10 +853,12 @@ export function inspectBundleHex(hex: string): BundleInspection {
 // ---------------------------------------------------------------------------------------------
 
 export interface IndexerErrorBody {
-  error?: { lec_code?: string; message?: string };
+  error?: { lec_code?: string; message?: string; retry_after_sec?: number; retry_after_s?: number };
   ok?: boolean;
   lec_code?: string;
   message?: string;
+  retry_after_sec?: number;
+  retry_after_s?: number;
 }
 
 export interface IndexerErrorMeta {
@@ -860,6 +868,31 @@ export interface IndexerErrorMeta {
   loadState?: LoadLevel;
   /** https-validated `X-LEC-Failover` target (only on limit/shed). */
   failoverUrl?: string | null;
+}
+
+/** Phase 16D — accept `retry_after_sec` / `retry_after_s` in a JSON error body when no header was sent. */
+function retryAfterFromErrorBody(e: IndexerErrorBody): number | undefined {
+  const raw = e.error?.retry_after_sec ?? e.error?.retry_after_s ?? e.retry_after_sec ?? e.retry_after_s;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.ceil(raw);
+}
+
+/**
+ * Phase 16D — honest shielded LEC pool total. Prefers the MASP-inclusive
+ * `total_shielded_lec_lem` when the node reports it and falls back to the legacy
+ * v1/v2-only `shielded_pool_supply_lem` (never invents a number).
+ */
+export function shieldedLecPoolTotal(
+  s:
+    | { total_shielded_lec_lem?: string; shielded_pool_supply_lem?: string }
+    | null
+    | undefined,
+): string | undefined {
+  if (!s) return undefined;
+  const total = s.total_shielded_lec_lem;
+  if (typeof total === 'string' && /^\d+$/.test(total)) return total;
+  const legacy = s.shielded_pool_supply_lem;
+  return typeof legacy === 'string' ? legacy : undefined;
 }
 
 /** Error thrown by `IndexerClient` carrying the indexer's `E-xxxx` code. */
@@ -1205,6 +1238,10 @@ export class IndexerClient {
             : 'E-0404';
       const meta: IndexerErrorMeta = { loadState };
       if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (meta.retryAfterSec === undefined) {
+        const bodyRetry = retryAfterFromErrorBody(e);
+        if (bodyRetry !== undefined) meta.retryAfterSec = bodyRetry;
+      }
       if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
       throw new IndexerError(
         e.error?.lec_code ?? e.lec_code ?? fallbackCode,
@@ -1317,6 +1354,10 @@ export class IndexerClient {
             : 'E-0404';
       const meta: IndexerErrorMeta = { loadState };
       if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (meta.retryAfterSec === undefined) {
+        const bodyRetry = retryAfterFromErrorBody(e);
+        if (bodyRetry !== undefined) meta.retryAfterSec = bodyRetry;
+      }
       if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
       throw new IndexerError(
         e.error?.lec_code ?? e.lec_code ?? fallbackCode,
@@ -1626,6 +1667,10 @@ export class IndexerClient {
         res.status === 503 ? (loadState === 'shed' ? 'E-1107' : 'E-1102') : res.status === 429 ? 'E-1101' : 'E-0404';
       const meta: IndexerErrorMeta = { loadState };
       if (this.lastTelemetry.retryAfterSec !== null) meta.retryAfterSec = this.lastTelemetry.retryAfterSec;
+      if (meta.retryAfterSec === undefined) {
+        const bodyRetry = retryAfterFromErrorBody(e);
+        if (bodyRetry !== undefined) meta.retryAfterSec = bodyRetry;
+      }
       if (loadInfo.failoverUrl) meta.failoverUrl = loadInfo.failoverUrl;
       throw new IndexerError(
         e.error?.lec_code ?? e.lec_code ?? fallbackCode,

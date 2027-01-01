@@ -14,6 +14,9 @@
  *    `X-LEC-Load: warn|limit|shed` (or `X-LEC-Quota` ≥ 85%) → paused_pressure;
  *  - **same-origin only**: `/v1/work` and `/v1/block` resolved against `origin` and
  *    verified with `sameOriginUrl`; no node URL from a PeerCard is ever used;
+ *  - **Phase 16D**: `pending.masp_hex` from `/v1/work` is packed into a canonical
+ *    `LECBLK5` block (empty blocks remain `LECBLK1`); malformed pending items fail
+ *    closed instead of being silently dropped;
  *  - `AbortController`-style teardown: every worker gets `{type:'abort'}` on
  *    visibilitychange / pause / unmount (`dispose()`), and on stop they are terminated;
  *  - no `localStorage` / `sessionStorage`, no secrets, no `eval`, no `blob:` worker.
@@ -27,7 +30,9 @@ import {
   bytesToBigIntBE,
   deriveMinerKeys,
   encodeEmptyBlockWire,
+  encodeMaspBlockWire,
   hashForNonce,
+  hexToBytes,
   parseMinerWork,
   randomMinerId,
   randomNonceBase,
@@ -141,6 +146,8 @@ interface BuiltWork {
   target: bigint;
   target256: bigint;
   prefixBytes: Uint8Array;
+  /** Phase 16D — validated pending MASP v3 items (`LECBLK5`); empty ⇒ `LECBLK1`. */
+  maspItems: Uint8Array[];
 }
 
 const WORK_REFRESH_MS = 30_000;
@@ -563,6 +570,7 @@ export class MinerController {
         target: hdr.target,
         target256: hdr.target256,
         prefixBytes,
+        maspItems: parsed.work.pendingMaspHex.map((hex) => hexToBytes(hex)),
       };
       this.workFetchedAt = this.now();
       if (changedTip) this.resetSlotsForWork();
@@ -748,7 +756,19 @@ export class MinerController {
     const hash = hashForNonce(built.prefixBytes, nonce);
     if (bytesToBigIntBE(hash) >= built.target256) return; // sanity: never POST a non-solution
     const headerBytes = setHeaderNonce(built.headerBytes, nonce);
-    const wire = encodeEmptyBlockWire(headerBytes);
+    let wire: Uint8Array;
+    try {
+      wire =
+        built.maspItems.length > 0
+          ? encodeMaspBlockWire(headerBytes, built.maspItems)
+          : encodeEmptyBlockWire(headerBytes);
+    } catch {
+      // Never silently drop pending items or POST a malformed block: pause and refresh work.
+      this.built = null;
+      this.workFetchedAt = 0;
+      this.pause('paused_pressure', 'bad_masp_item');
+      return;
+    }
     let url: string;
     try {
       url = sameOriginUrl('/v1/block', this.origin);

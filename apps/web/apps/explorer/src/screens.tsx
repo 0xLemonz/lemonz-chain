@@ -735,15 +735,15 @@ export function ExplorerDexCard({ lang, portalUrl }: { lang?: Lang; portalUrl: s
       title={fa ? 'مبدل محرمانه در پورتال است' : 'Shielded Swap lives in the Portal'}
       subtitle={
         fa
-          ? 'این اکسپلورر مبدل (DEX) نیست — جریان intent مبدل در پورتال رسمی میزبانی می‌شود'
-          : 'This explorer does not run a DEX — the intent-based swap flow is hosted in the official Portal'
+          ? 'این اکسپلورر مبدل (DEX) نیست — پیش‌نمایش تعاملی مبدل در پورتال رسمی میزبانی می‌شود'
+          : 'This explorer does not run a DEX — the interactive swap preview is hosted in the official Portal'
       }
       testId="dex-redirect"
     >
-      <Banner tone="info" className="mb-3">
+      <Banner tone="warn" className="mb-3">
         {fa
-          ? 'Lemonz Shielded Swap با مراحل commit → reveal → settle در پورتال اجرا می‌شود؛ اکسپلورر فقط زنجیره و داده‌های عمومی را نشان می‌دهد.'
-          : 'The Lemonz Shielded Swap (commit → reveal → settle intents) runs in the Portal; the explorer only shows public chain data.'}
+          ? 'Lemonz Shielded Swap در پورتال فعلاً فقط یک پیش‌نمایش تعاملی سمت کلاینت است (شبیه‌سازی Commit / Reveal / Settle — هنوز روی زنجیرهٔ زنده اجرا نمی‌شود)؛ اکسپلورر فقط زنجیره و داده‌های عمومی را نشان می‌دهد.'
+          : 'The Lemonz Shielded Swap in the Portal is currently an interactive client-side preview only (Commit / Reveal / Settle are simulated — not submitted to the live chain yet); the explorer only shows public chain data.'}
       </Banner>
       <p className="text-xs leading-5 text-fg2">
         {fa

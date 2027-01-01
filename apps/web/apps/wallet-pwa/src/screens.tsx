@@ -17,6 +17,7 @@ import {
   formatLem,
   inputClass,
   lemViewToBigInt,
+  shieldedLecPoolTotal,
   type CloudStatusResponse,
   type FaucetBalanceResponse,
   type FaucetClaimResponse,
@@ -2212,7 +2213,15 @@ export type VoucherFaucetUiState =
   | { phase: 'proving_groth16' }
   | { phase: 'submitting_lecm3' }
   | { phase: 'ok'; cm_hex: string; value_lem: string; nonce?: string | null }
-  | { phase: 'error'; errorCode?: string | null; errorMessage?: string | null };
+  | {
+      phase: 'error';
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      /** Phase 16B/16D — real HTTP status so 429/503 get a truthful cooldown + reassurance. */
+      httpStatus?: number | null;
+      /** Real Retry-After / retry_after_sec cooldown in seconds. */
+      retryAfterSec?: number | null;
+    };
 
 /**
  * Phase 14D — **Faucet (Shielded Testnet)**: `POST /v1/faucet/voucher` → local `LEMW3`
@@ -2221,6 +2230,16 @@ export type VoucherFaucetUiState =
  * the device. The older client-blind `POST /v1/faucet/shielded` (LECSM1) button stays
  * wired below for the transition until the Shielded-Only cutover height `H`.
  */
+/** Phase 16D — human-readable cooldown for a real Retry-After / retry_after_sec value. */
+export function formatRetryCooldown(seconds: number, fa = false): string {
+  const s = Math.max(1, Math.ceil(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m > 0 && rem > 0) return fa ? `${m} دقیقه و ${rem} ثانیه` : `${m}m ${rem}s`;
+  if (m > 0) return fa ? `${m} دقیقه` : `${m}m`;
+  return fa ? `${rem} ثانیه` : `${rem}s`;
+}
+
 export function ShieldedVoucherFaucetCard({
   lang,
   state,
@@ -2264,8 +2283,8 @@ export function ShieldedVoucherFaucetCard({
     >
       <p className="text-[11px] leading-5 text-fg3" data-testid="voucher-faucet-explain">
         {fa
-          ? 'ووچر ۱۰ LEC از لبه گرفته می‌شود و فقط cm3 های خروجی محلی (LEMW3 → LECM3) به /v1/submit می‌رود؛ کلید گیرنده و rcm هرگز از دستگاه خارج نمی‌شوند. توجه: ووچر حامل است؛ زمان درخواست ووچر با IP روی لبه قابل پیوند است (محدودیت صادقانهٔ §8.2).'
-          : 'A bearer voucher is fetched from the edge and only the locally computed output cm3s (LEMW3 → LECM3) go to /v1/submit; the recipient key and rcm never leave this device. Honest boundary: voucher issuance is IP-rate-limited at claim time, so claim timing can be linked at the edge.'}
+          ? 'ووچر ۱۰ LEC از لبه گرفته می‌شود و فقط cm3 های خروجی محلی (LEMW3 → LECM3) به /v1/submit می‌رود؛ کلید گیرنده و rcm هرگز از دستگاه خارج نمی‌شوند. مرز صادقانه: صدور ووچر روی لبه به‌ازای هر IP محدود می‌شود و سقف روزانهٔ تست‌نت دارد؛ زمان درخواست می‌تواند با IP روی لبه پیوند بخورد و پاسخ‌های 429/503 یک Retry-After واقعی برمی‌گردانند.'
+          : 'A bearer voucher is fetched from the edge and only the locally computed output cm3s (LEMW3 → LECM3) go to /v1/submit; the recipient key and rcm never leave this device. Honest boundary: voucher issuance is rate-limited at the edge per IP and capped by a daily testnet limit, so claim timing can be linked to your IP at the edge; 429/503 responses carry a real Retry-After cooldown.'}
       </p>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button onClick={() => onRequest()} disabled={blocked || working} data-testid="voucher-faucet-button">
@@ -2325,13 +2344,76 @@ export function ShieldedVoucherFaucetCard({
         </div>
       ) : null}
       {state.phase === 'error' ? (
-        <div role="alert" className="mt-2 break-words rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger" data-testid="voucher-faucet-error">
-          {fa ? 'فاوست ووچر ناموفق بود: ' : 'Voucher faucet failed: '}
-          <bdi dir="ltr" className="font-mono">
-            {state.errorCode ?? 'E-0404'}
-          </bdi>
-          {state.errorMessage ? <span className="break-all"> — {state.errorMessage}</span> : null}
-        </div>
+        (() => {
+          const httpStatus = typeof state.httpStatus === 'number' ? state.httpStatus : null;
+          const rateLimited =
+            httpStatus === 429 ||
+            (httpStatus === null && state.errorCode === 'E-1101' && /rate.?limit/i.test(state.errorMessage ?? ''));
+          const unavailable = httpStatus === 503;
+          const retryRaw = state.retryAfterSec;
+          const retry =
+            typeof retryRaw === 'number' && Number.isFinite(retryRaw) && retryRaw > 0 ? Math.ceil(retryRaw) : null;
+          if (rateLimited || unavailable) {
+            const cooldown = retry !== null ? formatRetryCooldown(retry, fa) : null;
+            return (
+              <div
+                role="alert"
+                className="mt-2 break-words rounded-field border border-warning/50 bg-warning/5 p-2.5 text-[11px] text-fg2"
+                data-testid="voucher-faucet-error"
+                data-http-status={String(httpStatus ?? '')}
+              >
+                <div className="font-semibold text-warning">
+                  {rateLimited
+                    ? fa
+                      ? 'محدودیت نرخ فاوست (HTTP 429) — درخواست رد شد'
+                      : 'Faucet rate limited (HTTP 429) — request refused'
+                    : fa
+                      ? 'فاوست موقتاً در دسترس نیست (HTTP 503)'
+                      : 'Faucet temporarily unavailable (HTTP 503)'}
+                </div>
+                {retry !== null ? (
+                  <div className="mt-1 leading-5" data-testid="voucher-faucet-retry-after" data-retry-after-sec={retry}>
+                    {fa ? 'زمان انتظار واقعی: ' : 'Real cooldown: '}
+                    <bdi dir="ltr" className="font-mono">
+                      {cooldown} ({retry} s)
+                    </bdi>
+                    {fa ? ' — پس از آن دوباره تلاش کن.' : ' — try again after that.'}
+                  </div>
+                ) : (
+                  <div className="mt-1 leading-5 text-fg3" data-testid="voucher-faucet-retry-after-missing">
+                    {fa
+                      ? 'سرور Retry-After نداد؛ کمی بعد دوباره تلاش کن.'
+                      : 'The server did not send Retry-After; try again shortly.'}
+                  </div>
+                )}
+                <div className="mt-1 leading-5" data-testid="voucher-faucet-notes-safe">
+                  {fa
+                    ? 'یادداشت‌های موجود شما در امان‌اند — چیزی ارسال یا گم نشد؛ فقط درخواست فاوست رد شد.'
+                    : 'Your existing notes are safe — nothing was sent or lost; only the faucet request was refused.'}
+                </div>
+                {state.errorCode || state.errorMessage ? (
+                  <div className="mt-1 break-all font-mono text-[10px] text-fg3">
+                    <bdi dir="ltr">{state.errorCode ?? 'E-1101'}</bdi>
+                    {state.errorMessage ? <span> — {state.errorMessage}</span> : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          }
+          return (
+            <div
+              role="alert"
+              className="mt-2 break-words rounded-field border border-danger/40 bg-danger/5 p-2.5 text-[11px] text-danger"
+              data-testid="voucher-faucet-error"
+            >
+              {fa ? 'فاوست ووچر ناموفق بود: ' : 'Voucher faucet failed: '}
+              <bdi dir="ltr" className="font-mono">
+                {state.errorCode ?? 'E-0404'}
+              </bdi>
+              {state.errorMessage ? <span className="break-all"> — {state.errorMessage}</span> : null}
+            </div>
+          );
+        })()
       ) : null}
     </SectionCard>
   );
@@ -2489,7 +2571,12 @@ export function ShieldedPoolCard({
         {stat('wire / kind', 'سیم / نوع', `${params?.shielded_wire_magic ?? SHIELDED_WIRE_MAGIC} v${params?.shielded_wire_version ?? SHIELDED_WIRE_VERSION}`, 'shielded-wire-info')}
         {stat('masp_v3_enabled', 'MASP v3 فعال', status?.masp_v3_enabled === true ? 'true' : status?.masp_v3_enabled === false ? 'false' : '—', 'shielded-masp-v3-enabled')}
         {stat('shielded_only_active', 'کات‌اور Shielded-Only', status?.shielded_only_active === true ? 'active' : status?.shielded_only_active === false ? 'pre-cutover' : '—', 'shielded-only-active')}
-        {stat('shielded_pool_supply_lem', 'استخر خصوصی LEC', status?.shielded_pool_supply_lem !== undefined ? lemText(status.shielded_pool_supply_lem) : '—', 'shielded-pool-supply')}
+        {stat(
+          status?.total_shielded_lec_lem !== undefined ? 'total_shielded_lec_lem — total shielded LEC pool (incl. MASP v3)' : 'shielded_pool_supply_lem — legacy v1/v2 LEC pool',
+          status?.total_shielded_lec_lem !== undefined ? 'کل استخر خصوصی LEC (شامل MASP v3)' : 'استخر خصوصی LEC (فقط v1/v2)',
+          lemText(shieldedLecPoolTotal(status)),
+          'shielded-pool-supply',
+        )}
         {stat('shielded_leaf_count', 'برگ‌های NCT', status ? shieldNum(status.shielded_leaf_count) : '—', 'shielded-leaf-count')}
         {stat('masp_asset_count', 'توکن‌های خصوصی v3', status ? shieldNum(status.masp_asset_count) : '—', 'shielded-masp-asset-count')}
         {stat('burned_public_supply_lem', 'عرضهٔ عمومی سوخته (تاریخی)', status ? lemText(status.burned_public_supply_lem ?? '0') : '—', 'shielded-burned-public-supply')}

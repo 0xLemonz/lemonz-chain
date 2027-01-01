@@ -266,6 +266,21 @@ describe('DexPanel', () => {
     expect(settled).toContain('Settlement recorded');
     expect(settled).toContain('became public at batch reveal');
   });
+  it('Phase 16D: is unmistakably labeled as an interactive client-side preview + Batch Size = 1 caveat (EN + FA)', () => {
+    const en = renderPanel();
+    expect(en).toContain('data-testid="dex-preview-banner"');
+    expect(en).toContain('Interactive Preview — client-side simulation only, not submitted to the live chain yet');
+    expect(en).toContain('data-testid="dex-batch-size-note"');
+    expect(en).toContain('Batch Size = 1');
+    expect(en).toContain('no transaction, wallet signature or submission to the EncryptedMempool/chain happens');
+    // The old unconditional live-submission claim must be gone.
+    expect(en).not.toContain('The portal never holds keys or funds: Lemonz Wallet signs the intent');
+    const fa = renderPanel({ lang: 'fa' });
+    expect(fa).toContain('data-testid="dex-preview-banner"');
+    expect(fa).toContain('پیش‌نمایش تعاملی — فقط شبیه‌سازی سمت کلاینت؛ هنوز چیزی به زنجیرهٔ زنده ارسال نمی‌شود');
+    expect(fa).toContain('data-testid="dex-batch-size-note"');
+    expect(fa).toContain('Batch Size = 1');
+  });
 });
 
 describe('PortalStatusCard', () => {

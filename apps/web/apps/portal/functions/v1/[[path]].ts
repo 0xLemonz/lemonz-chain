@@ -11,10 +11,11 @@
  * - The ONLY write route is `POST /v1/block` (browser WebWorker miner submission):
  *     · same-origin CSRF proof (`Origin` === request origin or `Sec-Fetch-Site: same-origin`,
  *       conflicting markers rejected),
- *     · `Content-Type: application/lec-block` (the canonical LECBLK1 binary wire accepted by
- *       lec-edge; JSON and any other type ⇒ 415),
+ *     · `Content-Type: application/lec-block` (the canonical binary block wire accepted by
+ *       lec-edge — `LECBLK1` empty blocks and `LECBLK5` MASP v3 blocks; JSON and any other
+ *       type ⇒ 415),
  *     · an ACTUAL streamed byte cap of 65,536 B (`MAX_BLOCK_BYTES` in apps/cloud; Content-Length
- *       is never trusted), plus a cheap `LECBLK1` magic/shape gate ⇒ 413 / 400,
+ *       is never trusted), plus a cheap `LECBLK1` / `LECBLK5` magic+shape gate ⇒ 413 / 400,
  *     · required, validated `X-LEC-Miner-Id` (`^[0-9a-f]{16,32}$`) forwarded upstream.
  *   Every other POST (faucet, tip, work, …) stays 405 `Allow: GET`.
  * - Credentials/cookies are never forwarded, secrets are rejected in query parameter
@@ -39,12 +40,16 @@ export const LIVE_PROXY_HEADERS = {
 /** Actual streamed byte cap for `POST /v1/block` — mirrors `MAX_BLOCK_BYTES` (lec-edge). */
 export const MAX_BLOCK_PROXY_BODY_BYTES = 65_536;
 
-/** Canonical block wire content type (LECBLK1 binary); JSON is NOT accepted. */
+/** Canonical block wire content type (binary block wire); JSON is NOT accepted. */
 export const BLOCK_PROXY_CONTENT_TYPE = 'application/lec-block';
 
 /** Minimum `LECBLK1` wire: magic(7) | header(316) | bundle_count(1) | total_len(u32 LE). */
 export const MIN_BLOCK_WIRE_BYTES = 7 + 316 + 1 + 4;
 const BLOCK_MAGIC = 'LECBLK1';
+/** Phase 16D — MASP v3 block wire magic (`LECBLK5`) accepted from the browser miner. */
+const BLOCK5_MAGIC = 'LECBLK5';
+const MAX_MASP_PROOFS_PER_BLOCK = 2;
+const MASP_ITEM_MAX_BYTES = 4096;
 
 const FORWARDED_UPSTREAM_HEADERS = [
   'x-lec-load',
@@ -360,9 +365,55 @@ async function fetchUpstream(
 }
 
 /**
+ * Cheap canonical block-wire shape gate (mirrors apps/cloud light-pow `parseBlockWire`):
+ *  - `LECBLK1`: magic + minimum length (legacy empty-block wire);
+ *  - `LECBLK5`: magic `LECBLK5` | header(316) | masp_count u8 ∈ [1,2] |
+ *    (u32le len | `LECS3`/`LECM3`/`LECMA1` item)* | u32le total_len == byte length.
+ * Returns an error string when invalid, null when the shape is acceptable.
+ */
+export function validateBlockWireShape(bytes: Uint8Array): string | null {
+  if (bytes.length < MIN_BLOCK_WIRE_BYTES) {
+    return `block wire truncated (${bytes.length} B < ${MIN_BLOCK_WIRE_BYTES} B)`;
+  }
+  const ascii = (off: number, len: number): string =>
+    off + len <= bytes.length ? String.fromCharCode(...bytes.subarray(off, off + len)) : '';
+  const magic7 = ascii(0, 7);
+  if (magic7 === BLOCK_MAGIC) return null;
+  if (magic7 !== BLOCK5_MAGIC) return 'block wire invalid magic, expected LECBLK1 or LECBLK5';
+  const trailerOff = bytes.length - 4;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(trailerOff, true) !== bytes.length) {
+    return `LECBLK5 total_len trailer does not match byte length ${bytes.length}`;
+  }
+  const countOff = 7 + 316;
+  if (countOff >= trailerOff) return 'LECBLK5 missing masp_count';
+  let cur = countOff;
+  const maspCount = bytes[cur++]!;
+  if (maspCount === 0) return 'LECBLK5 must carry 1..2 masp items (encode empty blocks as LECBLK1)';
+  if (maspCount > MAX_MASP_PROOFS_PER_BLOCK) {
+    return `LECBLK5 carries ${maspCount} MASP items > budget ${MAX_MASP_PROOFS_PER_BLOCK}`;
+  }
+  for (let i = 0; i < maspCount; i++) {
+    if (cur + 4 > trailerOff) return `LECBLK5 truncated masp item length at index ${i}`;
+    const len = dv.getUint32(cur, true);
+    cur += 4;
+    if (len === 0 || len > MASP_ITEM_MAX_BYTES) return `LECBLK5 masp item ${i} has invalid length ${len}`;
+    if (cur + len > trailerOff) return `LECBLK5 masp item ${i} length ${len} overruns the block body`;
+    const itemMagic5 = ascii(cur, 5);
+    const itemMagic6 = ascii(cur, 6);
+    if (itemMagic5 !== 'LECS3' && itemMagic5 !== 'LECM3' && itemMagic6 !== 'LECMA1') {
+      return `LECBLK5 masp item ${i} has an unknown magic`;
+    }
+    cur += len;
+  }
+  if (cur !== trailerOff) return `LECBLK5 has ${trailerOff - cur} trailing byte(s) before the trailer`;
+  return null;
+}
+
+/**
  * `POST /v1/block` — the portal's only write route (browser WebWorker miner).
  * Gate order: query/CSRF → content-type → miner id → size cap (declared + actual) →
- * cheap LECBLK1 shape gate → forward the exact wire bytes upstream.
+ * cheap LECBLK1/LECBLK5 shape gate → forward the exact wire bytes upstream.
  */
 async function handleBlockPost(
   request: Request,
@@ -409,11 +460,8 @@ async function handleBlockPost(
   if (bytes.length < MIN_BLOCK_WIRE_BYTES) {
     return jsonError(400, 'E-1103', `block wire truncated (${bytes.length} B < ${MIN_BLOCK_WIRE_BYTES} B)`);
   }
-  for (let i = 0; i < BLOCK_MAGIC.length; i++) {
-    if (bytes[i] !== BLOCK_MAGIC.charCodeAt(i)) {
-      return jsonError(400, 'E-1103', 'block wire invalid magic, expected LECBLK1');
-    }
-  }
+  const shapeErr = validateBlockWireShape(bytes);
+  if (shapeErr) return jsonError(400, 'E-1103', shapeErr);
   const target = `${upstreamBase}${url.pathname}`;
   return fetchUpstream(
     target,

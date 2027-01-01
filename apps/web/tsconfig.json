@@ -32,6 +32,8 @@
     "apps/portal/functions/**/*.ts",
     "apps/portal/tests/**/*.ts",
     "apps/portal/tests/**/*.tsx",
+    "tests/**/*.ts",
+    "tests/**/*.tsx",
     "vitest.config.ts"
   ]
 }

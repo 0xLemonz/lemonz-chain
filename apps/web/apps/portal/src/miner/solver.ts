@@ -7,7 +7,8 @@
  *    `apps/cloud/src/light-pow.ts#encodeLightPowHeader`);
  *  - `pow_prefix = "LEC_LPOW_V1" || genesis_hash(32) || chain_id || header[0..308]`
  *    hashed with **BLAKE3 only** (no SHA-256 PoW fallback, ever);
- *  - bounded batch solver + `LECBLK1` block wire encoder (empty block);
+ *  - bounded batch solver + `LECBLK1` empty-block wire encoder and `LECBLK5` MASP v3
+ *    block wire encoder (`pending.masp_hex` → LECBLK5, never silently dropped);
  *  - strict pre-hash validation of `GET /v1/work` bodies;
  *  - same-origin URL resolution (`/v1/work`, `/v1/block` only).
  */
@@ -21,9 +22,17 @@ export const LIGHT_POW_DOMAIN = 'LEC_LPOW_V1';
 export const MAX_TARGET_U64 = 1n << 52n;
 export const MAX_FUTURE_DRIFT_SECONDS = 90;
 export const BLOCK_MAGIC = 'LECBLK1';
+export const BLOCK5_MAGIC = 'LECBLK5';
 export const BLOCK_MAGIC_BYTES = 7;
 export const BLOCK_MIN_BYTES = BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES + 1 + 4;
 export const WORK_HASHES_PER_BATCH = 64;
+/** Phase 16D — MASP v3 block wire (`LECBLK5`) limits (mirror apps/cloud/src/shielded-v3.ts). */
+export const MAX_MASP_PROOFS_PER_BLOCK = 2;
+export const LECS3_BYTES = 420;
+export const LECM3_BYTES = 388;
+export const LECMA1_MIN_BYTES = 126;
+export const LECMA1_MAX_BYTES = 4096;
+export const MAX_BLOCK_BYTES = 65_536;
 
 // ───────────────────────────── Byte helpers ─────────────────────────────
 
@@ -121,6 +130,38 @@ export interface MinerWork {
   nullifier_tree_size: number;
   fee_step: number;
   expected_target: string;
+  /** Phase 16D — validated `pending.masp_hex` bytes (already lowercase hex, 1..2 items). */
+  pendingMaspHex: string[];
+}
+
+export type MaspItemKind = 'LECS3' | 'LECM3' | 'LECMA1';
+
+function readU32LE(bytes: Uint8Array, off: number): number {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return dv.getUint32(off, true);
+}
+
+/** Which MASP v3 wire magic an item carries (`LECS3` / `LECM3` / `LECMA1`), else null. */
+export function maspItemKind(bytes: Uint8Array): MaspItemKind | null {
+  if (bytes.length >= 5) {
+    const magic5 = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!, bytes[4]!);
+    if (magic5 === 'LECS3') return 'LECS3';
+    if (magic5 === 'LECM3') return 'LECM3';
+  }
+  if (bytes.length >= 6) {
+    const magic6 = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!, bytes[4]!, bytes[5]!);
+    if (magic6 === 'LECMA1') return 'LECMA1';
+  }
+  return null;
+}
+
+/** Cheap canonical shape gate for one MASP v3 item: magic-specific length + u32 total_len trailer. */
+export function maspItemShapeOk(bytes: Uint8Array, kind: MaspItemKind = maspItemKind(bytes) ?? 'LECMA1'): boolean {
+  if (bytes.length < 4) return false;
+  if (readU32LE(bytes, bytes.length - 4) !== bytes.length) return false;
+  if (kind === 'LECS3') return bytes.length === LECS3_BYTES;
+  if (kind === 'LECM3') return bytes.length === LECM3_BYTES;
+  return bytes.length >= LECMA1_MIN_BYTES && bytes.length <= LECMA1_MAX_BYTES;
 }
 
 export interface ParseWorkOptions {
@@ -182,6 +223,32 @@ export function parseMinerWork(body: unknown, opts: ParseWorkOptions = {}): Pars
     return { ok: false, reason: 'bad_expected_target' };
   }
   if (target <= 0n || target > MAX_TARGET_U64) return { ok: false, reason: 'expected_target_out_of_range' };
+  // Phase 16D — `pending.masp_hex` (LECBLK5): validate strictly and fail closed on any
+  // malformed entry instead of silently dropping a pending MASP v3 item.
+  let pendingMaspHex: string[] = [];
+  if (b.pending !== undefined) {
+    if (b.pending === null || typeof b.pending !== 'object' || Array.isArray(b.pending)) {
+      return { ok: false, reason: 'bad_pending' };
+    }
+    const arr = (b.pending as Record<string, unknown>).masp_hex;
+    if (arr !== undefined) {
+      if (!Array.isArray(arr)) return { ok: false, reason: 'bad_pending_masp_hex' };
+      if (arr.length > MAX_MASP_PROOFS_PER_BLOCK) return { ok: false, reason: 'too_many_pending_masp_items' };
+      const out: string[] = [];
+      for (const item of arr) {
+        if (typeof item !== 'string' || item.length < 2 || item.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(item)) {
+          return { ok: false, reason: 'bad_pending_masp_hex' };
+        }
+        if (item.length / 2 > LECMA1_MAX_BYTES) return { ok: false, reason: 'bad_pending_masp_item_too_large' };
+        const bytes = hexToBytes(item);
+        const kind = maspItemKind(bytes);
+        if (kind === null) return { ok: false, reason: 'bad_pending_masp_magic' };
+        if (!maspItemShapeOk(bytes, kind)) return { ok: false, reason: 'bad_pending_masp_shape' };
+        out.push(bytesToHex(bytes));
+      }
+      pendingMaspHex = out;
+    }
+  }
   return {
     ok: true,
     work: {
@@ -204,6 +271,7 @@ export function parseMinerWork(body: unknown, opts: ParseWorkOptions = {}): Pars
       nullifier_tree_size: b.nullifier_tree_size as number,
       fee_step: b.fee_step as number,
       expected_target: b.expected_target,
+      pendingMaspHex,
     },
   };
 }
@@ -385,6 +453,42 @@ export function encodeEmptyBlockWire(headerBytes: Uint8Array): Uint8Array {
   out[BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES] = 0; // bundle_count = 0
   const dv = new DataView(out.buffer);
   dv.setUint32(total - 4, total, true);
+  return out;
+}
+
+/**
+ * Encode a `LECBLK5` wire carrying 1..2 validated MASP v3 items (mirrors apps/cloud
+ * `encodeBlockWire(header, [], [], [], [], maspItems)`):
+ * magic(7) `LECBLK5` | header(316) | masp_count(1)=1..2 | (u32le len | item)* | total_len(u32le LE).
+ */
+export function encodeMaspBlockWire(headerBytes: Uint8Array, maspItems: readonly Uint8Array[]): Uint8Array {
+  if (headerBytes.length !== CLOUD_HEADER_BYTES) throw new Error('header must be 316 bytes');
+  if (maspItems.length === 0) throw new Error('LECBLK5 requires 1..2 MASP items (encode empty blocks as LECBLK1)');
+  if (maspItems.length > MAX_MASP_PROOFS_PER_BLOCK) {
+    throw new Error(`LECBLK5 carries at most ${MAX_MASP_PROOFS_PER_BLOCK} MASP items`);
+  }
+  let total = BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES + 1 + 4;
+  for (const item of maspItems) {
+    if (!(item instanceof Uint8Array)) throw new Error('MASP item must be bytes');
+    const kind = maspItemKind(item);
+    if (kind === null) throw new Error('MASP item has an unknown magic');
+    if (!maspItemShapeOk(item, kind)) throw new Error('MASP item has an invalid length/trailer');
+    total += 4 + item.length;
+  }
+  if (total > MAX_BLOCK_BYTES) throw new Error(`block is ${total} B > ${MAX_BLOCK_BYTES} B`);
+  const out = new Uint8Array(total);
+  for (let i = 0; i < BLOCK_MAGIC_BYTES; i++) out[i] = BLOCK5_MAGIC.charCodeAt(i);
+  out.set(headerBytes, BLOCK_MAGIC_BYTES);
+  let off = BLOCK_MAGIC_BYTES + CLOUD_HEADER_BYTES;
+  out[off++] = maspItems.length;
+  const dv = new DataView(out.buffer);
+  for (const item of maspItems) {
+    dv.setUint32(off, item.length, true);
+    off += 4;
+    out.set(item, off);
+    off += item.length;
+  }
+  dv.setUint32(off, total, true);
   return out;
 }
 

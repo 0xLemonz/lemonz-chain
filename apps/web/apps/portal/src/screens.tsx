@@ -515,6 +515,23 @@ export function DexPanel({
   const asset = form.pair.split('/')[1] ?? 'BTC';
   return (
     <div className="space-y-4" data-testid="dex-panel">
+      <Banner tone="warn" className="border-2" data-testid="dex-preview-banner">
+        <div className="text-sm font-bold leading-6">
+          {lang === 'fa'
+            ? 'پیش‌نمایش تعاملی — فقط شبیه‌سازی سمت کلاینت؛ هنوز چیزی به زنجیرهٔ زنده ارسال نمی‌شود'
+            : 'Interactive Preview — client-side simulation only, not submitted to the live chain yet'}
+        </div>
+        <div className="mt-1 text-[11px] leading-5 text-fg2">
+          {lang === 'fa'
+            ? 'دکمه‌های Commit / Reveal / Mark settled فقط وضعیت محلی همین صفحه را تغییر می‌دهند — هیچ تراکنش، امضای کیف‌پول یا ارسالی به EncryptedMempool یا زنجیره انجام نمی‌شود و قیمت میانی همان عددی است که خودت وارد می‌کنی.'
+            : 'The Commit / Reveal / Mark settled buttons only change local state on this page — no transaction, wallet signature or submission to the EncryptedMempool/chain happens, and the mid price is whatever you type.'}
+        </div>
+      </Banner>
+      <div className="rounded-card border border-borderSubtle bg-surface2/50 p-3 text-[11px] leading-5 text-fg2" data-testid="dex-batch-size-note">
+        {lang === 'fa'
+          ? 'هشدار Batch Size = 1: در این طراحی هر دسته فقط یک نیت دارد، پس مبلغ و زمان افشاشده را می‌توان مستقیماً به Commit شما نسبت داد — مجموعهٔ گمنامی معناداری وجود ندارد.'
+          : 'Batch Size = 1 caveat: with one intent per batch, the revealed amount and timing can be linked directly back to your commit — there is no meaningful anonymity set yet.'}
+      </div>
       <SectionCard
         title={lang === 'fa' ? 'دارایی‌های خصوصی — Lemonz MASP v3' : 'Private assets — Lemonz MASP v3'}
         subtitle={
@@ -726,8 +743,8 @@ export function DexPanel({
             </div>
             <Banner tone="info" className="mt-2">
               {lang === 'fa'
-                ? 'پورتال هرگز کلید یا دارایی را نگه نمی‌دارد: نیت را کیف‌پول Lemonz امضا و به EncryptedMempool می‌فرستد.'
-                : 'The portal never holds keys or funds: Lemonz Wallet signs the intent and submits it to the EncryptedMempool.'}
+                ? 'فقط پیش‌نمایش: هیچ چیزی امضا یا ارسال نمی‌شود. در طرح نهایی پورتال هرگز کلید یا دارایی را نگه نمی‌دارد: کیف‌پول Lemonz نیت را امضا و به EncryptedMempool می‌فرستد.'
+                : 'Preview only: nothing is signed or submitted. In the planned design the portal never holds keys or funds — Lemonz Wallet signs the intent and submits it to the EncryptedMempool.'}
             </Banner>
           </div>
         ) : null}

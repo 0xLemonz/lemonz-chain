@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import {
   AppShell,
+  Banner,
   Button,
   ErrorCard,
   Field,
@@ -648,6 +649,18 @@ export default function App() {
               {lang === 'fa' ? 'بازگشت به پورتال' : 'Back to portal'}
             </Button>
           </div>
+          <Banner tone="warn" className="border-2" data-testid="dex-preview-banner-page">
+            <strong>
+              {lang === 'fa'
+                ? 'پیش‌نمایش تعاملی — فقط شبیه‌سازی سمت کلاینت؛ هنوز چیزی به زنجیرهٔ زنده ارسال نمی‌شود'
+                : 'Interactive Preview — client-side simulation only, not submitted to the live chain yet'}
+            </strong>
+            <span className="block text-[11px] leading-5 text-fg2">
+              {lang === 'fa'
+                ? 'مبدل on-chain و EncryptedMempool هنوز فعال نیستند؛ این صفحه فقط یک پیش‌نمایش طراحی است.'
+                : 'The on-chain swap protocol and EncryptedMempool are not live yet; this page is a design preview only.'}
+            </span>
+          </Banner>
           <section className="rounded-card border border-borderSubtle bg-surface1 p-4" data-testid="dex-ref-height">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field

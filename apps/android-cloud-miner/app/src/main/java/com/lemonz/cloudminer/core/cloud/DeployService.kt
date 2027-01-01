@@ -24,7 +24,7 @@ class DeployContext(
     var peersJson: String = "[]",
     var peersRegistryUrl: String? = null,
     var alarmBoost: Boolean = false,
-    val network: ShieldedAddressValidator.LecNetwork = ShieldedAddressValidator.LecNetwork.DEVNET,
+    val network: ShieldedAddressValidator.LecNetwork = ShieldedAddressValidator.LecNetwork.TESTNET,
     var nodeSecretSeed: ByteArray? = null,
     var minerSecretSeed: ByteArray? = null,
     var minerId: String? = null,
@@ -277,9 +277,14 @@ class DeployService(
             if (ctx.nodeSecretSeed == null) ctx.nodeSecretSeed = randomBytes(32)
         }
         if (ctx.role.hasMiner) {
-            val address = ctx.payoutAddress?.trim().orEmpty()
+            val address = PayoutAddressRules.sanitize(ctx.payoutAddress?.trim().orEmpty())
             if (address.isEmpty()) {
-                return StepState.FAILED("E-0401", true, "a shielded zu… payout address is required for the miner")
+                return StepState.FAILED(
+                    "E-0401",
+                    true,
+                    "آدرس کیف‌پول خصوصی برای دریافت پاداش ماینینگ لازم است — در کادر «Miner payout address» آدرس zu21… یا zuot1… را از Receive کیف‌پول Lemonz پیست کنید و Retry step 3 را بزنید. / " +
+                        "a shielded payout address (zu21… / zuot1…) is required for the miner — paste it from the wallet Receive screen, then Retry step 3",
+                )
             }
             when (val v = ShieldedAddressValidator.validate(address, ctx.network)) {
                 is ShieldedAddressValidator.Result.Invalid -> return StepState.FAILED(v.code, true, v.message)

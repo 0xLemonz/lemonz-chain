@@ -1,31 +1,26 @@
 package com.lemonz.cloudminer.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,7 +31,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
@@ -81,12 +75,11 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
     var advancedUnlocked by rememberSaveable { mutableStateOf(false) }
     val showTabs = cloudReady || advancedUnlocked
     val openAdvanced: () -> Unit = { advancedUnlocked = true }
-    // Privacy lock: backgrounding (ON_STOP) hides the session behind a uniform veil until
-    // the user explicitly taps to unlock (FLAG_SECURE masks the app switcher too). No grace
-    // window: the camera/QR exception is simply not needed because nothing scans in-app.
-    var locked by rememberSaveable { mutableStateOf(false) }
+    // No background lock (Mahdi #13076): switching to the browser/wallet to copy a
+    // token or address and coming back never interrupts the flow with a lock screen.
+    // Screenshots are allowed too; only the token field stays masked by default.
     // System Back on any non-default tab returns to the Cloud tab instead of exiting.
-    BackHandler(enabled = tab != 4 && !locked) { tab = 4 }
+    BackHandler(enabled = tab != 4) { tab = 4 }
 
     // Polling only while the UI is resumed (no foreground service / background work).
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -95,9 +88,6 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
             when (event) {
                 Lifecycle.Event.ON_RESUME -> vm.onScreenResumed()
                 Lifecycle.Event.ON_PAUSE -> vm.onScreenPaused()
-                Lifecycle.Event.ON_STOP -> {
-                    locked = true
-                }
                 else -> Unit
             }
         }
@@ -108,8 +98,12 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().imePadding()) {
         Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
             containerColor = LecColors.Canvas,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
@@ -175,38 +169,6 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
                             onOpenAdvanced = if (showTabs) null else openAdvanced,
                         )
                     }
-                }
-            }
-        }
-
-        if (locked) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = LecColors.Rail,
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Icon(
-                        Icons.Filled.Lock,
-                        contentDescription = "Locked",
-                        tint = LecColors.Accent,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text("Session locked", style = MaterialTheme.typography.titleMedium, color = LecColors.TextPrimary)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "Hidden after backgrounding — balances, addresses and signatures are masked.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = LecColors.TextTertiary,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = { locked = false },
-                        colors = ButtonDefaults.buttonColors(containerColor = LecColors.Accent, contentColor = LecColors.OnAccent),
-                    ) { Text("Tap to unlock") }
                 }
             }
         }

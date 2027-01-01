@@ -9,8 +9,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -59,11 +62,14 @@ import com.lemonz.cloudminer.core.CloudRole
 import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.EdgeHeaders
+import com.lemonz.cloudminer.core.PayoutAddressRules
 import com.lemonz.cloudminer.core.RiskText
+import com.lemonz.cloudminer.core.ShieldedAddressValidator
 import com.lemonz.cloudminer.core.StepRecord
 import com.lemonz.cloudminer.core.StepState
 import com.lemonz.cloudminer.core.TokenMode
 import com.lemonz.cloudminer.core.isolateLtrDisplay
+import com.lemonz.cloudminer.core.sanitizeLabel
 import com.lemonz.cloudminer.ui.components.Banner
 import com.lemonz.cloudminer.ui.components.DotRow
 import com.lemonz.cloudminer.ui.components.LecCard
@@ -120,6 +126,9 @@ fun CloudFlow(vm: CloudViewModel, onOpenAdvanced: (() -> Unit)? = null) {
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -154,10 +163,10 @@ fun CloudFlow(vm: CloudViewModel, onOpenAdvanced: (() -> Unit)? = null) {
             }
             when (stage) {
                 CloudStage.Loading -> Text("در حال بارگذاری… / Loading…", color = LecColors.TextSecondary)
-                CloudStage.RoleSelect -> RoleSelectScreen(vm)
+                CloudStage.RoleSelect -> RoleSelectScreen(vm, state.payoutAddress)
                 is CloudStage.RiskWarning -> RiskWarningScreen(stage, vm)
                 is CloudStage.TokenEntry -> TokenEntryScreen(stage, vm, tokenText) { tokenText = it }
-                is CloudStage.ArchiveStage -> ArchiveStageScreen(stage, vm)
+                is CloudStage.ArchiveStage -> ArchiveStageScreen(stage, vm, state.payoutAddress, state.persisted.role)
                 is CloudStage.LiveDeployWizard -> DeployWizardScreen(stage, state, vm)
                 is CloudStage.LiveMonitorDashboard -> MonitorDashboardScreen(stage, state, vm)
             }
@@ -167,7 +176,7 @@ fun CloudFlow(vm: CloudViewModel, onOpenAdvanced: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun RoleSelectScreen(vm: CloudViewModel) {
+private fun RoleSelectScreen(vm: CloudViewModel, payoutAddress: String) {
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("چه کاری می‌خواهید انجام دهید؟", style = MaterialTheme.typography.titleMedium)
@@ -175,6 +184,105 @@ private fun RoleSelectScreen(vm: CloudViewModel) {
             RoleButton("⛏️ I'm a miner — ماینر ابری (Cron، ۹۶ هش/دقیقه)", CloudRole.MINER, vm)
             RoleButton("🛰️ I'm a node — نود داوطلب + آرشیو", CloudRole.NODE, vm)
             RoleButton("⚡ I'm both — نود + ماینر روی یک حساب", CloudRole.BOTH, vm)
+        }
+    }
+    PayoutAddressCard(payoutAddress, vm)
+    ReconnectCard(vm)
+}
+
+/**
+ * "Reconnect existing deployment" — opens the live token-free monitor for an already
+ * deployed node/miner using only its `https://….workers.dev` origin(s). No API token
+ * and no re-deploy. Role is derived from which URL(s) are filled.
+ */
+@Composable
+private fun ReconnectCard(vm: CloudViewModel) {
+    var nodeUrl by remember { mutableStateOf("") }
+    var minerUrl by remember { mutableStateOf("") }
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("اتصال به نود/ماینر موجود / Reconnect existing deployment", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "اگر قبلاً نود یا ماینر را جای دیگری دیپلوی کرده‌اید، فقط لینک https://….workers.dev آن را اینجا بگذارید؛ " +
+                    "بدون API Token و بدون استقرار دوباره، داشبورد زنده باز می‌شود. فقط یکی یا هر دو را پر کنید.",
+                style = MaterialTheme.typography.bodySmall,
+                color = LecColors.TextSecondary,
+            )
+            OutlinedTextField(
+                value = nodeUrl,
+                onValueChange = { nodeUrl = it.take(200) },
+                label = { Text("Node URL (اختیاری) — https://lec-node.<sub>.workers.dev") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = minerUrl,
+                onValueChange = { minerUrl = it.take(200) },
+                label = { Text("Miner URL (اختیاری) — https://lec-cloud-miner.<sub>.workers.dev") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = { vm.reconnectExisting(nodeUrl, minerUrl) },
+                enabled = nodeUrl.isNotBlank() || minerUrl.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = LecColors.Accent,
+                    contentColor = LecColors.OnAccent,
+                ),
+            ) { Text("اتصال و نمایش داشبورد / Connect & monitor") }
+        }
+    }
+}
+
+/**
+ * Shielded payout address input (shared by role select, archive step and deploy wizard).
+ * Sanitizes + persists on every edit via [CloudViewModel.updatePayoutAddress], and shows
+ * live validation against the live MASP wallet codec (`zu21…` / `zuot1…`, testnet 0x54).
+ */
+@Composable
+private fun PayoutAddressCard(address: String, vm: CloudViewModel) {
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("آدرس پاداش ماینر / Miner payout address", style = MaterialTheme.typography.titleMedium)
+            Text(
+                PayoutAddressRules.LABEL_FA + " — از صفحهٔ Receive کیف‌پول Lemonz کپی کنید",
+                style = MaterialTheme.typography.bodySmall,
+                color = LecColors.TextSecondary,
+            )
+            OutlinedTextField(
+                value = address,
+                onValueChange = { vm.updatePayoutAddress(it) },
+                label = { Text(PayoutAddressRules.LABEL_EN) },
+                placeholder = { Text("zu21… یا zuot1…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (address.isBlank()) {
+                Text(
+                    "برای نقش ماینر/هر دو لازم است؛ بدون آن مرحلهٔ ۳ (BUNDLE) با E-0401 متوقف می‌شود.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LecColors.Warning,
+                )
+            } else {
+                when (val v = PayoutAddressRules.validate(address)) {
+                    is ShieldedAddressValidator.Result.Valid ->
+                        Text(
+                            "آدرس معتبر است ✓ (${v.format} · network 0x${v.networkId.toString(16)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LecColors.Success,
+                        )
+                    is ShieldedAddressValidator.Result.Invalid ->
+                        Text(
+                            PayoutAddressRules.errorText(v),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LecColors.Danger,
+                        )
+                }
+            }
+            if (address.isNotBlank()) {
+                TextButton(onClick = { vm.clearPayoutAddress() }) { Text("پاک کردن آدرس پاداش / Clear payout address") }
+            }
         }
     }
 }
@@ -434,7 +542,7 @@ private fun TokenEntryScreen(
                 color = LecColors.TextTertiary,
             )
             Text(
-                "برای امنیت کلیدها، اسکرین‌شات در این برنامه قفل است (FLAG_SECURE).",
+                "اسکرین‌شات در همهٔ صفحات آزاد است؛ فیلد توکن به‌صورت پیش‌فرض نقطه‌ای/مخفی است تا در اسکرین‌شات تصادفی کلید دیده نشود — فقط با زدن Show نمایش داده می‌شود.",
                 style = MaterialTheme.typography.bodySmall,
                 color = LecColors.TextTertiary,
             )
@@ -476,8 +584,16 @@ private fun ModeRow(selected: Boolean, label: String, color: Color, onClick: () 
 }
 
 @Composable
-private fun ArchiveStageScreen(stage: CloudStage.ArchiveStage, vm: CloudViewModel) {
+private fun ArchiveStageScreen(
+    stage: CloudStage.ArchiveStage,
+    vm: CloudViewModel,
+    payoutAddress: String,
+    role: CloudRole?,
+) {
     BackButton(onClick = { vm.goBack() })
+    if (role?.hasMiner == true) {
+        PayoutAddressCard(payoutAddress, vm)
+    }
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("آرشیو نود کجا باشد؟ / Node archive backend", style = MaterialTheme.typography.titleMedium)
@@ -533,6 +649,20 @@ private fun ArchiveButton(
 
 @Composable
 private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, state: CloudUiState, vm: CloudViewModel) {
+    if (stage.plan.role.hasMiner) {
+        val failedPayout = stage.steps.any { rec ->
+            val st = rec.state
+            st is StepState.FAILED && (st.code == "E-0401" || st.code == "E-0804")
+        }
+        if (failedPayout) {
+            Banner(
+                title = "آدرس پاداش ماینر",
+                body = "مرحلهٔ استقرار به آدرس پاداش معتبر نیاز دارد — آدرس zu21… یا zuot1… را در کادر زیر پیست کنید و «Retry step 3» را بزنید.",
+                color = LecColors.Warning,
+            )
+        }
+        PayoutAddressCard(state.payoutAddress, vm)
+    }
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -550,7 +680,7 @@ private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, state: CloudU
             // banner instead of abandoning a half-finished deployment.
             BackButton(onClick = { vm.goBack() })
             Text(
-                "plan: ${stage.plan.id} · steps 1..7 · هر گام idempotent است و بعد از خطا فقط همان گام تکرار می‌شود.",
+                "plan: ${stage.plan.id} · steps 1..${stage.steps.size} · هر گام idempotent است و بعد از خطا فقط همان گام تکرار می‌شود.",
                 style = MaterialTheme.typography.bodySmall,
                 color = LecColors.TextTertiary,
             )
@@ -582,18 +712,34 @@ private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, state: CloudU
                     )
                 }
             } else if (!stage.running) {
-                Button(
-                    onClick = {
-                        val idx = stage.steps.indexOfFirst { it.state is StepState.FAILED }
-                        if (idx >= 0) vm.retryStep(idx) else vm.startDeploy()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = LecColors.Accent,
-                        contentColor = LecColors.OnAccent,
-                    ),
-                ) {
-                    Text(if (stage.resumable) "ادامهٔ استقرار / Resume deploy" else "شروع استقرار / Start deploy")
+                val failedRec = stage.steps.firstOrNull { it.state is StepState.FAILED }
+                val failedState = failedRec?.state as? StepState.FAILED
+                if (failedState != null && !failedState.retryable) {
+                    // Never show a dead "Resume" button that the state machine rejects:
+                    // explain how to recover instead (Back → fix input / re-enter token).
+                    Text(
+                        "این خطا قابل Retry نیست (${failedState.code}) — با دکمهٔ «بازگشت / Back» برگردید، ورودی/توکن را اصلاح کنید و دوباره استقرار را شروع کنید.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LecColors.Danger,
+                    )
+                } else {
+                    Button(
+                        onClick = {
+                            val idx = stage.steps.indexOfFirst { it.state is StepState.FAILED }
+                            if (idx >= 0) vm.retryStep(idx) else vm.startDeploy()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LecColors.Accent,
+                            contentColor = LecColors.OnAccent,
+                        ),
+                    ) {
+                        val failedIdx = stage.steps.indexOfFirst { it.state is StepState.FAILED }
+                        val label = if (failedIdx >= 0) {
+                            "تلاش دوباره برای گام ${stage.steps[failedIdx].step.number} / Retry step ${stage.steps[failedIdx].step.number}"
+                        } else if (stage.resumable) "ادامهٔ استقرار / Resume deploy" else "شروع استقرار / Start deploy"
+                        Text(label)
+                    }
                 }
             }
             Text(
@@ -668,98 +814,262 @@ private fun MonitorDashboardScreen(
         Banner(title = "Monitor", body = snap.banner, color = LecColors.Info)
     }
 
+    // Role-scoped dashboard (#13098): MINER sees only real miner data (+ payout/polling),
+    // NODE sees only real node/shielded data, BOTH sees both. Every value below is parsed
+    // from real `/v1/status`, `/v1/shielded/status`, `/v1/tip` and `/status` answers — a
+    // missing field renders as `—`, never as an invented number.
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Live Monitor · ${role.label}", style = MaterialTheme.typography.titleMedium)
+                StatusPill(
+                    when {
+                        snap.pollingStopped -> "STOPPED"
+                        state.offline -> "OFFLINE"
+                        else -> "LIVE"
+                    },
+                    when {
+                        snap.pollingStopped -> LecColors.Danger
+                        state.offline -> LecColors.Warning
+                        else -> LecColors.Success
+                    },
+                )
+            }
+            DotRow("role", "${role.wire} · token-free public polling")
+            if (role.hasMiner) {
+                DotRow(
+                    "Payout address (masked)",
+                    isolateLtrDisplay(PayoutAddressRules.mask(state.payoutAddress)),
+                )
+                DotRow(
+                    "Payout address configured",
+                    if (PayoutAddressRules.isValid(state.payoutAddress)) "valid ✓" else "missing / invalid",
+                    if (PayoutAddressRules.isValid(state.payoutAddress)) LecColors.Success else LecColors.Warning,
+                )
+            }
+            if (snap.preferredNodeId != null) DotRow("preferred node", sanitizeLabel(snap.preferredNodeId, 32))
+            DotRow(
+                "last poll",
+                if (snap.lastPollAtMs > 0L) unixMsText(snap.lastPollAtMs) else "—",
+            )
+            OutlinedButton(onClick = { vm.switchDeployment() }, modifier = Modifier.fillMaxWidth()) {
+                Text("تغییر/تنظیم مجدد / Switch deployment")
+            }
+        }
+    }
+
     if (role.hasNode) {
-        LecCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Node Status", style = MaterialTheme.typography.titleMedium)
-                    val edge = snap.edge
-                    StatusPill(
-                        edge?.level?.wire?.uppercase() ?: "…",
-                        when (edge?.level?.wire) {
+        NodeStatusCard(snap)
+        ShieldedStatusCard(snap)
+    }
+    if (role.hasMiner) {
+        MinerStatusCard(snap, state)
+    }
+    QuotaPollingCard(snap, role)
+    DeployedEndpointsCard(state, role)
+    BudgetCard(snap)
+    ActionsCard(state, role, snap, vm)
+    DangerZoneCard(state, snap, vm)
+    Text(
+        "Deploy steps: ${DeployStep.entries.joinToString(" → ") { it.number.toString() + "." + it.id }}",
+        style = MaterialTheme.typography.bodySmall,
+        color = LecColors.TextTertiary,
+    )
+}
+
+@Composable
+private fun NodeStatusCard(snap: MonitorSnapshot) {
+    val node = snap.node
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Node Status", style = MaterialTheme.typography.titleMedium)
+                val edge = snap.edge
+                StatusPill(
+                    edge?.level?.wire?.uppercase() ?: "…",
+                    when (edge?.level?.wire) {
+                        "ok" -> LecColors.Success
+                        "warn" -> LecColors.Warning
+                        "limit", "shed" -> LecColors.Danger
+                        else -> LecColors.TextTertiary
+                    },
+                )
+            }
+            if (node == null) {
+                Text("در انتظار اولین پاسخ /v1/status…", color = LecColors.TextTertiary)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    StatTile("Height", node.height.toString())
+                    StatTile("Finalized", node.finalizedHeight.toString())
+                    StatTile("Epoch", node.epoch.toString())
+                }
+                DotRow("qc_phase", node.qcPhase.ifBlank { "—" })
+                snap.tip?.let { tip ->
+                    DotRow("tip hash", isolateLtrDisplay(tip.hash.take(16) + "…"))
+                    DotRow("finality_state", tip.finalityState.ifBlank { "—" })
+                }
+                DotRow("chain_id / network_id", "${node.chainId.ifBlank { "—" }} / ${node.networkId.ifBlank { "—" }}")
+                DotRow("circuit_version", if (node.circuitVersion > 0) node.circuitVersion.toString() else "—")
+                if (node.finalityModel.isNotBlank()) {
+                    DotRow("finality", "${node.finalityModel} · quorum ${node.finalityQuorum.ifBlank { "—" }}")
+                }
+                DotRow("validators / peers", "${node.validatorCount} / ${node.peersCount}")
+                DotRow("public_tx_count", node.publicTxCount.toString())
+                DotRow("storage_backend", node.storageBackend.ifBlank { "—" })
+                DotRow("PQ capability", if (node.pqCapability) "supported" else "unknown")
+                val syncText = when {
+                    node.syncHalted -> "halted${if (node.syncHaltReason.isNotBlank()) " (${node.syncHaltReason})" else ""}"
+                    node.syncSyncing -> "syncing"
+                    else -> "idle / live"
+                }
+                DotRow("sync", syncText, if (node.syncHalted) LecColors.Danger else LecColors.TextPrimary)
+                node.leaseCeilingRatio?.let { DotRow("lease_ceiling_ratio", it.toString()) }
+                if (node.loadState.isNotBlank()) {
+                    DotRow(
+                        "node load state",
+                        node.loadState,
+                        when (node.loadState) {
                             "ok" -> LecColors.Success
                             "warn" -> LecColors.Warning
                             "limit", "shed" -> LecColors.Danger
-                            else -> LecColors.TextTertiary
+                            else -> LecColors.TextPrimary
                         },
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    StatTile("Height", (snap.node?.height ?: snap.tip?.height ?: 0L).toString())
-                    StatTile("Finalized", (snap.node?.finalizedHeight ?: snap.tip?.finalizedHeight ?: 0L).toString())
-                    StatTile("Epoch", (snap.node?.epoch ?: snap.tip?.epoch ?: 0L).toString())
-                }
-                val qc = snap.node?.qcPhase?.ifBlank { snap.tip?.qcPhase } ?: ""
-                if (qc.isNotBlank()) DotRow("qc_phase", qc)
-                DotRow("PQ capability", if (snap.node?.pqCapability == true) "supported" else "unknown")
-                snap.node?.storageBackend?.takeIf { it.isNotBlank() }?.let { DotRow("storage", it) }
-                snap.node?.let {
-                    if (it.externalRatioPct != null) {
-                        DotRow("Account usage (watchdog)", "${it.externalRatioPct}% · source ${it.watchdogSource}")
-                    }
-                }
-            }
-        }
-    }
-
-    // Quota / Load card (token-free: X-LEC-Load / X-LEC-Quota headers)
-    LecCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Quota / Load", style = MaterialTheme.typography.titleMedium)
-            val q = snap.edge?.quota
-            if (q != null) {
-                DotRow("req / read / write", "${q.req}% / ${q.read}% / ${q.write}%")
-                q.soloPct?.let { DotRow("solo ledger", "$it%") }
-                DotRow("reset (unix UTC)", q.reset.toString())
-            } else {
-                Text("هنوز هدر X-LEC-Quota نرسیده / no quota header yet", color = LecColors.TextTertiary)
-            }
-            DotRow(
-                "polling",
-                when {
-                    state.offline -> "OFFLINE — retrying every 15s"
-                    snap.pollingStopped -> "STOPPED"
-                    else -> "every ${snap.pollingIntervalMs / 1000}s"
-                },
-                if (state.offline || snap.pollingStopped) LecColors.Warning else LecColors.Success,
-            )
-            snap.edge?.failoverUrl?.let { DotRow("X-LEC-Failover", it, LecColors.Warning) }
-            snap.failoverLog.takeLast(3).forEach { line ->
-                Text("• $line", style = MaterialTheme.typography.bodySmall, color = LecColors.TextSecondary)
-            }
-        }
-    }
-
-    if (role.hasMiner) {
-        LecCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Miner Status", style = MaterialTheme.typography.titleMedium)
-                    StatusPill(
-                        if (state.persisted.minerPaused) "PAUSED" else "ON",
-                        if (state.persisted.minerPaused) LecColors.Warning else LecColors.Success,
+                if (node.soloCap > 0 || node.soloPct != null) {
+                    DotRow(
+                        "solo quota",
+                        "pct ${node.soloPct ?: "—"}% · reserved ${node.soloReserved}/${node.soloCap} · " +
+                            "max_clients ${node.soloMaxClients} · min_interval_s ${node.soloMinIntervalS}",
                     )
                 }
-                val m = snap.miner
-                if (m != null) {
-                    DotRow("regime", m.regime)
-                    DotRow("hashes / invocation", m.hashesPerInvocation.toString())
-                    DotRow("CPU guard", "${m.cpuGuardMs} ms (cap 10 ms)")
-                    DotRow("pins match", if (m.pinsMatch) "yes" else "NO — fail-closed", if (m.pinsMatch) LecColors.Success else LecColors.Danger)
-                    DotRow("peers", m.peersCount.toString())
-                    m.probeNode?.let { DotRow("probe node", "${it} · ${m.probeLoad ?: "?"} · ${m.probeRttMs ?: "?"} ms") }
-                } else {
-                    Text("در انتظار اولین /status ماینر…", color = LecColors.TextTertiary)
+                if (node.externalRatioPct != null) {
+                    DotRow("Account usage (watchdog)", "${node.externalRatioPct}% · source ${node.watchdogSource}")
                 }
-                if (m != null && m.peersCount == 0) {
+                if (node.genesisHash.isNotBlank()) DotRow("genesis_hash", isolateLtrDisplay(node.genesisHash.take(16) + "…"))
+                if (node.pvkSha256.isNotBlank()) DotRow("pvk_sha256", isolateLtrDisplay(node.pvkSha256.take(16) + "…"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShieldedStatusCard(snap: MonitorSnapshot) {
+    val s = snap.node?.shielded
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Shielded / MASP v3 (transactions & pool)", style = MaterialTheme.typography.titleMedium)
+            if (s == null) {
+                Text("در انتظار پاسخ /v1/shielded/status…", color = LecColors.TextTertiary)
+            } else {
+                DotRow("shielded_only_active", if (s.shieldedOnlyActive) "yes (height ${s.shieldedOnlyHeight})" else "no",
+                    if (s.shieldedOnlyActive) LecColors.Success else LecColors.Warning)
+                DotRow("masp_v3_enabled", if (s.maspV3Enabled) "yes" else "no",
+                    if (s.maspV3Enabled) LecColors.Success else LecColors.Warning)
+                DotRow(
+                    "circuits",
+                    "active [${s.activeVersions.ifBlank { "—" }}] · shielded v${s.shieldedCircuitVersion} · masp v${s.maspCircuitVersion}",
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    StatTile("Shielded tx", s.shieldedTxCount.toString(), "pending ${s.shieldedPendingCount}")
+                    StatTile("MASP tx", s.maspTxCount.toString(), "pending ${s.maspPendingCount}")
+                    StatTile("Unshield tx", s.unshieldTxCount.toString(), "pending ${s.unshieldPendingCount}")
+                }
+                DotRow("masp_asset_count", s.maspAssetCount.toString())
+                DotRow("masp_pending_count", "${s.maspPendingCount} (includable ${s.maspPendingIncludable})")
+                DotRow("masp_tx_count / masp_leaf_count", "${s.maspTxCount} / ${s.maspLeafCount}")
+                DotRow("shielded_tx_count / block_count", "${s.shieldedTxCount} / ${s.shieldedBlockCount}")
+                DotRow("shielded_last_height", s.shieldedLastHeight?.toString() ?: "—")
+                DotRow("shielded_pending_count", "${s.shieldedPendingCount} (includable ${s.shieldedPendingIncludable})")
+                DotRow("shielded_leaf_count", s.shieldedLeafCount.toString())
+                DotRow("shielded_mint_count", "${s.shieldedMintCount} (pending ${s.shieldedPendingMintCount})")
+                DotRow("shield_tx_count / pending", "${s.shieldTxCount} / ${s.shieldPendingCount}")
+                DotRow("unshield_tx_count / pending", "${s.unshieldTxCount} / ${s.unshieldPendingCount}")
+                DotRow("shielded_note_tree_size", s.noteTreeSize.toString())
+                if (s.noteRoot.isNotBlank()) DotRow("shielded_note_root", isolateLtrDisplay(s.noteRoot.take(16) + "…"))
+                DotRow("nullifiers / valid anchors / subtrees", "${s.nullifierCount} / ${s.validAnchorCount} / ${s.subtreeCount}")
+                DotRow("shielded_pool_supply_lem", s.shieldedPoolSupplyLem.ifBlank { "—" })
+                DotRow("total_shielded_lec_lem", s.totalShieldedLecLem.ifBlank { "—" })
+                DotRow("masp_lec_pool_lem", s.maspLecPoolLem.ifBlank { "—" })
+                s.turnstileOk?.let { ok ->
+                    DotRow("turnstile_ok", ok.toString(), if (ok) LecColors.Success else LecColors.Danger)
+                }
+                if (s.ts > 0L) DotRow("shielded status ts", unixSecText(s.ts))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinerStatusCard(snap: MonitorSnapshot, state: CloudUiState) {
+    val m = snap.miner
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Miner Status", style = MaterialTheme.typography.titleMedium)
+                StatusPill(
+                    if (state.persisted.minerPaused) "PAUSED" else "ON",
+                    if (state.persisted.minerPaused) LecColors.Warning else LecColors.Success,
+                )
+            }
+            DotRow("payout address (masked)", isolateLtrDisplay(PayoutAddressRules.mask(state.payoutAddress)))
+            if (m == null) {
+                Text("در انتظار اولین پاسخ /status ماینر…", color = LecColors.TextTertiary)
+            } else {
+                DotRow("ok", m.ok.toString(), if (m.ok) LecColors.Success else LecColors.Danger)
+                DotRow("role / mode", "${m.role.ifBlank { "—" }} / ${m.mode.ifBlank { m.regime }}")
+                DotRow("alarm_boost", m.alarmBoost.toString())
+                DotRow("cron", m.cron.ifBlank { "—" })
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    StatTile("hashes/invocation", m.hashesPerInvocation.toString())
+                    StatTile("CPU guard", "${m.cpuGuardMs} ms")
+                    StatTile("peers", m.peersCount.toString())
+                }
+                DotRow("ticks_per_day / hashes_per_day", "${m.ticksPerDay} / ${m.hashesPerDay}")
+                DotRow("alarm_boost_ms / max_per_day", "${m.alarmBoostMs} / ${m.alarmBoostMaxPerDay}")
+                DotRow("pins match", if (m.pinsMatch) "yes" else "NO — fail-closed", if (m.pinsMatch) LecColors.Success else LecColors.Danger)
+                DotRow("pins_configured / seed_configured", "${m.pinsConfigured} / ${m.seedConfigured}")
+                DotRow(
+                    "payout_address_configured",
+                    if (m.payoutAddressConfigured && !m.payoutIsPlaceholder) "yes" else "placeholder / missing",
+                    if (m.payoutAddressConfigured && !m.payoutIsPlaceholder) LecColors.Success else LecColors.Warning,
+                )
+                DotRow("card_source", m.cardSource.ifBlank { "—" })
+                DotRow("registry_configured / url_valid", "${m.registryConfigured} / ${m.registryUrlValid}")
+                DotRow("registry_ok", m.registryOk.toString(), if (m.registryOk) LecColors.Success else LecColors.Warning)
+                DotRow("registry_cached_cards", "${m.registryCachedCards} (peers_json_cards ${m.peersJsonCards})")
+                DotRow("registry_refresh_due / rollback_rejected", "${m.registryRefreshDue} / ${m.registryRollbackRejected}")
+                m.registryLastRefreshAt?.let { DotRow("registry_last_refresh_at", unixSecText(it)) }
+                m.registryLastAttemptAt?.let { DotRow("registry_last_attempt_at", unixSecText(it)) }
+                m.registryLastError?.takeIf { it.isNotBlank() }?.let {
+                    DotRow("registry_last_error", sanitizeLabel(it, 120), LecColors.Danger)
+                }
+                DotRow("total_peer_cards", m.totalPeerCards.toString())
+                DotRow("valid_peer_cards", m.validPeerCards.toString(), if (m.validPeerCards > 0) LecColors.Success else LecColors.Warning)
+                DotRow("expired_peer_cards / invalid_peer_cards", "${m.expiredPeerCards} / ${m.invalidPeerCards}")
+                m.nearestCardValidUntil?.let { DotRow("nearest_card_valid_until", unixSecText(it)) }
+                m.cardValidUntil?.let { DotRow("card_valid_until", unixSecText(it)) }
+                DotRow("cards_expired", m.cardsExpired.toString(), if (m.cardsExpired) LecColors.Danger else LecColors.TextPrimary)
+                m.probeNode?.let { DotRow("probe node", "$it · ${m.probeLoad ?: "?"} · ${m.probeRttMs ?: "?"} ms") }
+                if (m.probeTimeoutMs > 0) DotRow("probe_timeout_ms", m.probeTimeoutMs.toString())
+                if (m.height > 0L) DotRow("height", m.height.toString())
+                if (m.circuitVersion > 0) DotRow("circuit_version", m.circuitVersion.toString())
+                if (m.genesisHash.isNotBlank()) DotRow("genesis_hash", isolateLtrDisplay(m.genesisHash.take(16) + "…"))
+                if (m.pvkSha256.isNotBlank()) DotRow("pvk_sha256", isolateLtrDisplay(m.pvkSha256.take(16) + "…"))
+                if (m.ts > 0L) DotRow("status ts", unixSecText(m.ts))
+                if (m.peersCount == 0) {
                     Text(
                         "هیچ PeerCard سالمی پیدا نشد؛ ماینر تا رسیدن registry کار نمی‌کند (PEERS_REGISTRY_URL را چک کنید).",
                         style = MaterialTheme.typography.bodySmall,
@@ -769,35 +1079,79 @@ private fun MonitorDashboardScreen(
             }
         }
     }
+}
 
-    state.persisted.pins?.let { pins ->
-        if (!pins.nodeUrl.isNullOrBlank() || !pins.minerUrl.isNullOrBlank()) {
-            LecCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Deployed endpoints", style = MaterialTheme.typography.titleMedium)
-                    pins.nodeUrl?.takeIf { it.isNotBlank() }?.let { DotRow("Node", isolateLtrDisplay(it)) }
-                    pins.minerUrl?.takeIf { it.isNotBlank() }?.let { DotRow("Miner", isolateLtrDisplay(it)) }
-                    DotRow("Bundle", isolateLtrDisplay(pins.bundleSha256.take(16) + "…"))
+@Composable
+private fun QuotaPollingCard(snap: MonitorSnapshot, role: CloudRole) {
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Quota / Load · Polling", style = MaterialTheme.typography.titleMedium)
+            if (role.hasNode) {
+                val q = snap.edge?.quota
+                if (q != null) {
+                    DotRow("req / read / write", "${q.req}% / ${q.read}% / ${q.write}%")
+                    q.soloPct?.let { DotRow("solo ledger", "$it%") }
+                    DotRow("reset (unix UTC)", q.reset.toString())
+                } else {
+                    Text("هنوز هدر X-LEC-Quota نرسیده / no quota header yet", color = LecColors.TextTertiary)
+                }
+            } else {
+                DotRow("quota", "— (miner-only: no node polled)")
+            }
+            DotRow(
+                "polling",
+                when {
+                    snap.pollingStopped -> "STOPPED"
+                    snap.pollingIntervalMs <= 0L -> "—"
+                    else -> "every ${snap.pollingIntervalMs / 1000}s"
+                },
+                if (snap.pollingStopped) LecColors.Warning else LecColors.Success,
+            )
+            snap.edge?.failoverUrl?.let { DotRow("X-LEC-Failover", it, LecColors.Warning) }
+            if (snap.failoverLog.isNotEmpty()) {
+                DotRow("failover log", "${snap.failoverLog.size} line(s)")
+                snap.failoverLog.takeLast(3).forEach { line ->
+                    Text("• $line", style = MaterialTheme.typography.bodySmall, color = LecColors.TextSecondary)
                 }
             }
         }
     }
+}
 
-    snap.budget?.let { b ->
-        LecCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Budget (honest ceiling)", style = MaterialTheme.typography.titleMedium)
-                Text(b.summary, style = MaterialTheme.typography.bodySmall, color = LecColors.TextSecondary)
-                Text(
-                    "وعدهٔ درآمد یا هش‌ریت بالا نیست؛ مصرف روی حساب رایگان خودتان است.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LecColors.TextTertiary,
-                )
-            }
+@Composable
+private fun DeployedEndpointsCard(state: CloudUiState, role: CloudRole) {
+    val pins = state.persisted.pins ?: return
+    val nodeUrl = pins.nodeUrl?.takeIf { it.isNotBlank() && role.hasNode }
+    val minerUrl = pins.minerUrl?.takeIf { it.isNotBlank() && role.hasMiner }
+    if (nodeUrl == null && minerUrl == null) return
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Deployed endpoints", style = MaterialTheme.typography.titleMedium)
+            nodeUrl?.let { DotRow("Node", isolateLtrDisplay(it)) }
+            minerUrl?.let { DotRow("Miner", isolateLtrDisplay(it)) }
+            if (pins.bundleSha256.isNotBlank()) DotRow("Bundle", isolateLtrDisplay(pins.bundleSha256.take(16) + "…"))
         }
     }
+}
 
-    // Actions
+@Composable
+private fun BudgetCard(snap: MonitorSnapshot) {
+    val b = snap.budget ?: return
+    LecCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Budget (honest ceiling)", style = MaterialTheme.typography.titleMedium)
+            Text(b.summary, style = MaterialTheme.typography.bodySmall, color = LecColors.TextSecondary)
+            Text(
+                "وعدهٔ درآمد یا هش‌ریت بالا نیست؛ مصرف روی حساب رایگان خودتان است.",
+                style = MaterialTheme.typography.bodySmall,
+                color = LecColors.TextTertiary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActionsCard(state: CloudUiState, role: CloudRole, snap: MonitorSnapshot, vm: CloudViewModel) {
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Actions", style = MaterialTheme.typography.titleMedium)
@@ -821,17 +1175,19 @@ private fun MonitorDashboardScreen(
                     color = LecColors.TextTertiary,
                 )
             }
-            var nodeId by remember { mutableStateOf("") }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = nodeId,
-                    onValueChange = { nodeId = it.take(32) },
-                    label = { Text("Switch Node (node_id)") },
-                    singleLine = true,
-                    modifier = Modifier.width(190.dp),
-                )
-                OutlinedButton(onClick = { vm.switchNode(nodeId) }, enabled = nodeId.isNotBlank()) {
-                    Text("Switch Node")
+            if (role.hasNode) {
+                var nodeId by remember { mutableStateOf("") }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = nodeId,
+                        onValueChange = { nodeId = it.take(32) },
+                        label = { Text("Switch Node (node_id)") },
+                        singleLine = true,
+                        modifier = Modifier.width(190.dp),
+                    )
+                    OutlinedButton(onClick = { vm.switchNode(nodeId) }, enabled = nodeId.isNotBlank()) {
+                        Text("Switch Node")
+                    }
                 }
             }
             OutlinedButton(onClick = { vm.wipeDeployToken() }, modifier = Modifier.fillMaxWidth()) {
@@ -840,10 +1196,19 @@ private fun MonitorDashboardScreen(
             OutlinedButton(onClick = { vm.clearClipboard() }, modifier = Modifier.fillMaxWidth()) {
                 Text("Clear Clipboard")
             }
+            if (state.persisted.deployTokenPresent && snap.errorCode == null) {
+                Text(
+                    "token present — deploy actions (Pause/Delete/Rerun) are available",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LecColors.TextTertiary,
+                )
+            }
         }
     }
+}
 
-    // Danger zone
+@Composable
+private fun DangerZoneCard(state: CloudUiState, snap: MonitorSnapshot, vm: CloudViewModel) {
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Danger Zone", style = MaterialTheme.typography.titleMedium, color = LecColors.Danger)
@@ -880,7 +1245,7 @@ private fun MonitorDashboardScreen(
                 }
             }
             Text(
-                "مانیتور بی‌توکن کار می‌کند: فقط /v1/tip، /v1/status و /status عمومی خوانده می‌شوند.",
+                "مانیتور بی‌توکن کار می‌کند: فقط /v1/tip، /v1/status، /v1/shielded/status و /status عمومی خوانده می‌شوند.",
                 style = MaterialTheme.typography.bodySmall,
                 color = LecColors.TextTertiary,
             )
@@ -892,9 +1257,24 @@ private fun MonitorDashboardScreen(
             )
         }
     }
-    Text(
-        "Deploy steps: ${DeployStep.entries.joinToString(" → ") { it.number.toString() + "." + it.id }}",
-        style = MaterialTheme.typography.bodySmall,
-        color = LecColors.TextTertiary,
-    )
+}
+
+/** Unix-seconds field → ISO instant text (UTC) or `—`. */
+private fun unixSecText(sec: Long?): String {
+    if (sec == null || sec <= 0L) return "—"
+    return try {
+        java.time.Instant.ofEpochSecond(sec).toString()
+    } catch (_: Exception) {
+        sec.toString()
+    }
+}
+
+/** Unix-millis field → ISO instant text (UTC) or `—`. */
+private fun unixMsText(ms: Long?): String {
+    if (ms == null || ms <= 0L) return "—"
+    return try {
+        java.time.Instant.ofEpochMilli(ms).toString()
+    } catch (_: Exception) {
+        ms.toString()
+    }
 }

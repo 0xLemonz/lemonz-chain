@@ -311,7 +311,7 @@ data class OnboardingPersisted(
     val alarmBoost: Boolean = false,
 )
 
-/** Snapshot of the node's `/health` + `/v1/tip`/`/v1/status` answer. */
+/** Snapshot of the node's `/v1/status` answer. */
 data class NodeSnapshot(
     val ok: Boolean = false,
     val height: Long = 0,
@@ -326,6 +326,66 @@ data class NodeSnapshot(
     val externalRatioPct: Int? = null,
     val watchdogSource: String = "internal",
     val soloPct: Int? = null,
+    // ---- additional real fields parsed from `GET /v1/status` -------------------------
+    val chainId: String = "",
+    val networkId: String = "",
+    val finalityModel: String = "",
+    val finalityQuorum: String = "",
+    val validatorCount: Int = 0,
+    val publicTxCount: Long = 0,
+    val peersCount: Int = 0,
+    val syncSyncing: Boolean = false,
+    val syncHalted: Boolean = false,
+    val syncHaltReason: String = "",
+    val leaseCeilingRatio: Double? = null,
+    /** `load` state reported by the node ledger (`ok` / `warn` / `limit` / `shed`). */
+    val loadState: String = "",
+    val soloCap: Int = 0,
+    val soloReserved: Int = 0,
+    val soloMaxClients: Int = 0,
+    val soloMinIntervalS: Int = 0,
+    /** Real shielded / MASP counters from `GET /v1/shielded/status` (null until fetched). */
+    val shielded: ShieldedStatus? = null,
+)
+
+/** Real shielded/MASP counters parsed from `GET <node>/v1/shielded/status`. */
+data class ShieldedStatus(
+    val ok: Boolean = false,
+    val height: Long = 0,
+    val finalizedHeight: Long = 0,
+    val shieldedCircuitVersion: Int = 0,
+    val maspCircuitVersion: Int = 0,
+    val activeVersions: String = "",
+    val noteTreeSize: Long = 0,
+    val noteRoot: String = "",
+    val nullifierCount: Long = 0,
+    val validAnchorCount: Long = 0,
+    val subtreeCount: Long = 0,
+    val shieldedTxCount: Long = 0,
+    val shieldedBlockCount: Long = 0,
+    val shieldedLastHeight: Long? = null,
+    val shieldedPendingCount: Long = 0,
+    val shieldedPendingIncludable: Int = 0,
+    val shieldedLeafCount: Long = 0,
+    val shieldedPoolSupplyLem: String = "",
+    val shieldedMintCount: Long = 0,
+    val shieldedPendingMintCount: Long = 0,
+    val shieldTxCount: Long = 0,
+    val shieldPendingCount: Long = 0,
+    val unshieldTxCount: Long = 0,
+    val unshieldPendingCount: Long = 0,
+    val totalShieldedLecLem: String = "",
+    val maspLecPoolLem: String = "",
+    val turnstileOk: Boolean? = null,
+    val maspV3Enabled: Boolean = false,
+    val shieldedOnlyActive: Boolean = false,
+    val shieldedOnlyHeight: Long = 0,
+    val maspAssetCount: Int = 0,
+    val maspPendingCount: Long = 0,
+    val maspPendingIncludable: Int = 0,
+    val maspTxCount: Long = 0,
+    val maspLeafCount: Long = 0,
+    val ts: Long = 0,
 )
 
 /** Snapshot of the miner worker's `/status` answer. */
@@ -343,6 +403,40 @@ data class MinerSnapshot(
     val genesisHash: String = "",
     val pvkSha256: String = "",
     val circuitVersion: Int = 0,
+    // ---- additional real fields parsed from `GET <miner>/status` ---------------------
+    val role: String = "",
+    /** Raw `mode` from the worker (`alarm-boost` / `cron-only` / `cron-eco`). */
+    val mode: String = "",
+    val alarmBoost: Boolean = false,
+    val cron: String = "",
+    val pinsConfigured: Boolean = false,
+    val seedConfigured: Boolean = false,
+    val payoutAddressConfigured: Boolean = false,
+    val payoutIsPlaceholder: Boolean = true,
+    val peersJsonCards: Int = 0,
+    val registryConfigured: Boolean = false,
+    val registryUrlValid: Boolean = false,
+    val registryOk: Boolean = false,
+    val registryLastRefreshAt: Long? = null,
+    val registryLastAttemptAt: Long? = null,
+    val registryLastError: String? = null,
+    val registryCachedCards: Int = 0,
+    val registryRefreshDue: Boolean = false,
+    val registryRollbackRejected: Boolean = false,
+    val cardSource: String = "",
+    val totalPeerCards: Int = 0,
+    val validPeerCards: Int = 0,
+    val expiredPeerCards: Int = 0,
+    val invalidPeerCards: Int = 0,
+    val nearestCardValidUntil: Long? = null,
+    val cardValidUntil: Long? = null,
+    val cardsExpired: Boolean = false,
+    val ticksPerDay: Int = 0,
+    val hashesPerDay: Long = 0,
+    val alarmBoostMs: Long = 0,
+    val alarmBoostMaxPerDay: Int = 0,
+    val probeTimeoutMs: Int = 0,
+    val ts: Long = 0,
 )
 
 /** Tip fields parsed from `/v1/tip`. */

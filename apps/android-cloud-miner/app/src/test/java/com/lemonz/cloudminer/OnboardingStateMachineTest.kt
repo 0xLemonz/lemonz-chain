@@ -568,4 +568,111 @@ class OnboardingStateMachineTest {
         m.dispatch(CloudEvent.TokenVerified(cfFp()))
         assertTrue(m.stage is CloudStage.LiveDeployWizard)
     }
+
+    // ---- Reconnect existing deployment + Switch deployment (#13143) ------------------
+    private val reconnectNode = "https://lec-node.lec-abcd.workers.dev"
+    private val reconnectMiner = "https://lec-cloud-miner.lec-abcd.workers.dev"
+
+    @Test
+    fun reconnectExistingFromRoleSelectWithoutTokenOpensMonitorAndDerivesRole() {
+        val both = machineAtRoleSelect()
+        both.dispatch(CloudEvent.ReconnectExisting(reconnectNode, reconnectMiner))
+        assertTrue(both.stage is CloudStage.LiveMonitorDashboard)
+        assertEquals(CloudRole.BOTH, both.persisted.role)
+        assertEquals(reconnectNode, both.persisted.pins!!.nodeUrl)
+        assertEquals(reconnectMiner, both.persisted.pins!!.minerUrl)
+        assertEquals(null, both.persisted.deploy)
+        assertEquals(false, both.persisted.deployTokenPresent)
+
+        val nodeOnly = machineAtRoleSelect()
+        nodeOnly.dispatch(CloudEvent.ReconnectExisting(reconnectNode, ""))
+        assertEquals(CloudRole.NODE, nodeOnly.persisted.role)
+        assertTrue(nodeOnly.stage is CloudStage.LiveMonitorDashboard)
+        assertEquals(null, nodeOnly.persisted.pins!!.minerUrl)
+
+        val minerOnly = machineAtRoleSelect()
+        minerOnly.dispatch(CloudEvent.ReconnectExisting("", reconnectMiner))
+        assertEquals(CloudRole.MINER, minerOnly.persisted.role)
+        assertTrue(minerOnly.stage is CloudStage.LiveMonitorDashboard)
+        assertEquals(null, minerOnly.persisted.pins!!.nodeUrl)
+        // monitor budget estimate matches the derived role
+        val snap = (minerOnly.stage as CloudStage.LiveMonitorDashboard).snapshot
+        assertEquals(CloudRole.MINER, snap.budget!!.role)
+    }
+
+    @Test
+    fun reconnectExistingRejectsInvalidOrNonWorkersDevUrls() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.ReconnectExisting("http://lec-node.lec-abcd.workers.dev", ""))
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertTrue(m.lastRejected!!.startsWith("reconnect_invalid:"))
+        m.dispatch(CloudEvent.ReconnectExisting("https://evil.example.com", ""))
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertTrue(m.lastRejected!!.startsWith("reconnect_invalid:"))
+        m.dispatch(CloudEvent.ReconnectExisting("", ""))
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertTrue(m.lastRejected!!.startsWith("reconnect_invalid:"))
+    }
+
+    @Test
+    fun reconnectPersistsAcrossReloadWithoutTokenOrRiskAck() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.ReconnectExisting(reconnectNode, reconnectMiner))
+        val persisted = m.persisted
+        val reloaded = OnboardingStateMachine()
+        reloaded.dispatch(CloudEvent.Loaded(persisted))
+        assertTrue(reloaded.stage is CloudStage.LiveMonitorDashboard)
+        assertEquals(CloudRole.BOTH, reloaded.persisted.role)
+        assertEquals(reconnectNode, reloaded.persisted.pins!!.nodeUrl)
+    }
+
+    @Test
+    fun reconnectRejectedOutsideRoleSelect() {
+        val m = machineAtWizard(CloudRole.MINER)
+        m.dispatch(CloudEvent.ReconnectExisting(reconnectMiner, ""))
+        assertEquals("role_select_expected", m.lastRejected)
+        assertTrue(m.stage is CloudStage.LiveDeployWizard)
+    }
+
+    @Test
+    fun switchDeploymentReturnsToRoleSelectAndClearsReconnectPins() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.ReconnectExisting(reconnectNode, ""))
+        assertTrue(m.stage is CloudStage.LiveMonitorDashboard)
+        m.dispatch(CloudEvent.SwitchDeployment)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertEquals(null, m.persisted.role)
+        assertEquals(null, m.persisted.pins)
+        assertEquals(null, m.persisted.deploy)
+        assertEquals(false, m.persisted.deployTokenPresent)
+    }
+
+    @Test
+    fun switchDeploymentRejectedOutsideMonitor() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.SwitchDeployment)
+        assertEquals("monitor_expected", m.lastRejected)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+    }
+
+    @Test
+    fun minerRoleForcesPureCfArchiveEvenIfSupabaseWasSavedBefore() {
+        val m = OnboardingStateMachine()
+        m.dispatch(
+            CloudEvent.Loaded(
+                OnboardingPersisted(
+                    riskAck = RiskAck(RISK_ACK_VERSION, now),
+                    archive = ArchiveChoice.SUPABASE,
+                    supabaseProjectRef = CloudTestSupport.PROJECT_REF,
+                ),
+            ),
+        )
+        m.dispatch(CloudEvent.SelectRole(CloudRole.MINER))
+        assertEquals(ArchiveChoice.PURE_CF, m.persisted.archive)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        val w = m.stage as CloudStage.LiveDeployWizard
+        assertEquals(ArchiveChoice.PURE_CF, w.plan.archive)
+        assertEquals("miner-do", w.plan.id)
+        assertFalse(w.plan.steps.contains(DeployStep.MIGRATE))
+    }
 }

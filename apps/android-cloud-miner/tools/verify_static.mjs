@@ -118,6 +118,8 @@ const required = [
   "app/src/main/java/com/lemonz/cloudminer/core/cloud/OneTapBundles.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/cloud/DeployService.kt",
   "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudMonitor.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/PayoutAddressRules.kt",
+  "app/src/main/java/com/lemonz/cloudminer/core/cloud/ReconnectRules.kt",
   "app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudViewModel.kt",
   "app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt",
   "app/src/main/assets/one-tap/manifest.json",
@@ -134,6 +136,8 @@ const required = [
   "app/src/test/java/com/lemonz/cloudminer/OneTapBundlesTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/DeployServiceTest.kt",
   "app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/PayoutAddressRulesTest.kt",
+  "app/src/test/java/com/lemonz/cloudminer/ReconnectRulesTest.kt",
   "tools/vectors.json",
   "README.md",
 ];
@@ -337,13 +341,16 @@ ok(allKt.includes("OHTTP relay must differ from gateway origin") && allKt.includ
 ok(allKt.includes("E-0205") && allKt.includes("redirect rejected"), "OHTTP 422→E-0205 + redirect guard");
 ok(allKt.includes("GENESIS_PIN_MISMATCH") && allKt.includes("PVK_PIN_MISMATCH"), "genesis_hash + pvk_sha256 pinning");
 ok(allKt.includes("KEM_X25519_HKDF_SHA256") && allKt.includes("encodedListHex"), "RFC 9458 key-config list with pinned key_id");
-ok(allKt.includes("FLAG_SECURE") && allKt.includes("filterTouchesWhenObscured"), "FLAG_SECURE + filterTouchesWhenObscured anti-tapjacking");
-ok(allKt.includes("setRecentsScreenshotEnabled(false)"), "recents screenshot disabled (API 33+)");
-ok(allKt.includes("Session locked") && allKt.includes("ON_STOP"), "privacy lock veil on backgrounding");
+ok(allKt.includes("filterTouchesWhenObscured"), "filterTouchesWhenObscured anti-tapjacking");
+ok(!allKt.includes("FLAG_SECURE"), "no FLAG_SECURE — screenshots allowed everywhere (#13076)");
+ok(!allKt.includes("setRecentsScreenshotEnabled(false)"), "recents screenshots allowed (no mask, #13076)");
+ok(!allKt.includes("Session locked") && !allKt.includes("ON_STOP"), "no background session lock veil (#13076)");
 ok(/Arrays\.fill\(der, 0\)/.test(allKt), "temporary DER signature buffer zeroized");
 ok(allKt.includes("abortOhttpRequest()"), "OHTTP abort on pause / failed exchange");
 ok(allKt.includes("multi-payment URI rejected"), "ZIP-321 >1 payment rejected");
 ok(allKt.includes("enableEdgeToEdge") && allKt.includes("WindowInsets.safeDrawing"), "edge-to-edge safeDrawing insets");
+ok(allKt.includes("SystemBarStyle.dark(Color.TRANSPARENT)"), "edge-to-edge dark system bars (light icons, #13109)");
+ok(allKt.includes("imePadding()") && allKt.includes("statusBarsPadding()") && allKt.includes("navigationBarsPadding()"), "status/nav/IME insets respected (#13109)");
 // No WebView anywhere: the app is native Compose (checklist #578 WebView risks are N/A).
 ok(!/android\.webkit\.|WebViewClient|WebChromeClient|loadUrl\(/.test(allKt), "no WebView usage in Kotlin sources");
 ok(!/webview/i.test(manifest), "no WebView in manifest");
@@ -696,6 +703,45 @@ ok(decodeZu(byLabel.mainnet_tu.address).error === "E-0401", "tu… mainnet rejec
   ok(decodeZu(a.toUpperCase()).error === "E-0804", "uppercase rejected E-0804");
   ok(decodeZu(byLabel.mainnet_zu.address).hrp === "zu" && decodeZu(byLabel.mainnet_zu.address).networkId === 76, "mainnet zu decodes to network 76 (client checks network match)");
 }
+// Mirrors the live MASP v2 wallet codec added in Phase 19 (`zu21…` / `zuot1…`).
+function decodeV2Mirror(addr) {
+  const sep = addr.lastIndexOf("1");
+  if (sep <= 0) return { error: "E-0804" };
+  const hrp = addr.slice(0, sep);
+  if (hrp !== "zu2" && hrp !== "zuot") return { error: "E-0804" };
+  const data = [];
+  for (const ch of addr.slice(sep + 1)) {
+    const v = CHARSET.indexOf(ch);
+    if (v < 0) return { error: "E-0804" };
+    data.push(v);
+  }
+  if (data.length < 6 || polymod([...hrpExpand(hrp), ...data]) !== BECH32M) return { error: "E-0804" };
+  const payload = convertBits(data.slice(0, -6), 5, 8);
+  if (!payload || payload.length < 3) return { error: "E-0804" };
+  if (payload[0] !== 2) return { error: "E-0804" };
+  const net = payload[1];
+  const keyType = payload[2];
+  if (hrp === "zu2" && (keyType !== 1 || payload.length !== 35)) return { error: "E-0804" };
+  if (hrp === "zuot" && (keyType !== 2 || payload.length !== 46)) return { error: "E-0804" };
+  const key = hrp === "zu2" ? payload.subarray(3, 35) : payload.subarray(14, 46);
+  let k = 0n;
+  for (let i = 31; i >= 0; i--) k = (k << 8n) | BigInt(key[i]);
+  const FR = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+  if (k <= 0n || k >= FR) return { error: "E-0804" };
+  if (hrp === "zuot") {
+    let d = 0n;
+    for (let i = 10; i >= 0; i--) d = (d << 8n) | BigInt(payload[3 + i]);
+    if (d === 0n) return { error: "E-0804" };
+  }
+  return { ok: true, hrp, net, version: 2 };
+}
+const V2_STATIC_TESTNET = "zu21qf2qzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygplyffa6";
+const V2_ONETIME_TESTNET = "zuot1qf2qyqgzqvzq2ps8pqys5zezyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zqy0pw93a";
+const V2_STATIC_MAINNET = "zu21qfxqzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygpnevpm4";
+ok(decodeV2Mirror(V2_STATIC_TESTNET).ok && decodeV2Mirror(V2_STATIC_TESTNET).hrp === "zu2" && decodeV2Mirror(V2_STATIC_TESTNET).net === 0x54, "v2 mirror: live zu21… testnet static address valid");
+ok(decodeV2Mirror(V2_ONETIME_TESTNET).ok && decodeV2Mirror(V2_ONETIME_TESTNET).hrp === "zuot" && decodeV2Mirror(V2_ONETIME_TESTNET).net === 0x54, "v2 mirror: live zuot1… testnet one-time address valid");
+ok(decodeV2Mirror(V2_STATIC_MAINNET).net === 0x4c, "v2 mirror: mainnet static carries network 0x4c");
+ok(!decodeV2Mirror("zu21qf2qzqgqqqq0tylpuxfmjuy3fr5rx2zatzqcrdj92zuzngp3u9eyueps9pupln").ok, "v2 mirror: owner_pk == Fr modulus rejected");
 
 // ------------------------------------------------------------------------------------------
 // 6. Kotlin unit tests embed the same vectors
@@ -712,6 +758,7 @@ ok(lecHashTest.includes(vec.lease_request_digest_sample), "LecHashTest embeds le
 ok(validatorTest.includes(byLabel.devnet_zu.orchard_d) && validatorTest.includes(byLabel.devnet_zu.qk), "ShieldedAddressValidatorTest embeds receiver vectors");
 ok(validatorTest.includes(byLabel.devnet_zu.address.replace(/(.{60})/g, '$1').slice(0, 200)), "ShieldedAddressValidatorTest embeds devnet zu address");
 ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorTest embeds tu rejection vector");
+ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIME_TESTNET), "ShieldedAddressValidatorTest embeds live v2 wallet vectors");
 
 // ------------------------------------------------------------------------------------------
 // 7. Compose/UI-only Kotlin sources must not import symbols missing from `core`.
@@ -758,6 +805,8 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
     .join("\n");
   const cloudScreens = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt");
   const cloudVm = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudViewModel.kt");
+  const stateMachineSrc = read(`${cloudCoreDir}/OnboardingStateMachine.kt`);
+  const rootSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt");
 
   for (const sym of [
     "enum class CloudRole",
@@ -828,14 +877,49 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
   ok(!/vm\.submitToken\([^\n]*\)\s*\n\s*tokenText = ""/.test(cloudScreens) && !/vm\.submitToken\([^\n]*\)\s*\n\s*onTokenChange\(""\)/.test(cloudScreens), "Verify click never clears the token before the result");
   ok(/LaunchedEffect\(stage\)[\s\S]{0,140}stage !is CloudStage\.TokenEntry[\s\S]{0,80}tokenText = ""/.test(cloudScreens), "token field is cleared only after TokenEntry succeeds (stage leaves TokenEntry)");
   ok(cloudScreens.includes('Text("Clear Token")') && cloudScreens.includes('onTokenChange("")'), "manual Clear Token button present");
-  ok(cloudScreens.includes("FLAG_SECURE") && cloudScreens.includes("اسکرین‌شات"), "token screen explains FLAG_SECURE screenshot lock");
+  ok(cloudScreens.includes("PayoutAddressCard") && cloudScreens.includes("vm.updatePayoutAddress(it)"), "payout address field wired in Cloud screens (E-0401 fix)");
+  ok(cloudScreens.includes("PayoutAddressRules.LABEL_FA") && cloudScreens.includes("PayoutAddressRules.validate"), "payout field shows FA hint + live validation");
+  ok(cloudVm.includes("updatePayoutAddress") && cloudVm.includes("payoutStore.savePayoutAddress") && cloudVm.includes("PayoutAddressRules.sanitize"), "ViewModel sanitizes + persists payout address via payoutStore.savePayoutAddress");
+  ok(cloudVm.includes("PayoutAddressRules.DEFAULT_NETWORK") && cloudVm.includes("payoutAddress = loadPayoutAddressSafely()"), "one-tap deploy context loads saved payout on live TESTNET network");
+  ok(cloudScreens.includes("RoleSelectScreen(vm, state.payoutAddress)") && cloudScreens.includes("ArchiveStageScreen(stage, vm, state.payoutAddress"), "payout field shown on RoleSelect + ArchiveStage before Step 3");
+  ok(allKt.includes("HRP_ZU2") && allKt.includes("HRP_ZUOT") && allKt.includes("FORMAT_V2"), "validator accepts live MASP zu21…/zuot1… wallet addresses");
+  ok(cloudScreens.includes("اسکرین‌شات در همهٔ صفحات آزاد است") && !cloudScreens.includes("FLAG_SECURE"), "token screen explains screenshots are allowed");
+  ok(cloudScreens.includes("var showToken by remember { mutableStateOf(false) }") && cloudScreens.includes("PasswordVisualTransformation"), "token field masked by default with Show toggle");
+  ok(cloudScreens.includes("ReconnectCard") && cloudScreens.includes("vm.reconnectExisting(nodeUrl, minerUrl)"), "RoleSelect reconnect-existing-deployment card wired (#13143)");
+  ok(cloudVm.includes("fun reconnectExisting(") && cloudVm.includes("ReconnectRules.validate"), "ViewModel validates reconnect URLs against ReconnectRules");
+  ok(allKt.includes("object ReconnectRules") && allKt.includes("CloudHostAllowlist.isAllowedHost(host)"), "ReconnectRules restrict to https workers.dev allowlist");
+  ok(stateMachineSrc.includes("data class ReconnectExisting") && stateMachineSrc.includes("data object SwitchDeployment"), "state machine supports reconnect + switch deployment");
+  ok(stateMachineSrc.includes("onReconnectExisting") && stateMachineSrc.includes("pins = pins") && stateMachineSrc.includes("CloudStage.LiveMonitorDashboard(baseSnapshot(updated))"), "reconnect persists node/miner URLs in pins and opens LiveMonitorDashboard");
+  ok(cloudScreens.includes("تغییر/تنظیم مجدد / Switch deployment") && cloudVm.includes("fun switchDeployment()"), "monitor has Switch deployment button");
+  ok(cloudScreens.includes("MinerStatusCard") && cloudScreens.includes("NodeStatusCard") && cloudScreens.includes("ShieldedStatusCard"), "dashboard has role-scoped miner/node/shielded cards (#13098)");
+  ok(/if \(role\.hasNode\) \{\s*NodeStatusCard\(snap\)\s*ShieldedStatusCard\(snap\)\s*\}/.test(cloudScreens), "NODE/BOTH render node + shielded cards");
+  ok(/if \(role\.hasMiner\) \{\s*MinerStatusCard\(snap, state\)\s*\}/.test(cloudScreens), "MINER/BOTH render miner card only when role has miner");
+  for (const f of [
+    "masp_asset_count",
+    "masp_pending_count",
+    "shielded_note_tree_size",
+    "total_shielded_lec_lem",
+    "shielded_only_active",
+    "masp_v3_enabled",
+    "registry_ok",
+    "valid_peer_cards",
+    "card_source",
+    "probe_timeout_ms",
+  ]) {
+    ok(cloudScreens.includes(f), `dashboard shows real field: ${f}`);
+  }
+  ok(cloudSources.includes("PATH_SHIELDED_STATUS") && cloudSources.includes("fetchShieldedStatus"), "monitor fetches real /v1/shielded/status");
   // Back navigation: BackHandler + visible RTL-aware Back button + state machine.
-  const stateMachineSrc = read(`${cloudCoreDir}/OnboardingStateMachine.kt`);
-  const rootSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt");
   ok(cloudScreens.includes("BackHandler(enabled = interceptBack) { vm.goBack() }"), "CloudFlow installs BackHandler wired to goBack");
   ok(cloudScreens.includes("BackButton") && cloudScreens.includes("Icons.AutoMirrored.Filled.ArrowBack") && cloudScreens.includes("بازگشت / Back"), "visible RTL-aware Back button in onboarding headers");
   ok(stateMachineSrc.includes("data object Back") && stateMachineSrc.includes("fun canGoBack()") && stateMachineSrc.includes("private fun onBack()"), "state machine implements Back transitions + canGoBack");
-  ok(rootSrc.includes("BackHandler(enabled = tab != 4 && !locked) { tab = 4 }"), "system Back from a non-default tab returns to the Cloud tab");
+  ok(rootSrc.includes("BackHandler(enabled = tab != 4) { tab = 4 }"), "system Back from a non-default tab returns to the Cloud tab");
+  ok(!rootSrc.includes("var locked") && !rootSrc.includes("Session locked") && rootSrc.includes("imePadding()") && rootSrc.includes("statusBarsPadding()") && rootSrc.includes("navigationBarsPadding()"), "root layout has no lock veil and respects insets");
+  const mainActivity = read("app/src/main/java/com/lemonz/cloudminer/MainActivity.kt");
+  ok(mainActivity.includes("SystemBarStyle.dark(Color.TRANSPARENT)") && mainActivity.includes("enableEdgeToEdge("), "MainActivity enables dark edge-to-edge system bars");
+  ok(!mainActivity.includes("FLAG_SECURE") && !mainActivity.includes("setRecentsScreenshotEnabled(false)"), "MainActivity allows screenshots everywhere");
+  const securitySrc = read("app/src/main/java/com/lemonz/cloudminer/feature/security/SecurityScreen.kt");
+  ok(securitySrc.includes("Screenshots allowed · token field masked by default"), "SecurityScreen states screenshots allowed + token masked");
   // First-run single path: hide legacy tabs until the One-Tap monitor is reached.
   ok(rootSrc.includes("val cloudReady = cloudState.stage is CloudStage.LiveMonitorDashboard"), "bottom tabs are gated on the live Cloud monitor");
   ok(rootSrc.includes("val showTabs = cloudReady || advancedUnlocked") && rootSrc.includes("if (showTabs)"), "first-run bottom bar hidden until ready or Advanced");

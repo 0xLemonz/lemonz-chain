@@ -127,7 +127,7 @@ fun SecurityScreen(
                 DotRow("Cleartext traffic", "blocked (network security config)")
                 DotRow("User-installed CAs", "not trusted")
                 DotRow("Backup", "disabled (device-bound identity)")
-                DotRow("Screenshots / screen recording", "blocked (FLAG_SECURE + recents mask)")
+                DotRow("Screenshots / screen recording", "Screenshots allowed · token field masked by default", LecColors.Success)
                 DotRow("Local proof-of-work", "none — cloud workers only")
             }
         }

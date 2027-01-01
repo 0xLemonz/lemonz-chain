@@ -23,13 +23,13 @@ launcher foreground/background) with the exact Bezier paths from `research/logos
 | `core/DualPinningClient.kt` | Fail-closed client: signed pin manifest (`/v1/pool/pins`), bootstrap fetch with compiled bootstrap pins (`E-0510` when unconfigured), `config_sequence` rollback rejection, `valid_until` expiry, dual SPKI pins + dual OHTTP HPKE configs (current + next, ≥14-day overlap), **24 h rotation cooldown**, `PinRotationGate`. OHTTP goes through a **distinct https relay** (`relay origin !== gateway origin`, `E-0501`) with RFC 9458 key-config list + pinned `key_id`, `422 → E-0205`, inner header allowlist, redirect guard. BYOC node URL must be https. |
 | `core/Transport.kt` | `PinnedTlsTransport` over `HttpsURLConnection` with `SpkiPinningTrustManager` (platform chain validation **and** SPKI SHA-256 pin match), no redirects (3xx → `E-0202` via `RedirectGuard`), no cookies, 64 KiB body cap. `MobileFfi` JNI bridge (fail-closed `E-0202` when the native library is absent; `abortOhttpRequest` clears a pending exchange). |
 | `core/PoolApiClient.kt` | `{auth, payload}` envelope builder: canonical payload → BLAKE3 request digest → Keystore ECDSA signature → POST. Wraps `register`, `status`, `lease`, `payout`. Tracks `X-LEC-*` telemetry, signed-gateway failover (only origins listed in the signed manifest), and pins `genesis_hash` + `pvk_sha256` (`E-1109` on change). |
-| `core/ShieldedAddressValidator.kt` | Strict `zu/zut/zud/zur` bech32m decoder: lowercase only, checksum `0x2bc830a3`, strict 5→8 bit conversion, version 1, network id, TLV receivers 1/2/3 mandatory in ascending order (+ optional 4 last). Any `tu/tut/tud/tur` ⇒ **`E-0401`** (Shielded Payout Only). |
+| `core/ShieldedAddressValidator.kt` | Strict bech32m decoder for **both** shielded codecs: live MASP v2/v3 wallet addresses (`zu21…` static = `0x02‖net‖0x01‖owner_pk[32]`, `zuot1…` one-time = `0x02‖net‖0x02‖d[11]‖pk_d[32]`, canonical non-zero BN254 Fr keys) **and** the legacy unified v1 TLV (`zu/zut/zud/zur`, version 1, receivers 1/2/3 + optional 4). Any `tu/tut/tud/tur` ⇒ **`E-0401`** (Shielded Payout Only). |
 | `core/Blake3.kt`, `core/LecHash.kt`, `core/Json.kt` | Pure-Kotlin BLAKE3 (plain + keyed), LEC domain digests matching `lec-pool` byte for byte, strict canonical JSON writer. |
 | `core/LeaseStateMachine.kt` | Blueprint §8.6.5 states; fail-closed transitions; `PAYOUT_UNKNOWN` never auto-retries; address change gated by `effective_at` (24 h). |
 | `core/PoolModels.kt`, `core/LogScrubber.kt`, `core/EncryptedConfigStore.kt` | Typed `/v1/pool/*` parsers (incl. `FINALIZED_QC` vs `POW_UNFINALIZED`, optional `genesis_hash`/`pvk_sha256`), log scrubber, AES-256-GCM encrypted pin store. |
 | `feature/dashboard/MinerViewModel.kt` | State holder: bootstrap pin refresh, register / re-auth, lease + payout actions, adaptive polling only while resumed (base 10 s; `warn` → 2× ±20% jitter; `limit/shed` → stop + failover banner; no foreground service, no FCM; OHTTP abort on pause). |
 | `feature/.../*Screen.kt`, `ui/...` | Dashboard (ZK Eclipse header, live hashrate, edge load/quota card, balance split, shielded payout), Leases, Payouts (address change cooldown), Security (device key, pin state, edge telemetry). |
-| `MainActivity.kt` | `FLAG_SECURE` (blocks screenshots / app-switcher capture), `filterTouchesWhenObscured = true` (anti-tapjacking), `setRecentsScreenshotEnabled(false)` (API 33+), edge-to-edge insets, launch-URI `PaymentUriGuard`. **No WebView anywhere.** |
+| `MainActivity.kt` | Edge-to-edge with dark system bars (`SystemBarStyle.dark`, light icons), `filterTouchesWhenObscured = true` (anti-tapjacking), launch-URI `PaymentUriGuard`. **Screenshots are allowed everywhere** (no `FLAG_SECURE`, no recents mask — Mahdi #13076); the token field stays masked by default until Show is tapped. **No WebView anywhere.** |
 
 ## Security rules honoured (Phase 5 checklists #577/#578)
 
@@ -41,6 +41,7 @@ launcher foreground/background) with the exact Bezier paths from `research/logos
 - **No WebView** (native Compose): WebView hardening items (asset loader, permission requests, file access,
   URL overrides) are not applicable and statically asserted absent.
 - Shielded payout only (`zu…`), `tu…` rejected `E-0401`; payout address change has a 24 h cooldown.
+- No background session lock and no screenshot mask (#13076); app-switcher content stays visible, token field is password-masked by default.
 - StrongBox requested when advertised → transparent TEE fallback → explicit `software (warning)` label;
   temporary DER signature buffers zeroized after conversion.
 - No exportable keys, no cookies, no client-IP logging, no analytics/Ad ID, zero external CDN references,
@@ -87,8 +88,9 @@ tools/run_unit_tests_jvm.sh
 
 Compiles all pure-JVM core sources (including the Phase 7 `core/cloud/` package: state machine,
 Cloudflare/Supabase REST clients, strict transport, multipart writer, Keystore secret box, token
-store, one-tap bundle verifier, deploy service and token-free monitor) and **all 24 test files** with
-the pinned **Kotlin 2.1.21** compiler and runs **208 JUnit 4.13.2 tests in 22 classes**. Compose UI
+store, one-tap bundle verifier, deploy service, token-free monitor, `PayoutAddressRules` and
+`ReconnectRules`) and **all 26 test files** with the pinned **Kotlin 2.1.21** compiler and runs
+**259 JUnit 4.13.2 tests in 24 classes**. Compose UI
 files are not part of this harness (they need AGP/Compose); they are checked structurally by
 `verify_static.mjs` and compiled by CI.
 
@@ -103,7 +105,10 @@ Checks required files, balanced Kotlin delimiters, no PoW symbols, no `TODO`/stu
 `X-LEC-*` / `relay !== gateway` / BYOC / bidi / identity-pin / hardening symbols, the ZK Eclipse locked
 Bezier paths in the drawables, obsidian/citrine palette tokens, no WebView, no hardcoded secrets/CDN,
 no keystore files, backup rules covering every domain, and JS mirrors of the BLAKE3/digest/bech32m
-vectors, X-LEC thresholds and the bidi sanitizer. Current: **547/547 checks PASS**.
+vectors, X-LEC thresholds and the bidi sanitizer. Also covers the live MASP v2 wallet vectors
+(`zu21…` / `zuot1…`), the payout address field, reconnect-existing-deployment rules, the
+role-scoped monitor dashboard fields, screenshots-allowed / no-lock policy and edge-to-edge
+insets. Current: **624/624 checks PASS**.
 
 ## Cloud-LEC Phase 7 — One-Tap Deploy (Wave 2B)
 
@@ -148,3 +153,28 @@ Cloudflare account (and optionally Supabase archive) directly from the phone:
   and retries every 15 s with a single banner instead of error spam.
 * `NEON_MANUAL` archive selection is rejected fail-closed (`archive_neon_manual_unavailable`) — the
   wizard has no DATABASE_URL input, so the option is shown as "coming soon" rather than faking it.
+
+### Phase 19 — payout address field, reconnect, role-scoped dashboard, no lock
+
+* **E-0401 payout dead-end fixed**: the One-Tap wizard now has a `Miner payout address`
+  field (RoleSelect, ArchiveStage and DeployWizard) with `PayoutAddressRules.sanitize`,
+  encrypted persistence (`payoutStore.savePayoutAddress`) and live validation against the
+  live **MASP v2/v3 wallet codec** (`zu21…` / `zuot1…`, testnet network byte `0x54`).
+  `ShieldedAddressValidator` accepts both the live v2 codec and the legacy v1 TLV; any
+  `tu…` still returns `E-0401`.
+* **Reconnect existing deployment** (`ReconnectRules`): from the first screen a user can
+  paste `https://<name>.workers.dev` node and/or miner origins (https-only allowlist), the
+  role is derived (`NODE` / `MINER` / `BOTH`), URLs are stored in `pins.nodeUrl` /
+  `pins.minerUrl`, and the token-free `LiveMonitorDashboard` opens immediately — no API
+  token, no redeploy. The dashboard has `تغییر/تنظیم مجدد / Switch deployment`.
+* **Role-scoped real dashboard**: `MINER` shows only real miner `/status` fields (masked
+  payout, mode/cron/alarm boost, hashes/CPU budget, seeds/payout flags, registry
+  `registry_ok` / `card_source` / valid/expired/invalid peer cards, probe, timestamps) and
+  polling; `NODE` shows only real `/v1/status` + `/v1/shielded/status` fields (height,
+  finality, peers, storage, sync, watchdog, solo/load quota, `shielded_only_active`,
+  `masp_v3_enabled`, `masp_asset_count`, `masp_pending_count`, `shielded_note_tree_size`,
+  `total_shielded_lec_lem`, transaction counters); `BOTH` shows both. Missing fields render
+  `—` — never invented values.
+* **No background lock / no screenshot mask (#13076)**; edge-to-edge with dark system bars
+  and status/nav/IME insets (`SystemBarStyle.dark`, `statusBarsPadding`,
+  `navigationBarsPadding`, `imePadding`, `safeDrawing`).

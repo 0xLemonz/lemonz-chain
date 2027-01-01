@@ -40,8 +40,9 @@ import com.lemonz.cloudminer.core.OneTapBundle
 import com.lemonz.cloudminer.core.OneTapBundles
 import com.lemonz.cloudminer.core.OnboardingPersisted
 import com.lemonz.cloudminer.core.OnboardingStateMachine
+import com.lemonz.cloudminer.core.PayoutAddressRules
+import com.lemonz.cloudminer.core.ReconnectRules
 import com.lemonz.cloudminer.core.RiskAck
-import com.lemonz.cloudminer.core.ShieldedAddressValidator
 import com.lemonz.cloudminer.core.StepRecord
 import com.lemonz.cloudminer.core.StepState
 import com.lemonz.cloudminer.core.SupabaseApi
@@ -79,6 +80,8 @@ data class CloudUiState(
     val securityLabel: String = "…",
     val clipboardClearRequested: Boolean = false,
     val offline: Boolean = false,
+    /** Sanitized shielded payout address persisted in [EncryptedConfigStore] (never empty by accident). */
+    val payoutAddress: String = "",
 )
 
 /**
@@ -136,7 +139,14 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
             securityLabel = tokenStore.securityLabel(),
             clipboardClearRequested = machine.clipboardClearRequested,
             offline = !isOnline(),
+            payoutAddress = loadPayoutAddressSafely(),
         )
+    }
+
+    private fun loadPayoutAddressSafely(): String = try {
+        payoutStore.loadPayoutAddress()
+    } catch (_: Exception) {
+        ""
     }
 
     /** True when the active network advertises internet capability (ACCESS_NETWORK_STATE). */
@@ -155,6 +165,8 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         machine.dispatch(event)
         if (machine.stage is CloudStage.LiveMonitorDashboard && !machine.paused) {
             startPolling()
+        } else if (machine.stage !is CloudStage.LiveMonitorDashboard) {
+            stopPolling()
         }
         publish(message)
     }
@@ -201,6 +213,49 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     fun rerunDeploy() = dispatch(CloudEvent.RerunDeploy)
 
     fun switchNode(nodeId: String) = dispatch(CloudEvent.SwitchNode(nodeId))
+
+    /**
+     * Reconnect to an existing node/miner deployment from the first screen — no API token,
+     * no deploy. Validates `https://….workers.dev` origins, derives the role, stores the
+     * URLs in pins and opens the live token-free monitor.
+     */
+    fun reconnectExisting(nodeUrlInput: String, minerUrlInput: String) {
+        when (val r = ReconnectRules.validate(nodeUrlInput, minerUrlInput)) {
+            is ReconnectRules.Result.Invalid -> publish(r.message)
+            is ReconnectRules.Result.Ok -> {
+                dispatch(CloudEvent.ReconnectExisting(nodeUrlInput, minerUrlInput))
+                if (machine.stage !is CloudStage.LiveMonitorDashboard) {
+                    val reason = machine.lastRejected ?: "reconnect_failed"
+                    publish("اتصال به استقرار موجود ممکن نشد: $reason")
+                }
+            }
+        }
+    }
+
+    /** "تغییر/تنظیم مجدد / Switch deployment": leave the monitor and return to the role screen. */
+    fun switchDeployment() {
+        dispatch(CloudEvent.SwitchDeployment)
+        if (machine.lastRejected != null) publish("بازگشت به صفحهٔ اول ممکن نشد: ${machine.lastRejected}")
+    }
+
+    /**
+     * Payout address field (visible before AND inside the deploy wizard). Sanitizes the
+     * pasted text (bidi/zero-width/whitespace stripped) and persists it in the encrypted
+     * store immediately, so pressing `Retry step 3` right after typing uses the new
+     * address without another screen transition.
+     */
+    fun updatePayoutAddress(input: String) {
+        val clean = PayoutAddressRules.sanitize(input)
+        try {
+            payoutStore.savePayoutAddress(clean)
+        } catch (e: Exception) {
+            publish("ذخیرهٔ آدرس پاداش ناموفق بود: ${CloudRedactor.redact(e.message ?: "payout store error")}")
+            return
+        }
+        publish()
+    }
+
+    fun clearPayoutAddress() = updatePayoutAddress("")
 
     /**
      * One-step Back for the hardware/system Back button and the visible Back buttons.
@@ -388,16 +443,57 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         val wizard = machine.stage as? CloudStage.LiveDeployWizard ?: return
         dispatch(CloudEvent.StartDeploy)
         val after = machine.stage as? CloudStage.LiveDeployWizard ?: return
-        if (!after.running) return
-        if (deployJob?.isActive == true) return
-        deployJob = viewModelScope.launch { runDeploy(wizard) }
+        if (!after.running) {
+            publish(
+                when (machine.lastRejected) {
+                    "nothing_to_run" -> "همهٔ گام‌ها قبلاً انجام شده‌اند."
+                    "already_running" -> "استقرار همین حالا در حال اجراست."
+                    else -> "شروع استقرار ممکن نشد — دوباره تلاش کنید."
+                },
+            )
+            return
+        }
+        val previous = deployJob
+        if (previous?.isActive != true) {
+            deployJob = viewModelScope.launch { runDeploy(wizard) }
+        } else {
+            deployJob = viewModelScope.launch {
+                previous?.join()
+                val cur = machine.stage as? CloudStage.LiveDeployWizard ?: return@launch
+                if (!cur.running) return@launch
+                runDeploy(cur)
+            }
+        }
     }
 
     fun retryStep(index: Int) {
         dispatch(CloudEvent.RetryStep(index))
         val w = machine.stage as? CloudStage.LiveDeployWizard ?: return
-        if (w.running && deployJob?.isActive != true) {
+        if (!w.running) {
+            val reason = machine.lastRejected
+            publish(
+                when (reason) {
+                    "step_not_retryable" ->
+                        "این گام قابل تلاش دوباره نیست — با دکمهٔ بازگشت برگردید، ورودی/توکن را اصلاح کنید و دوباره شروع کنید. / This step is not retryable — go Back, fix the input/token and start again."
+                    "step_not_failed" -> "این گام در وضعیت خطا نیست."
+                    "step_index_out_of_range" -> "گام نامعتبر است."
+                    else -> "تلاش دوباره ممکن نشد — از Back برگردید و دوباره تلاش کنید."
+                },
+            )
+            return
+        }
+        if (deployJob?.isActive != true) {
             deployJob = viewModelScope.launch { runDeploy(w) }
+        } else {
+            // The previous job just marked the step FAILED and is in its finally block;
+            // join it first so a fast Retry never leaves the wizard RUNNING with no job.
+            val previous = deployJob
+            deployJob = viewModelScope.launch {
+                previous?.join()
+                val cur = machine.stage as? CloudStage.LiveDeployWizard ?: return@launch
+                if (!cur.running) return@launch
+                runDeploy(cur)
+            }
         }
     }
 
@@ -540,18 +636,18 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     private fun buildContext(role: CloudRole, archive: ArchiveChoice): DeployContext? {
         val accountId = machine.persisted.accountId
         if (accountId.isNullOrBlank()) {
-            publish("Deploy needs a verified Cloudflare account — go back to token entry")
+            publish("حساب Cloudflare تأیید نشده — با Back به صفحهٔ توکن برگردید و دوباره Verify کنید. / Deploy needs a verified Cloudflare account — go back to token entry")
             return null
         }
         val cfSecret: CloudSecret = tokenStore.load(CloudProvider.CLOUDFLARE, accountId) ?: run {
-            publish("Deploy token was wiped — rotate/re-enter the token to deploy")
+            publish("توکن استقرار پاک شده — با Back توکن را دوباره وارد و Verify کنید. / Deploy token was wiped — rotate/re-enter the token to deploy")
             return null
         }
         val cfChars = cfSecret.copyChars()
         cfSecret.close()
         var sbChars: CharArray? = null
         var projectRef: String? = null
-        if (archive == ArchiveChoice.SUPABASE) {
+        if (archive == ArchiveChoice.SUPABASE && role.hasNode) {
             projectRef = machine.persisted.supabaseProjectRef
             val ref = projectRef
             if (ref.isNullOrBlank()) {
@@ -575,9 +671,9 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
             sbToken = sbChars,
             accountId = accountId,
             supabaseProjectRef = projectRef,
-            payoutAddress = payoutStore.loadPayoutAddress(),
+            payoutAddress = loadPayoutAddressSafely(),
             alarmBoost = machine.persisted.alarmBoost,
-            network = ShieldedAddressValidator.LecNetwork.DEVNET,
+            network = PayoutAddressRules.DEFAULT_NETWORK,
         )
     }
 

@@ -57,6 +57,8 @@ SRC=(
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/OneTapBundles.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/DeployService.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudMonitor.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/PayoutAddressRules.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/ReconnectRules.kt"
 )
 STUBS=(
   "$ROOT/tools/jvm-harness/stubs/Context.kt"
@@ -90,6 +92,8 @@ TESTS=(
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/OneTapBundlesTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/DeployServiceTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudMonitorTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/PayoutAddressRulesTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/ReconnectRulesTest.kt"
 )
 
 echo "== kotlinc: compiling ${#SRC[@]} core sources + stubs + ${#TESTS[@]} test files =="
@@ -118,6 +122,8 @@ CLASSES=(
   com.lemonz.cloudminer.OneTapBundlesTest
   com.lemonz.cloudminer.DeployServiceTest
   com.lemonz.cloudminer.CloudMonitorTest
+  com.lemonz.cloudminer.PayoutAddressRulesTest
+  com.lemonz.cloudminer.ReconnectRulesTest
 )
 
 echo "== JUnit: running ${#CLASSES[@]} test classes =="

@@ -201,7 +201,7 @@ class OneTapBundle(
 
     companion object {
         val PLACEHOLDER_RE = Regex("\\$\\{([A-Z0-9_]+)\\}")
-        val RAW_ADDRESS_RE = Regex("(?i)\\b(zu|zut|zud|zur|tu|tut|tud|tur)1[02-9ac-hj-np-z]{20,}")
+        val RAW_ADDRESS_RE = Regex("(?i)\\b(zu2|zuot|zu|zut|zud|zur|tu|tut|tud|tur)1[02-9ac-hj-np-z]{20,}")
     }
 }
 

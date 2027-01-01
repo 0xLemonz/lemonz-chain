@@ -3,7 +3,10 @@ package com.lemonz.cloudminer
 import com.lemonz.cloudminer.core.ArchiveChoice
 import com.lemonz.cloudminer.core.CloudApiTransport
 import com.lemonz.cloudminer.core.CloudErrorCodes
+import com.lemonz.cloudminer.core.CloudEvent
+import com.lemonz.cloudminer.core.CloudProvider
 import com.lemonz.cloudminer.core.CloudRole
+import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.core.CloudflareApi
 import com.lemonz.cloudminer.core.DeployContext
 import com.lemonz.cloudminer.core.DeployPlan
@@ -11,9 +14,14 @@ import com.lemonz.cloudminer.core.DeployRecord
 import com.lemonz.cloudminer.core.DeployService
 import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.JsonVal
+import com.lemonz.cloudminer.core.OnboardingPersisted
+import com.lemonz.cloudminer.core.OnboardingStateMachine
+import com.lemonz.cloudminer.core.RISK_ACK_VERSION
+import com.lemonz.cloudminer.core.RiskAck
 import com.lemonz.cloudminer.core.ShieldedAddressValidator
 import com.lemonz.cloudminer.core.StepState
 import com.lemonz.cloudminer.core.SupabaseApi
+import com.lemonz.cloudminer.core.TokenFingerprint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -172,6 +180,8 @@ class DeployServiceTest {
             alarmBoost: Boolean = false,
             manualAccountId: String? = null,
             accountId: String = "",
+            payoutAddress: String = CloudTestSupport.DEVNET_ZU,
+            network: ShieldedAddressValidator.LecNetwork = ShieldedAddressValidator.LecNetwork.DEVNET,
         ): DeployContext = DeployContext(
             role = role,
             archive = archive,
@@ -180,9 +190,9 @@ class DeployServiceTest {
             accountId = accountId,
             manualAccountId = manualAccountId,
             supabaseProjectRef = if (archive == ArchiveChoice.SUPABASE) CloudTestSupport.PROJECT_REF else null,
-            payoutAddress = CloudTestSupport.DEVNET_ZU,
+            payoutAddress = payoutAddress,
             alarmBoost = alarmBoost,
-            network = ShieldedAddressValidator.LecNetwork.DEVNET,
+            network = network,
         )
     }
 
@@ -530,5 +540,248 @@ class DeployServiceTest {
         assertEquals(CloudErrorCodes.E_0706, e.code)
         assertFalse(e.message.contains("cf_SECRET123456"))
         assertEquals(CloudErrorCodes.E_0706, h.service.mapException(IllegalStateException("boom")).code)
+    }
+
+    // ---- Phase 19: live wallet payout address (E-0401 fix) ----------------------------
+    private val v2StaticTestnet = "zu21qf2qzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygplyffa6"
+    private val v2OneTimeTestnet = "zuot1qf2qyqgzqvzq2ps8pqys5zezyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zqy0pw93a"
+    private val v2StaticMainnet = "zu21qfxqzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygpnevpm4"
+
+    @Test
+    fun deployContextDefaultsToLiveWalletTestnetNetwork() {
+        val ctx = DeployContext(
+            role = CloudRole.MINER,
+            archive = ArchiveChoice.PURE_CF,
+            cfToken = "cf".toCharArray(),
+        )
+        assertEquals(ShieldedAddressValidator.LecNetwork.TESTNET, ctx.network)
+        ctx.close()
+    }
+
+    @Test
+    fun minerPathAcceptsLiveWalletV2StaticAndOneTimePayoutAddresses() {
+        for (addr in listOf(v2StaticTestnet, v2OneTimeTestnet)) {
+            val h = Harness()
+            val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+            val ctx = h.context(
+                CloudRole.MINER,
+                payoutAddress = addr,
+                network = ShieldedAddressValidator.LecNetwork.TESTNET,
+            )
+            val rec = runAll(h, plan, ctx)
+            assertTrue(rec.completed)
+            val uploadBody = CloudTestSupport.bodyText(
+                h.callsTo("/workers/scripts/lec-cloud-miner").first { it.method == "PUT" },
+            )
+            // Only hashes are uploaded — never the raw payout address (v2 prefixes too).
+            assertFalse(uploadBody.contains(addr))
+            assertFalse(uploadBody.contains(addr.take(24)))
+            assertTrue(uploadBody.contains("PAYOUT_ADDR_HASH"))
+            assertTrue(uploadBody.contains("MINER_PK"))
+        }
+    }
+
+    @Test
+    fun missingPayoutFailsAtBundleWithActionableE0401ThenRetrySucceeds() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val rec1 = runAll(h, plan, h.context(CloudRole.MINER, payoutAddress = ""))
+        assertFalse(rec1.completed)
+        assertEquals(DeployStep.BUNDLE, rec1.failedStep)
+        val failed = rec1.steps.first { it.step == DeployStep.BUNDLE }.state as StepState.FAILED
+        assertEquals("E-0401", failed.code)
+        assertTrue(failed.retryable)
+        assertTrue(failed.message.contains("zu21")) // tells the user what to paste
+        assertTrue(failed.message.contains("payout"))
+        assertTrue(h.callsTo("/workers/scripts/").none { it.method == "PUT" })
+
+        // User pastes the wallet address in the wizard field and presses Retry step 3:
+        // a fresh context now carries the saved address; steps 1-2 stay DONE.
+        val ctx2 = h.context(
+            CloudRole.MINER,
+            accountId = CloudTestSupport.ACCOUNT_ID,
+            payoutAddress = v2StaticTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        val rec2 = runAll(h, plan, ctx2, rec1)
+        assertTrue(rec2.completed)
+        if (h.callsTo("/user/tokens/verify").size != 1) throw AssertionError("expected a single token verify") 
+        assertEquals(
+            1,
+            h.callsTo("/workers/scripts/lec-cloud-miner").count { it.method == "PUT" && !it.url.endsWith("/schedules") },
+        )
+    }
+
+    @Test
+    fun wrongNetworkV2PayoutFailsRetryableE0804AtBundle() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val rec = runAll(
+            h,
+            plan,
+            h.context(CloudRole.MINER, payoutAddress = v2StaticMainnet, network = ShieldedAddressValidator.LecNetwork.TESTNET),
+        )
+        assertEquals(DeployStep.BUNDLE, rec.failedStep)
+        val failed = rec.steps.first { it.step == DeployStep.BUNDLE }.state as StepState.FAILED
+        assertEquals("E-0804", failed.code)
+        assertTrue(failed.retryable)
+        assertTrue(failed.message.contains("network_id"))
+    }
+
+    @Test
+    fun bothRolePureCfWithV2PayoutCompletesFullPlan() {
+        val h = Harness()
+        val plan = DeployPlan.forRole(CloudRole.BOTH, ArchiveChoice.PURE_CF)
+        val ctx = h.context(
+            CloudRole.BOTH,
+            payoutAddress = v2OneTimeTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        val rec = runAll(h, plan, ctx)
+        assertTrue(rec.completed)
+        assertEquals(6, rec.steps.size)
+        assertTrue(rec.steps.all { it.state is StepState.DONE })
+        assertEquals(2, h.callsTo("/secrets-bulk").size)
+        val pins = h.service.buildPins(ctx)
+        assertTrue(pins.nodeUrl!!.endsWith(".workers.dev"))
+        assertTrue(pins.minerUrl!!.endsWith(".workers.dev"))
+    }
+
+    // ---- Phase 19: end-to-end state-machine + DeployService flow per role ---------------
+    private fun machineAtWizard(role: CloudRole): OnboardingStateMachine {
+        val m = OnboardingStateMachine(clock = { 5_000L })
+        m.dispatch(CloudEvent.Loaded(OnboardingPersisted()))
+        m.dispatch(CloudEvent.SelectRole(role))
+        m.dispatch(CloudEvent.ToggleAgree)
+        m.dispatch(CloudEvent.AcceptRisk(5_000L))
+        m.dispatch(
+            CloudEvent.TokenVerified(
+                TokenFingerprint(
+                    provider = CloudProvider.CLOUDFLARE,
+                    tokenIdOrPrefix = "tok12345",
+                    status = "active",
+                    accountId = CloudTestSupport.ACCOUNT_ID,
+                    accountName = "dedicated",
+                ),
+            ),
+        )
+        if (role != CloudRole.MINER) m.dispatch(CloudEvent.SelectArchive(ArchiveChoice.PURE_CF))
+        return m
+    }
+
+    /** Mirrors CloudViewModel.runDeploy: run each non-DONE step and feed StepUpdated events. */
+    private fun driveDeploy(h: Harness, m: OnboardingStateMachine, ctx: DeployContext): Boolean {
+        try {
+            val w = m.stage as CloudStage.LiveDeployWizard
+            for ((index, step) in w.plan.steps.withIndex()) {
+                val cur = m.stage as? CloudStage.LiveDeployWizard ?: return false
+                if (cur.steps[index].state is StepState.DONE) continue
+                m.dispatch(CloudEvent.StepUpdated(index, StepState.RUNNING))
+                val state = h.service.runStep(step, ctx)
+                m.dispatch(CloudEvent.StepUpdated(index, state))
+                if (state is StepState.FAILED) return false
+            }
+            val done = m.stage as? CloudStage.LiveDeployWizard ?: return false
+            if (done.steps.all { it.state is StepState.DONE }) {
+                m.dispatch(CloudEvent.DeployFinished(h.service.buildPins(ctx)))
+                return true
+            }
+            return false
+        } finally {
+            ctx.close()
+        }
+    }
+
+    @Test
+    fun allRolesPureCfReachLiveMonitorThroughStateMachine() {
+        for (role in CloudRole.entries) {
+            val h = Harness()
+            val m = machineAtWizard(role)
+            assertTrue(m.stage is CloudStage.LiveDeployWizard)
+            val w = m.stage as CloudStage.LiveDeployWizard
+            assertEquals(6, w.steps.size) // PureCF: TOKEN, SUBDOMAIN, BUNDLE, UPLOAD, CONFIGURE, VERIFY
+            assertFalse(w.plan.steps.contains(DeployStep.MIGRATE))
+            m.dispatch(CloudEvent.StartDeploy)
+            val ctx = h.context(
+                role,
+                accountId = CloudTestSupport.ACCOUNT_ID,
+                payoutAddress = v2StaticTestnet,
+                network = ShieldedAddressValidator.LecNetwork.TESTNET,
+            )
+            assertTrue("role $role should finish", driveDeploy(h, m, ctx))
+            assertTrue("role $role should be on monitor", m.stage is CloudStage.LiveMonitorDashboard)
+            assertTrue(m.persisted.deploy!!.completed)
+            val pins = m.persisted.pins!!
+            assertEquals(role.hasNode, pins.nodeUrl != null)
+            assertEquals(role.hasMiner, pins.minerUrl != null)
+            assertEquals(CloudTestSupport.GENESIS, pins.genesisHash)
+            assertEquals(CloudTestSupport.PVK, pins.pvkSha256)
+            assertEquals(3, pins.circuitVersion)
+        }
+    }
+
+    @Test
+    fun e0401MissingPayoutRetryStep3ThroughStateMachineRecoversAndCompletes() {
+        val h = Harness()
+        val m = machineAtWizard(CloudRole.MINER)
+        m.dispatch(CloudEvent.StartDeploy)
+        val ctx1 = h.context(
+            CloudRole.MINER,
+            accountId = CloudTestSupport.ACCOUNT_ID,
+            payoutAddress = "",
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        assertFalse(driveDeploy(h, m, ctx1))
+        val failedWizard = m.stage as CloudStage.LiveDeployWizard
+        assertFalse(failedWizard.running)
+        val bundleIdx = failedWizard.steps.indexOfFirst { it.step == DeployStep.BUNDLE }
+        val failed = failedWizard.steps[bundleIdx].state as StepState.FAILED
+        assertEquals("E-0401", failed.code)
+        assertTrue(failed.retryable)
+        assertEquals(DeployStep.BUNDLE, m.persisted.deploy!!.failedStep)
+
+        // User types/pastes the live wallet address (saved by CloudViewModel) and taps
+        // "Retry step 3": a fresh context carries the saved payout address.
+        m.dispatch(CloudEvent.RetryStep(bundleIdx))
+        assertTrue((m.stage as CloudStage.LiveDeployWizard).running)
+        val ctx2 = h.context(
+            CloudRole.MINER,
+            accountId = CloudTestSupport.ACCOUNT_ID,
+            payoutAddress = v2StaticTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        assertTrue(driveDeploy(h, m, ctx2))
+        assertTrue(m.stage is CloudStage.LiveMonitorDashboard)
+        assertTrue(m.persisted.deploy!!.completed)
+        assertEquals(1, h.callsTo("/user/tokens/verify").size)
+        assertEquals(1, h.callsTo("/workers/scripts/lec-cloud-miner").count { it.method == "PUT" && !it.url.endsWith("/schedules") })
+    }
+
+    @Test
+    fun uploadFailureThenRetryThroughStateMachineCompletes() {
+        val h = Harness(uploadStatus = 400)
+        val m = machineAtWizard(CloudRole.BOTH)
+        m.dispatch(CloudEvent.StartDeploy)
+        val ctx1 = h.context(
+            CloudRole.BOTH,
+            accountId = CloudTestSupport.ACCOUNT_ID,
+            payoutAddress = v2StaticTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        assertFalse(driveDeploy(h, m, ctx1))
+        val w = m.stage as CloudStage.LiveDeployWizard
+        val uploadIdx = w.steps.indexOfFirst { it.step == DeployStep.UPLOAD }
+        assertTrue(w.steps[uploadIdx].state is StepState.FAILED)
+        assertEquals(DeployStep.UPLOAD, m.persisted.deploy!!.failedStep)
+        h.uploadStatus = 200
+        m.dispatch(CloudEvent.RetryStep(uploadIdx))
+        val ctx2 = h.context(
+            CloudRole.BOTH,
+            accountId = CloudTestSupport.ACCOUNT_ID,
+            payoutAddress = v2StaticTestnet,
+            network = ShieldedAddressValidator.LecNetwork.TESTNET,
+        )
+        assertTrue(driveDeploy(h, m, ctx2))
+        assertTrue(m.stage is CloudStage.LiveMonitorDashboard)
     }
 }

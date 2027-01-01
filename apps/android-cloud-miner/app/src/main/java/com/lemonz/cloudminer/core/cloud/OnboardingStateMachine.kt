@@ -86,6 +86,12 @@ sealed interface CloudEvent {
     data class DeployFinished(val pins: DeployedPins) : CloudEvent
     data object OpenMonitor : CloudEvent
     data object RerunDeploy : CloudEvent
+
+    /** Reconnect to an existing node/miner deployment by its workers.dev origin(s) — no token. */
+    data class ReconnectExisting(val nodeUrl: String = "", val minerUrl: String = "") : CloudEvent
+
+    /** Monitor dashboard → role screen ("تغییر/تنظیم مجدد / Switch deployment"). */
+    data object SwitchDeployment : CloudEvent
     data class WipeDeployToken(val nowMs: Long) : CloudEvent
     data class ConfirmWipeAndRevoke(val nowMs: Long) : CloudEvent
     data class DeleteDeployment(val confirmed: Boolean = true) : CloudEvent
@@ -194,6 +200,8 @@ class OnboardingStateMachine(
             is CloudEvent.DeployFinished -> onDeployFinished(event.pins)
             CloudEvent.OpenMonitor -> onOpenMonitor()
             CloudEvent.RerunDeploy -> onRerunDeploy()
+            is CloudEvent.ReconnectExisting -> onReconnectExisting(event.nodeUrl, event.minerUrl)
+            CloudEvent.SwitchDeployment -> onSwitchDeployment()
             is CloudEvent.WipeDeployToken -> onWipeDeployToken()
             is CloudEvent.ConfirmWipeAndRevoke -> onConfirmWipeAndRevoke()
             is CloudEvent.DeleteDeployment -> onDeleteDeployment(event.confirmed)
@@ -227,6 +235,9 @@ class OnboardingStateMachine(
         persisted = p
         stage = when {
             p.role == null -> CloudStage.RoleSelect
+            // Token-free reconnect monitor survives restarts even without a risk ack
+            // (no token / no deploy / no mining runs on the user's account).
+            p.deploy == null && hasReconnectUrls(p.pins) -> CloudStage.LiveMonitorDashboard(baseSnapshot(p))
             !riskAccepted() -> CloudStage.RoleSelect
             p.deploy != null && p.deploy!!.completed -> CloudStage.LiveMonitorDashboard(baseSnapshot(p))
             p.deploy != null -> {
@@ -237,6 +248,9 @@ class OnboardingStateMachine(
             else -> CloudStage.TokenEntry(CloudProvider.CLOUDFLARE, TokenMode.SCOPED_RECOMMENDED)
         }
     }
+
+    private fun hasReconnectUrls(pins: DeployedPins?): Boolean =
+        pins != null && (!pins.nodeUrl.isNullOrBlank() || !pins.minerUrl.isNullOrBlank())
 
     private fun baseSnapshot(p: OnboardingPersisted): MonitorSnapshot = MonitorSnapshot(
         minerPaused = p.minerPaused,
@@ -253,6 +267,10 @@ class OnboardingStateMachine(
         val changed = persisted.role != null && persisted.role != role
         val updated = persisted.copy(
             role = role,
+            // Archive backend only applies to a node/both deploy (MINER never has a node
+            // archive, so a previously saved SUPABASE choice must not force a Supabase
+            // token on a miner-only deploy).
+            archive = if (role.hasNode) persisted.archive else ArchiveChoice.PURE_CF,
             deploy = if (changed) null else persisted.deploy,
             pins = if (changed) null else persisted.pins,
         )
@@ -455,9 +473,10 @@ class OnboardingStateMachine(
     }
 
     private fun startFreshPlan(role: CloudRole, archive: ArchiveChoice, alarmBoost: Boolean) {
-        val plan = DeployPlan.forRole(role, archive, alarmBoost)
+        val effectiveArchive = if (role.hasNode) archive else ArchiveChoice.PURE_CF
+        val plan = DeployPlan.forRole(role, effectiveArchive, alarmBoost)
         val record = DeployRecord.empty(plan, clock())
-        save(persisted.copy(deploy = record))
+        save(persisted.copy(archive = effectiveArchive, deploy = record))
         stage = CloudStage.LiveDeployWizard(plan, record.steps, running = false, resumable = false)
     }
 
@@ -578,6 +597,63 @@ class OnboardingStateMachine(
         val fresh = DeployRecord.empty(plan, clock())
         save(persisted.copy(deploy = fresh))
         stage = CloudStage.LiveDeployWizard(plan, fresh.steps, running = false, resumable = false)
+    }
+
+    /**
+     * Reconnect to an existing deployment from the first screen — token-free monitor only.
+     * Validated again here (defense in depth) with [ReconnectRules]: only `https://…workers.dev`.
+     */
+    private fun onReconnectExisting(nodeUrlInput: String, minerUrlInput: String) {
+        if (stage !is CloudStage.RoleSelect) {
+            reject("role_select_expected")
+            return
+        }
+        when (val r = ReconnectRules.validate(nodeUrlInput, minerUrlInput)) {
+            is ReconnectRules.Result.Invalid -> {
+                lastRejected = "reconnect_invalid:${r.message}"
+                return
+            }
+            is ReconnectRules.Result.Ok -> {
+                val pins = DeployedPins(
+                    genesisHash = "",
+                    pvkSha256 = "",
+                    circuitVersion = 0,
+                    nodeId = null,
+                    nodeUrl = r.nodeUrl,
+                    minerUrl = r.minerUrl,
+                    bundleSha256 = "",
+                    recordedAtMs = clock(),
+                )
+                val updated = persisted.copy(
+                    role = r.role,
+                    deploy = null,
+                    pins = pins,
+                    minerPaused = false,
+                    deployTokenPresent = false,
+                )
+                save(updated)
+                stage = CloudStage.LiveMonitorDashboard(baseSnapshot(updated))
+            }
+        }
+    }
+
+    /** Leaves the monitor dashboard and returns to the first screen (switch deployment / redeploy). */
+    private fun onSwitchDeployment() {
+        if (stage !is CloudStage.LiveMonitorDashboard) {
+            reject("monitor_expected")
+            return
+        }
+        save(
+            persisted.copy(
+                role = null,
+                deploy = null,
+                pins = null,
+                minerPaused = false,
+                preferredNodeId = null,
+                deployTokenPresent = false,
+            ),
+        )
+        stage = CloudStage.RoleSelect
     }
 
     private fun onWipeDeployToken() {

@@ -323,4 +323,193 @@ class CloudMonitorTest {
         assertEquals("https://lec-cloud-miner.lec-abcd.workers.dev", m.minerUrl("lec-abcd"))
         assertTrue(com.lemonz.cloudminer.core.CloudHostAllowlist.isAllowedHost("lec-node.lec-abcd.workers.dev"))
     }
+
+    // ---- Phase 19: full real node/shielded/miner fields for the role-scoped dashboard ----
+    private fun fullStatusJson() =
+        "{\"ok\":true,\"chain_id\":\"lec-cloud-1\",\"network_id\":1,\"height\":42,\"finalized_height\":41,\"epoch\":2," +
+            "\"qc_phase\":\"bootstrap_5_7\",\"finality_model\":\"bootstrap 5/7 testnet\",\"finality_quorum\":\"5/7\"," +
+            "\"validator_count\":7,\"public_tx_count\":9,\"peers\":4,\"storage_backend\":\"do\"," +
+            "\"genesis_hash\":\"${CloudTestSupport.GENESIS}\",\"pvk_sha256\":\"${CloudTestSupport.PVK}\",\"circuit_version\":3," +
+            "\"pq_capability\":{\"supported\":true},\"watchdog\":{\"external_ratio\":0.12},\"load\":\"ok\"," +
+            "\"lease_ceiling_ratio\":0.65,\"sync\":{\"syncing\":false,\"halted\":false,\"halt_reason\":null}," +
+            "\"solo\":{\"cap\":10000,\"reserved\":250,\"pct\":3,\"max_clients\":8,\"min_interval_s\":30}}"
+
+    @Test
+    fun fetchNodeStatusParsesFullRealStatusFields() {
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, fullStatusJson()) }
+        val n = monitor(fake).fetchNodeStatus(nodeUrl)
+        assertEquals("lec-cloud-1", n.chainId)
+        assertEquals("1", n.networkId)
+        assertEquals("bootstrap 5/7 testnet", n.finalityModel)
+        assertEquals("5/7", n.finalityQuorum)
+        assertEquals(7, n.validatorCount)
+        assertEquals(9L, n.publicTxCount)
+        assertEquals(4, n.peersCount)
+        assertEquals("do", n.storageBackend)
+        assertEquals("ok", n.loadState)
+        assertEquals(0.65, n.leaseCeilingRatio!!, 0.0001)
+        assertFalse(n.syncSyncing)
+        assertFalse(n.syncHalted)
+        assertEquals(3, n.soloPct)
+        assertEquals(10000, n.soloCap)
+        assertEquals(250, n.soloReserved)
+        assertEquals(8, n.soloMaxClients)
+        assertEquals(30, n.soloMinIntervalS)
+    }
+
+    @Test
+    fun fetchShieldedStatusParsesMaspAndTransactionCounters() {
+        val json = "{\"ok\":true,\"height\":42,\"finalized_height\":41,\"shielded_circuit_version\":1," +
+            "\"masp_circuit_version\":3,\"active_shielded_versions\":[1,2,3],\"shielded_note_tree_size\":17," +
+            "\"shielded_note_root\":\"abcd\",\"shielded_nullifier_count\":5,\"shielded_valid_anchor_count\":6," +
+            "\"shielded_subtree_count\":2,\"shielded_tx_count\":4,\"shielded_block_count\":3," +
+            "\"shielded_last_height\":41,\"shielded_pending_count\":1,\"shielded_pending_includable\":1," +
+            "\"shielded_leaf_count\":17,\"shielded_pool_supply_lem\":\"3400000000\",\"shielded_mint_count\":2," +
+            "\"shielded_pending_mint_count\":0,\"shield_tx_count\":7,\"shield_pending_count\":0," +
+            "\"unshield_tx_count\":1,\"unshield_pending_count\":2,\"total_shielded_lec_lem\":\"3800000000\"," +
+            "\"masp_lec_pool_lem\":\"400000000\",\"turnstile_ok\":true,\"masp_v3_enabled\":true," +
+            "\"shielded_only_active\":true,\"shielded_only_height\":30,\"masp_asset_count\":5," +
+            "\"masp_pending_count\":2,\"masp_pending_includable\":1,\"masp_tx_count\":8,\"masp_leaf_count\":12,\"ts\":1800000000}"
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, json) }
+        val s = monitor(fake).fetchShieldedStatus(nodeUrl)
+        assertTrue(s.ok)
+        assertEquals(17L, s.noteTreeSize)
+        assertEquals("1,2,3", s.activeVersions)
+        assertEquals(1, s.shieldedCircuitVersion)
+        assertEquals(3, s.maspCircuitVersion)
+        assertTrue(s.maspV3Enabled)
+        assertTrue(s.shieldedOnlyActive)
+        assertEquals(30L, s.shieldedOnlyHeight)
+        assertEquals(5, s.maspAssetCount)
+        assertEquals(2L, s.maspPendingCount)
+        assertEquals(1, s.maspPendingIncludable)
+        assertEquals(8L, s.maspTxCount)
+        assertEquals(12L, s.maspLeafCount)
+        assertEquals(17L, s.shieldedLeafCount)
+        assertEquals("3400000000", s.shieldedPoolSupplyLem)
+        assertEquals("3800000000", s.totalShieldedLecLem)
+        assertEquals("400000000", s.maspLecPoolLem)
+        assertEquals(true, s.turnstileOk)
+        assertEquals(4L, s.shieldedTxCount)
+        assertEquals(1L, s.shieldedPendingCount)
+        assertEquals(7L, s.shieldTxCount)
+        assertEquals(1L, s.unshieldTxCount)
+        assertEquals(2L, s.unshieldPendingCount)
+        assertEquals(1800000000L, s.ts)
+        assertNull(fake.calls.last().authUsed)
+    }
+
+    @Test
+    fun pollAttachesShieldedStatusToNodeSnapshot() {
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                call.url.endsWith("/v1/shielded/status") -> CloudTestSupport.json(
+                    200,
+                    "{\"ok\":true,\"masp_v3_enabled\":true,\"shielded_only_active\":true,\"masp_asset_count\":3,\"shielded_note_tree_size\":9}",
+                )
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        val out = monitor(fake).poll(nodeUrl, null, pins, MonitorSnapshot(), minerEnabled = false)
+        assertNull(out.snapshot.errorCode)
+        val s = out.snapshot.node!!.shielded!!
+        assertTrue(s.maspV3Enabled)
+        assertTrue(s.shieldedOnlyActive)
+        assertEquals(3, s.maspAssetCount)
+        assertEquals(9L, s.noteTreeSize)
+        assertTrue(fake.calls.any { it.url.endsWith("/v1/shielded/status") && it.authUsed == null })
+    }
+
+    @Test
+    fun shieldedStatusFailureDoesNotBreakNodePoll() {
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                call.url.endsWith("/v1/shielded/status") -> CloudTestSupport.json(404, "{}")
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        val out = monitor(fake).poll(nodeUrl, null, pins, MonitorSnapshot(), minerEnabled = false)
+        assertNull(out.snapshot.errorCode)
+        assertEquals(42L, out.snapshot.node!!.height)
+        assertNull(out.snapshot.node!!.shielded)
+    }
+
+    @Test
+    fun fetchMinerStatusParsesFullRealMinerEntryShape() {
+        val json = "{\"ok\":true,\"role\":\"cloud-miner\",\"mode\":\"cron-only\",\"alarm_boost\":false," +
+            "\"cron\":\"* * * * *\",\"pins\":{\"genesis_hash\":\"${CloudTestSupport.GENESIS}\"," +
+            "\"pvk_sha256\":\"${CloudTestSupport.PVK}\",\"circuit_version\":3},\"pins_configured\":true," +
+            "\"seed_configured\":true,\"payout_address_configured\":true,\"payout_is_placeholder\":false," +
+            "\"peers_json_cards\":0,\"peers_registry_configured\":true,\"registry_url_valid\":true," +
+            "\"registry_ok\":true,\"registry_last_refresh_at\":1800000000,\"registry_last_attempt_at\":1800000010," +
+            "\"registry_cached_cards\":2,\"registry_refresh_due\":false,\"registry_rollback_rejected\":false," +
+            "\"card_source\":\"registry\",\"total_peer_cards\":3,\"valid_peer_cards\":2,\"expired_peer_cards\":1," +
+            "\"invalid_peer_cards\":0,\"valid_cards\":2,\"nearest_card_valid_until\":1800003600," +
+            "\"card_valid_until\":1800007200,\"cards_expired\":false,\"ts\":1800000000," +
+            "\"budget\":{\"hashes_per_invocation\":96,\"cpu_guard_ms\":6,\"ticks_per_day\":1440," +
+            "\"hashes_per_day\":138240,\"alarm_boost_ms\":30000,\"alarm_boost_max_per_day\":2880,\"probe_timeout_ms\":2500}}"
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, json) }
+        val m = monitor(fake).fetchMinerStatus(minerUrl)
+        assertEquals("cloud-miner", m.role)
+        assertEquals("cron-only", m.mode)
+        assertFalse(m.alarmBoost)
+        assertEquals("* * * * *", m.cron)
+        assertTrue(m.seedConfigured)
+        assertTrue(m.payoutAddressConfigured)
+        assertFalse(m.payoutIsPlaceholder)
+        assertTrue(m.registryConfigured)
+        assertTrue(m.registryUrlValid)
+        assertTrue(m.registryOk)
+        assertEquals(1800000000L, m.registryLastRefreshAt)
+        assertEquals(1800000010L, m.registryLastAttemptAt)
+        assertEquals(2, m.registryCachedCards)
+        assertEquals("registry", m.cardSource)
+        assertEquals(3, m.totalPeerCards)
+        assertEquals(2, m.validPeerCards)
+        assertEquals(1, m.expiredPeerCards)
+        assertEquals(0, m.invalidPeerCards)
+        assertEquals(1800003600L, m.nearestCardValidUntil)
+        assertEquals(1800007200L, m.cardValidUntil)
+        assertFalse(m.cardsExpired)
+        assertEquals(1440, m.ticksPerDay)
+        assertEquals(138240L, m.hashesPerDay)
+        assertEquals(30000L, m.alarmBoostMs)
+        assertEquals(2880, m.alarmBoostMaxPerDay)
+        assertEquals(2500, m.probeTimeoutMs)
+        assertEquals(1800000000L, m.ts)
+        assertEquals(2, m.peersCount)
+        assertNull(fake.calls.last().authUsed)
+    }
+
+    @Test
+    fun reconnectPinsWithBlankGenesisAndPvkSkipPinComparison() {
+        val reconnectPins = DeployedPins(
+            genesisHash = "",
+            pvkSha256 = "",
+            circuitVersion = 0,
+            nodeId = null,
+            nodeUrl = nodeUrl,
+            minerUrl = minerUrl,
+            bundleSha256 = "",
+            recordedAtMs = 0L,
+        )
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                call.url.endsWith("/v1/shielded/status") -> CloudTestSupport.json(200, "{\"ok\":true}")
+                call.url.endsWith("/status") -> CloudTestSupport.json(200, minerStatusJson())
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        val out = monitor(fake).poll(nodeUrl, minerUrl, reconnectPins, MonitorSnapshot(), minerEnabled = true)
+        assertNull(out.snapshot.errorCode)
+        assertEquals(42L, out.snapshot.node!!.height)
+        assertNotNull(out.snapshot.miner)
+        assertTrue(out.snapshot.miner!!.pinsMatch)
+    }
 }

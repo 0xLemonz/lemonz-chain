@@ -582,7 +582,7 @@ class CloudflareApi(
         val SCRIPT_NAME_RE = Regex("^[a-z0-9_][a-z0-9-_]{0,62}$")
         val SUBDOMAIN_RE = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
         val SECRET_NAME_RE = Regex("^[A-Z][A-Z0-9_]{0,63}$")
-        val RAW_ADDRESS_RE = Regex("(?i)\\b(zu|zut|zud|zur|tu|tut|tud|tur)1[02-9ac-hj-np-z]{20,}")
+        val RAW_ADDRESS_RE = Regex("(?i)\\b(zu2|zuot|zu|zut|zud|zur|tu|tut|tud|tur)1[02-9ac-hj-np-z]{20,}")
 
         val FORBIDDEN_METADATA_BINDINGS: Set<String> = setOf(
             "NODE_KEY",

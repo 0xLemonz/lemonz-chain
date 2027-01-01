@@ -89,4 +89,64 @@ class ShieldedAddressValidatorTest {
         // Too long.
         assertTrue(ShieldedAddressValidator.validate(devnetZu + "q".repeat(2000), LecNetwork.DEVNET) is Result.Invalid)
     }
+
+    // ---- Live MASP wallet codec (v2): static zu21… / one-time zuot1… ------------------
+    private val v2StaticTestnet = "zu21qf2qzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygplyffa6"
+    private val v2StaticMainnet = "zu21qfxqzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygpnevpm4"
+    private val v2OneTimeTestnet = "zuot1qf2qyqgzqvzq2ps8pqys5zezyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zqy0pw93a"
+    private val v2OneTimeMainnet = "zuot1qfxqyqgzqvzq2ps8pqys5zezyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zqyj7yj7a"
+    private val v2OwnerEqQ = "zu21qf2qzqgqqqq0tylpuxfmjuy3fr5rx2zatzqcrdj92zuzngp3u9eyueps9pupln"
+    private val v2AllZeroOwner = "zu21qf2qzqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpa8j22"
+
+    @Test
+    fun liveWalletV2StaticAndOneTimeAddressesAcceptedOnTestnet() {
+        val rStatic = ShieldedAddressValidator.validate(v2StaticTestnet, LecNetwork.TESTNET)
+        assertTrue(rStatic is Result.Valid)
+        rStatic as Result.Valid
+        assertEquals("v2", rStatic.format)
+        assertEquals(2, rStatic.version)
+        assertEquals(0x54, rStatic.networkId)
+        assertEquals("zu2", rStatic.hrp)
+        assertEquals("11".repeat(31) + "01", Hex.encode(rStatic.ownerPk!!))
+        assertTrue(rStatic.diversifier == null)
+        assertTrue(ShieldedAddressValidator.isValid(v2StaticTestnet, LecNetwork.TESTNET))
+
+        val rOt = ShieldedAddressValidator.validate(v2OneTimeTestnet, LecNetwork.TESTNET)
+        assertTrue(rOt is Result.Valid)
+        rOt as Result.Valid
+        assertEquals("v2", rOt.format)
+        assertEquals(2, rOt.version)
+        assertEquals(0x54, rOt.networkId)
+        assertEquals("zuot", rOt.hrp)
+        assertEquals("0102030405060708090a0b", Hex.encode(rOt.diversifier!!))
+        assertEquals("22".repeat(31) + "01", Hex.encode(rOt.ownerPk!!))
+        assertTrue(ShieldedAddressValidator.isValid(v2OneTimeTestnet, LecNetwork.TESTNET))
+    }
+
+    @Test
+    fun liveWalletV2MainnetAddressesRequireMainnetNetwork() {
+        assertTrue(ShieldedAddressValidator.validate(v2StaticMainnet, LecNetwork.MAINNET) is Result.Valid)
+        assertTrue(ShieldedAddressValidator.validate(v2OneTimeMainnet, LecNetwork.MAINNET) is Result.Valid)
+        val wrongStatic = ShieldedAddressValidator.validate(v2StaticMainnet, LecNetwork.TESTNET)
+        assertTrue(wrongStatic is Result.Invalid && wrongStatic.code == "E-0804")
+        assertTrue((wrongStatic as Result.Invalid).message.contains("network_id"))
+        val wrongOt = ShieldedAddressValidator.validate(v2OneTimeTestnet, LecNetwork.MAINNET)
+        assertTrue(wrongOt is Result.Invalid && wrongOt.code == "E-0804")
+    }
+
+    @Test
+    fun liveWalletV2RejectsNonCanonicalKeysAndTampering() {
+        // owner_pk == BN254 Fr modulus (must be < q) and all-zero owner are rejected.
+        assertTrue(ShieldedAddressValidator.validate(v2OwnerEqQ, LecNetwork.TESTNET) is Result.Invalid)
+        assertTrue(ShieldedAddressValidator.validate(v2AllZeroOwner, LecNetwork.TESTNET) is Result.Invalid)
+        // Checksum tamper.
+        val last = v2StaticTestnet.last()
+        val bad = v2StaticTestnet.dropLast(1) + (if (last == 'q') 'p' else 'q')
+        assertTrue(ShieldedAddressValidator.validate(bad, LecNetwork.TESTNET) is Result.Invalid)
+        // Uppercase not canonical.
+        assertTrue(ShieldedAddressValidator.validate(v2StaticTestnet.uppercase(), LecNetwork.TESTNET) is Result.Invalid)
+        // Transparent still E-0401; legacy v1 zud address is wrong network on TESTNET.
+        assertTrue(ShieldedAddressValidator.validate(devnetTu, LecNetwork.DEVNET) is Result.Invalid)
+        assertTrue(ShieldedAddressValidator.validate(devnetZu, LecNetwork.TESTNET) is Result.Invalid)
+    }
 }

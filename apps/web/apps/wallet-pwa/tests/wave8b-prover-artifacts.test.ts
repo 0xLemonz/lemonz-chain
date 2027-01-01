@@ -10,8 +10,11 @@ import {
   PK2_V2_SHA256_PIN,
   PK2_V2_UNCOMPRESSED_BYTES,
   PK2_V2_UNCOMPRESSED_SHA256_PIN,
+  PROVER_WASM_BIN_URL,
   PROVER_WASM_BYTES,
+  PROVER_WASM_JS_URL,
   PROVER_WASM_SHA256_PIN,
+  PROVER_WASM_VERSION,
   VK2_V2_SHA256_PIN,
 } from '../src/prover-protocol';
 
@@ -133,7 +136,7 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     expect(block.some((l) => l.includes('Cache-Control: public, max-age=31536000, immutable'))).toBe(true);
   });
 
-  it('serves /prover/* same-origin with application/wasm + immutable cache and a worker-src self CSP (no blob:)', () => {
+  it('serves /prover/* same-origin with application/wasm, revalidated wasm/js cache and a worker-src self CSP (no blob:)', () => {
     const headers = readFileSync(resolve(APP_DIR, 'public/_headers'), 'utf8');
     expect(headers).toContain('/prover/*.wasm');
     expect(headers).toContain('Content-Type: application/wasm');
@@ -158,8 +161,23 @@ describe('Phase 8B Wave 7C-4 — bundled prover WASM + lazy pk2 artifacts (same-
     expect(workerSrc).toContain('PROVER_WASM_JS_URL');
     expect(workerSrc).not.toMatch(/https?:\/\//);
     const protocolSrc = readFileSync(resolve(APP_DIR, 'src/prover-protocol.ts'), 'utf8');
-    expect(protocolSrc).toContain("PROVER_WASM_JS_URL = '/prover/lec_shielded_prover_wasm.js'");
+    // Stable filenames must carry a content-hash cache-buster derived from the wasm digest
+    // (E-1109 `PROVER_MINT_NOTE_UNAVAILABLE` regression: phones served the stale immutable wasm).
+    expect(PROVER_WASM_VERSION).toBe('f80a9003');
+    expect(PROVER_WASM_VERSION).toBe(PROVER_WASM_SHA256_PIN.slice(0, 8));
+    expect(PROVER_WASM_JS_URL).toBe('/prover/lec_shielded_prover_wasm.js?v=f80a9003');
+    expect(PROVER_WASM_BIN_URL).toBe('/prover/lec_shielded_prover_wasm_bg.wasm?v=f80a9003');
+    expect(protocolSrc).toContain('PROVER_WASM_VERSION = PROVER_WASM_SHA256_PIN.slice(0, 8)');
     expect(protocolSrc).not.toMatch(/https?:\/\//);
+    // wasm/js must be revalidated hourly — NOT immutable — while the .bin proving keys stay immutable.
+    const wasmBlock = headers.slice(headers.indexOf('/prover/*.wasm')).split('\n\n')[0]!;
+    expect(wasmBlock).toContain('Content-Type: application/wasm');
+    expect(wasmBlock).toContain('Cache-Control: public, max-age=3600, must-revalidate');
+    expect(wasmBlock).not.toContain('immutable');
+    const jsBlock = headers.slice(headers.indexOf('/prover/*.js')).split('\n\n')[0]!;
+    expect(jsBlock).toContain('Content-Type: text/javascript; charset=utf-8');
+    expect(jsBlock).toContain('Cache-Control: public, max-age=3600, must-revalidate');
+    expect(jsBlock).not.toContain('immutable');
     const clientSrc = readFileSync(resolve(APP_DIR, 'src/prover-client.ts'), 'utf8');
     expect(clientSrc).toContain("new Worker(new URL('./prover.worker.ts', import.meta.url)");
     expect(clientSrc).not.toMatch(/https?:\/\//);

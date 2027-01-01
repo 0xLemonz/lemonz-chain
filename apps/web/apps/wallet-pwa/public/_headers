@@ -20,11 +20,11 @@
 
 /prover/*.wasm
   Content-Type: application/wasm
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=3600, must-revalidate
 
 /prover/*.js
   Content-Type: text/javascript; charset=utf-8
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=3600, must-revalidate
 
 /prover/pk2_shielded_compressed.bin
   Content-Type: application/octet-stream

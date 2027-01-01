@@ -8,8 +8,18 @@
  *    ONLY when the user starts their first shielded proof).
  */
 
-export const PROVER_WASM_JS_URL = '/prover/lec_shielded_prover_wasm.js';
-export const PROVER_WASM_BIN_URL = '/prover/lec_shielded_prover_wasm_bg.wasm';
+/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 + Phase 14B v3 + Phase 14F generic `prove_mint_note` exports). */
+export const PROVER_WASM_SHA256_PIN = 'f80a9003dd8f841e97bd3a1b09f71a3430559717c8dab5be73e949595235cbc7';
+/**
+ * Content-hash cache-buster for the prover wasm + its glue JS (first 8 hex chars of the wasm
+ * digest). The wasm and JS are served from stable filenames, so without this query string a
+ * device that cached the old binary under an immutable `_headers` rule kept running it forever
+ * (E-1109 `PROVER_MINT_NOTE_UNAVAILABLE` on phones that loaded the wallet before
+ * `prove_mint_note` existed). Bumping `PROVER_WASM_SHA256_PIN` changes the URL automatically.
+ */
+export const PROVER_WASM_VERSION = PROVER_WASM_SHA256_PIN.slice(0, 8);
+export const PROVER_WASM_JS_URL = `/prover/lec_shielded_prover_wasm.js?v=${PROVER_WASM_VERSION}`;
+export const PROVER_WASM_BIN_URL = `/prover/lec_shielded_prover_wasm_bg.wasm?v=${PROVER_WASM_VERSION}`;
 export const PROVER_PK_URL = '/prover/pk2_shielded_compressed.bin';
 /** Phase 9B — Circuit v2 compressed K=2 proving key (7,688,976 B, SHA-256 pinned). */
 export const PROVER_PK_V2_URL = '/prover/pk2_v2_shielded_compressed.bin';
@@ -45,8 +55,6 @@ export const PK2_V2_UNCOMPRESSED_BYTES = 15_377_904;
 export const LECW2_K2_WITNESS_BYTES = 2667;
 /** Exact canonical K=2 `LECS2` v2 bundle size (228 + 2 × 128). */
 export const LECS2_K2_BUNDLE_BYTES = 484;
-/** SHA-256 of the rebuilt `lec_shielded_prover_wasm_bg.wasm` (v1 + v2 + Phase 14B v3 + Phase 14F generic `prove_mint_note` exports). */
-export const PROVER_WASM_SHA256_PIN = 'f80a9003dd8f841e97bd3a1b09f71a3430559717c8dab5be73e949595235cbc7';
 export const PROVER_WASM_BYTES = 1_435_327;
 /** Cache API slot for the v2 uncompressed pk frame (separate namespace from v1). */
 export const PK2_V2_CACHE_NAME = 'lec-shielded-prover-v2';

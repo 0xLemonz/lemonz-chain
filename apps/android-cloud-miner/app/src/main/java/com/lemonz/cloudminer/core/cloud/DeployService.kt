@@ -178,10 +178,13 @@ class DeployService(
     // ---- steps ----------------------------------------------------------------------
 
     private fun stepToken(ctx: DeployContext): StepState {
-        val verify = cf.verifyToken(ctx.cfToken)
-        var accountId = ctx.manualAccountId?.takeIf { it.isNotBlank() }
-            ?: ctx.accountId.takeIf { it.isNotBlank() }
+        var accountId = CloudCredentialSanitizer.sanitizeAccountId(
+            ctx.manualAccountId?.takeIf { it.isNotBlank() } ?: ctx.accountId,
+        ).takeIf { it.isNotBlank() }
         var accountName = ctx.accountName
+        // Account-owned API tokens (cfat_…) only verify at /accounts/{id}/tokens/verify,
+        // so pass the known Account ID into verifyToken for its fallback.
+        val verify = cf.verifyToken(ctx.cfToken, accountId)
         if (accountId == null) {
             val accounts = try {
                 cf.listAccounts(ctx.cfToken)
@@ -205,9 +208,21 @@ class DeployService(
             accountId = accounts.first().id
             accountName = accounts.first().name
         }
-        val acct = cf.getAccount(ctx.cfToken, accountId)
-        ctx.accountId = acct.id
-        ctx.accountName = acct.name.ifBlank { accountName ?: "" }
+        val knownAccountId = accountId ?: return StepState.FAILED(
+            CloudErrorCodes.E_0701,
+            false,
+            "no Cloudflare account is visible to this token",
+        )
+        // Account name is informational only: a narrow token (e.g. Workers Scripts: Edit
+        // without Account Settings: Read) gets 403 here, but the Account ID is already
+        // verified/known so the deploy continues instead of dead-ending on E-0701.
+        val acct = try {
+            cf.getAccount(ctx.cfToken, knownAccountId)
+        } catch (e: CloudApiException) {
+            if (e.httpStatus == 403) null else throw e
+        }
+        ctx.accountId = acct?.id ?: knownAccountId
+        ctx.accountName = acct?.name?.ifBlank { accountName ?: "" } ?: (accountName ?: "")
         return StepState.DONE("token ${verify.id.take(8)}… active · account ${ctx.accountId.take(8)}… verified")
     }
 

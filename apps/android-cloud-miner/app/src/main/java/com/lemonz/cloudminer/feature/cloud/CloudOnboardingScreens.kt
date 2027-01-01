@@ -1,5 +1,6 @@
 package com.lemonz.cloudminer.feature.cloud
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,21 +10,27 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +52,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.CompositionLocalProvider
 import com.lemonz.cloudminer.core.ArchiveChoice
+import com.lemonz.cloudminer.core.CloudCredentialSanitizer
 import com.lemonz.cloudminer.core.CloudErrorCodes
 import com.lemonz.cloudminer.core.CloudProvider
 import com.lemonz.cloudminer.core.CloudRole
@@ -71,7 +79,7 @@ import com.lemonz.cloudminer.ui.theme.LecColors
  * token-shaped can enter saved instance state (S-13).
  */
 @Composable
-fun CloudFlow(vm: CloudViewModel) {
+fun CloudFlow(vm: CloudViewModel, onOpenAdvanced: (() -> Unit)? = null) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -94,6 +102,18 @@ fun CloudFlow(vm: CloudViewModel) {
             vm.onScreenPaused()
         }
     }
+
+    // Token text lives here (NOT in saveable state, S-13) so it survives a failed
+    // verification (e.g. E-0701 / offline) and is wiped only once the flow leaves the
+    // TokenEntry stage — i.e. after TokenVerified succeeds.
+    var tokenText by remember { mutableStateOf("") }
+    val stage = state.stage
+    LaunchedEffect(stage) {
+        if (stage !is CloudStage.TokenEntry) tokenText = ""
+    }
+    val interceptBack = stage is CloudStage.RiskWarning || stage is CloudStage.TokenEntry ||
+        stage is CloudStage.ArchiveStage || stage is CloudStage.LiveDeployWizard
+    BackHandler(enabled = interceptBack) { vm.goBack() }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Column(
@@ -122,14 +142,21 @@ fun CloudFlow(vm: CloudViewModel) {
                     if (state.offline) LecColors.Warning else LecColors.Accent,
                 )
             }
+            if (onOpenAdvanced != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onOpenAdvanced) {
+                        Text("پیشرفته / Advanced", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
             state.message?.let { msg ->
                 Banner(title = "Cloud", body = msg, color = LecColors.Info)
             }
-            when (val stage = state.stage) {
+            when (stage) {
                 CloudStage.Loading -> Text("در حال بارگذاری… / Loading…", color = LecColors.TextSecondary)
                 CloudStage.RoleSelect -> RoleSelectScreen(vm)
                 is CloudStage.RiskWarning -> RiskWarningScreen(stage, vm)
-                is CloudStage.TokenEntry -> TokenEntryScreen(stage, vm)
+                is CloudStage.TokenEntry -> TokenEntryScreen(stage, vm, tokenText) { tokenText = it }
                 is CloudStage.ArchiveStage -> ArchiveStageScreen(stage, vm)
                 is CloudStage.LiveDeployWizard -> DeployWizardScreen(stage, state, vm)
                 is CloudStage.LiveMonitorDashboard -> MonitorDashboardScreen(stage, state, vm)
@@ -166,6 +193,7 @@ private fun RoleButton(label: String, role: CloudRole, vm: CloudViewModel) {
 
 @Composable
 private fun RiskWarningScreen(stage: CloudStage.RiskWarning, vm: CloudViewModel) {
+    BackButton(onClick = { vm.goBack() })
     Banner(
         title = RiskText.TITLE_FA + "  ·  " + RiskText.TITLE_EN,
         body = "این صفحه را کامل بخوانید؛ بدون تیک «موافقم» ورود توکن ممکن نیست.",
@@ -224,21 +252,29 @@ private fun RiskWarningScreen(stage: CloudStage.RiskWarning, vm: CloudViewModel)
 }
 
 @Composable
-private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
-    var tokenText by remember(stage.provider) { mutableStateOf("") }
+private fun TokenEntryScreen(
+    stage: CloudStage.TokenEntry,
+    vm: CloudViewModel,
+    tokenText: String,
+    onTokenChange: (String) -> Unit,
+) {
     var showToken by remember { mutableStateOf(false) }
     var manualAccountId by remember { mutableStateOf("") }
     var projectRef by remember { mutableStateOf("") }
+    val isCloudflare = stage.provider == CloudProvider.CLOUDFLARE
 
-    val providerLabel = if (stage.provider == CloudProvider.CLOUDFLARE) "Cloudflare" else "Supabase"
+    val providerLabel = if (isCloudflare) "Cloudflare" else "Supabase"
+    BackButton(onClick = { vm.goBack() })
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("${providerLabel} token", style = MaterialTheme.typography.titleMedium)
             Text(
-                if (stage.provider == CloudProvider.CLOUDFLARE) {
-                    "فقط Bearer API Token (بدون ایمیل/پسورد). " +
-                        "Scoped★ پیشنهادی: Account → Workers Scripts → Edit + Account Settings → Read. " +
-                        "بسازید: dash.cloudflare.com/profile/api-tokens"
+                if (isCloudflare) {
+                    "فقط API Token (بدون ایمیل/پسورد و بدون Global API Key). هر دو نوع پشتیبانی می‌شوند: " +
+                        "User API Token (cfut_… یا توکن ۴۰ کاراکتری، /user/tokens/verify) و " +
+                        "Account-owned API Token (cfat_…، /accounts/{account_id}/tokens/verify) — در هر دو حالت Scoped و Broad. " +
+                        "بسازید: My Profile → API Tokens → Create Token (dash.cloudflare.com/profile/api-tokens). " +
+                        "Scoped★ پیشنهادی: Account → Workers Scripts → Edit + Account Settings → Read."
                 } else {
                     "Supabase Personal Access Token با پیشوند sbp_fc… (اسکوپ‌شده، پیشنهادی). " +
                         "سقف پروژه Free: ۲ پروژه. بسازید: supabase.com/dashboard/account/tokens"
@@ -247,16 +283,26 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 color = LecColors.TextSecondary,
             )
 
-            // Scoped (default) vs Full-access (red, double confirm)
+            // Scoped (default) vs Full-access (red, double confirm) — provider-specific copy.
+            // For Cloudflare this is ONLY about API Token permissions: the Global API Key
+            // is explicitly NOT accepted in either mode.
             ModeRow(
                 selected = stage.mode == TokenMode.SCOPED_RECOMMENDED,
-                label = "Scoped token · Safer (Recommended) ★",
+                label = if (isCloudflare) {
+                    "Scoped API Token · Safer (Recommended) ★"
+                } else {
+                    "Scoped token sbp_fc… · Safer (Recommended) ★"
+                },
                 color = LecColors.Success,
                 onClick = { vm.setTokenMode(TokenMode.SCOPED_RECOMMENDED) },
             )
             ModeRow(
                 selected = stage.mode == TokenMode.FULL_ACCESS_ACK,
-                label = "Full-access token (Not recommended)",
+                label = if (isCloudflare) {
+                    "Broad-permission API Token (Not recommended)"
+                } else {
+                    "Legacy full-access token sbp_… (Not recommended)"
+                },
                 color = LecColors.Danger,
                 onClick = { vm.setTokenMode(TokenMode.FULL_ACCESS_ACK) },
             )
@@ -268,7 +314,17 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "⚠️ Full-access token gives control over the whole account. “Not recommended” — prefer Scoped.",
+                            if (isCloudflare) {
+                                "⚠️ این حالت فقط برای API Token با مجوزهای گسترده است، نه Global API Key. " +
+                                    "این اپ Global API Key (کلید ۳۷ رقمی هگز در My Profile → API Keys) را نمی‌پذیرد؛ " +
+                                    "فقط API Token از My Profile → API Tokens → Create Token را قبول می‌کند. " +
+                                    "هر دو نوع User و Account-owned در حالت Broad هم کار می‌کنند. / " +
+                                    "Broad-permission API Token only — NOT the Global API Key (rejected). " +
+                                    "Both User and Account-owned API Tokens work in Broad mode too."
+                            } else {
+                                "⚠️ توکن قدیمی sbp_ به کل حساب دسترسی دارد؛ “Not recommended” — توکن scoped sbp_fc… ترجیح داده می‌شود. / " +
+                                    "Legacy sbp_ token gives control over the whole account. “Not recommended” — prefer Scoped."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = LecColors.Danger,
                         )
@@ -286,7 +342,13 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "I understand this is Not recommended; use a dedicated account.",
+                                if (isCloudflare) {
+                                    "I understand this API Token has broad permissions; use a dedicated account. / " +
+                                        "می‌دانم این توکن دسترسی گسترده دارد و از حساب اختصاصی استفاده می‌کنم."
+                                } else {
+                                    "I understand legacy sbp_ grants full-account access; use a dedicated account. / " +
+                                        "می‌دانم توکن قدیمی به کل حساب دسترسی دارد."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -294,18 +356,20 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 }
             }
 
-            if (stage.provider == CloudProvider.CLOUDFLARE) {
+            if (isCloudflare) {
                 OutlinedTextField(
                     value = manualAccountId,
-                    onValueChange = { manualAccountId = it.trim().take(32) },
-                    label = { Text("Account ID (32 hex) — only if GET /accounts returned 403") },
+                    // Normalize while typing/pasting: strips invisible/RTL chars, spaces and
+                    // lowercases so an UPPERCASE Account ID no longer fails validation.
+                    onValueChange = { manualAccountId = CloudCredentialSanitizer.sanitizeAccountId(it).take(32) },
+                    label = { Text("Account ID (32 hex) — required for Account-owned tokens (cfat_…) or if /accounts returned 403") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
                 OutlinedTextField(
                     value = projectRef,
-                    onValueChange = { projectRef = it.trim().take(20) },
+                    onValueChange = { projectRef = CloudCredentialSanitizer.sanitizeProjectRef(it).take(20) },
                     label = { Text("Project ref (optional — default: first ACTIVE_HEALTHY)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -314,7 +378,8 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
 
             OutlinedTextField(
                 value = tokenText,
-                onValueChange = { tokenText = it.take(200) },
+                // Strip whitespace/NBSP/newlines/invisible RTL marks and `Bearer ` on paste.
+                onValueChange = { onTokenChange(CloudCredentialSanitizer.sanitizeToken(it).take(200)) },
                 label = { Text("Token (never logged, never saved in plaintext)") },
                 singleLine = true,
                 visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
@@ -327,10 +392,17 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 OutlinedButton(onClick = { showToken = !showToken }) {
                     Text(if (showToken) "Hide" else "Show")
                 }
-                // Always available on the token screen: the token is usually pasted from
-                // the clipboard, so the wipe button must remain reachable after the field
-                // has been cleared (previously it disappeared once the field was empty).
-                OutlinedButton(onClick = { vm.clearClipboard() }) { Text("Clear Clipboard") }
+                // Manual clear — the token is NEVER cleared automatically on Verify; it
+                // stays in the field after E-0701/offline so the user can fix and retry.
+                OutlinedButton(onClick = { onTokenChange("") }, enabled = tokenText.isNotEmpty()) {
+                    Text("Clear Token")
+                }
+            }
+            // Always available on the token screen: the token is usually pasted from
+            // the clipboard, so the wipe button must remain reachable after the field
+            // has been cleared (previously it disappeared once the field was empty).
+            OutlinedButton(onClick = { vm.clearClipboard() }, modifier = Modifier.fillMaxWidth()) {
+                Text("Clear Clipboard")
             }
 
             stage.errorCode?.let { code ->
@@ -345,9 +417,8 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
                 (stage.mode == TokenMode.SCOPED_RECOMMENDED || stage.fullAccessAck)
             Button(
                 onClick = {
-                    val submit = tokenText
-                    vm.submitToken(submit, manualAccountId, projectRef)
-                    tokenText = ""
+                    // Keep the token in the field until TokenVerified changes the stage.
+                    vm.submitToken(tokenText, manualAccountId, projectRef)
                 },
                 enabled = verifyEnabled,
                 modifier = Modifier.fillMaxWidth(),
@@ -358,11 +429,30 @@ private fun TokenEntryScreen(stage: CloudStage.TokenEntry, vm: CloudViewModel) {
             ) { Text(if (stage.verifying) "Verifying…" else "Verify & save on this device (encrypted)") }
 
             Text(
-                "پس از Verify، توکن با AES-256-GCM در Android Keystore رمز می‌شود و متن خام از حافظه پاک.",
+                "پس از Verify موفق، توکن با AES-256-GCM در Android Keystore رمز می‌شود و متن خام از حافظه پاک می‌شود.",
+                style = MaterialTheme.typography.bodySmall,
+                color = LecColors.TextTertiary,
+            )
+            Text(
+                "برای امنیت کلیدها، اسکرین‌شات در این برنامه قفل است (FLAG_SECURE).",
                 style = MaterialTheme.typography.bodySmall,
                 color = LecColors.TextTertiary,
             )
         }
+    }
+}
+
+/** RTL-aware Back button shown in onboarding headers (one step back, never exits the app). */
+@Composable
+private fun BackButton(onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+        Icon(
+            Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = "Back / بازگشت",
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text("بازگشت / Back")
     }
 }
 
@@ -387,6 +477,7 @@ private fun ModeRow(selected: Boolean, label: String, color: Color, onClick: () 
 
 @Composable
 private fun ArchiveStageScreen(stage: CloudStage.ArchiveStage, vm: CloudViewModel) {
+    BackButton(onClick = { vm.goBack() })
     LecCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("آرشیو نود کجا باشد؟ / Node archive backend", style = MaterialTheme.typography.titleMedium)
@@ -455,6 +546,9 @@ private fun DeployWizardScreen(stage: CloudStage.LiveDeployWizard, state: CloudU
                     if (stage.running) LecColors.Accent else LecColors.Info,
                 )
             }
+            // Always present: while the deploy is running goBack() refuses with a calm
+            // banner instead of abandoning a half-finished deployment.
+            BackButton(onClick = { vm.goBack() })
             Text(
                 "plan: ${stage.plan.id} · steps 1..7 · هر گام idempotent است و بعد از خطا فقط همان گام تکرار می‌شود.",
                 style = MaterialTheme.typography.bodySmall,

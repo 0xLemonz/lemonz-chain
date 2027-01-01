@@ -28,6 +28,7 @@ import com.lemonz.cloudminer.core.PAYOUT_STATE_FINALIZED_QC
 import com.lemonz.cloudminer.core.PAYOUT_STATE_POW_UNFINALIZED
 import com.lemonz.cloudminer.core.PayoutRecord
 import com.lemonz.cloudminer.core.isolateLtrDisplay
+import com.lemonz.cloudminer.core.stripDangerousBidi
 import com.lemonz.cloudminer.feature.dashboard.MinerUiState
 import com.lemonz.cloudminer.feature.dashboard.maskAddress
 import com.lemonz.cloudminer.ui.components.Banner
@@ -82,7 +83,7 @@ fun PayoutsScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = newAddress,
-                        onValueChange = { newAddress = it },
+                        onValueChange = { newAddress = stripDangerousBidi(it) },
                         label = { Text("New zu… address") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),

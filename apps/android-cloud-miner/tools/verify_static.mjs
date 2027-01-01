@@ -808,9 +808,38 @@ ok(validatorTest.includes(byLabel.devnet_tu.address), "ShieldedAddressValidatorT
   ok(!/if \(tokenText\.isNotEmpty\(\)\) \{\s*OutlinedButton\(onClick = \{ vm\.clearClipboard\(\) \}\)/.test(cloudScreens), "Clear Clipboard stays available after the token field clears");
 
   // S-04 / #600: zero logging of tokens/headers in cloud code; no global-key auth.
+  // (The string "Global API Key" only appears in rejection guidance, never as auth.)
   ok(!/\bLog\.[a-z]\(|\bprintln\(|HttpLoggingInterceptor/i.test(cloudSources), "no logging calls in cloud sources (#600)");
-  ok(!/global\s*api\s*key|x-auth-key|x-auth-email/i.test(mainSrc), "no Global API Key auth references");
+  ok(!/x-auth-key|x-auth-email/i.test(mainSrc), "no Global API Key auth headers (Bearer tokens only)");
   ok(!/X-Auth-Email|X-Auth-Key/i.test(mainSrc), "only Bearer API tokens (no email/key headers)");
+
+  // ---- Credential input normalization + Cloudflare verify (E-0701 fixes) ----
+  ok(cloudSources.includes("object CloudCredentialSanitizer"), "credential sanitizer exists");
+  ok(cloudSources.includes("object CloudCredentialMessages"), "bilingual credential messages exist");
+  ok(cloudVm.includes("CloudCredentialSanitizer.sanitizeToken") && cloudVm.includes("CloudCredentialSanitizer.sanitizeAccountId"), "ViewModel sanitizes token + Account ID before verify");
+  ok(cloudScreens.includes("CloudCredentialSanitizer.sanitizeAccountId") && cloudScreens.includes("CloudCredentialSanitizer.sanitizeProjectRef"), "token screen lowercases/strips Account ID + project ref");
+  ok(cloudSources.includes("isGlobalApiKey") && cloudSources.includes("Global API Key") && cloudSources.includes("My Profile") && cloudSources.includes("API Tokens") && cloudSources.includes("Create Token"), "Global API Key (37 hex) rejected locally with My Profile → API Tokens → Create Token guidance");
+  ok(cloudSources.includes("Bearer") && cloudSources.includes("BEARER_PREFIX"), "pasted Bearer prefix stripped before sending");
+  ok(cloudSources.includes("/user/tokens/verify") && cloudSources.includes("/accounts/$cleanAccountId/tokens/verify"), "user + Account-owned verify endpoints both present");
+  ok(cloudVm.includes("cf.verifyToken(token, accountIdInput.takeIf { it.isNotEmpty() })"), "verifyCloudflare passes Account ID for Account-owned fallback in both modes");
+  ok(cloudVm.includes("fun goBack()") && cloudVm.includes("CloudEvent.Back") && cloudVm.includes("Deploy is running"), "goBack refuses while deploy is running");
+  ok(cloudScreens.includes("Broad-permission API Token") && cloudScreens.includes("NOT the Global API Key"), "Cloudflare Full-Access copy is API-Token-only (never implies Global API Key support)");
+  ok(cloudScreens.includes("User API Token") && cloudScreens.includes("Account-owned API Token") && cloudScreens.includes("cfat_"), "token screen explains both User and Account-owned API Tokens");
+  ok(!/vm\.submitToken\([^\n]*\)\s*\n\s*tokenText = ""/.test(cloudScreens) && !/vm\.submitToken\([^\n]*\)\s*\n\s*onTokenChange\(""\)/.test(cloudScreens), "Verify click never clears the token before the result");
+  ok(/LaunchedEffect\(stage\)[\s\S]{0,140}stage !is CloudStage\.TokenEntry[\s\S]{0,80}tokenText = ""/.test(cloudScreens), "token field is cleared only after TokenEntry succeeds (stage leaves TokenEntry)");
+  ok(cloudScreens.includes('Text("Clear Token")') && cloudScreens.includes('onTokenChange("")'), "manual Clear Token button present");
+  ok(cloudScreens.includes("FLAG_SECURE") && cloudScreens.includes("اسکرین‌شات"), "token screen explains FLAG_SECURE screenshot lock");
+  // Back navigation: BackHandler + visible RTL-aware Back button + state machine.
+  const stateMachineSrc = read(`${cloudCoreDir}/OnboardingStateMachine.kt`);
+  const rootSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt");
+  ok(cloudScreens.includes("BackHandler(enabled = interceptBack) { vm.goBack() }"), "CloudFlow installs BackHandler wired to goBack");
+  ok(cloudScreens.includes("BackButton") && cloudScreens.includes("Icons.AutoMirrored.Filled.ArrowBack") && cloudScreens.includes("بازگشت / Back"), "visible RTL-aware Back button in onboarding headers");
+  ok(stateMachineSrc.includes("data object Back") && stateMachineSrc.includes("fun canGoBack()") && stateMachineSrc.includes("private fun onBack()"), "state machine implements Back transitions + canGoBack");
+  ok(rootSrc.includes("BackHandler(enabled = tab != 4 && !locked) { tab = 4 }"), "system Back from a non-default tab returns to the Cloud tab");
+  // First-run single path: hide legacy tabs until the One-Tap monitor is reached.
+  ok(rootSrc.includes("val cloudReady = cloudState.stage is CloudStage.LiveMonitorDashboard"), "bottom tabs are gated on the live Cloud monitor");
+  ok(rootSrc.includes("val showTabs = cloudReady || advancedUnlocked") && rootSrc.includes("if (showTabs)"), "first-run bottom bar hidden until ready or Advanced");
+  ok(rootSrc.includes("onOpenAdvanced") && cloudScreens.includes("پیشرفته / Advanced"), "small Advanced button reveals the other tabs on first run");
   // S-05 / #600: zeroize CharArray/ByteArray in finally.
   ok(cloudSources.includes("fill('\\u0000')"), "CharArray tokens zeroized with fill('\\u0000')");
   ok(cloudSources.includes(".fill(0)"), "ByteArray secrets zeroized with fill(0)");

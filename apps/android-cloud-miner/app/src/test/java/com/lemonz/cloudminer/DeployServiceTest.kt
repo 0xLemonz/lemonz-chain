@@ -35,6 +35,8 @@ class DeployServiceTest {
         var tokenStatus: String = "active",
         var throwOnVerify: Boolean = false,
         var migrationAlreadyApplied: Boolean = false,
+        var accountOwnedToken: Boolean = false,
+        var getAccount403: Boolean = false,
     ) {
         val sleeps = ArrayList<Long>()
         var createSubdomainCalls = 0
@@ -65,14 +67,20 @@ class DeployServiceTest {
                 return when {
                     url.endsWith("/user/tokens/verify") -> {
                         if (throwOnVerify) throw java.io.IOException("tls down")
-                        CloudTestSupport.cfOk("{\"id\":\"tok-12345678\",\"status\":\"$tokenStatus\"}")
+                        if (accountOwnedToken) CloudTestSupport.cfErr(401, 1000, "Invalid API Token")
+                        else CloudTestSupport.cfOk("{\"id\":\"tok-12345678\",\"status\":\"$tokenStatus\"}")
                     }
+                    url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}/tokens/verify") ->
+                        if (accountOwnedToken) CloudTestSupport.cfOk("{\"id\":\"accttok12345678\",\"status\":\"active\"}")
+                        else CloudTestSupport.cfErr(401, 1000, "Invalid API Token")
                     url.contains("/accounts?per_page=") -> {
                         if (accounts403) CloudTestSupport.cfErr(403, 10000, "Authentication error")
                         else CloudTestSupport.cfOk("[{\"id\":\"${CloudTestSupport.ACCOUNT_ID}\",\"name\":\"dedicated\"}]")
                     }
-                    url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}") ->
-                        CloudTestSupport.cfOk("{\"id\":\"${CloudTestSupport.ACCOUNT_ID}\",\"name\":\"dedicated\"}")
+                    url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}") -> {
+                        if (getAccount403) CloudTestSupport.cfErr(403, 10000, "Authentication error")
+                        else CloudTestSupport.cfOk("{\"id\":\"${CloudTestSupport.ACCOUNT_ID}\",\"name\":\"dedicated\"}")
+                    }
                     url.endsWith("/workers/subdomain") -> {
                         if (call.method == "GET") {
                             val sub = subdomainExisting
@@ -487,6 +495,31 @@ class DeployServiceTest {
         assertTrue(CloudTestSupport.bodyText(uploads[0]).contains("\"migrations\""))
         assertFalse(CloudTestSupport.bodyText(uploads[1]).contains("\"migrations\""))
         assertTrue(CloudTestSupport.bodyText(uploads[1]).contains("\"bindings\""))
+    }
+
+    @Test
+    fun accountOwnedTokenVerifiesViaAccountEndpointDuringDeploy() {
+        val h = Harness(accountOwnedToken = true)
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val ctx = h.context(CloudRole.MINER, accountId = CloudTestSupport.ACCOUNT_ID)
+        val rec = runAll(h, plan, ctx)
+        assertTrue(rec.completed)
+        assertEquals(
+            1,
+            h.callsTo("/accounts/${CloudTestSupport.ACCOUNT_ID}/tokens/verify").size,
+        )
+        assertTrue(ctx.cfTokenZeroized)
+    }
+
+    @Test
+    fun tokenStepToleratesMissingAccountReadPermissionWithKnownAccountId() {
+        val h = Harness(getAccount403 = true)
+        val plan = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF)
+        val ctx = h.context(CloudRole.MINER, accountId = CloudTestSupport.ACCOUNT_ID)
+        val rec = runAll(h, plan, ctx)
+        assertTrue(rec.completed)
+        // 403 on GET /accounts/{id} is informational only; the deploy still proceeds.
+        assertTrue(rec.steps.all { it.state is StepState.DONE })
     }
 
     @Test

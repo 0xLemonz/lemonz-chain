@@ -96,6 +96,9 @@ sealed interface CloudEvent {
     data class MonitorUpdated(val snapshot: MonitorSnapshot) : CloudEvent
     data object OnPause : CloudEvent
     data object OnResume : CloudEvent
+
+    /** System/visible Back: step one screen backwards in the onboarding flow. */
+    data object Back : CloudEvent
 }
 
 /**
@@ -159,6 +162,15 @@ class OnboardingStateMachine(
 
     fun snapshotOrNull(): MonitorSnapshot? = (stage as? CloudStage.LiveMonitorDashboard)?.snapshot
 
+    /** True when Back can move to the previous onboarding screen (not while deploying). */
+    fun canGoBack(): Boolean = when (val s = stage) {
+        is CloudStage.RiskWarning -> true
+        is CloudStage.TokenEntry -> true
+        is CloudStage.ArchiveStage -> true
+        is CloudStage.LiveDeployWizard -> !s.running
+        else -> false
+    }
+
     // ---- transitions ----------------------------------------------------------------
 
     fun dispatch(event: CloudEvent): CloudStage {
@@ -196,6 +208,7 @@ class OnboardingStateMachine(
             CloudEvent.OnResume -> {
                 paused = false
             }
+            CloudEvent.Back -> onBack()
         }
         return stage
     }
@@ -276,6 +289,44 @@ class OnboardingStateMachine(
         stage = CloudStage.RoleSelect
     }
 
+    /**
+     * One-step Back navigation mirroring the onboarding stack:
+     * RoleSelect ← RiskWarning ← TokenEntry(Cloudflare)
+     * ArchiveStage ← TokenEntry(Supabase)
+     * TokenEntry(Cloudflare) ← ArchiveStage
+     * ArchiveStage / TokenEntry(Cloudflare, miner) ← LiveDeployWizard (when not running)
+     */
+    private fun onBack() {
+        when (val s = stage) {
+            is CloudStage.RiskWarning -> {
+                save(persisted.copy(role = null))
+                stage = CloudStage.RoleSelect
+            }
+            is CloudStage.TokenEntry -> {
+                stage = when (s.provider) {
+                    CloudProvider.SUPABASE -> CloudStage.ArchiveStage(persisted.archive)
+                    CloudProvider.CLOUDFLARE -> CloudStage.RiskWarning(agreed = riskAccepted())
+                }
+            }
+            is CloudStage.ArchiveStage -> {
+                stage = CloudStage.TokenEntry(CloudProvider.CLOUDFLARE, TokenMode.SCOPED_RECOMMENDED)
+            }
+            is CloudStage.LiveDeployWizard -> {
+                if (s.running) {
+                    reject("deploy_running")
+                    return
+                }
+                val role = persisted.role ?: s.plan.role
+                stage = if (role.hasNode) {
+                    CloudStage.ArchiveStage(persisted.archive)
+                } else {
+                    CloudStage.TokenEntry(CloudProvider.CLOUDFLARE, TokenMode.SCOPED_RECOMMENDED)
+                }
+            }
+            else -> reject("back_not_available")
+        }
+    }
+
     private fun onOpenToken(provider: CloudProvider) {
         // S-01 hard gate: the risk acknowledgement is checked before any token screen.
         if (!canEnterTokenEntry()) {
@@ -351,7 +402,8 @@ class OnboardingStateMachine(
                 if (fp.legacyFullAccess && (s.mode != TokenMode.FULL_ACCESS_ACK || !s.fullAccessAck)) {
                     onTokenFailed(
                         CloudErrorCodes.E_0701,
-                        "Legacy sbp_ token grants full account access — switch to Full-Access and confirm",
+                        "Legacy sbp_ token grants full account access — switch to Full-Access and confirm / " +
+                            "توکن قدیمی sbp_ به کل حساب دسترسی دارد — حالت Full-access را انتخاب و تیک تأیید را بزنید",
                     )
                     return
                 }

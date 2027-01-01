@@ -64,6 +64,10 @@ object CloudErrorCodes {
 /**
  * Typed cloud API failure. Messages are always passed through [CloudRedactor] before
  * they are stored, so a token can never leak through `Throwable.message`.
+ *
+ * [apiCode] carries the provider's first `errors[0].code` (e.g. Cloudflare 1000 =
+ * "Invalid API Token" vs 10000 = "Authentication error") so callers can distinguish an
+ * Account-owned token hitting `/user/tokens/verify` from a genuinely invalid token.
  */
 class CloudApiException(
     val code: String,
@@ -72,7 +76,105 @@ class CloudApiException(
     val retryable: Boolean = false,
     val accountIdRequired: Boolean = false,
     val sqlAlreadyExists: Boolean = false,
+    val apiCode: Int? = null,
 ) : Exception(CloudRedactor.redact(message))
+
+/**
+ * Normalizes pasted credential inputs before they reach any API or [TokenStore].
+ *
+ * Android clipboards/keyboards frequently inject NBSP (U+00A0), CR/LF, zero-width and
+ * bidi marks (U+200B–U+200F, U+202A–U+202E, U+FEFF, …) into tokens pasted from chat /
+ * password managers — especially in an RTL Persian UI. Sending those raw produced a
+ * misleading Cloudflare `401 / 1000 Invalid API Token` (E-0701).
+ */
+object CloudCredentialSanitizer {
+    /** Space-like chars normalized to a plain space before whitespace is removed. */
+    private val SPACE_LIKE = Regex("[\\s\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]+")
+
+    /** Control, zero-width, bidi and soft-hyphen chars that are never part of a credential. */
+    private val INVISIBLE = Regex("[\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u061C\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]")
+
+    private val BEARER_PREFIX = Regex("(?i)^bearer\\s+")
+    private val GLOBAL_API_KEY_RE = Regex("^[0-9a-fA-F]{37}$")
+    private val HEX32_RE = Regex("^[0-9a-fA-F]{32}$")
+
+    /** Removes whitespace/newlines/NBSP/invisible bidi chars and a pasted `Bearer ` prefix. */
+    fun sanitizeToken(input: String): String {
+        var s = input.replace(SPACE_LIKE, " ").replace(INVISIBLE, " ").trim()
+        s = s.trim('"', '\'', '`').trim()
+        s = BEARER_PREFIX.replace(s, "")
+        return s.replace(SPACE_LIKE, " ").replace(INVISIBLE, " ").replace(" ", "").trim()
+    }
+
+    /** Trims, strips invisible/RTL chars and lowercases an Account ID (32 hex). */
+    fun sanitizeAccountId(input: String): String = sanitizeIdentifier(input)
+
+    /** Trims, strips invisible/RTL chars and lowercases a Supabase project ref. */
+    fun sanitizeProjectRef(input: String): String = sanitizeIdentifier(input)
+
+    fun sanitizeIdentifier(input: String): String =
+        input.replace(SPACE_LIKE, " ")
+            .replace(INVISIBLE, " ")
+            .replace(" ", "")
+            .trim()
+            .lowercase(java.util.Locale.ROOT)
+
+    /** True for a Cloudflare Global API Key (37 hex chars) — rejected, not an API Token. */
+    fun isGlobalApiKey(token: String): Boolean = GLOBAL_API_KEY_RE.matches(sanitizeToken(token))
+
+    /** True when a 32-char Account ID was accidentally pasted into the token field. */
+    fun isAccountId(token: String): Boolean = HEX32_RE.matches(sanitizeToken(token))
+
+    /** True for the new scannable Account-owned API token prefix (`cfat_...`). */
+    fun isAccountOwnedToken(token: String): Boolean =
+        sanitizeToken(token).startsWith("cfat_", ignoreCase = true)
+}
+
+/** Clear, bilingual credential guidance shown by the token screen (FA + EN). */
+object CloudCredentialMessages {
+    fun emptyToken(): String =
+        "توکن خالی است — یک API Token را پیست کنید. / Token is empty — paste an API Token."
+
+    fun globalApiKey(): String =
+        "این کلید Global API Key است، نه API Token — این اپ فقط API Token را قبول می‌کند. " +
+            "در Cloudflare به My Profile → API Tokens → Create Token بروید " +
+            "(https://dash.cloudflare.com/profile/api-tokens) و یک API Token با مجوز " +
+            "Account → Workers Scripts → Edit + Account Settings → Read بسازید. / " +
+            "This is a Cloudflare Global API Key, not an API Token; the app only accepts API Tokens. " +
+            "Open Cloudflare → My Profile → API Tokens → Create Token and paste the new API Token."
+
+    fun accountIdAsToken(): String =
+        "این ۳۲ کاراکتر هگز یک Account ID است، نه API Token. Account ID را در فیلد Account ID بگذارید " +
+            "و API Token را از My Profile → API Tokens → Create Token بسازید. / " +
+            "This 32-char hex value is an Account ID, not an API Token. Put it in the Account ID field " +
+            "and paste an API Token from My Profile → API Tokens → Create Token."
+
+    fun invalidAccountId(): String =
+        "Account ID must be 32 lowercase hex characters (0-9, a-f). / " +
+            "Account ID باید دقیقاً ۳۲ کاراکتر هگز (0-9 و a-f) باشد."
+
+    fun invalidProjectRef(): String =
+        "Project ref must be 20 lowercase letters/digits. / " +
+            "Project ref باید ۲۰ کاراکتر حروف کوچک/عدد باشد."
+
+    fun accountOwnedNeedsAccountId(): String =
+        "توکن تأیید نشد (HTTP 401 / کد 1000). اگر این یک Account-owned API Token است (cfat_…)، " +
+            "Account ID (۳۲ هگز) را در فیلد Account ID وارد کنید تا با " +
+            "/accounts/{account_id}/tokens/verify بررسی شود. فقط API Token از " +
+            "My Profile → API Tokens → Create Token پذیرفته می‌شود (Global API Key پذیرفته نیست). / " +
+            "Token verification failed (HTTP 401 / code 1000). If this is an Account-owned API Token " +
+            "(cfat_…), enter your Account ID (32 hex) so it is verified via " +
+            "/accounts/{account_id}/tokens/verify. Only API Tokens from My Profile → API Tokens → " +
+            "Create Token are accepted (Global API Key is not supported)."
+
+    fun accountVerifyMismatch(): String =
+        "توکن با این Account ID تأیید نشد. Account ID و توکن را چک کنید: توکن Account-owned باید از " +
+            "همان حسابی باشد که Account ID آن را داده‌اید، و توکن User API از My Profile → API Tokens → " +
+            "Create Token ساخته شده باشد (Global API Key پذیرفته نیست). / " +
+            "Token did not verify for this Account ID. Check both: an Account-owned token must belong to " +
+            "the account of the Account ID, and a user token must come from My Profile → API Tokens → " +
+            "Create Token (Global API Key is not supported)."
+}
 
 /** The seven canonical deploy steps (number 1..7) run by [DeployService]. */
 enum class DeployStep(val number: Int, val id: String, val title: String) {

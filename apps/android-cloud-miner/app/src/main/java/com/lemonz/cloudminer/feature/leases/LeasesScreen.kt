@@ -85,7 +85,7 @@ fun LeasesScreen(
         LecCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Request a lease", style = MaterialTheme.typography.titleMedium)
-                OutlinedTextField(value = poolId, onValueChange = { poolId = it }, label = { Text("worker_pool_id") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = poolId, onValueChange = { poolId = sanitizeLabel(it, 64) }, label = { Text("worker_pool_id") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = hpsText, onValueChange = { hpsText = it.filter { c -> c.isDigit() } }, label = { Text("requested_hps (H/s)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = epochsText, onValueChange = { epochsText = it.filter { c -> c.isDigit() } }, label = { Text("duration_epochs") }, singleLine = true, modifier = Modifier.weight(1f))

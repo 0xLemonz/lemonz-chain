@@ -1,5 +1,6 @@
 package com.lemonz.cloudminer.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.lemonz.cloudminer.core.CloudStage
 import com.lemonz.cloudminer.feature.cloud.CloudFlow
 import com.lemonz.cloudminer.feature.cloud.CloudViewModel
 import com.lemonz.cloudminer.feature.dashboard.DashboardScreen
@@ -65,15 +68,25 @@ private val TABS = listOf(
 @Composable
 fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
     val state by vm.ui.collectAsStateWithLifecycle()
+    val cloudState by cloudVm.ui.collectAsStateWithLifecycle()
     // Land on the live Cloud-LEC One-Tap flow (tab 4). The legacy Dashboard/Leases/Payouts
     // tabs speak the `lec-pool` coordinator API (`/v1/pool/*`), which the default
     // `lec-edge` Worker does not host (404), so opening on them would show a blocked
     // transport banner to a first-time user.
     var tab by rememberSaveable { mutableIntStateOf(4) }
+    // First-run single path: until the One-Tap deploy reaches the live monitor, the four
+    // legacy tabs are empty/broken placeholders, so the bottom bar stays hidden. A small
+    // "Advanced" button lets a curious user reveal the tabs anyway.
+    val cloudReady = cloudState.stage is CloudStage.LiveMonitorDashboard
+    var advancedUnlocked by rememberSaveable { mutableStateOf(false) }
+    val showTabs = cloudReady || advancedUnlocked
+    val openAdvanced: () -> Unit = { advancedUnlocked = true }
     // Privacy lock: backgrounding (ON_STOP) hides the session behind a uniform veil until
     // the user explicitly taps to unlock (FLAG_SECURE masks the app switcher too). No grace
     // window: the camera/QR exception is simply not needed because nothing scans in-app.
     var locked by rememberSaveable { mutableStateOf(false) }
+    // System Back on any non-default tab returns to the Cloud tab instead of exiting.
+    BackHandler(enabled = tab != 4 && !locked) { tab = 4 }
 
     // Polling only while the UI is resumed (no foreground service / background work).
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -100,21 +113,23 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
             containerColor = LecColors.Canvas,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
-                NavigationBar(containerColor = LecColors.Surface1, tonalElevation = 0.dp) {
-                    TABS.forEachIndexed { index, t ->
-                        NavigationBarItem(
-                            selected = tab == index,
-                            onClick = { tab = index },
-                            icon = { Icon(t.icon, contentDescription = t.label) },
-                            label = { Text(t.label, style = MaterialTheme.typography.labelMedium) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = LecColors.Accent,
-                                selectedTextColor = LecColors.Accent,
-                                indicatorColor = LecColors.Surface2,
-                                unselectedIconColor = LecColors.TextTertiary,
-                                unselectedTextColor = LecColors.TextTertiary,
-                            ),
-                        )
+                if (showTabs) {
+                    NavigationBar(containerColor = LecColors.Surface1, tonalElevation = 0.dp) {
+                        TABS.forEachIndexed { index, t ->
+                            NavigationBarItem(
+                                selected = tab == index,
+                                onClick = { tab = index },
+                                icon = { Icon(t.icon, contentDescription = t.label) },
+                                label = { Text(t.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = LecColors.Accent,
+                                    selectedTextColor = LecColors.Accent,
+                                    indicatorColor = LecColors.Surface2,
+                                    unselectedIconColor = LecColors.TextTertiary,
+                                    unselectedTextColor = LecColors.TextTertiary,
+                                ),
+                            )
+                        }
                     }
                 }
             },
@@ -155,7 +170,10 @@ fun LemonzRoot(vm: MinerViewModel, cloudVm: CloudViewModel = viewModel()) {
                             onRefreshPins = { vm.refreshPins() },
                         )
                     } else {
-                        CloudFlow(cloudVm)
+                        CloudFlow(
+                            vm = cloudVm,
+                            onOpenAdvanced = if (showTabs) null else openAdvanced,
+                        )
                     }
                 }
             }

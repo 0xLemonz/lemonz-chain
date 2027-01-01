@@ -52,9 +52,10 @@ class SupabaseApi(
      * Full-Access acknowledgement. Only the first 6 characters are inspected.
      */
     fun detectTokenScope(token: CharArray): TokenScope {
-        if (token.size < 4) return TokenScope.UNKNOWN
-        if (String(token, 0, 4) != "sbp_") return TokenScope.UNKNOWN
-        if (token.size >= 6 && String(token, 0, 6) == "sbp_fc") return TokenScope.SCOPED
+        val clean = CloudCredentialSanitizer.sanitizeToken(String(token))
+        if (clean.length < 4) return TokenScope.UNKNOWN
+        if (!clean.startsWith("sbp_")) return TokenScope.UNKNOWN
+        if (clean.length >= 6 && clean.startsWith("sbp_fc")) return TokenScope.SCOPED
         return TokenScope.LEGACY_FULL_ACCOUNT
     }
 
@@ -271,7 +272,11 @@ class SupabaseApi(
 
     private fun validateProjectRef(ref: String) {
         if (!PROJECT_REF_RE.matches(ref)) {
-            throw CloudApiException(CloudErrorCodes.E_0701, "invalid Supabase project ref", retryable = false)
+            throw CloudApiException(
+                CloudErrorCodes.E_0701,
+                "invalid Supabase project ref / " + CloudCredentialMessages.invalidProjectRef(),
+                retryable = false,
+            )
         }
     }
 
@@ -291,7 +296,9 @@ class SupabaseApi(
         val headers = LinkedHashMap<String, String>()
         headers["Accept"] = "application/json"
         if (contentType != null) headers["Content-Type"] = contentType
-        val auth = token?.copyOf()
+        // Strip whitespace/NBSP/newlines/invisible bidi marks and a pasted `Bearer `
+        // prefix before the token reaches the Authorization header.
+        val auth = token?.let { CloudCredentialSanitizer.sanitizeToken(String(it)).toCharArray() }
         try {
             return transport.execute(method, url, headers, body, auth)
         } finally {

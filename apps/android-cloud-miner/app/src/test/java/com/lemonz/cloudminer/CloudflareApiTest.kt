@@ -2,6 +2,7 @@ package com.lemonz.cloudminer
 
 import com.lemonz.cloudminer.core.CloudApiException
 import com.lemonz.cloudminer.core.CloudApiTransport
+import com.lemonz.cloudminer.core.CloudCredentialSanitizer
 import com.lemonz.cloudminer.core.CloudErrorCodes
 import com.lemonz.cloudminer.core.CloudHttpTransport
 import com.lemonz.cloudminer.core.CloudflareApi
@@ -322,5 +323,125 @@ class CloudflareApiTest {
         }
         val e = failing(CloudErrorCodes.E_0701) { api(fake).listAccounts(token) }
         assertFalse(e.message!!.contains("cf_LEAKEDVALUE123456"))
+    }
+
+    @Test
+    fun accountOwnedTokenFallsBackToAccountEndpointAndSanitizesAccountId() {
+        var userCalls = 0
+        var accountCalls = 0
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/user/tokens/verify") -> {
+                    userCalls++
+                    CloudTestSupport.cfErr(401, 1000, "Invalid API Token")
+                }
+                call.url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}/tokens/verify") -> {
+                    accountCalls++
+                    CloudTestSupport.cfOk("{\"id\":\"accttok12345678\",\"status\":\"active\"}")
+                }
+                else -> CloudTestSupport.cfErr(404, 10007, "unexpected")
+            }
+        }
+        // Uppercase + bidi mark + NBSP around the Account ID must still work.
+        val dirtyAccount = "\u200F ${CloudTestSupport.ACCOUNT_ID.uppercase()} \u00A0"
+        val v = api(fake).verifyToken(token, dirtyAccount)
+        assertEquals("accttok12345678", v.id)
+        assertEquals("active", v.status)
+        assertEquals(1, userCalls)
+        assertEquals(1, accountCalls)
+        assertEquals(
+            "https://api.cloudflare.com/client/v4/accounts/${CloudTestSupport.ACCOUNT_ID}/tokens/verify",
+            fake.calls.last().url,
+        )
+    }
+
+    @Test
+    fun accountOwnedTokenWithoutAccountIdReturnsActionableMessage() {
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.cfErr(401, 1000, "Invalid API Token") }
+        val e = failing(CloudErrorCodes.E_0701) { api(fake).verifyToken(token) }
+        assertEquals(1000, e.apiCode)
+        assertTrue(e.message!!.contains("Account-owned"))
+        assertTrue(e.message!!.contains("Account ID"))
+        assertTrue(e.message!!.contains("Global API Key"))
+        assertTrue(e.message!!.contains("My Profile"))
+        assertEquals(1, fake.calls.size)
+    }
+
+    @Test
+    fun accountOwnedFallbackFailsWithAccountMismatchGuidance() {
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.cfErr(401, 1000, "Invalid API Token") }
+        val e = failing(CloudErrorCodes.E_0701) { api(fake).verifyToken(token, CloudTestSupport.ACCOUNT_ID) }
+        assertEquals(2, fake.calls.size)
+        assertTrue(fake.calls[1].url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}/tokens/verify"))
+        assertTrue(e.message!!.contains("Account ID"))
+        assertTrue(e.message!!.contains("User API"))
+    }
+
+    @Test
+    fun sanitizesTokenBearerPrefixWhitespaceNbspNewlinesAndInvisibleRtl() {
+        val dirty = " \u200F\"Bearer\u00A0 cf_TESTTOKEN_1234567890\r\n\u202E\uFEFF\" ".toCharArray()
+        val fake = CloudTestSupport.FakeTransport {
+            CloudTestSupport.cfOk("{\"id\":\"tok-12345678\",\"status\":\"active\"}")
+        }
+        val v = api(fake).verifyToken(dirty)
+        assertEquals("active", v.status)
+        assertEquals(1, fake.calls.size)
+        assertEquals("cf_TESTTOKEN_1234567890", fake.calls.last().authUsed)
+        assertEquals("https://api.cloudflare.com/client/v4/user/tokens/verify", fake.calls.last().url)
+    }
+
+    @Test
+    fun globalApiKeyIsRejectedLocallyWithBilingualCreateTokenGuidance() {
+        val globalKey = "0123456789abcdef0123456789abcdef01234"
+        assertEquals(37, globalKey.length)
+        val fake = CloudTestSupport.FakeTransport { throw AssertionError("no network call expected") }
+        val e = failing(CloudErrorCodes.E_0701) { api(fake).verifyToken(globalKey.toCharArray()) }
+        assertTrue(fake.calls.isEmpty())
+        val msg = e.message!!
+        assertTrue(msg.contains("Global API Key"))
+        assertTrue(msg.contains("My Profile"))
+        assertTrue(msg.contains("API Tokens"))
+        assertTrue(msg.contains("Create Token"))
+        assertTrue(msg.contains("نه API Token"))
+    }
+
+    @Test
+    fun accountIdPastedIntoTokenFieldIsRejectedWithClearMessage() {
+        val fake = CloudTestSupport.FakeTransport { throw AssertionError("no network call expected") }
+        val e = failing(CloudErrorCodes.E_0701) { api(fake).verifyToken(CloudTestSupport.ACCOUNT_ID.toCharArray()) }
+        assertTrue(fake.calls.isEmpty())
+        assertTrue(e.message!!.contains("Account ID"))
+        assertTrue(e.message!!.contains("API Tokens"))
+    }
+
+    @Test
+    fun getAccountNormalizesUppercaseAndInvisibleAccountId() {
+        val fake = CloudTestSupport.FakeTransport {
+            CloudTestSupport.cfOk("{\"id\":\"${CloudTestSupport.ACCOUNT_ID}\",\"name\":\"acc\"}")
+        }
+        val acct = api(fake).getAccount(token, "\u200F ${CloudTestSupport.ACCOUNT_ID.uppercase()} \u00A0")
+        assertEquals(CloudTestSupport.ACCOUNT_ID, acct.id)
+        assertEquals("acc", acct.name)
+        assertTrue(fake.calls.last().url.endsWith("/accounts/${CloudTestSupport.ACCOUNT_ID}"))
+    }
+
+    @Test
+    fun cloudCredentialSanitizerHandlesAllPastedNoiseAndLowercasesIds() {
+        assertEquals(
+            "cf_TOKEN-123_abc",
+            CloudCredentialSanitizer.sanitizeToken(" \u200F\"Bearer\u00A0 cf_TOKEN-123_abc \r\n\u202E\uFEFF\" "),
+        )
+        assertEquals(
+            CloudTestSupport.ACCOUNT_ID,
+            CloudCredentialSanitizer.sanitizeAccountId("\u200F ${CloudTestSupport.ACCOUNT_ID.uppercase()} \u00A0"),
+        )
+        assertEquals(
+            "abcdefghij0123456789",
+            CloudCredentialSanitizer.sanitizeProjectRef(" ABCDEFGHIJ0123456789\u200B "),
+        )
+        assertTrue(CloudCredentialSanitizer.isGlobalApiKey("0123456789abcdef0123456789abcdef01234"))
+        assertFalse(CloudCredentialSanitizer.isGlobalApiKey("cf_TESTTOKEN_1234567890"))
+        assertTrue(CloudCredentialSanitizer.isAccountOwnedToken("cfat_abc123"))
+        assertFalse(CloudCredentialSanitizer.isAccountOwnedToken("cfut_user123"))
     }
 }

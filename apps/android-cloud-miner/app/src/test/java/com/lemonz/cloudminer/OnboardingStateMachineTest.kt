@@ -452,4 +452,120 @@ class OnboardingStateMachineTest {
         assertEquals(m.persisted.deployTokenPresent, snap.deployTokenPresent)
         assertEquals(m.persisted.minerPaused, snap.minerPaused)
     }
+
+    @Test
+    fun backFromRiskWarningReturnsToRoleSelectAndClearsRole() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.SelectRole(CloudRole.NODE))
+        assertTrue(m.stage is CloudStage.RiskWarning)
+        assertTrue(m.canGoBack())
+        m.dispatch(CloudEvent.Back)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertNull(m.persisted.role)
+    }
+
+    @Test
+    fun backFromCloudflareTokenEntryGoesToRiskWarningThenRoleSelect() {
+        val m = machineAtTokenEntry(CloudRole.NODE)
+        assertTrue(m.stage is CloudStage.TokenEntry)
+        m.dispatch(CloudEvent.Back)
+        val risk = m.stage as CloudStage.RiskWarning
+        assertTrue(risk.agreed) // risk text for the current version is already accepted
+        m.dispatch(CloudEvent.Back)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertNull(m.persisted.role)
+    }
+
+    @Test
+    fun backFromSupabaseTokenEntryReturnsToArchiveStage() {
+        val m = machineAtTokenEntry(CloudRole.NODE)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        assertTrue(m.stage is CloudStage.ArchiveStage)
+        m.dispatch(CloudEvent.SelectArchive(ArchiveChoice.SUPABASE))
+        val te = m.stage as CloudStage.TokenEntry
+        assertEquals(CloudProvider.SUPABASE, te.provider)
+        m.dispatch(CloudEvent.Back)
+        val archive = m.stage as CloudStage.ArchiveStage
+        assertEquals(ArchiveChoice.SUPABASE, archive.choice)
+    }
+
+    @Test
+    fun backFromArchiveStageReturnsToCloudflareTokenEntry() {
+        val m = machineAtTokenEntry(CloudRole.NODE)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        assertTrue(m.stage is CloudStage.ArchiveStage)
+        m.dispatch(CloudEvent.Back)
+        val te = m.stage as CloudStage.TokenEntry
+        assertEquals(CloudProvider.CLOUDFLARE, te.provider)
+        assertEquals(TokenMode.SCOPED_RECOMMENDED, te.mode)
+    }
+
+    @Test
+    fun backFromNonRunningWizardReturnsToOneStepEarlier() {
+        val miner = machineAtWizard(CloudRole.MINER)
+        assertTrue(miner.canGoBack())
+        miner.dispatch(CloudEvent.Back)
+        val minerTokenEntry = miner.stage as CloudStage.TokenEntry
+        assertEquals(CloudProvider.CLOUDFLARE, minerTokenEntry.provider)
+
+        val node = machineAtWizard(CloudRole.NODE, ArchiveChoice.PURE_CF)
+        node.dispatch(CloudEvent.Back)
+        val archive = node.stage as CloudStage.ArchiveStage
+        assertEquals(ArchiveChoice.PURE_CF, archive.choice)
+    }
+
+    @Test
+    fun backDuringRunningDeployIsRejected() {
+        val m = machineAtWizard(CloudRole.MINER)
+        m.dispatch(CloudEvent.StartDeploy)
+        val w = m.stage as CloudStage.LiveDeployWizard
+        assertTrue(w.running)
+        assertFalse(m.canGoBack())
+        m.dispatch(CloudEvent.Back)
+        assertEquals("deploy_running", m.lastRejected)
+        assertTrue(m.stage is CloudStage.LiveDeployWizard)
+        assertTrue((m.stage as CloudStage.LiveDeployWizard).running)
+    }
+
+    @Test
+    fun backClearsVerifyingFlagOnTokenEntry() {
+        val m = machineAtTokenEntry()
+        m.dispatch(CloudEvent.SubmitToken)
+        assertTrue((m.stage as CloudStage.TokenEntry).verifying)
+        m.dispatch(CloudEvent.Back)
+        assertTrue(m.stage is CloudStage.RiskWarning)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        assertEquals("token_entry_expected", m.lastRejected)
+        assertTrue(m.stage is CloudStage.RiskWarning)
+    }
+
+    @Test
+    fun backIsRejectedOnRootStages() {
+        val root = machineAtRoleSelect()
+        assertFalse(root.canGoBack())
+        root.dispatch(CloudEvent.Back)
+        assertEquals("back_not_available", root.lastRejected)
+        assertTrue(root.stage is CloudStage.RoleSelect)
+
+        val monitor = machineAtWizard(CloudRole.MINER)
+        completeSteps(monitor)
+        monitor.dispatch(CloudEvent.DeployFinished(pins()))
+        assertTrue(monitor.stage is CloudStage.LiveMonitorDashboard)
+        assertFalse(monitor.canGoBack())
+        monitor.dispatch(CloudEvent.Back)
+        assertEquals("back_not_available", monitor.lastRejected)
+        assertTrue(monitor.stage is CloudStage.LiveMonitorDashboard)
+    }
+
+    @Test
+    fun fullAccessModeStillAcceptsVerifiedCloudflareToken() {
+        val m = machineAtTokenEntry(CloudRole.MINER)
+        m.dispatch(CloudEvent.SetTokenMode(TokenMode.FULL_ACCESS_ACK))
+        m.dispatch(CloudEvent.SetFullAccessAck(true))
+        assertTrue(m.submitEnabled())
+        m.dispatch(CloudEvent.SubmitToken)
+        assertTrue((m.stage as CloudStage.TokenEntry).verifying)
+        m.dispatch(CloudEvent.TokenVerified(cfFp()))
+        assertTrue(m.stage is CloudStage.LiveDeployWizard)
+    }
 }

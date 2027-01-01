@@ -37,23 +37,86 @@ class CloudflareApi(
 
     // ---- public API ---------------------------------------------------------------
 
-    /** `GET /user/tokens/verify` — only `status == "active"` is accepted (S-07). */
-    fun verifyToken(token: CharArray): TokenVerification {
-        val env = readEnvelope(sendWithRetry("GET", "/user/tokens/verify", token), "verify token")
+    /**
+     * Verifies a Cloudflare API Token and requires `status == "active"` (S-07).
+     *
+     * * User API Tokens verify at `GET /user/tokens/verify`.
+     * * Account-owned API Tokens (`cfat_…`) are rejected with `401/1000` on the user
+     *   endpoint and must verify at `GET /accounts/{account_id}/tokens/verify`; when an
+     *   [accountId] is supplied, that account endpoint is tried as a safe fallback.
+     * * A Cloudflare Global API Key (37 hex chars) is rejected locally before any request
+     *   with bilingual guidance pointing to My Profile → API Tokens → Create Token.
+     *
+     * The token (`Bearer ` prefix, spaces, NBSP/newlines, zero-width/bidi marks) and the
+     * Account ID (uppercase/invisible chars) are normalized before use.
+     */
+    fun verifyToken(token: CharArray, accountId: String? = null): TokenVerification {
+        val cleanToken = CloudCredentialSanitizer.sanitizeToken(String(token))
+        if (cleanToken.isEmpty()) {
+            throw CloudApiException(CloudErrorCodes.E_0701, CloudCredentialMessages.emptyToken(), retryable = false)
+        }
+        if (CloudCredentialSanitizer.isGlobalApiKey(cleanToken)) {
+            throw CloudApiException(CloudErrorCodes.E_0701, CloudCredentialMessages.globalApiKey(), retryable = false)
+        }
+        if (CloudCredentialSanitizer.isAccountId(cleanToken)) {
+            throw CloudApiException(CloudErrorCodes.E_0701, CloudCredentialMessages.accountIdAsToken(), retryable = false)
+        }
+        val cleanAccountId = accountId
+            ?.let { CloudCredentialSanitizer.sanitizeAccountId(it) }
+            ?.takeIf { it.isNotEmpty() }
+        if (cleanAccountId != null) validateAccountId(cleanAccountId)
+        return try {
+            verifyTokenAt("/user/tokens/verify", token, "verify token")
+        } catch (e: CloudApiException) {
+            if (cleanAccountId != null && isAccountOwnedTokenRejection(e)) {
+                try {
+                    verifyTokenAt("/accounts/$cleanAccountId/tokens/verify", token, "verify account token")
+                } catch (fallback: CloudApiException) {
+                    throw enrichVerificationError(fallback, accountIdProvided = true)
+                }
+            } else {
+                throw enrichVerificationError(e, accountIdProvided = cleanAccountId != null)
+            }
+        }
+    }
+
+    private fun verifyTokenAt(path: String, token: CharArray, context: String): TokenVerification {
+        val env = readEnvelope(sendWithRetry("GET", path, token), context)
         val result = env.result as? JsonVal.Obj
-            ?: throw CloudApiException(CloudErrorCodes.E_0701, "verify token: empty result", env.status)
+            ?: throw CloudApiException(CloudErrorCodes.E_0701, "$context: empty result", env.status)
         val id = result.strOrNull("id") ?: ""
         val status = result.strOrNull("status") ?: "unknown"
         val expiresOn = result.strOrNull("expires_on")
         if (status != "active") {
             throw CloudApiException(
                 CloudErrorCodes.E_0701,
-                "Cloudflare token status is $status (must be active)",
+                "Cloudflare token status is $status (must be active) / وضعیت توکن $status است و باید active باشد",
                 env.status,
                 retryable = false,
             )
         }
         return TokenVerification(id, status, expiresOn, parseExpirySoon(expiresOn))
+    }
+
+    private fun isAccountOwnedTokenRejection(e: CloudApiException): Boolean =
+        e.httpStatus == 401 || e.httpStatus == 403 || e.apiCode == 1000 || e.apiCode == 10000
+
+    private fun enrichVerificationError(e: CloudApiException, accountIdProvided: Boolean): CloudApiException {
+        if (e.code != CloudErrorCodes.E_0701 || e.httpStatus !in 400..599) return e
+        val detail = CloudRedactor.redact(e.message ?: "").take(220)
+        val guidance = if (accountIdProvided) {
+            CloudCredentialMessages.accountVerifyMismatch()
+        } else {
+            CloudCredentialMessages.accountOwnedNeedsAccountId()
+        }
+        val combined = "$guidance\nCloudflare: $detail"
+        return CloudApiException(
+            e.code,
+            combined,
+            httpStatus = e.httpStatus,
+            retryable = false,
+            apiCode = e.apiCode,
+        )
     }
 
     /** `GET /accounts?per_page=5`. A 403 surfaces `accountIdRequired` (manual Account ID path). */
@@ -70,17 +133,17 @@ class CloudflareApi(
 
     /** `GET /accounts/{account_id}` — validates a manually entered 32-hex Account ID. */
     fun getAccount(token: CharArray, accountId: String): Account {
-        validateAccountId(accountId)
-        val env = readEnvelope(sendWithRetry("GET", "/accounts/$accountId", token), "get account")
+        val acctId = normalizedAccountId(accountId)
+        val env = readEnvelope(sendWithRetry("GET", "/accounts/$acctId", token), "get account")
         val r = env.result as? JsonVal.Obj
             ?: throw CloudApiException(CloudErrorCodes.E_0706, "get account: empty result", env.status)
-        return Account(r.strOrNull("id") ?: accountId, r.strOrNull("name") ?: "")
+        return Account(r.strOrNull("id") ?: acctId, r.strOrNull("name") ?: "")
     }
 
     /** `GET /accounts/{account_id}/workers/subdomain` — null when the subdomain does not exist yet. */
     fun getSubdomain(token: CharArray, accountId: String): String? {
-        validateAccountId(accountId)
-        val resp = sendWithRetry("GET", "/accounts/$accountId/workers/subdomain", token)
+        val acctId = normalizedAccountId(accountId)
+        val resp = sendWithRetry("GET", "/accounts/$acctId/workers/subdomain", token)
         if (resp.status == 404) return null
         val env = readEnvelope(resp, "get subdomain")
         val result = env.result
@@ -91,12 +154,12 @@ class CloudflareApi(
 
     /** `PUT /accounts/{account_id}/workers/subdomain` — returns the created subdomain. */
     fun createSubdomain(token: CharArray, accountId: String, subdomain: String): String {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         if (!SUBDOMAIN_RE.matches(subdomain)) {
             throw CloudApiException(CloudErrorCodes.E_0706, "invalid workers.dev subdomain name", retryable = false)
         }
         val body = JsonVal.obj("subdomain" to JsonVal.str(subdomain)).encode().toByteArray(Charsets.UTF_8)
-        val resp = sendWithRetry("PUT", "/accounts/$accountId/workers/subdomain", token, body, "application/json")
+        val resp = sendWithRetry("PUT", "/accounts/$acctId/workers/subdomain", token, body, "application/json")
         val env = readEnvelope(resp, "create subdomain")
         val created = (env.result as? JsonVal.Obj)?.strOrNull("subdomain")
         return if (!created.isNullOrBlank()) created else subdomain
@@ -113,7 +176,7 @@ class CloudflareApi(
         metadata: JsonVal,
         modules: List<MultipartWriter.Part>,
     ): UploadResult {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
         validateMetadataSafety(metadata)
         if (modules.isEmpty()) throw IllegalArgumentException("at least one module part is required")
@@ -130,7 +193,7 @@ class CloudflareApi(
         val encoded = MultipartWriter.encode(parts)
         val resp = sendWithRetry(
             "PUT",
-            "/accounts/$accountId/workers/scripts/$scriptName",
+            "/accounts/$acctId/workers/scripts/$scriptName",
             token,
             encoded.body,
             encoded.contentType,
@@ -146,13 +209,13 @@ class CloudflareApi(
         scriptName: String,
         modules: List<MultipartWriter.Part>,
     ): UploadResult {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
         if (modules.isEmpty()) throw IllegalArgumentException("at least one module part is required")
         val encoded = MultipartWriter.encode(modules)
         val resp = sendWithRetry(
             "PUT",
-            "/accounts/$accountId/workers/scripts/$scriptName/content",
+            "/accounts/$acctId/workers/scripts/$scriptName/content",
             token,
             encoded.body,
             encoded.contentType,
@@ -171,7 +234,7 @@ class CloudflareApi(
         scriptName: String,
         secrets: Map<String, String>,
     ) {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
         if (secrets.isEmpty()) throw IllegalArgumentException("at least one secret is required")
         val secretFields = LinkedHashMap<String, JsonVal>()
@@ -191,7 +254,7 @@ class CloudflareApi(
         try {
             val resp = sendWithRetry(
                 "PATCH",
-                "/accounts/$accountId/workers/scripts/$scriptName/secrets-bulk",
+                "/accounts/$acctId/workers/scripts/$scriptName/secrets-bulk",
                 token,
                 body,
                 "application/json",
@@ -209,7 +272,7 @@ class CloudflareApi(
         scriptName: String,
         enabled: Boolean = true,
     ) {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
         val body = JsonVal.obj(
             "enabled" to JsonVal.bool(enabled),
@@ -217,7 +280,7 @@ class CloudflareApi(
         ).encode().toByteArray(Charsets.UTF_8)
         val resp = sendWithRetry(
             "POST",
-            "/accounts/$accountId/workers/scripts/$scriptName/subdomain",
+            "/accounts/$acctId/workers/scripts/$scriptName/subdomain",
             token,
             body,
             "application/json",
@@ -227,7 +290,7 @@ class CloudflareApi(
 
     /** `PUT …/workers/scripts/{script_name}/schedules` — an array of `{"cron":"…"}` or `[]`. */
     fun putSchedules(token: CharArray, accountId: String, scriptName: String, crons: List<String>) {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
         for (cron in crons) {
             if (!isValidCron(cron)) throw IllegalArgumentException("invalid cron expression: $cron")
@@ -237,7 +300,7 @@ class CloudflareApi(
             .toByteArray(Charsets.UTF_8)
         val resp = sendWithRetry(
             "PUT",
-            "/accounts/$accountId/workers/scripts/$scriptName/schedules",
+            "/accounts/$acctId/workers/scripts/$scriptName/schedules",
             token,
             body,
             "application/json",
@@ -247,9 +310,9 @@ class CloudflareApi(
 
     /** `GET …/workers/scripts/{script_name}/schedules` — active cron expressions. */
     fun getSchedules(token: CharArray, accountId: String, scriptName: String): List<String> {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
-        val resp = sendWithRetry("GET", "/accounts/$accountId/workers/scripts/$scriptName/schedules", token)
+        val resp = sendWithRetry("GET", "/accounts/$acctId/workers/scripts/$scriptName/schedules", token)
         val env = readEnvelope(resp, "get schedules $scriptName")
         val items = (env.result as? JsonVal.Arr)?.items ?: emptyList()
         return items.mapNotNull { (it as? JsonVal.Obj)?.strOrNull("cron") }
@@ -257,17 +320,17 @@ class CloudflareApi(
 
     /** `DELETE …/workers/scripts/{script_name}` — idempotent (404 counts as deleted). */
     fun deleteScript(token: CharArray, accountId: String, scriptName: String) {
-        validateAccountId(accountId)
+        val acctId = normalizedAccountId(accountId)
         validateScriptName(scriptName)
-        val resp = sendWithRetry("DELETE", "/accounts/$accountId/workers/scripts/$scriptName", token)
+        val resp = sendWithRetry("DELETE", "/accounts/$acctId/workers/scripts/$scriptName", token)
         if (resp.status == 404) return
         readEnvelope(resp, "delete $scriptName")
     }
 
     /** `GET …/workers/scripts` — names of existing scripts on the account. */
     fun listScripts(token: CharArray, accountId: String): List<String> {
-        validateAccountId(accountId)
-        val resp = sendWithRetry("GET", "/accounts/$accountId/workers/scripts", token)
+        val acctId = normalizedAccountId(accountId)
+        val resp = sendWithRetry("GET", "/accounts/$acctId/workers/scripts", token)
         val env = readEnvelope(resp, "list scripts")
         val items = (env.result as? JsonVal.Arr)?.items ?: return emptyList()
         return items.mapNotNull { item ->
@@ -279,13 +342,20 @@ class CloudflareApi(
     // ---- validation helpers (public for tests + DeployService) ---------------------
 
     fun validateAccountId(accountId: String) {
-        if (!ACCOUNT_ID_RE.matches(accountId)) {
+        normalizedAccountId(accountId)
+    }
+
+    /** Normalizes uppercase/invisible chars in an Account ID and validates it before URL use. */
+    private fun normalizedAccountId(accountId: String): String {
+        val clean = CloudCredentialSanitizer.sanitizeAccountId(accountId)
+        if (!ACCOUNT_ID_RE.matches(clean)) {
             throw CloudApiException(
                 CloudErrorCodes.E_0701,
-                "Account ID must be 32 lowercase hex characters",
+                CloudCredentialMessages.invalidAccountId(),
                 retryable = false,
             )
         }
+        return clean
     }
 
     fun validateScriptName(scriptName: String) {
@@ -338,8 +408,10 @@ class CloudflareApi(
         val headers = LinkedHashMap<String, String>()
         headers["Accept"] = "application/json"
         if (contentType != null) headers["Content-Type"] = contentType
-        // Disposable copy: CloudApiTransport zeroizes the array in finally.
-        val auth = token?.copyOf()
+        // Disposable copy: strip whitespace/NBSP/newlines/invisible bidi marks and a
+        // pasted `Bearer ` prefix before the token reaches the Authorization header.
+        // CloudApiTransport zeroizes the array in finally.
+        val auth = token?.let { CloudCredentialSanitizer.sanitizeToken(String(it)).toCharArray() }
         try {
             return transport.execute(method, url, headers, body, auth)
         } finally {
@@ -417,17 +489,21 @@ class CloudflareApi(
                 CloudApiException(
                     CloudErrorCodes.E_0701,
                     "$context: Cloudflare token is missing permission (HTTP 403)$suffix. " +
-                        "Add Account Settings: Read + Workers Scripts: Edit, or enter the Account ID manually.",
+                        "Add Account Settings: Read + Workers Scripts: Edit, or enter the Account ID (32 hex) manually " +
+                        "(an Account-owned token must be verified with its Account ID).",
                     status,
                     retryable = false,
                     accountIdRequired = accountIdHint,
+                    apiCode = apiCode,
                 )
-            status == 401 || apiCode == 10000 ->
+            status == 401 || apiCode == 10000 || apiCode == 1000 ->
                 CloudApiException(
                     CloudErrorCodes.E_0701,
-                    "$context: Cloudflare token invalid or expired (HTTP ${if (status == 0) 401 else status})$suffix",
+                    "$context: Cloudflare token invalid or expired (HTTP ${if (status == 0) 401 else status})" +
+                        (if (apiCode != null) " / code $apiCode" else "") + suffix,
                     status,
                     retryable = false,
+                    apiCode = apiCode,
                 )
             status == 412 || apiCode == 10079 ->
                 CloudApiException(
@@ -436,6 +512,7 @@ class CloudflareApi(
                         "Redeploy needs old_tag equal to the current tag, or omit it on first upload.",
                     status,
                     retryable = false,
+                    apiCode = apiCode,
                 )
             status == 429 ->
                 CloudApiException(
@@ -443,6 +520,7 @@ class CloudflareApi(
                     "$context: Cloudflare rate limited the change (HTTP 429)$suffix",
                     status,
                     retryable = true,
+                    apiCode = apiCode,
                 )
             status in 500..599 ->
                 CloudApiException(
@@ -450,6 +528,7 @@ class CloudflareApi(
                     "$context: Cloudflare temporary error (HTTP $status)$suffix",
                     status,
                     retryable = true,
+                    apiCode = apiCode,
                 )
             else ->
                 CloudApiException(
@@ -457,6 +536,7 @@ class CloudflareApi(
                     "$context: Cloudflare API error (HTTP $status)$suffix",
                     status,
                     retryable = false,
+                    apiCode = apiCode,
                 )
         }
     }

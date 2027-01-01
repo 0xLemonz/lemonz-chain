@@ -480,13 +480,16 @@ class MinerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun changePayoutAddress(newAddress: String) = launchIo {
-        val err = validateAddress(newAddress)
+        // Strip bidi/invisible chars + trim BEFORE validation and BEFORE the request, so
+        // a pasted address with hidden RTL marks is sent identically to what was validated.
+        val cleanAddress = sanitizeAddressInput(newAddress)
+        val err = validateAddress(cleanAddress)
         if (err != null) {
             publish(_ui.value.copy(errorCode = err.substringBefore(':'), errorMessage = err))
             return@launchIo
         }
         publish(_ui.value.copy(busy = true, errorCode = null, errorMessage = null))
-        when (val r = api.changePayoutAddress(newAddress.trim())) {
+        when (val r = api.changePayoutAddress(cleanAddress)) {
             is ApiResult.Ok -> {
                 machine.transition(
                     LeaseEvent.AddressChangeRequested(

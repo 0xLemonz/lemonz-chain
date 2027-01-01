@@ -15,6 +15,8 @@ import com.lemonz.cloudminer.core.ArchiveChoice
 import com.lemonz.cloudminer.core.CloudApiException
 import com.lemonz.cloudminer.core.CloudApiTransport
 import com.lemonz.cloudminer.core.CloudBudget
+import com.lemonz.cloudminer.core.CloudCredentialMessages
+import com.lemonz.cloudminer.core.CloudCredentialSanitizer
 import com.lemonz.cloudminer.core.CloudErrorCodes
 import com.lemonz.cloudminer.core.CloudEvent
 import com.lemonz.cloudminer.core.CloudHostAllowlist
@@ -111,6 +113,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
 
     private var deployJob: Job? = null
     private var pollJob: Job? = null
+    private var verifyJob: Job? = null
     private var cachedBundle: OneTapBundle? = null
 
     init {
@@ -199,6 +202,25 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchNode(nodeId: String) = dispatch(CloudEvent.SwitchNode(nodeId))
 
+    /**
+     * One-step Back for the hardware/system Back button and the visible Back buttons.
+     * While the deploy wizard is running the event is consumed with a calm banner rather
+     * than letting the system close the Activity mid-step; a running token verify is
+     * cancelled so a late result cannot move the user forward after they backed out.
+     */
+    fun goBack() {
+        val stage = machine.stage
+        if (stage is CloudStage.LiveDeployWizard && stage.running) {
+            publish("استقرار در حال اجراست — صبر کنید گام فعلی تمام شود. / Deploy is running — wait for the current step to finish.")
+            return
+        }
+        if (stage is CloudStage.TokenEntry && stage.verifying) {
+            verifyJob?.cancel()
+            verifyJob = null
+        }
+        dispatch(CloudEvent.Back)
+    }
+
     fun clearClipboard() {
         try {
             val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -219,20 +241,25 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         dispatch(CloudEvent.SubmitToken)
         val verifying = machine.stage as? CloudStage.TokenEntry
         if (verifying == null || !verifying.verifying) return
-        if (input.isBlank()) {
-            dispatch(CloudEvent.TokenFailed(CloudErrorCodes.E_0701, "token is empty"))
+        // Strip spaces/NBSP/newlines/invisible RTL marks and a pasted `Bearer ` prefix
+        // before the token is sent or stored (otherwise Cloudflare answers 401/1000).
+        val cleanInput = CloudCredentialSanitizer.sanitizeToken(input)
+        if (cleanInput.isEmpty()) {
+            dispatch(CloudEvent.TokenFailed(CloudErrorCodes.E_0701, CloudCredentialMessages.emptyToken()))
             return
         }
-        val chars = input.toCharArray()
-        viewModelScope.launch {
+        val chars = cleanInput.toCharArray()
+        verifyJob = viewModelScope.launch {
             try {
                 val fp = withContext(Dispatchers.IO) {
                     when (entry.provider) {
-                        CloudProvider.CLOUDFLARE -> verifyCloudflare(chars, manualAccountId.trim())
-                        CloudProvider.SUPABASE -> verifySupabase(chars, entry, projectRef.trim())
+                        CloudProvider.CLOUDFLARE -> verifyCloudflare(chars, manualAccountId)
+                        CloudProvider.SUPABASE -> verifySupabase(chars, entry, projectRef)
                     }
                 }
                 dispatch(CloudEvent.TokenVerified(fp))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: CloudApiException) {
                 dispatch(CloudEvent.TokenFailed(e.code, e.message ?: CloudErrorCodes.actionHint(e.code)))
             } catch (e: Exception) {
@@ -244,13 +271,25 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun verifyCloudflare(token: CharArray, manualAccountId: String): TokenFingerprint {
-        val verification = cf.verifyToken(token)
+        // Accept uppercase / whitespace / invisible bidi characters around a pasted Account ID.
+        val accountIdInput = CloudCredentialSanitizer.sanitizeAccountId(manualAccountId)
+        if (accountIdInput.isNotEmpty() && !CloudflareApi.ACCOUNT_ID_RE.matches(accountIdInput)) {
+            throw CloudApiException(CloudErrorCodes.E_0701, CloudCredentialMessages.invalidAccountId(), retryable = false)
+        }
+        // Both User API tokens (/user/tokens/verify) and Account-owned tokens
+        // (/accounts/{id}/tokens/verify) work in BOTH Scoped and Full-Access modes.
+        val verification = cf.verifyToken(token, accountIdInput.takeIf { it.isNotEmpty() })
         var accountId: String? = null
         var accountName: String? = null
-        if (manualAccountId.isNotEmpty()) {
-            val acct = cf.getAccount(token, manualAccountId)
-            accountId = acct.id
-            accountName = acct.name
+        if (accountIdInput.isNotEmpty()) {
+            accountId = accountIdInput
+            // Account name is informational only; a narrow token without Account Settings:
+            // Read gets 403 here — the manually supplied Account ID stays valid.
+            accountName = try {
+                cf.getAccount(token, accountIdInput).name
+            } catch (e: CloudApiException) {
+                if (e.httpStatus == 403) null else throw e
+            }
         } else {
             val accounts = try {
                 cf.listAccounts(token)
@@ -264,7 +303,10 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 throw CloudApiException(
                     CloudErrorCodes.E_0701,
-                    "Account Settings: Read is missing — add the permission or enter the Account ID (32 hex) manually",
+                    "Account Settings: Read is missing — add the permission or enter the Account ID (32 hex) manually " +
+                        "(Account-owned tokens must enter the Account ID). / " +
+                        "دسترسی Account Settings: Read وجود ندارد — مجوز را اضافه کنید یا Account ID (۳۲ هگز) را وارد کنید " +
+                        "(برای توکن Account-owned وارد کردن Account ID الزامی است).",
                     httpStatus = 403,
                 )
             }
@@ -290,16 +332,30 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         preferredRef: String,
     ): TokenFingerprint {
         val scope = sb.detectTokenScope(token)
+        if (scope == SupabaseApi.TokenScope.UNKNOWN) {
+            throw CloudApiException(
+                CloudErrorCodes.E_0701,
+                "این توکن Supabase Personal Access Token نیست (باید با sbp_ شروع شود؛ scoped: sbp_fc…). " +
+                    "بسازید: supabase.com/dashboard/account/tokens / " +
+                    "Not a Supabase Personal Access Token (must start with sbp_ / sbp_fc…).",
+                retryable = false,
+            )
+        }
         val legacy = scope == SupabaseApi.TokenScope.LEGACY_FULL_ACCOUNT
         if (legacy && (entry.mode != TokenMode.FULL_ACCESS_ACK || !entry.fullAccessAck)) {
             throw CloudApiException(
                 CloudErrorCodes.E_0701,
-                "Legacy sbp_ token grants full account access — switch to Full-Access and confirm",
+                "Legacy sbp_ token grants full account access — switch to Full-Access and confirm / " +
+                    "توکن قدیمی sbp_ به کل حساب دسترسی دارد — حالت Full-access را انتخاب و تیک تأیید را بزنید",
             )
+        }
+        val cleanRef = CloudCredentialSanitizer.sanitizeProjectRef(preferredRef)
+        if (cleanRef.isNotEmpty() && !SupabaseApi.PROJECT_REF_RE.matches(cleanRef)) {
+            throw CloudApiException(CloudErrorCodes.E_0701, CloudCredentialMessages.invalidProjectRef(), retryable = false)
         }
         val projects = sb.listProjects(token)
         val chosen = when {
-            preferredRef.isNotEmpty() -> sb.getProject(token, preferredRef)
+            cleanRef.isNotEmpty() -> sb.getProject(token, cleanRef)
             else -> projects.firstOrNull { it.status == "ACTIVE_HEALTHY" } ?: projects.firstOrNull()
         } ?: throw CloudApiException(CloudErrorCodes.E_0701, "no Supabase project is visible to this token")
         val status = chosen.status
@@ -702,6 +758,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         stopPolling()
         deployJob?.cancel()
+        verifyJob?.cancel()
         super.onCleared()
     }
 

@@ -839,8 +839,16 @@ export default function App() {
     };
   }, []);
 
-  /** Update shielded notes in memory + persist them inside the encrypted vault body. */
-  const applyShieldedNotes = async (next: ShieldedNoteRecord[]): Promise<boolean> => {
+  /**
+   * Update shielded notes in memory + persist them inside the encrypted vault body.
+   * Phase 16F (BUG-B) — accepts a functional updater too, resolved atomically against
+   * the latest `shieldedNotesRef.current` (same pattern as `handleSendShielded`), so an
+   * async flow can never overwrite notes appended while it awaited proving/submit.
+   */
+  const applyShieldedNotes = async (
+    nextOrUpdater: ShieldedNoteRecord[] | ((prev: ShieldedNoteRecord[]) => ShieldedNoteRecord[]),
+  ): Promise<boolean> => {
+    const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(shieldedNotesRef.current) : nextOrUpdater;
     setShieldedNotes(next);
     shieldedNotesRef.current = next;
     vaultStateRef.current = { ...vaultStateRef.current, shieldedNotes: next };
@@ -1267,6 +1275,9 @@ export default function App() {
         txid: response.txid ?? null,
         bundleBytes: bundle.length,
         changeLem: built.changeLem.toString(),
+        // Phase 16F (BUG-C) — the change is denominated in the SENT asset, not always LEC.
+        changeSymbol: isLecAsset ? 'LEC' : (selected?.symbol ?? note.asset_symbol ?? 'TOKEN'),
+        changeDecimals: isLecAsset ? 8 : (selected?.decimals ?? note.asset_decimals ?? 0),
         recipientPackage: {
           cm_hex: built.recipientNote.cm_hex,
           value_lem: built.recipientNote.value_lem,

@@ -6706,8 +6706,13 @@ export class ChainDO {
       if (pow.powHashHex !== candidate.hash.toLowerCase()) {
         throw new LecError('E-1110', 'POW_INVALID: candidate hash != canonical BLAKE3 header hash');
       }
+      // Phase 16F (BUG-A) — MASP v3 `LECBLK5` items (`LECM3`/`LECS3`/`LECMA1`) are real
+      // block payload: count them so a MASP-only block is never treated as empty by the
+      // anti-starvation guard (otherwise 3 MASP-only blocks on the Shielded-Only chain
+      // would lock out every following MASP block with `E-1110 EMPTY_BLOCK_GUARD`).
       assertEmptyBlockAllowed({
-        bundleCount: parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length,
+        bundleCount:
+          parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length + parsedMasp.length,
         consecutiveEmptyBlocks: win.consecutive_empty_blocks,
         verifiedPendingTxs: win.mempool.verified_pending,
       });
@@ -6924,8 +6929,15 @@ export class ChainDO {
         // (`kind`) is added to `action_count`; a LECSM1 mint counts as one tx so the
         // empty-block streak resets on a mint block; legacy blocks keep the exact
         // pre-Wave-3 numbers.
-        parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length,
-        actionWeight + shieldedWeight + parsedMints.length + parsedShieldTxs.length + parsedTokenCount,
+        parsed.length + parsedPublic.length + parsedShielded.length + parsedMints.length + parsedMasp.length,
+        // Phase 16F (BUG-A) — each MASP v3 `LECBLK5` item counts as one action so the
+        // empty-block streak (`action_count > 0`) resets on MASP-only blocks.
+        actionWeight +
+          shieldedWeight +
+          parsedMints.length +
+          parsedShieldTxs.length +
+          parsedTokenCount +
+          parsedMasp.length,
         toBlob(cumBytes),
         finality,
         blockQcPhase,
@@ -7720,9 +7732,14 @@ export class ChainDO {
       this.sql,
       `SELECT COUNT(*) AS c, MIN(received_at) AS oldest FROM pending_txs WHERE verified = 1`,
     );
+    // Phase 16F (BUG-A) — a historical MASP-only block admitted before the guard fix may
+    // still carry `action_count = 0`; treat any block with a mined `masp_txs` row as
+    // non-empty too so the streak reflects reality on pre-fix chains.
     const lastNonEmpty = queryOne<{ h: number | null }>(
       this.sql,
-      `SELECT MAX(height) AS h FROM blocks WHERE action_count > 0 AND height <= ?1`,
+      `SELECT MAX(b.height) AS h FROM blocks b
+       WHERE b.height <= ?1
+         AND (b.action_count > 0 OR EXISTS (SELECT 1 FROM masp_txs t WHERE t.height = b.height))`,
       m.tip_height,
     );
     const lastNeHeight = Number(lastNonEmpty?.h ?? 0);
@@ -8625,7 +8642,9 @@ export class ChainDO {
     const plan: PlanEntry[] = [];
     const lastNonEmptyRow = queryOne<{ h: number | null }>(
       this.sql,
-      `SELECT MAX(height) AS h FROM blocks WHERE action_count > 0 AND height <= ?1`,
+      `SELECT MAX(b.height) AS h FROM blocks b
+       WHERE b.height <= ?1
+         AND (b.action_count > 0 OR EXISTS (SELECT 1 FROM masp_txs t WHERE t.height = b.height))`,
       forkHeight,
     );
     let streak = Math.max(0, forkHeight - Number(lastNonEmptyRow?.h ?? 0));
@@ -9032,7 +9051,11 @@ export class ChainDO {
       const verifiedPending =
         pendingPool.filter((e) => !e.nfs.some((n) => forkNullifiers.has(n) || spentSuffix.has(n))).length +
         this.verifiedPublicPendingCount(forkHeight) +
-        this.getPendingShieldedHex(now).length;
+        this.getPendingShieldedHex(now).length +
+        this.getPendingMaspHex(now).length;
+      // Phase 16F (BUG-A) — MASP v3 branch blocks (`masp_items`) are rejected earlier in
+      // this dry-run (fail-closed E-1116 / E-1103), so `parsed`/`parsedPublic`/shielded/mint
+      // counts below are the complete action set of any branch block that reaches here.
       assertEmptyBlockAllowed({
         bundleCount: parsed.length + parsedPublic.length + shieldedItems.length + parsedMints.length,
         consecutiveEmptyBlocks: streak,

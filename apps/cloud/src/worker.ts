@@ -1630,7 +1630,23 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       return buildHeaderContext(env, quota, fromEnv);
     };
 
+    // Phase 16F (@sucuk #827) — post-cutover `410 E-1116` for the whole `/v1/tokens/*`
+    // and `/v1/balances/*` legacy prefixes (including malformed IDs that used to 404),
+    // while `GET /v1/tokens/icon/:sha256` (content-addressed MASP token icons) and the
+    // icon upload `POST /v1/tokens/icon` stay open.
+    const isLegacyTokensOrBalancesPrefix =
+      method === 'GET' &&
+      (path === '/v1/tokens' ||
+        (path.startsWith('/v1/tokens/') && path !== '/v1/tokens/icon' && !path.startsWith('/v1/tokens/icon/')) ||
+        path === '/v1/balances' ||
+        path.startsWith('/v1/balances/'));
+
     if (!isHealth && !isKnownRoute) {
+      // Post-cutover, legacy `/v1/tokens/*` + `/v1/balances/*` shapes answer `410 E-1116`
+      // even when the ID is malformed (pre-cutover they keep the honest 404 E-0404).
+      if (isLegacyTokensOrBalancesPrefix) {
+        await assertLegacyEndpointOpen(env, `${method} ${path}`);
+      }
       const err = new LecError('E-0404', `unknown route ${method} ${path}`);
       return finalize(errorResponse(err, baseCtx()), baseCtx());
     }
@@ -1713,6 +1729,7 @@ export async function handleRequest(request: Request, env: WorkerEnv, ctx: Worke
       method === 'GET' &&
       (path === '/v1/public/account' ||
         path === '/v1/faucet/balance' ||
+        isLegacyTokensOrBalancesPrefix ||
         path === '/v1/tokens' ||
         path === '/v1/pools' ||
         path === '/v1/pools/quote' ||

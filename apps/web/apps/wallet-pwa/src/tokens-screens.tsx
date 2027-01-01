@@ -193,7 +193,10 @@ export interface TokensScreenProps {
   creatorKeys: CreatorKeyRecord[];
   /** Live `GET /v1/masp/assets` registry (`undefined` when offline/unfetched). */
   maspAssets?: readonly MaspAssetView[];
-  onApplyNotes: (notes: ShieldedNoteRecord[]) => Promise<boolean>;
+  /** Apply the next note list, or a functional updater resolved atomically against the latest vault notes. */
+  onApplyNotes: (
+    next: ShieldedNoteRecord[] | ((prev: ShieldedNoteRecord[]) => ShieldedNoteRecord[]),
+  ) => Promise<boolean>;
   onSaveCreatorKey: (key: CreatorKeyRecord) => Promise<boolean>;
   onFetchLeaves: () => Promise<{ leaves: ShieldedLeafRow[]; noteRoot: string | null }>;
   onStatusRefresh?: () => void;
@@ -616,10 +619,11 @@ function CreatePrivateTokenCard({
       });
       witness = built.feeWitness;
 
-      // 4) Pre-save the change note (encrypted) BEFORE proving.
-      const prevNotes = notes;
+      // 4) Pre-save the change note (encrypted) BEFORE proving. Phase 16F (BUG-B) — use a
+      //    functional updater so the change note merges atomically into the LATEST note
+      //    list (never overwrites notes appended by a concurrent sync/flow).
       const extra = built.feeChangeNote ? [built.feeChangeNote] : [];
-      const persisted = await onApplyNotes([...prevNotes, ...extra]);
+      const persisted = await onApplyNotes((prev) => [...prev, ...extra]);
       if (!persisted) {
         throw new ShieldedV3WitnessError('E-0702', 'set a vault password first so the change note is saved encrypted before proving');
       }
@@ -665,8 +669,11 @@ function CreatePrivateTokenCard({
       });
       const response = await client.submitLecma1(tx);
       // 7) Mark the fee note spent + keep the one-time creator key in the encrypted vault.
-      const spent = notes.map((n) => (n.cm_hex === feeNote.cm_hex ? { ...n, status: 'spent' as const } : n));
-      await onApplyNotes(spent);
+      //    Phase 16F (BUG-B) — resolve against the LATEST note list (which includes the
+      //    freshly appended fee-change note) instead of the stale render-time `notes` prop.
+      await onApplyNotes((prev) =>
+        prev.map((n) => (n.cm_hex === feeNote.cm_hex ? { ...n, status: 'spent' as const } : n)),
+      );
       await onSaveCreatorKey({
         asset_id_hex: built.assetIdHex,
         seed_hex: seedHex,
@@ -1010,7 +1017,6 @@ function ManageTokensCard({
     beginMintTimer();
     let witness: Uint8Array | null = null;
     let pendingNote: ShieldedNoteRecord | null = null;
-    const preNotes = notes;
     try {
       if (!shieldedIdentity) throw new ShieldedV3WitnessError('E-1102', 'shielded identity unavailable');
       const decimals = typeof key.decimals === 'number' ? key.decimals : 0;
@@ -1078,7 +1084,10 @@ function ManageTokensCard({
       // 3) Pre-save the minted cm3 note encrypted in IndexedDB BEFORE POST /v1/submit
       //    so it can never be lost if the tab closes after the single submit.
       setMintPhase('submitting_lecma1');
-      const persisted = await onApplyNotes([...preNotes, pendingNote]);
+      if (!pendingNote) throw new ShieldedV3WitnessError('E-1103', 'minted note missing');
+      const mintedNote: ShieldedNoteRecord = pendingNote;
+      // Phase 16F (BUG-B) — functional updater merges against the latest vault notes.
+      const persisted = await onApplyNotes((prev) => [...prev, mintedNote]);
       if (!persisted) {
         throw new ShieldedV3WitnessError(
           'E-0702',
@@ -1122,7 +1131,8 @@ function ManageTokensCard({
       // Ambiguous transport failures keep it pending so sync can match it if it landed.
       if (pendingNote && e instanceof Lecma1SubmitRejectedError) {
         try {
-          await onApplyNotes(preNotes);
+          const cmToDrop = pendingNote.cm_hex;
+          await onApplyNotes((prev) => prev.filter((n) => n.cm_hex !== cmToDrop));
         } catch {
           /* best effort */
         }

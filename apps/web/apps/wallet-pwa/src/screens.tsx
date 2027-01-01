@@ -1716,6 +1716,10 @@ export interface ShieldedSendUiState {
   txid?: string | null;
   bundleBytes?: number;
   changeLem?: string | null;
+  /** Symbol of the asset the change is denominated in (`ZTEST`, `LEC`, …). */
+  changeSymbol?: string | null;
+  /** Decimals of the change asset (`0` for whole-unit tokens, `8` for LEC). */
+  changeDecimals?: number | null;
   recipientPackage?: {
     cm_hex: string;
     value_lem: string;
@@ -2113,7 +2117,14 @@ export function ShieldedSendCard({
           ) : null}
           <div className="mt-1 flex flex-wrap gap-2 text-[10px] text-fg3">
             <span>{f.sendState.bundleBytes ?? 420} B LECS3</span>
-            {f.sendState.changeLem ? <span>{fa ? 'باقی‌مانده' : 'change'} {lemText(f.sendState.changeLem)} LEC</span> : null}
+            {f.sendState.changeLem ? (
+              <span>
+                {fa ? 'باقی‌مانده' : 'change'}{' '}
+                {typeof f.sendState.changeDecimals === 'number'
+                  ? `${formatUnitsPlain(BigInt(f.sendState.changeLem), f.sendState.changeDecimals)} ${f.sendState.changeSymbol ?? 'LEC'}`
+                  : `${lemText(f.sendState.changeLem)} LEC`}
+              </span>
+            ) : null}
             <span>{fa ? 'زمان' : 'elapsed'} <bdi dir="ltr">{formatElapsedMs(f.sendState.elapsedMs)}</bdi></span>
           </div>
           {pkg ? (

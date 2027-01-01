@@ -343,9 +343,80 @@ function aggregateAssets(
   return [...map.values()];
 }
 
-function PrivateAssetsCard({ lang, notes, creatorKeys, maspAssets }: TokensScreenProps) {
+/**
+ * True ONLY for a local, not-yet-confirmed note that belongs to the private token
+ * `assetHex`: never native LEC (`0x00…00`), never `confirmed`, never `spent`.
+ * Used by the safe “Clear pending” button in `PrivateAssetsCard` so a stuck local
+ * `pending` note can be dismissed without touching balances, `spent` history, creator
+ * keys, LEC notes or anything else in the encrypted vault.
+ */
+export function isClearablePendingTokenNote(n: ShieldedNoteRecord, assetHex: string): boolean {
+  const target = assetHex.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(target) || target === LEC_ASSET_ID_HEX) return false;
+  if ((n.asset_id_hex ?? '').toLowerCase() !== target) return false;
+  return n.status !== 'confirmed' && n.status !== 'spent';
+}
+
+function PrivateAssetsCard({ lang, notes, creatorKeys, maspAssets, onApplyNotes }: TokensScreenProps) {
   const fa = lang === 'fa';
   const rows = useMemo(() => aggregateAssets(notes, creatorKeys, maspAssets), [notes, creatorKeys, maspAssets]);
+  const [confirmAsset, setConfirmAsset] = useState<string | null>(null);
+  const [clearingAsset, setClearingAsset] = useState<string | null>(null);
+  const [clearNotice, setClearNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  /**
+   * Remove ONLY the local non-confirmed token notes of one asset via a functional
+   * updater (resolved atomically against the latest vault list). `confirmed`, `spent`,
+   * native LEC notes and `creatorKeys` are never touched. If the encrypted save fails,
+   * the in-memory rollback restores the previous list and nothing is reported as cleared.
+   */
+  const clearPendingFor = async (row: AssetRow) => {
+    if (clearingAsset) return;
+    const assetHex = row.assetIdHex.toLowerCase();
+    const removed = notes.filter((n) => isClearablePendingTokenNote(n, assetHex)).length;
+    let before: ShieldedNoteRecord[] | null = null;
+    setClearingAsset(assetHex);
+    setClearNotice(null);
+    try {
+      const persisted = await onApplyNotes((prev) => {
+        before = prev;
+        return prev.filter((n) => !isClearablePendingTokenNote(n, assetHex));
+      });
+      if (!persisted) {
+        if (before) {
+          try {
+            await onApplyNotes(before);
+          } catch {
+            /* best effort rollback */
+          }
+        }
+        setClearNotice({
+          ok: false,
+          text: fa
+            ? 'ذخیره در Vault رمزگذاری‌شده انجام نشد؛ چیزی حذف نشد.'
+            : 'Could not save to the encrypted vault; nothing was removed.',
+        });
+        return;
+      }
+      setConfirmAsset(null);
+      setClearNotice({
+        ok: true,
+        text: fa
+          ? `یادداشت pending محلی ${row.symbol} حذف شد${removed > 0 ? ` (${removed})` : ''}.`
+          : `Local pending note of ${row.symbol} removed${removed > 0 ? ` (${removed})` : ''}.`,
+      });
+    } catch {
+      setClearNotice({
+        ok: false,
+        text: fa
+          ? 'حذف یادداشت pending انجام نشد؛ دوباره تلاش کن.'
+          : 'Could not clear the pending note; try again.',
+      });
+    } finally {
+      setClearingAsset(null);
+    }
+  };
+
   return (
     <SectionCard
       title={fa ? 'دارایی‌های خصوصی MASP v3' : 'Private MASP v3 assets'}
@@ -405,11 +476,78 @@ function PrivateAssetsCard({ lang, notes, creatorKeys, maspAssets }: TokensScree
                     </div>
                   </>
                 )}
+                {r.pending > 0n ? (
+                  <div className="mt-1 flex justify-end">
+                    <button
+                      type="button"
+                      data-testid="token-asset-clear-pending"
+                      data-asset-id={r.assetIdHex}
+                      disabled={clearingAsset !== null}
+                      aria-label={fa ? `پاک کردن یادداشت pending ${r.symbol}` : `Clear pending note of ${r.symbol}`}
+                      onClick={() => {
+                        setConfirmAsset(confirmAsset === r.assetIdHex ? null : r.assetIdHex);
+                        setClearNotice(null);
+                      }}
+                      className="min-h-[28px] rounded-field border border-borderSubtle px-2 text-[10px] font-semibold text-fg2 transition-colors hover:border-warning/50 hover:text-warning disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {fa ? 'پاک کردن pending' : 'Clear pending'}
+                    </button>
+                  </div>
+                ) : null}
               </div>
+              {confirmAsset === r.assetIdHex ? (
+                <div
+                  className="w-full rounded-field border border-warning/40 bg-warning/5 p-2"
+                  data-testid="token-asset-clear-pending-confirm"
+                  role="alertdialog"
+                  aria-label={fa ? 'تأیید پاک کردن pending' : 'Confirm clear pending'}
+                >
+                  <p className="text-[10px] leading-4 text-fg2" data-testid="token-asset-clear-pending-warning">
+                    {fa
+                      ? 'این فقط یادداشت pending محلی این دارایی را حذف می‌کند؛ اگر هنوز روی شبکه است با Sync برمی‌گردد.'
+                      : 'This only removes this asset’s local pending note; if it is still on the network it comes back with Sync.'}
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="token-asset-clear-pending-confirm-yes"
+                      disabled={clearingAsset !== null}
+                      onClick={() => void clearPendingFor(r)}
+                      className="min-h-[32px] rounded-field border border-warning/50 bg-warning/10 px-2.5 text-[10px] font-semibold text-warning transition-colors hover:bg-warning/20 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {clearingAsset === r.assetIdHex
+                        ? fa
+                          ? 'در حال حذف…'
+                          : 'Clearing…'
+                        : fa
+                          ? 'بله، حذف کن'
+                          : 'Yes, clear'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="token-asset-clear-pending-confirm-no"
+                      disabled={clearingAsset !== null}
+                      onClick={() => setConfirmAsset(null)}
+                      className="min-h-[32px] rounded-field border border-borderSubtle px-2.5 text-[10px] font-semibold text-fg2 transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {fa ? 'انصراف' : 'Cancel'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
       )}
+      {clearNotice ? (
+        <p
+          className={cx('mt-2 text-[11px]', clearNotice.ok ? 'text-success' : 'text-danger')}
+          data-testid="token-asset-clear-pending-msg"
+          role="status"
+        >
+          {clearNotice.text}
+        </p>
+      ) : null}
       {creatorKeys.length > 0 ? (
         <div className="mt-3 rounded-field border border-borderSubtle bg-canvas p-2.5 text-[11px]" data-testid="token-creator-keys-summary">
           <div className="font-semibold text-fg">

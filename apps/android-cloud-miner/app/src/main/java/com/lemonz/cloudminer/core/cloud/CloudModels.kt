@@ -309,6 +309,9 @@ data class OnboardingPersisted(
     val minerPaused: Boolean = false,
     val preferredNodeId: String? = null,
     val alarmBoost: Boolean = false,
+    // Phase 21B — Classic Pool Mode (lec-pool) opt-in; always OFF by default (blueprint §2.2).
+    val legacyPoolEnabled: Boolean = false,
+    val legacyPoolAckVersion: String? = null,
 )
 
 /** Snapshot of the node's `/v1/status` answer. */
@@ -418,7 +421,18 @@ data class MinerSnapshot(
     val peersJsonCards: Int = 0,
     val registryConfigured: Boolean = false,
     val registryUrlValid: Boolean = false,
-    val registryOk: Boolean = false,
+    /**
+     * Honest tri-state from the miner worker: `true` / `false` / `null` when this isolate
+     * has never read the registry yet (cold isolate). `null` must NEVER be collapsed to
+     * `false` (Phase 21B — fixes A-04 `registry_ok: null`).
+     */
+    val registryOk: Boolean? = null,
+    /** True when the worker answered a real registry state (`registry_known` or a boolean `registry_ok`). */
+    val registryKnown: Boolean = false,
+    /** `"cold-isolate"` when the worker has no registry state in this isolate; otherwise null. */
+    val registryNote: String? = null,
+    /** True when the worker supports `GET /status?refresh=1` (older workers: false). */
+    val registryProbeSupported: Boolean = false,
     val registryLastRefreshAt: Long? = null,
     val registryLastAttemptAt: Long? = null,
     val registryLastError: String? = null,

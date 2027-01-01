@@ -224,9 +224,16 @@ class CloudMonitor(
         )
     }
 
-    /** `GET <miner>/status` — miner worker status (tolerates both flat and `budget`/`pins` shapes). */
-    fun fetchMinerStatus(minerUrl: String): MinerSnapshot {
-        val url = minerUrl.trimEnd('/') + PATH_MINER_STATUS
+    /**
+     * `GET <miner>/status` — miner worker status (tolerates both flat and `budget`/`pins`
+     * shapes).
+     *
+     * @param refreshRegistry when true appends `?refresh=1`: the worker performs one
+     *        bounded registry refresh before answering (operator-triggered probe only —
+     *        the regular 30 s poll always passes false and never uses `refresh=1`).
+     */
+    fun fetchMinerStatus(minerUrl: String, refreshRegistry: Boolean = false): MinerSnapshot {
+        val url = minerUrl.trimEnd('/') + PATH_MINER_STATUS + if (refreshRegistry) "?refresh=1" else ""
         val resp = transport.execute("GET", url, mapOf("Accept" to "application/json"), null, null)
         if (resp.status !in 200..299) throw mapNodeHttpError(resp, "miner status")
         val json = CloudApiCodec.parseJsonOrNull(CloudApiCodec.utf8(resp.body))
@@ -282,7 +289,16 @@ class CloudMonitor(
             peersJsonCards = peersJsonCards ?: 0,
             registryConfigured = o.boolOrNull("peers_registry_configured") ?: false,
             registryUrlValid = o.boolOrNull("registry_url_valid") ?: false,
-            registryOk = o.boolOrNull("registry_ok") ?: false,
+            // Phase 21B (A-04): keep the honest tri-state. `registry_ok: null` stays null
+            // (cold isolate) — never coerced to false. `registry_known`/`registry_note`/
+            // `registry_probe_supported` come from the Phase 21B worker; older workers
+            // (missing fields) infer `known` from a boolean `registry_ok` and report
+            // probe support as false.
+            registryOk = o.boolOrNull("registry_ok"),
+            registryKnown = o.boolOrNull("registry_known")
+                ?: (o.fieldOrNull("registry_ok") is JsonVal.Bool),
+            registryNote = o.strOrNull("registry_note"),
+            registryProbeSupported = o.boolOrNull("registry_probe_supported") ?: false,
             registryLastRefreshAt = o.longOrNull("registry_last_refresh_at"),
             registryLastAttemptAt = o.longOrNull("registry_last_attempt_at"),
             registryLastError = o.strOrNull("registry_last_error"),

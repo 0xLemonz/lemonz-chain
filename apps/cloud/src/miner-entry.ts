@@ -144,7 +144,14 @@ export function buildMinerStatus(env: MinerEntryEnv): Record<string, unknown> {
     peers_json_cards: peersJsonCards,
     peers_registry_configured: registry.configured,
     registry_url_valid: registry.url_valid,
+    // Honest tri-state (Phase 21B, A-04): null means this isolate has NEVER read the
+    // registry (cold isolate) — never coerce null to false on the client. The explicit
+    // registry_known / registry_note / registry_probe_supported fields let the app tell
+    // "cold-isolate and waiting for the next cron" apart from a real registry failure.
     registry_ok: registry.ok,
+    registry_known: registry.known,
+    registry_note: registry.note,
+    registry_probe_supported: true,
     registry_last_refresh_at: registry.last_refresh_at,
     registry_last_attempt_at: registry.last_attempt_at,
     registry_last_error: registry.last_error,
@@ -183,7 +190,13 @@ export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Pr
   }
   if (method === 'GET' && (url.pathname === '/status' || url.pathname === '/health')) {
     // `?refresh=1` performs one bounded registry refresh first so an operator can get
-    // a truthful card-health snapshot on a cold isolate. Default /status stays light.
+    // a truthful card-health snapshot on a cold isolate. Default /status stays light and
+    // never touches the registry (the regular app poll never sends refresh=1).
+    //
+    // Failure isolation (Phase 21B): pinsFromEnv + resolvePeerCards run inside this
+    // try/catch, so a missing/malformed pin binding or a failing registry still returns
+    // HTTP 200 with an honest status body (`pins_error` / `registry_ok:false` +
+    // `registry_last_error`) — never a 500. No raw registry data is echoed to the client.
     if (url.searchParams.get('refresh') === '1' && env.PEERS_REGISTRY_URL) {
       try {
         const p = pinsFromEnv(env);
@@ -193,7 +206,7 @@ export async function handleMinerFetch(request: Request, env: MinerEntryEnv): Pr
           ...(env.FETCH ? { fetchImpl: env.FETCH } : {}),
         });
       } catch {
-        /* report errors via registry_ok/registry_last_error in the status body */
+        /* report errors via pins_error / registry_ok / registry_last_error in the body */
       }
     }
     return minerJson(200, buildMinerStatus(env));

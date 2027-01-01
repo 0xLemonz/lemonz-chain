@@ -34,6 +34,7 @@ import com.lemonz.cloudminer.core.DeployedPins
 import com.lemonz.cloudminer.core.EncryptedConfigStore
 import com.lemonz.cloudminer.core.FileSecretStorage
 import com.lemonz.cloudminer.core.JsonVal
+import com.lemonz.cloudminer.core.LEGACY_POOL_ACK_VERSION
 import com.lemonz.cloudminer.core.KeystoreSecretBox
 import com.lemonz.cloudminer.core.MonitorSnapshot
 import com.lemonz.cloudminer.core.OneTapBundle
@@ -42,6 +43,7 @@ import com.lemonz.cloudminer.core.OnboardingPersisted
 import com.lemonz.cloudminer.core.OnboardingStateMachine
 import com.lemonz.cloudminer.core.PayoutAddressRules
 import com.lemonz.cloudminer.core.ReconnectRules
+import com.lemonz.cloudminer.core.RegistryProbeGate
 import com.lemonz.cloudminer.core.RiskAck
 import com.lemonz.cloudminer.core.StepRecord
 import com.lemonz.cloudminer.core.StepState
@@ -54,6 +56,7 @@ import com.lemonz.cloudminer.core.CloudRedactor
 import com.lemonz.cloudminer.core.boolOrNull
 import com.lemonz.cloudminer.core.fieldOrNull
 import com.lemonz.cloudminer.core.longOrNull
+import com.lemonz.cloudminer.core.persianDigits
 import com.lemonz.cloudminer.core.strOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -117,7 +120,9 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
     private var deployJob: Job? = null
     private var pollJob: Job? = null
     private var verifyJob: Job? = null
+    private var probeJob: Job? = null
     private var cachedBundle: OneTapBundle? = null
+    private val registryProbeGate = RegistryProbeGate()
 
     init {
         val loaded = loadPersisted()
@@ -130,6 +135,17 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun publish(message: String? = _ui.value.message) {
         val stage = machine.stage
+        // A-15: keep the non-secret token flag aligned with TokenStore (cheap check: the
+        // ciphertext file existence). Only outside the deploy wizard / token entry / monitor
+        // where the machine already owns the authoritative flag.
+        if (stage !is CloudStage.LiveDeployWizard && stage !is CloudStage.TokenEntry &&
+            stage !is CloudStage.LiveMonitorDashboard
+        ) {
+            val tokenPresent = tokenStore.hasDeployToken()
+            if (machine.persisted.deployTokenPresent != tokenPresent) {
+                machine.dispatch(CloudEvent.SetDeployTokenPresent(tokenPresent))
+            }
+        }
         _ui.value = CloudUiState(
             stage = stage,
             persisted = machine.persisted,
@@ -232,11 +248,97 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** "تغییر/تنظیم مجدد / Switch deployment": leave the monitor and return to the role screen. */
+    /**
+     * "تغییر/تنظیم مجدد / Switch deployment": leave the monitor and return to the role
+     * screen. Phase 21C (A-15): the encrypted token stays in TokenStore for a one-tap
+     * re-deploy, so [OnboardingPersisted.deployTokenPresent] is re-synced from
+     * `tokenStore.hasDeployToken()` right after the transition (no stale flag).
+     */
     fun switchDeployment() {
         dispatch(CloudEvent.SwitchDeployment)
-        if (machine.lastRejected != null) publish("بازگشت به صفحهٔ اول ممکن نشد: ${machine.lastRejected}")
+        if (machine.lastRejected != null) {
+            publish("بازگشت به صفحهٔ اول ممکن نشد: ${machine.lastRejected}")
+            return
+        }
+        machine.dispatch(CloudEvent.SetDeployTokenPresent(tokenStore.hasDeployToken()))
+        publish()
     }
+
+    /** Dismisses the transient message banner without touching the stage. */
+    fun clearMessage() {
+        publish(null)
+    }
+
+    /**
+     * Manual refresh on the live monitor: restarts the token-free poll loop immediately
+     * (the 30 s timer would otherwise wait for the next tick). No `refresh=1` here — the
+     * registry probe has its own cooldown-gated button ([probeRegistry]).
+     */
+    fun refreshMonitorNow() {
+        if (machine.stage !is CloudStage.LiveMonitorDashboard) return
+        if (!isOnline()) {
+            publish("آفلاین — تازه‌سازی در دسترس نیست؛ آخرین وضعیت ذخیره‌شده نمایش داده می‌شود")
+            return
+        }
+        stopPolling()
+        startPolling()
+        publish()
+    }
+
+    /** Phase 21C — explicit opt-in to `Classic Pool Mode (lec-pool)` (requires the ack). */
+    fun enableLegacyPool() = dispatch(CloudEvent.SetLegacyPool(true, LEGACY_POOL_ACK_VERSION))
+
+    /** Turns Classic Pool Mode off again (hides the legacy lec-pool screens). */
+    fun disableLegacyPool() = dispatch(CloudEvent.SetLegacyPool(false, null))
+
+    /**
+     * Phase 21B (A-04) — explicit operator-triggered registry probe: one
+     * `GET <miner>/status?refresh=1` (worker-side 3 s timeout) with a 60 s cooldown. Only
+     * available on the live monitor for a role that has a miner; the regular poll never
+     * uses `refresh=1`. On failure the previous snapshot is kept and a calm message is
+     * shown (a cold isolate is NOT an error).
+     */
+    fun probeRegistry(nowMs: Long = System.currentTimeMillis()) {
+        val role = machine.persisted.role ?: return
+        if (machine.stage !is CloudStage.LiveMonitorDashboard) return
+        if (!role.hasMiner) return
+        val minerUrl = machine.persisted.pins?.minerUrl?.takeIf { it.isNotBlank() } ?: return
+        if (!registryProbeGate.canProbe(nowMs)) {
+            val waitSec = (registryProbeGate.remainingMs(nowMs) + 999L) / 1000L
+            publish("بررسی registry تا ${persianDigits(waitSec.toString())} ثانیهٔ دیگر در دسترس است")
+            return
+        }
+        if (probeJob?.isActive == true) return
+        if (!isOnline()) {
+            publish("آفلاین — بررسی registry در دسترس نیست")
+            return
+        }
+        probeJob = viewModelScope.launch {
+            try {
+                val miner = withContext(Dispatchers.IO) {
+                    CloudMonitor(transport).fetchMinerStatus(minerUrl, refreshRegistry = true)
+                }
+                registryProbeGate.markProbed(nowMs)
+                val previous = machine.snapshotOrNull() ?: MonitorSnapshot()
+                dispatch(CloudEvent.MonitorUpdated(previous.copy(miner = miner, banner = null)))
+            } catch (e: CloudApiException) {
+                publish("${e.code}: ${CloudRedactor.redact(e.message ?: CloudErrorCodes.actionHint(e.code))}")
+            } catch (e: Exception) {
+                publish(CloudErrorCodes.E_0706 + ": " + CloudRedactor.redact(e.message ?: "registry probe failed"))
+            }
+        }
+    }
+
+    /** True when the "بررسی همین حالا" probe is currently allowed (cooldown elapsed). */
+    fun canProbeRegistry(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val role = machine.persisted.role ?: return false
+        if (machine.stage !is CloudStage.LiveMonitorDashboard || !role.hasMiner) return false
+        return registryProbeGate.canProbe(nowMs)
+    }
+
+    /** Milliseconds until the registry probe is allowed again (0 = allowed now). */
+    fun probeCooldownRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+        registryProbeGate.remainingMs(nowMs)
 
     /**
      * Payout address field (visible before AND inside the deploy wizard). Sanitizes the
@@ -855,6 +957,7 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         stopPolling()
         deployJob?.cancel()
         verifyJob?.cancel()
+        probeJob?.cancel()
         super.onCleared()
     }
 
@@ -892,6 +995,8 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
         fields["miner_paused"] = JsonVal.bool(p.minerPaused)
         p.preferredNodeId?.let { fields["preferred_node"] = JsonVal.str(it) }
         fields["alarm_boost"] = JsonVal.bool(p.alarmBoost)
+        fields["legacy_pool_enabled"] = JsonVal.bool(p.legacyPoolEnabled)
+        p.legacyPoolAckVersion?.let { fields["legacy_pool_ack"] = JsonVal.str(it) }
         p.deploy?.let { rec ->
             val steps = rec.steps.map { sr ->
                 val f = LinkedHashMap<String, JsonVal>()
@@ -1001,6 +1106,8 @@ class CloudViewModel(app: Application) : AndroidViewModel(app) {
             minerPaused = o.boolOrNull("miner_paused") ?: false,
             preferredNodeId = o.strOrNull("preferred_node"),
             alarmBoost = o.boolOrNull("alarm_boost") ?: false,
+            legacyPoolEnabled = o.boolOrNull("legacy_pool_enabled") ?: false,
+            legacyPoolAckVersion = o.strOrNull("legacy_pool_ack"),
         )
     }
 

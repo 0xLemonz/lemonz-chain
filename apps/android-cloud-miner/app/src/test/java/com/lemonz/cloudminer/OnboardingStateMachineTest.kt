@@ -11,6 +11,7 @@ import com.lemonz.cloudminer.core.DeployStep
 import com.lemonz.cloudminer.core.DeployedPins
 import com.lemonz.cloudminer.core.DeployPlan
 import com.lemonz.cloudminer.core.DeployService
+import com.lemonz.cloudminer.core.LEGACY_POOL_ACK_VERSION
 import com.lemonz.cloudminer.core.OnboardingPersisted
 import com.lemonz.cloudminer.core.OnboardingStateMachine
 import com.lemonz.cloudminer.core.RISK_ACK_VERSION
@@ -674,5 +675,82 @@ class OnboardingStateMachineTest {
         assertEquals(ArchiveChoice.PURE_CF, w.plan.archive)
         assertEquals("miner-do", w.plan.id)
         assertFalse(w.plan.steps.contains(DeployStep.MIGRATE))
+    }
+
+    // ---- Phase 21C: A-15 token presence sync + Classic Pool Mode opt-in gate ----
+
+    @Test
+    fun switchDeploymentPreservesTokenPresenceUntilViewModelResyncs() {
+        val m = OnboardingStateMachine()
+        m.dispatch(
+            CloudEvent.Loaded(
+                OnboardingPersisted(
+                    riskAck = RiskAck(RISK_ACK_VERSION, now),
+                    role = CloudRole.MINER,
+                    deploy = DeployRecord(
+                        planId = "miner-do",
+                        role = CloudRole.MINER,
+                        archive = ArchiveChoice.PURE_CF,
+                        steps = DeployPlan.forRole(CloudRole.MINER, ArchiveChoice.PURE_CF).steps
+                            .map { StepRecord(it, StepState.DONE("ok")) },
+                        completed = true,
+                    ),
+                    deployTokenPresent = true,
+                ),
+            ),
+        )
+        assertTrue(m.stage is CloudStage.LiveMonitorDashboard)
+        m.dispatch(CloudEvent.SwitchDeployment)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertTrue(m.persisted.deployTokenPresent)
+        // VM re-syncs against TokenStore.hasDeployToken() after the transition.
+        m.dispatch(CloudEvent.SetDeployTokenPresent(false))
+        assertFalse(m.persisted.deployTokenPresent)
+        m.dispatch(CloudEvent.SetDeployTokenPresent(true))
+        assertTrue(m.persisted.deployTokenPresent)
+    }
+
+    @Test
+    fun setDeployTokenPresentKeepsMonitorSnapshotConsistent() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.ReconnectExisting(reconnectMiner, ""))
+        assertFalse(m.persisted.deployTokenPresent)
+        val snapBefore = (m.stage as CloudStage.LiveMonitorDashboard).snapshot
+        assertFalse(snapBefore.deployTokenPresent)
+        m.dispatch(CloudEvent.SetDeployTokenPresent(true))
+        assertTrue(m.persisted.deployTokenPresent)
+        assertTrue((m.stage as CloudStage.LiveMonitorDashboard).snapshot.deployTokenPresent)
+    }
+
+    @Test
+    fun legacyPoolGateRequiresExactAckAndDefaultsOff() {
+        val m = OnboardingStateMachine()
+        m.dispatch(CloudEvent.Loaded(OnboardingPersisted()))
+        assertFalse(m.persisted.legacyPoolEnabled)
+        assertNull(m.persisted.legacyPoolAckVersion)
+
+        m.dispatch(CloudEvent.SetLegacyPool(true, "wrong-ack"))
+        assertEquals("legacy_ack_required", m.lastRejected)
+        assertFalse(m.persisted.legacyPoolEnabled)
+
+        m.dispatch(CloudEvent.SetLegacyPool(true, LEGACY_POOL_ACK_VERSION))
+        assertNull(m.lastRejected)
+        assertTrue(m.persisted.legacyPoolEnabled)
+        assertEquals(LEGACY_POOL_ACK_VERSION, m.persisted.legacyPoolAckVersion)
+
+        m.dispatch(CloudEvent.SetLegacyPool(false, null))
+        assertFalse(m.persisted.legacyPoolEnabled)
+        assertNull(m.persisted.legacyPoolAckVersion)
+    }
+
+    @Test
+    fun switchDeploymentPreservesLegacyPoolOptIn() {
+        val m = machineAtRoleSelect()
+        m.dispatch(CloudEvent.ReconnectExisting(reconnectMiner, ""))
+        m.dispatch(CloudEvent.SetLegacyPool(true, LEGACY_POOL_ACK_VERSION))
+        m.dispatch(CloudEvent.SwitchDeployment)
+        assertTrue(m.stage is CloudStage.RoleSelect)
+        assertTrue(m.persisted.legacyPoolEnabled)
+        assertEquals(LEGACY_POOL_ACK_VERSION, m.persisted.legacyPoolAckVersion)
     }
 }

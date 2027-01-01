@@ -5,7 +5,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.text.TextStyle
 
 private val DarkScheme = darkColorScheme(
     primary = LecColors.Accent,
@@ -52,5 +51,3 @@ fun LemonzCloudMinerTheme(
     )
 }
 
-@Suppress("unused")
-private val unusedFallback: TextStyle? = null

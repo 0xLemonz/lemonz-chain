@@ -238,7 +238,7 @@ for (const f of ktFiles) {
   ok(!/\bTODO\b|\btodo\s*\(|NotImplementedError|not implemented/i.test(src), `no TODO/stubs in ${f}`);
 }
 ok(ktFiles.length >= 30, `kotlin file count (${ktFiles.length})`);
-ok(testCount >= 150, `unit test count (@Test = ${testCount})`);
+ok(testCount >= 300, `unit test count (@Test = ${testCount})`);
 
 // ------------------------------------------------------------------------------------------
 // 3. Manifest / gradle / network config
@@ -280,7 +280,7 @@ ok(/compose\s*=\s*true/.test(appGradleCode), "compose enabled");
 ok(/namespace\s*=\s*"com\.lemonz\.cloudminer"/.test(appGradleCode), "namespace com.lemonz.cloudminer");
 const depsLines = appGradleCode.split("\n").filter((l) => /(implementation|api|runtimeOnly)\s*\(/.test(l)).join("\n");
 ok(depsLines.length >= 10, `app dependency lines found (${depsLines.split("\n").length})`);
-ok(!/(lec-equihash|lec-miner|randomx|firebase|play-services-ads|amplitude|sentry)/i.test(depsLines), "no PoW/analytics dependencies in app deps");
+ok(!/(lec-equihash|lec-miner|randomx|firebase|play-services-ads|amplitude|sentry|lottie|coil|glide|exoplayer)/i.test(depsLines), "no PoW/analytics/animation-library dependencies in app deps");
 const libsToml = read("gradle/libs.versions.toml");
 ok(!/(lec-equihash|lec-miner|randomx|firebase|ads)/i.test(libsToml), "no PoW/analytics entries in version catalog");
 ok(/material3/.test(libsToml) && /compose-bom/.test(libsToml), "Compose BOM + Material 3 dependencies present");
@@ -344,7 +344,8 @@ ok(allKt.includes("KEM_X25519_HKDF_SHA256") && allKt.includes("encodedListHex"),
 ok(allKt.includes("filterTouchesWhenObscured"), "filterTouchesWhenObscured anti-tapjacking");
 ok(!allKt.includes("FLAG_SECURE"), "no FLAG_SECURE — screenshots allowed everywhere (#13076)");
 ok(!allKt.includes("setRecentsScreenshotEnabled(false)"), "recents screenshots allowed (no mask, #13076)");
-ok(!allKt.includes("Session locked") && !allKt.includes("ON_STOP"), "no background session lock veil (#13076)");
+ok(!allKt.includes("Session locked") && !/SessionLocked|lockVeil/.test(allKt), "no background session lock veil (#13076)");
+ok(read("app/src/main/java/com/lemonz/cloudminer/ui/motion/LifecycleMotion.kt").includes("ON_STOP"), "lifecycle motion stops visuals on ON_STOP (animation auto-pause, not a lock veil)");
 ok(/Arrays\.fill\(der, 0\)/.test(allKt), "temporary DER signature buffer zeroized");
 ok(allKt.includes("abortOhttpRequest()"), "OHTTP abort on pause / failed exchange");
 ok(allKt.includes("multi-payment URI rejected"), "ZIP-321 >1 payment rejected");
@@ -803,10 +804,25 @@ ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIM
     .filter((p) => p.endsWith(".kt"))
     .map(read)
     .join("\n");
-  const cloudScreens = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt");
+  // Phase 21C: all cloud feature + redesigned screen files, concatenated (blueprint §7.2 item 5).
+  const screenFiles = [
+    ...walk("app/src/main/java/com/lemonz/cloudminer/feature/cloud"),
+    ...walk("app/src/main/java/com/lemonz/cloudminer/ui/screens"),
+  ].filter((p) => p.endsWith(".kt"));
+  const cloudScreens = screenFiles.map(read).join("\n");
   const cloudVm = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudViewModel.kt");
   const stateMachineSrc = read(`${cloudCoreDir}/OnboardingStateMachine.kt`);
   const rootSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/LemonzRoot.kt");
+  const appShellSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/AppShell.kt");
+  const myCloudSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/mycloud/MyCloudScreen.kt");
+  const vaultSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/vault/VaultSecurityScreen.kt");
+  const vaultLegacySrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/vault/LegacyPoolSection.kt");
+  const glowScaffoldSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/components/GlowScaffold.kt");
+  const confirmSheetSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/components/ConfirmSheet.kt");
+  const legacyFlowSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/LegacyPoolFlow.kt");
+  const homeSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/home/HomeScreen.kt");
+  const minerSectionSrc = read("app/src/main/java/com/lemonz/cloudminer/ui/screens/mycloud/MinerSection.kt");
+  const onboardingSrc = read("app/src/main/java/com/lemonz/cloudminer/feature/cloud/CloudOnboardingScreens.kt");
 
   for (const sym of [
     "enum class CloudRole",
@@ -891,9 +907,14 @@ ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIM
   ok(stateMachineSrc.includes("data class ReconnectExisting") && stateMachineSrc.includes("data object SwitchDeployment"), "state machine supports reconnect + switch deployment");
   ok(stateMachineSrc.includes("onReconnectExisting") && stateMachineSrc.includes("pins = pins") && stateMachineSrc.includes("CloudStage.LiveMonitorDashboard(baseSnapshot(updated))"), "reconnect persists node/miner URLs in pins and opens LiveMonitorDashboard");
   ok(cloudScreens.includes("تغییر/تنظیم مجدد / Switch deployment") && cloudVm.includes("fun switchDeployment()"), "monitor has Switch deployment button");
-  ok(cloudScreens.includes("MinerStatusCard") && cloudScreens.includes("NodeStatusCard") && cloudScreens.includes("ShieldedStatusCard"), "dashboard has role-scoped miner/node/shielded cards (#13098)");
-  ok(/if \(role\.hasNode\) \{\s*NodeStatusCard\(snap\)\s*ShieldedStatusCard\(snap\)\s*\}/.test(cloudScreens), "NODE/BOTH render node + shielded cards");
-  ok(/if \(role\.hasMiner\) \{\s*MinerStatusCard\(snap, state\)\s*\}/.test(cloudScreens), "MINER/BOTH render miner card only when role has miner");
+  ok(cloudScreens.includes("NodeSection") && cloudScreens.includes("MinerSection") && cloudScreens.includes("ShieldSection"), "dashboard has role-scoped node/miner/shield sections (#13098)");
+  ok(
+    /MyCloudSection\.NODE -> NodeSection\(/.test(myCloudSrc) &&
+      /MyCloudSection\.MINER -> MinerSection\(/.test(myCloudSrc) &&
+      /MyCloudSection\.SHIELD -> ShieldSection\(/.test(myCloudSrc),
+    "Node/Miner/Shield segments render their role-scoped sections",
+  );
+  ok(myCloudSrc.includes("CloudNavModel.visibleSections(role)"), "My Cloud segments are role-scoped via CloudNavModel.visibleSections");
   for (const f of [
     "masp_asset_count",
     "masp_pending_count",
@@ -913,17 +934,17 @@ ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIM
   ok(cloudScreens.includes("BackHandler(enabled = interceptBack) { vm.goBack() }"), "CloudFlow installs BackHandler wired to goBack");
   ok(cloudScreens.includes("BackButton") && cloudScreens.includes("Icons.AutoMirrored.Filled.ArrowBack") && cloudScreens.includes("بازگشت / Back"), "visible RTL-aware Back button in onboarding headers");
   ok(stateMachineSrc.includes("data object Back") && stateMachineSrc.includes("fun canGoBack()") && stateMachineSrc.includes("private fun onBack()"), "state machine implements Back transitions + canGoBack");
-  ok(rootSrc.includes("BackHandler(enabled = tab != 4) { tab = 4 }"), "system Back from a non-default tab returns to the Cloud tab");
-  ok(!rootSrc.includes("var locked") && !rootSrc.includes("Session locked") && rootSrc.includes("imePadding()") && rootSrc.includes("statusBarsPadding()") && rootSrc.includes("navigationBarsPadding()"), "root layout has no lock veil and respects insets");
+  ok(appShellSrc.includes("BackHandler(") && appShellSrc.includes("tab = AppTab.HOME"), "system Back from Vault/My Cloud returns to Home");
+  ok(!rootSrc.includes("var locked") && !rootSrc.includes("Session locked") && glowScaffoldSrc.includes("imePadding()") && glowScaffoldSrc.includes("statusBarsPadding()") && glowScaffoldSrc.includes("navigationBarsPadding()") && glowScaffoldSrc.includes("consumeWindowInsets"), "root layout has no lock veil and GlowScaffold owns single-layer insets");
   const mainActivity = read("app/src/main/java/com/lemonz/cloudminer/MainActivity.kt");
   ok(mainActivity.includes("SystemBarStyle.dark(Color.TRANSPARENT)") && mainActivity.includes("enableEdgeToEdge("), "MainActivity enables dark edge-to-edge system bars");
   ok(!mainActivity.includes("FLAG_SECURE") && !mainActivity.includes("setRecentsScreenshotEnabled(false)"), "MainActivity allows screenshots everywhere");
   const securitySrc = read("app/src/main/java/com/lemonz/cloudminer/feature/security/SecurityScreen.kt");
   ok(securitySrc.includes("Screenshots allowed · token field masked by default"), "SecurityScreen states screenshots allowed + token masked");
-  // First-run single path: hide legacy tabs until the One-Tap monitor is reached.
-  ok(rootSrc.includes("val cloudReady = cloudState.stage is CloudStage.LiveMonitorDashboard"), "bottom tabs are gated on the live Cloud monitor");
-  ok(rootSrc.includes("val showTabs = cloudReady || advancedUnlocked") && rootSrc.includes("if (showTabs)"), "first-run bottom bar hidden until ready or Advanced");
-  ok(rootSrc.includes("onOpenAdvanced") && cloudScreens.includes("پیشرفته / Advanced"), "small Advanced button reveals the other tabs on first run");
+  // Phase 21C: the 3-tab shell is gated on the live Cloud monitor; onboarding is full-screen.
+  ok(appShellSrc.includes("CloudStage.LiveMonitorDashboard") && appShellSrc.includes("CloudFlow("), "3-tab shell is gated on the live monitor; onboarding renders full-screen");
+  ok(appShellSrc.includes("FloatingPillBottomNav(") && appShellSrc.includes("AppTab.HOME") && appShellSrc.includes("AppTab.MY_CLOUD") && appShellSrc.includes("AppTab.VAULT_SECURITY"), "shell shows exactly Home / My Cloud / Vault & Security");
+  ok(vaultLegacySrc.includes("پیشرفته / Advanced") && vaultLegacySrc.includes("Classic Pool Mode (lec-pool)"), "Advanced: Classic Pool Mode lives in Vault & Security");
   // S-05 / #600: zeroize CharArray/ByteArray in finally.
   ok(cloudSources.includes("fill('\\u0000')"), "CharArray tokens zeroized with fill('\\u0000')");
   ok(cloudSources.includes(".fill(0)"), "ByteArray secrets zeroized with fill(0)");
@@ -1071,6 +1092,240 @@ ok(validatorTest.includes(V2_STATIC_TESTNET) && validatorTest.includes(V2_ONETIM
 }
 
 // ------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
+// 9. Phase 21B — A-01 E-0202, A-04 registry_ok, Citrus Glass Dark foundation, motion gates
+// ------------------------------------------------------------------------------------------
+{
+  const mainRoot = "app/src/main/java/com/lemonz/cloudminer";
+  const transportSrc = read(`${mainRoot}/core/Transport.kt`);
+  const hostTrustSrc = read(`${mainRoot}/core/HostTrust.kt`);
+  const cloudModelsSrc = read(`${mainRoot}/core/cloud/CloudModels.kt`);
+  const cloudMonitorSrc = read(`${mainRoot}/core/cloud/CloudMonitor.kt`);
+  const cloudVmSrc = read(`${mainRoot}/feature/cloud/CloudViewModel.kt`);
+  const cloudScreensSrc = [
+    ...walk(`${mainRoot}/feature/cloud`),
+    ...walk(`${mainRoot}/ui/screens`),
+  ]
+    .filter((p) => p.endsWith(".kt"))
+    .map(read)
+    .join("\n");
+  const onboardingSrc9 = read(`${mainRoot}/feature/cloud/CloudOnboardingScreens.kt`);
+  const appShellSrc9 = read(`${mainRoot}/ui/screens/AppShell.kt`);
+  const myCloudSrc9 = read(`${mainRoot}/ui/screens/mycloud/MyCloudScreen.kt`);
+  const homeSrc9 = read(`${mainRoot}/ui/screens/home/HomeScreen.kt`);
+  const minerSectionSrc9 = read(`${mainRoot}/ui/screens/mycloud/MinerSection.kt`);
+  const nodeSectionSrc9 = read(`${mainRoot}/ui/screens/mycloud/NodeSection.kt`);
+  const shieldSectionSrc9 = read(`${mainRoot}/ui/screens/mycloud/ShieldSection.kt`);
+  const vaultSrc9 = read(`${mainRoot}/ui/screens/vault/VaultSecurityScreen.kt`);
+  const vaultLegacySrc9 = read(`${mainRoot}/ui/screens/vault/LegacyPoolSection.kt`);
+  const legacyFlowSrc9 = read(`${mainRoot}/ui/screens/LegacyPoolFlow.kt`);
+  const glowScaffoldSrc9 = read(`${mainRoot}/ui/components/GlowScaffold.kt`);
+  const confirmSheetSrc9 = read(`${mainRoot}/ui/components/ConfirmSheet.kt`);
+  const nebulaSrc9 = read(`${mainRoot}/ui/components/NebulaBackdrop.kt`);
+  const rootSrc9 = read(`${mainRoot}/ui/LemonzRoot.kt`);
+  const registryGateSrc = read(`${mainRoot}/core/cloud/RegistryProbeGate.kt`);
+  const navModelSrc = read(`${mainRoot}/core/cloud/CloudNavModel.kt`);
+  const bidiSrc = read(`${mainRoot}/core/BidiDisplay.kt`);
+  const commonSrc = read(`${mainRoot}/ui/components/Common.kt`);
+  const kvSrc = read(`${mainRoot}/ui/components/KeyValueRow.kt`) + "\n" + read(`${mainRoot}/ui/components/TechValue.kt`);
+  const themeSrc = read(`${mainRoot}/ui/theme/CitrusTheme.kt`);
+  const citrusColorsSrc = read(`${mainRoot}/ui/theme/CitrusColors.kt`);
+  const motionSrc = read(`${mainRoot}/ui/motion/LifecycleMotion.kt`);
+  const orbSrc = read(`${mainRoot}/ui/motion/LemonzCoreOrb.kt`);
+  const celebrationSrc = read(`${mainRoot}/ui/motion/CelebrationBurst.kt`);
+  const glassSrc = read(`${mainRoot}/ui/components/GlassCard.kt`);
+  const heroTileSrc = read(`${mainRoot}/ui/components/HeroStatTile.kt`);
+  const chipSrc = read(`${mainRoot}/ui/components/StatusChip.kt`);
+  const shimmerSrc = read(`${mainRoot}/ui/components/ShimmerBox.kt`);
+  const bottomNavSrc = read(`${mainRoot}/ui/components/FloatingPillBottomNav.kt`);
+  const segmentedSrc = read(`${mainRoot}/ui/components/RoleCapsuleSegmentedControl.kt`);
+  const mainActivitySrc = read(`${mainRoot}/MainActivity.kt`);
+
+  // ---- 21B files exist ----
+  for (const f of [
+    "app/src/main/java/com/lemonz/cloudminer/core/HostTrust.kt",
+    "app/src/main/java/com/lemonz/cloudminer/core/BidiDisplay.kt",
+    "app/src/main/java/com/lemonz/cloudminer/core/cloud/RegistryProbeGate.kt",
+    "app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudNavModel.kt",
+    "tools/jvm-harness/stubs/X509TrustManagerExtensions.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/theme/CitrusColors.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/theme/CitrusType.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/theme/CitrusShape.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/theme/CitrusTheme.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/KeyValueRow.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/TechValue.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/GlassCard.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/HeroStatTile.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/StatusChip.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/ShimmerBox.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/FloatingPillBottomNav.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/components/RoleCapsuleSegmentedControl.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/motion/MotionTokens.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/motion/LifecycleMotion.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/motion/LemonzCoreOrb.kt",
+    "app/src/main/java/com/lemonz/cloudminer/ui/motion/CelebrationBurst.kt",
+    "app/src/test/java/com/lemonz/cloudminer/PinnedTlsTrustTest.kt",
+    "app/src/test/java/com/lemonz/cloudminer/BidiDisplayTest.kt",
+    "app/src/test/java/com/lemonz/cloudminer/OrbMoodTest.kt",
+    "app/src/test/java/com/lemonz/cloudminer/RegistryProbeGateTest.kt",
+    "app/src/test/java/com/lemonz/cloudminer/CloudNavModelTest.kt",
+  ]) {
+    ok(fs.existsSync(path.join(PROJECT_ROOT, f)), `21B file exists ${f}`);
+  }
+  ok(read(`${mainRoot}/core/cloud/CloudNavModel.kt`).length > 0 && read(`${mainRoot}/core/BidiDisplay.kt`).length > 0, "21B core policy files are non-empty");
+
+  // ---- A-01 / E-0202 anti-regression (blueprint §7.2 item 2) ----
+  ok(transportSrc.includes("X509ExtendedTrustManager"), "E-0202 gate: SpkiPinningTrustManager extends X509ExtendedTrustManager");
+  ok(transportSrc.includes("X509TrustManagerExtensions") && hostTrustSrc.includes("X509TrustManagerExtensions"), "E-0202 gate: hostname-aware X509TrustManagerExtensions used");
+  ok(hostTrustSrc.includes("checkServerTrusted(chain, authType, host)"), "E-0202 gate: checkServerTrusted(chain, authType, host) is the verification call");
+  ok(hostTrustSrc.includes("MessageDigest.isEqual"), "E-0202 gate: SPKI pin compare uses MessageDigest.isEqual (constant-time)");
+  ok(!allKt.includes("TrustAll"), "E-0202 gate: no trust-all trust manager");
+  ok(!/HostnameVerifier\s*\{\s*_\s*,\s*_\s*->\s*true/.test(allKt), "E-0202 gate: no permissive HostnameVerifier");
+  ok(!/platform\.checkServerTrusted\(chain,\s*authType\)/.test(allKt), "E-0202 gate: never call the 2-arg platform checkServerTrusted(chain, authType)");
+  ok(/checkServerTrusted\(chain: Array<out X509Certificate>\?, authType: String\?\) \{\s*throw CertificateException\("E-0510 hostname-aware/.test(transportSrc), "E-0202 gate: two-arg checkServerTrusted override throws fail-closed E-0510");
+  ok(transportSrc.includes("SpkiPinningTrustManager(allowedSpkiPinsHex, parsed.host)"), "E-0202 gate: PinnedTlsTransport pins expectedHost = parsed.host");
+  const tlsTestSrc = read("app/src/test/java/com/lemonz/cloudminer/PinnedTlsTrustTest.kt");
+  for (const name of [
+    "hostMismatchRejectedByVerifierIsE0202",
+    "missingPinRejectedE0510",
+    "emptyPinSetRejectedE0510BeforeVerifierCall",
+    "expiredCertificateRejectedByVerifierIsE0202",
+    "twoArgCheckServerTrustedAlwaysThrowsE0510",
+    "expectedHostMismatchRejectedE0510",
+    "pinOnLeafAccepted",
+    "pinOnIntermediateAccepted",
+    "pinHexNormalizationAcceptsUppercaseAndSpaces",
+  ]) {
+    ok(tlsTestSrc.includes(name), `PinnedTlsTrustTest covers ${name}`);
+  }
+
+  // ---- A-03 / KeyValueRow + LTR isolate ----
+  ok(kvSrc.includes("fillMaxWidth()"), "KeyValueRow: fillMaxWidth()");
+  ok(kvSrc.includes("weight(1f)"), "KeyValueRow: label weight(1f)");
+  ok(kvSrc.includes("Spacer(Modifier.width(12.dp))"), "KeyValueRow: 12dp gap between label and value");
+  ok(kvSrc.includes("TextDirection.Ltr"), "TechValue: TextDirection.Ltr");
+  ok(kvSrc.includes("FontFamily.Monospace") && kvSrc.includes("tnum"), "TechValue: monospace + tabular numerals (tnum)");
+  ok(kvSrc.includes("techValue(") && bidiSrc.includes("\\u2066") && bidiSrc.includes("\\u2069"), "TechValue: uses core techValue LTR isolate (\\u2066…\\u2069)");
+  ok(commonSrc.includes("KeyValueRow(") && !/Arrangement\.SpaceBetween/.test(commonSrc), "DotRow delegates to KeyValueRow (no raw SpaceBetween row)");
+  const newComponentsSrc = kvSrc + glassSrc + heroTileSrc + chipSrc + shimmerSrc + bottomNavSrc + segmentedSrc;
+  ok(!/Arrangement\.SpaceBetween/.test(newComponentsSrc), "new 21B components never use raw Arrangement.SpaceBetween rows");
+  ok(glassSrc.includes("CitrusColors.Glass") && glassSrc.includes("CitrusShapes.card") && glassSrc.includes("BorderStroke(1.dp"), "GlassCard: #14171D 82% glass + 1dp hairline + 24dp corners");
+
+  // ---- A-04 / registry_ok tri-state + probe gate ----
+  ok(cloudModelsSrc.includes("val registryOk: Boolean? = null"), "A-04 gate: MinerSnapshot.registryOk is Boolean? (nullable, default null)");
+  ok(cloudModelsSrc.includes("val registryKnown: Boolean") && cloudModelsSrc.includes("val registryNote: String?") && cloudModelsSrc.includes("val registryProbeSupported: Boolean"), "A-04 gate: registryKnown/registryNote/registryProbeSupported present");
+  ok(!/boolOrNull\("registry_ok"\)\s*\?:\s*false/.test(cloudMonitorSrc), "A-04 gate: registry_ok null is never coerced to false");
+  ok(cloudMonitorSrc.includes("?refresh=1") && cloudMonitorSrc.includes("refreshRegistry: Boolean = false"), "A-04 gate: fetchMinerStatus supports ?refresh=1 probe");
+  ok(registryGateSrc.includes("COOLDOWN_MS: Long = 60_000L") && cloudVmSrc.includes("RegistryProbeGate") && cloudVmSrc.includes("fun probeRegistry("), "A-04 gate: RegistryProbeGate 60s cooldown wired in CloudViewModel");
+  ok(cloudScreensSrc.includes("cold-isolate") && cloudScreensSrc.includes("registry_ok"), "A-04 gate: UI shows honest cold-isolate registry tri-state (never false)");
+  ok(read("../cloud/src/miner-entry.ts").includes("registry_known") && read("../cloud/src/miner-entry.ts").includes("registry_note") && read("../cloud/src/miner-entry.ts").includes("registry_probe_supported"), "A-04 gate: miner-entry worker emits registry_known/registry_note/registry_probe_supported");
+  ok(fs.existsSync(path.join(PROJECT_ROOT, "../cloud/tests/phase21b-registry-status.test.ts")), "A-04 gate: worker Vitest covers cold-isolate registry_ok tri-state");
+
+  // ---- Citrus Glass Dark theme: single Rtl source ----
+  const layoutProviderCount = (allKt.match(/CompositionLocalProvider\(\s*LocalLayoutDirection/g) || []).length;
+  ok(layoutProviderCount === 1 && themeSrc.includes("LocalLayoutDirection provides LayoutDirection.Rtl"), "single Rtl source: only CitrusTheme provides LocalLayoutDirection = Rtl");
+  ok(mainActivitySrc.includes("LemonzGlowTheme {"), "MainActivity wraps the app in LemonzGlowTheme");
+  ok(!cloudScreensSrc.includes("CompositionLocalProvider(LocalLayoutDirection"), "CloudFlow no longer wraps itself in a second RTL provider");
+  for (const hex of ["0xFF0B0D10", "0xD114171D", "0xFFD8FF3E", "0xFF3EF2A4", "0xFFFFB84D", "0xFFFF5C6C", "0xFF59D8FF", "0xFFB9A2FF"]) {
+    ok(citrusColorsSrc.includes(hex), `Citrus Glass Dark token ${hex}`);
+  }
+  ok(allKt.includes("val TechTextStyle") && allKt.includes("tnum"), "Citrus typography: tabular numerals (tnum) style present");
+
+  // ---- 3-tab navigation model + legacy opt-in gate ----
+  ok(navModelSrc.includes("enum class AppTab") && navModelSrc.includes("HOME") && navModelSrc.includes("MY_CLOUD") && navModelSrc.includes("VAULT_SECURITY"), "nav: AppTab HOME/MY_CLOUD/VAULT_SECURITY");
+  ok(navModelSrc.includes("fun visibleTopTabs()") && navModelSrc.includes("fun visibleSections("), "nav: CloudNavModel visibleTopTabs + visibleSections");
+  ok(navModelSrc.includes("enum class MyCloudSection") && navModelSrc.includes("NODE") && navModelSrc.includes("MINER") && navModelSrc.includes("SHIELD"), "nav: MyCloudSection Node/Miner/Shield");
+  ok(navModelSrc.includes("val DEFAULT = LegacyPoolGate()") && !/LegacyPoolGate\(\s*enabled\s*=\s*true/.test(navModelSrc), "nav: Classic Pool Mode gate is off by default");
+  ok(bottomNavSrc.includes("CloudNavModel.visibleTopTabs()") && !bottomNavSrc.includes("LegacyTab"), "nav: FloatingPillBottomNav renders only the 3 approved tabs");
+  ok(segmentedSrc.includes("RoleCapsuleSegmentedControl") && segmentedSrc.includes("MyCloudSection"), "nav: RoleCapsuleSegmentedControl uses MyCloudSection");
+  ok(!/legacyPoolEnabled\s*=\s*true/.test(cloudVmSrc), "nav: CloudViewModel never hard-codes legacyPoolEnabled=true");
+  ok(cloudModelsSrc.includes("val legacyPoolEnabled: Boolean = false"), "nav: persisted legacyPoolEnabled defaults to false");
+
+  // ---- motion system gates (blueprint §3.7 / §7.2 item 8) ----
+  ok(motionSrc.includes("ANIMATOR_DURATION_SCALE") && motionSrc.includes("areAnimatorsEnabled"), "motion: reduced-motion respects ANIMATOR_DURATION_SCALE + ValueAnimator");
+  ok(motionSrc.includes("ON_PAUSE") && motionSrc.includes("ON_STOP") && motionSrc.includes("ON_RESUME"), "motion: lifecycle gate stops visuals on ON_PAUSE/ON_STOP, resumes on ON_RESUME");
+  ok(motionSrc.includes("fun rememberActiveVisuals()"), "motion: rememberActiveVisuals gate exists");
+  ok(orbSrc.includes("rememberActiveVisuals") && orbSrc.includes("OrbMood") && orbSrc.includes("MotionTokens.BLOCK_WAVE_MS") && orbSrc.includes("MotionTokens.ORB_BREATH_MS"), "motion: LemonzCoreOrb gated + 4s breath + 600ms block wave tokens");
+  ok(orbSrc.includes("Canvas(") && !/Modifier\.blur\s*\(/.test(orbSrc), "motion: LemonzCoreOrb is pure Canvas without blur");
+  ok(celebrationSrc.includes("rememberActiveVisuals") && celebrationSrc.includes("CELEBRATE_COOLDOWN_MS") && celebrationSrc.includes("MAX_PARTICLES"), "motion: CelebrationBurst gated with 8s cooldown + 20 particle cap");
+  const infiniteUsers = ktFiles
+    .filter((f) => f.startsWith("app/src/main/java/com/lemonz/cloudminer/ui/"))
+    .filter((f) => /rememberInfiniteTransition|withInfiniteAnimationFrameNanos/.test(read(f)));
+  const infiniteViolations = infiniteUsers.filter((f) => !f.endsWith("LifecycleMotion.kt") && !read(f).includes("rememberActiveVisuals"));
+  ok(infiniteViolations.length === 0, "motion: every infinite animation in ui/ is gated by rememberActiveVisuals", infiniteViolations.join(", "));
+  ok(!/Modifier\.blur\s*\(/.test(mainSrc), "motion: no blur modifier anywhere (scroll performance, @sucuk #864)");
+  ok(orbSrc.includes("OrbMood.ERROR") && orbSrc.includes("OrbMood.WARN") && orbSrc.includes("OrbMood.MINING") && orbSrc.includes("OrbMood.FINALIZING") && orbSrc.includes("OrbMood.SLEEPING") && orbSrc.includes("OrbMood.LIVE"), "motion: LemonzCoreOrb implements LIVE/MINING/FINALIZING/SLEEPING/WARN/ERROR moods");
+
+  // ---- Phase 21C — rebuilt Citrus Glass Dark screens, 3 tabs, legacy gate, ConfirmSheet, single-layer insets ----
+  for (const f of [
+    "ui/screens/AppShell.kt",
+    "ui/screens/LegacyPoolFlow.kt",
+    "ui/screens/home/HomeScreen.kt",
+    "ui/screens/mycloud/MyCloudScreen.kt",
+    "ui/screens/mycloud/NodeSection.kt",
+    "ui/screens/mycloud/MinerSection.kt",
+    "ui/screens/mycloud/ShieldSection.kt",
+    "ui/screens/vault/VaultSecurityScreen.kt",
+    "ui/screens/vault/LegacyPoolSection.kt",
+    "ui/screens/vault/AboutCard.kt",
+    "ui/components/GlowScaffold.kt",
+    "ui/components/NebulaBackdrop.kt",
+    "ui/components/GlowButton.kt",
+    "ui/components/InlineNotice.kt",
+    "ui/components/GlowAccordion.kt",
+    "ui/components/ConfirmSheet.kt",
+    "ui/components/FinalityRing.kt",
+    "ui/components/Clipboard.kt",
+  ]) {
+    ok(fs.existsSync(path.join(PROJECT_ROOT, "app/src/main/java/com/lemonz/cloudminer", f)), `21C file exists ${f}`);
+  }
+
+  // Three-tab Floating Pill shell + AnimatedContent with Springs.content
+  ok(appShellSrc9.includes("FloatingPillBottomNav(") && appShellSrc9.includes("AppTab.HOME") && appShellSrc9.includes("AppTab.MY_CLOUD") && appShellSrc9.includes("AppTab.VAULT_SECURITY"), "21C: 3-tab shell Home / My Cloud / Vault & Security");
+  ok(appShellSrc9.includes("Springs.content") && myCloudSrc9.includes("Springs.content"), "21C: AnimatedContent uses Springs.content for tabs + segments");
+  ok(!bottomNavSrc.includes("LegacyTab") && bottomNavSrc.includes("CloudNavModel.visibleTopTabs()"), "21C: bottom nav never renders legacy tabs");
+
+  // LegacyPoolGate isolation (A-02)
+  ok(appShellSrc9.includes("LegacyPoolGate(") && /legacyMode && legacyGate\.isActive\(\)/.test(appShellSrc9), "21C: Classic Pool Mode is gated by LegacyPoolGate + explicit open");
+  ok(!rootSrc9.includes("MinerViewModel") && !appShellSrc9.includes("MinerViewModel"), "21C: MinerViewModel is never referenced by root/AppShell");
+  ok(legacyFlowSrc9.includes("val vm: MinerViewModel = viewModel()"), "21C: MinerViewModel is created only inside LegacyPoolFlow");
+  ok(cloudVmSrc.includes("fun enableLegacyPool()") && cloudVmSrc.includes("fun disableLegacyPool()"), "21C: CloudViewModel exposes explicit legacy pool opt-in/out");
+  ok(read(`${mainRoot}/core/cloud/OnboardingStateMachine.kt`).includes("SetLegacyPool") && read(`${mainRoot}/core/cloud/OnboardingStateMachine.kt`).includes("legacy_ack_required"), "21C: state machine rejects legacy opt-in without the exact ack version");
+  ok(vaultLegacySrc9.includes("ConfirmSheet(") && vaultLegacySrc9.includes("vm.enableLegacyPool()"), "21C: enabling Classic Pool Mode goes through ConfirmSheet");
+
+  // Destructive actions all use the two-step ConfirmSheet
+  ok(confirmSheetSrc9.includes("ModalBottomSheet") && confirmSheetSrc9.includes("fun ConfirmSheet(") && confirmSheetSrc9.includes("requireWord"), "21C: ConfirmSheet is a two-step ModalBottomSheet with optional typed word");
+  ok((vaultSrc9.match(/ConfirmSheet\(/g) || []).length >= 4, "21C: Wipe deploy token / Clear Clipboard / Revoke & Wipe / Delete deployment all use ConfirmSheet");
+  ok(vaultSrc9.includes("Wipe deploy token now") && vaultSrc9.includes("Clear Clipboard") && vaultSrc9.includes("Revoke & Wipe") && vaultSrc9.includes("Delete deployment"), "21C: destructive action labels preserved");
+  ok(vaultSrc9.includes("SPKI Pinning") && vaultSrc9.includes("اسکرین‌شات آزاد · فیلد توکن masked"), "21C: Vault shows SPKI pinning status + screenshot/token-mask note");
+
+  // Single-layer insets: only GlowScaffold applies status/nav/IME padding
+  ok(glowScaffoldSrc9.includes("statusBarsPadding()") && glowScaffoldSrc9.includes("navigationBarsPadding()") && glowScaffoldSrc9.includes("imePadding()") && glowScaffoldSrc9.includes("consumeWindowInsets") && glowScaffoldSrc9.includes("WindowInsets.safeDrawing"), "21C: GlowScaffold owns single-layer insets + consumeWindowInsets");
+  const insetOffenders = ktFiles
+    .filter((f) => f.startsWith(`${mainRoot}/feature/cloud/`) || f.startsWith(`${mainRoot}/ui/screens/`) || f.endsWith("FloatingPillBottomNav.kt"))
+    .filter((f) => /statusBarsPadding\(|navigationBarsPadding\(|imePadding\(/.test(read(f)));
+  ok(insetOffenders.length === 0, "21C: no screen/cloud/nav file applies its own status/nav/IME padding", insetOffenders.join(", "));
+
+  // Home / My Cloud / Onboarding rebuild specifics
+  ok(homeSrc9.includes("LemonzCoreOrb(") && homeSrc9.includes("CelebrationBurst(") && homeSrc9.includes("homeHeadlineFor(") && homeSrc9.includes("HeroStatTile("), "21C: Home has live Orb, CelebrationBurst on new height, honest headline and Bento tiles");
+  ok((homeSrc9.match(/HeroStatTile\(/g) || []).length >= 4 && homeSrc9.includes("آمادهٔ کرون بعدی"), "21C: Home renders the 4 Bento tiles + calm cold-isolate headline");
+  ok(minerSectionSrc9.includes("vm.probeRegistry()") && minerSectionSrc9.includes("بررسی همین حالا") && minerSectionSrc9.includes("cold-isolate") && minerSectionSrc9.includes("registry_ok"), "21C: Miner section has tri-state Registry card with probe button");
+  ok(minerSectionSrc9.includes("vm.toggleMinerPause()") && nodeSectionSrc9.includes("Switch Node") && nodeSectionSrc9.includes("Quota Guard") && nodeSectionSrc9.includes("vm.switchNode("), "21C: Pause/Resume, Switch Node (honest label-only) and Quota Guard wired");
+  ok(shieldSectionSrc9.includes("masp_asset_count") && shieldSectionSrc9.includes("shielded_note_tree_size") && shieldSectionSrc9.includes("total_shielded_lec_lem") && shieldSectionSrc9.includes("shielded_only_active") && shieldSectionSrc9.includes("masp_v3_enabled"), "21C: Shield section keeps every MASP/Shielded field");
+  ok(nodeSectionSrc9.includes("GlowAccordion(") && nodeSectionSrc9.includes("KeyValueRow("), "21C: Node section uses GlowAccordion + KeyValueRow details");
+  ok(onboardingSrc9.includes("⚡") && onboardingSrc9.includes("🌐") && onboardingSrc9.includes("👑") && onboardingSrc9.includes("scaleX = scale") && onboardingSrc9.includes("HapticFeedback"), "21C: wizard role cards (Miner/Node/Both) with scale + haptics");
+  ok(onboardingSrc9.includes("CelebrationBurst(") && onboardingSrc9.includes("از ۵") && onboardingSrc9.includes("finishCompletedDeploy"), "21C: wizard has capsule progress, 5-step bar and 7-step celebration");
+
+  // A-15 token presence sync
+  ok(cloudVmSrc.includes("SetDeployTokenPresent(tokenStore.hasDeployToken())") && read(`${mainRoot}/core/cloud/OnboardingStateMachine.kt`).includes("onSetDeployTokenPresent"), "21C: Switch deployment re-syncs deployTokenPresent with TokenStore (A-15)");
+
+  // Dead code removal (A-12)
+  ok(!mainActivitySrc.includes("launchPayment") && !mainActivitySrc.includes("PaymentUriGuard"), "21C: unused launchPayment dead code removed from MainActivity");
+
+  // NebulaBackdrop respects reduced motion + lifecycle
+  ok(nebulaSrc9.includes("rememberActiveVisuals") && nebulaSrc9.includes("clearAndSetSemantics"), "21C: NebulaBackdrop is decorative + gated by rememberActiveVisuals");
+}
+
 console.log(`\n${checks - failures}/${checks} checks passed; ${ktFiles.length} Kotlin files, ${kotlinLines} lines, ${testCount} @Test unit tests`);
 if (failures > 0) {
   console.error(`${failures} check(s) FAILED`);

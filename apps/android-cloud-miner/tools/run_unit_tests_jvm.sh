@@ -29,6 +29,7 @@ mkdir -p "$OUT/classes"
 
 SRC=(
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/Blake3.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/BidiDisplay.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/BidiSanitizer.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/DualPinningClient.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/EdgeHeaders.kt"
@@ -44,9 +45,12 @@ SRC=(
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/PoolApiClient.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/PoolModels.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/ShieldedAddressValidator.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/HostTrust.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/Transport.kt"
   # Cloud-LEC Phase 7 (core/cloud)
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudModels.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudNavModel.kt"
+  "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/RegistryProbeGate.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/OnboardingStateMachine.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/CloudApiTransport.kt"
   "$ROOT/app/src/main/java/com/lemonz/cloudminer/core/cloud/MultipartWriter.kt"
@@ -66,12 +70,18 @@ STUBS=(
   "$ROOT/tools/jvm-harness/stubs/Build.kt"
   "$ROOT/tools/jvm-harness/stubs/KeyStoreStubs.kt"
   "$ROOT/tools/jvm-harness/stubs/SecurityCrypto.kt"
+  "$ROOT/tools/jvm-harness/stubs/X509TrustManagerExtensions.kt"
 )
 TESTS=(
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/Hex.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/Blake3Test.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/BidiDisplayTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/BidiSanitizerTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/CloudNavModelTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/DualPinningClientTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/OrbMoodTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/PinnedTlsTrustTest.kt"
+  "$ROOT/app/src/test/java/com/lemonz/cloudminer/RegistryProbeGateTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/EdgeHeadersTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/KeystoreManagerTest.kt"
   "$ROOT/app/src/test/java/com/lemonz/cloudminer/LecHashTest.kt"
@@ -101,8 +111,13 @@ echo "== kotlinc: compiling ${#SRC[@]} core sources + stubs + ${#TESTS[@]} test 
 
 CLASSES=(
   com.lemonz.cloudminer.Blake3Test
+  com.lemonz.cloudminer.BidiDisplayTest
   com.lemonz.cloudminer.BidiSanitizerTest
+  com.lemonz.cloudminer.CloudNavModelTest
   com.lemonz.cloudminer.DualPinningClientTest
+  com.lemonz.cloudminer.OrbMoodTest
+  com.lemonz.cloudminer.PinnedTlsTrustTest
+  com.lemonz.cloudminer.RegistryProbeGateTest
   com.lemonz.cloudminer.EdgeHeadersTest
   com.lemonz.cloudminer.KeystoreManagerTest
   com.lemonz.cloudminer.LecHashTest

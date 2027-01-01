@@ -487,7 +487,9 @@ class CloudMonitorTest {
         assertFalse(m.payoutIsPlaceholder)
         assertTrue(m.registryConfigured)
         assertTrue(m.registryUrlValid)
-        assertTrue(m.registryOk)
+        assertEquals(true, m.registryOk)
+        assertTrue(m.registryKnown)
+        assertNull(m.registryNote)
         assertEquals(1800000000L, m.registryLastRefreshAt)
         assertEquals(1800000010L, m.registryLastAttemptAt)
         assertEquals(2, m.registryCachedCards)
@@ -507,6 +509,89 @@ class CloudMonitorTest {
         assertEquals(1800000000L, m.ts)
         assertEquals(2, m.peersCount)
         assertNull(fake.calls.last().authUsed)
+    }
+
+    // ---- Phase 21B (A-04): honest registry_ok tri-state + ?refresh=1 probe ----
+
+    @Test
+    fun minerStatusRegistryNullOnColdIsolateStaysNullNotFalse() {
+        val json = "{\"ok\":true,\"role\":\"cloud-miner\",\"mode\":\"cron-only\",\"pins_match\":true," +
+            "\"registry_ok\":null,\"registry_known\":false,\"registry_note\":\"cold-isolate\"," +
+            "\"registry_probe_supported\":true,\"card_source\":\"none\",\"valid_peer_cards\":0," +
+            "\"peers_json_cards\":0,\"registry_cached_cards\":0,\"registry_refresh_due\":true}"
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, json) }
+        val m = monitor(fake).fetchMinerStatus(minerUrl)
+        assertNull(m.registryOk)
+        assertFalse(m.registryKnown)
+        assertEquals("cold-isolate", m.registryNote)
+        assertTrue(m.registryProbeSupported)
+        assertEquals("none", m.cardSource)
+        assertEquals(0, m.validPeerCards)
+    }
+
+    @Test
+    fun minerStatusRegistryKnownTrueAfterProbe() {
+        val json = "{\"ok\":true,\"pins_match\":true,\"registry_ok\":true,\"registry_known\":true," +
+            "\"registry_note\":null,\"registry_probe_supported\":true,\"card_source\":\"registry\"," +
+            "\"valid_peer_cards\":1,\"registry_cached_cards\":1}"
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, json) }
+        val m = monitor(fake).fetchMinerStatus(minerUrl)
+        assertEquals(true, m.registryOk)
+        assertTrue(m.registryKnown)
+        assertNull(m.registryNote)
+        assertTrue(m.registryProbeSupported)
+        assertEquals("registry", m.cardSource)
+        assertEquals(1, m.validPeerCards)
+    }
+
+    @Test
+    fun minerStatusOldWorkerWithoutNewFieldsIsBackwardCompatible() {
+        // Old worker: boolean registry_ok but no registry_known/note/probe_supported.
+        val oldBool = "{\"ok\":true,\"pins_match\":true,\"registry_ok\":true}"
+        val m1 = monitor(CloudTestSupport.FakeTransport { CloudTestSupport.json(200, oldBool) }).fetchMinerStatus(minerUrl)
+        assertEquals(true, m1.registryOk)
+        assertTrue(m1.registryKnown)
+        assertNull(m1.registryNote)
+        assertFalse(m1.registryProbeSupported)
+
+        // Old worker with a null/absent registry_ok: unknown stays unknown, probe unsupported.
+        val oldNull = "{\"ok\":true,\"pins_match\":true,\"registry_ok\":null}"
+        val m2 = monitor(CloudTestSupport.FakeTransport { CloudTestSupport.json(200, oldNull) }).fetchMinerStatus(minerUrl)
+        assertNull(m2.registryOk)
+        assertFalse(m2.registryKnown)
+        assertFalse(m2.registryProbeSupported)
+
+        val missing = "{\"ok\":true,\"pins_match\":true}"
+        val m3 = monitor(CloudTestSupport.FakeTransport { CloudTestSupport.json(200, missing) }).fetchMinerStatus(minerUrl)
+        assertNull(m3.registryOk)
+        assertFalse(m3.registryKnown)
+    }
+
+    @Test
+    fun fetchMinerStatusRefreshRegistryHitsStatusRefreshQuery() {
+        val fake = CloudTestSupport.FakeTransport { CloudTestSupport.json(200, minerStatusJson()) }
+        val m = monitor(fake)
+        m.fetchMinerStatus(minerUrl)
+        assertEquals(minerUrl + "/status", fake.calls.last().url)
+        assertFalse(fake.calls.last().url.contains("refresh=1"))
+        m.fetchMinerStatus(minerUrl, refreshRegistry = true)
+        assertEquals(minerUrl + "/status?refresh=1", fake.calls.last().url)
+        assertNull(fake.calls.last().authUsed) // still token-free
+    }
+
+    @Test
+    fun regularPollNeverRequestsRegistryRefresh() {
+        val fake = CloudTestSupport.FakeTransport { call ->
+            when {
+                call.url.endsWith("/v1/tip") -> CloudTestSupport.json(200, tipJson(), mapOf("X-LEC-Load" to "ok"))
+                call.url.endsWith("/v1/status") -> CloudTestSupport.json(200, statusJson())
+                call.url.endsWith("/status") -> CloudTestSupport.json(200, minerStatusJson())
+                else -> CloudTestSupport.json(404, "{}")
+            }
+        }
+        monitor(fake).poll(nodeUrl, minerUrl, pins, MonitorSnapshot(), minerEnabled = true)
+        assertTrue(fake.calls.isNotEmpty())
+        assertTrue(fake.calls.none { it.url.contains("refresh=1") })
     }
 
     @Test

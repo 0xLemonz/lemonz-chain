@@ -1,10 +1,7 @@
 package com.lemonz.cloudminer.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -13,7 +10,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +98,14 @@ fun Banner(title: String, body: String, color: Color, modifier: Modifier = Modif
     }
 }
 
+/**
+ * Central legacy alias for [KeyValueRow] (A-03 fix, blueprint §2.4).
+ *
+ * Every one of the legacy call sites now gets the full-width layout:
+ * `fillMaxWidth()` + `label.weight(1f)` + `Spacer(12.dp)` + LTR-isolated monospace
+ * `TechValue` — so values such as `0 LEC`, `yes`, `true`, `0 / 7` never glue to their
+ * labels in RTL anymore.
+ */
 @Composable
 fun DotRow(
     label: String,
@@ -109,15 +113,10 @@ fun DotRow(
     valueColor: Color = LecColors.TextPrimary,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    KeyValueRow(
+        label = label,
+        value = value,
         modifier = modifier,
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = LecColors.TextTertiary)
-        Text(value, style = MaterialTheme.typography.bodyMedium, color = valueColor)
-    }
+        valueColor = valueColor,
+    )
 }
-
-@Suppress("unused")
-private val bg = Modifier.background(LecColors.Canvas)

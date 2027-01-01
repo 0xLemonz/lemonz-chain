@@ -2,13 +2,17 @@ package com.lemonz.cloudminer.core
 
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
 /** A single HTTP response (status, lowercase headers, raw body). */
@@ -70,24 +74,83 @@ object SpkiPins {
 }
 
 /**
- * Trust manager that first runs the platform chain validation and then requires the leaf
- * (or any chain element) SPKI SHA-256 to be in the active pin set. No user CAs, no bypass.
+ * Hostname-aware, fail-closed SPKI trust manager (Phase 21B — fixes A-01 / E-0202).
+ *
+ * Extends [X509ExtendedTrustManager] so Conscrypt hands over the real peer host from the
+ * handshake session (`SSLSocket.handshakeSession.peerHost` /
+ * `SSLEngine.handshakeSession.peerHost`). The chain AND hostname are then validated in a
+ * single hostname-aware call through the platform
+ * `android.net.http.X509TrustManagerExtensions.checkServerTrusted(chain, authType, host)`
+ * (see [AndroidHostTrustVerifier] / [SpkiPinPolicy]). Only after that succeeds is the
+ * SPKI SHA-256 of any verified chain element compared constant-time with the active pins.
+ *
+ * Why this fixes E-0202: with per-domain entries in `network_security_config.xml`, the
+ * platform's two-argument `checkServerTrusted(chain, authType)` throws
+ * `Domain specific configurations require that hostname aware
+ * checkServerTrusted(X509Certificate[], String, String) is used`. This class NEVER calls
+ * that two-argument overload (its own two-argument override always throws, fail-closed),
+ * never trusts all certificates and never accepts a permissive hostname verifier.
+ *
+ * @param expectedHost `parsed.host` of the request URL — defense-in-depth check that the
+ *        peer host reported by the TLS stack is the host we actually meant to reach.
  */
 class SpkiPinningTrustManager(
     private val allowedPinsHex: Set<String>,
-) : X509TrustManager {
+    private val expectedHost: String? = null,
+    verifierFactory: (X509TrustManager) -> HostnameAwareChainVerifier = { AndroidHostTrustVerifier(it) },
+) : X509ExtendedTrustManager() {
     private val platform: X509TrustManager = platformTrustManager()
+    private val verifier: HostnameAwareChainVerifier = verifierFactory(platform)
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         throw CertificateException("client certificates are not accepted")
     }
 
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+        throw CertificateException("client certificates are not accepted")
+    }
+
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+        throw CertificateException("client certificates are not accepted")
+    }
+
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+        val host = (socket as? SSLSocket)?.handshakeSession?.peerHost
+            ?: throw CertificateException("E-0510 hostname-aware check requires SSLSocket handshake session")
+        checkForHost(chain, authType, host)
+    }
+
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+        val host = engine?.handshakeSession?.peerHost
+            ?: throw CertificateException("E-0510 hostname-aware check requires SSLEngine handshake session")
+        checkForHost(chain, authType, host)
+    }
+
+    /** Fail-closed: the host-less overload is never a valid verification path. */
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-        if (chain.isNullOrEmpty()) throw CertificateException("E-0510 empty certificate chain")
-        platform.checkServerTrusted(chain, authType)
-        if (allowedPinsHex.isEmpty()) throw CertificateException("E-0510 no active SPKI pins")
-        val matched = chain.any { SpkiPins.spkiSha256Hex(it) in allowedPinsHex }
-        if (!matched) throw CertificateException("E-0510 SPKI pin mismatch")
+        throw CertificateException("E-0510 hostname-aware checkServerTrusted(chain, authType, host) is required")
+    }
+
+    /**
+     * Hostname-aware verification entry point (internal so the JVM tests can exercise
+     * every negative path deterministically).
+     */
+    internal fun checkForHost(chain: Array<out X509Certificate>?, authType: String?, host: String) {
+        if (chain.isNullOrEmpty() || authType.isNullOrBlank()) {
+            throw CertificateException("E-0510 empty certificate chain")
+        }
+        if (host.isBlank()) {
+            throw CertificateException("E-0510 empty peer host")
+        }
+        if (expectedHost != null && !host.equals(expectedHost, ignoreCase = true)) {
+            throw CertificateException("E-0510 host mismatch ($host != $expectedHost)")
+        }
+        @Suppress("UNCHECKED_CAST")
+        val typedChain = chain as Array<X509Certificate>
+        when (val decision = SpkiPinPolicy.evaluate(typedChain, authType, host, allowedPinsHex, verifier)) {
+            is HostTrustDecision.Verified -> Unit
+            is HostTrustDecision.Rejected -> throw CertificateException("${decision.code} ${decision.reason}")
+        }
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = platform.acceptedIssuers
@@ -134,7 +197,10 @@ class PinnedTlsTransport(
             throw TransportBlockedException("E-0510", "no active SPKI pin")
         }
         val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, arrayOf<X509TrustManager>(SpkiPinningTrustManager(allowedSpkiPinsHex)), null)
+        // The expected host comes from the parsed URL (never from a Host header): the
+        // hostname-aware trust manager verifies chain + hostname together, and the two
+        // must agree with the peer host reported by the TLS stack.
+        ctx.init(null, arrayOf<X509TrustManager>(SpkiPinningTrustManager(allowedSpkiPinsHex, parsed.host)), null)
         val conn = URL(url).openConnection() as HttpsURLConnection
         try {
             conn.sslSocketFactory = ctx.socketFactory

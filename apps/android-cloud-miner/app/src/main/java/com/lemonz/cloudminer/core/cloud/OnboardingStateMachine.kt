@@ -96,6 +96,10 @@ sealed interface CloudEvent {
     data class ConfirmWipeAndRevoke(val nowMs: Long) : CloudEvent
     data class DeleteDeployment(val confirmed: Boolean = true) : CloudEvent
     data class RotateToken(val fingerprint: TokenFingerprint) : CloudEvent
+    /** Phase 21C (A-15) — keep [OnboardingPersisted.deployTokenPresent] in sync with TokenStore. */
+    data class SetDeployTokenPresent(val present: Boolean) : CloudEvent
+    /** Phase 21C — explicit two-step opt-in for `Classic Pool Mode (lec-pool)` (default OFF). */
+    data class SetLegacyPool(val enabled: Boolean, val ackVersion: String? = null) : CloudEvent
     data class ToggleMinerPause(val nowMs: Long) : CloudEvent
     data class SwitchNode(val nodeId: String) : CloudEvent
     data object ClearClipboard : CloudEvent
@@ -206,6 +210,8 @@ class OnboardingStateMachine(
             is CloudEvent.ConfirmWipeAndRevoke -> onConfirmWipeAndRevoke()
             is CloudEvent.DeleteDeployment -> onDeleteDeployment(event.confirmed)
             is CloudEvent.RotateToken -> onRotateToken(event.fingerprint)
+            is CloudEvent.SetDeployTokenPresent -> onSetDeployTokenPresent(event.present)
+            is CloudEvent.SetLegacyPool -> onSetLegacyPool(event.enabled, event.ackVersion)
             is CloudEvent.ToggleMinerPause -> onToggleMinerPause()
             is CloudEvent.SwitchNode -> onSwitchNode(event.nodeId)
             CloudEvent.ClearClipboard -> {
@@ -637,7 +643,13 @@ class OnboardingStateMachine(
         }
     }
 
-    /** Leaves the monitor dashboard and returns to the first screen (switch deployment / redeploy). */
+    /**
+     * Leaves the monitor dashboard and returns to the first screen (switch deployment /
+     * redeploy). Phase 21C (A-15): the encrypted deploy token is KEPT in TokenStore for a
+     * one-tap re-deploy, so [OnboardingPersisted.deployTokenPresent] is preserved here
+     * instead of being forced to false; the ViewModel re-syncs it against
+     * `TokenStore.hasDeployToken()` with [CloudEvent.SetDeployTokenPresent].
+     */
     private fun onSwitchDeployment() {
         if (stage !is CloudStage.LiveMonitorDashboard) {
             reject("monitor_expected")
@@ -650,10 +662,29 @@ class OnboardingStateMachine(
                 pins = null,
                 minerPaused = false,
                 preferredNodeId = null,
-                deployTokenPresent = false,
             ),
         )
         stage = CloudStage.RoleSelect
+    }
+
+    private fun onSetDeployTokenPresent(present: Boolean) {
+        if (persisted.deployTokenPresent != present) {
+            save(persisted.copy(deployTokenPresent = present))
+        }
+        val m = stage as? CloudStage.LiveMonitorDashboard ?: return
+        stage = CloudStage.LiveMonitorDashboard(m.snapshot.copy(deployTokenPresent = present))
+    }
+
+    private fun onSetLegacyPool(enabled: Boolean, ackVersion: String?) {
+        if (enabled) {
+            if (ackVersion != LEGACY_POOL_ACK_VERSION) {
+                reject("legacy_ack_required")
+                return
+            }
+            save(persisted.copy(legacyPoolEnabled = true, legacyPoolAckVersion = ackVersion))
+        } else {
+            save(persisted.copy(legacyPoolEnabled = false, legacyPoolAckVersion = null))
+        }
     }
 
     private fun onWipeDeployToken() {

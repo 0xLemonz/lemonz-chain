@@ -3359,6 +3359,8 @@ function minerRegistryStatus(env, nowSec, pins) {
     configured,
     url_valid: urlValid,
     ok: state ? state.ok : null,
+    known: state !== null,
+    note: state !== null ? null : "cold-isolate",
     last_refresh_at: state ? state.lastRefreshAtSec : null,
     last_attempt_at: state ? state.lastAttemptAtSec : null,
     last_error: state ? state.error : null,
@@ -3784,7 +3786,14 @@ function buildMinerStatus(env) {
     peers_json_cards: peersJsonCards,
     peers_registry_configured: registry.configured,
     registry_url_valid: registry.url_valid,
+    // Honest tri-state (Phase 21B, A-04): null means this isolate has NEVER read the
+    // registry (cold isolate) — never coerce null to false on the client. The explicit
+    // registry_known / registry_note / registry_probe_supported fields let the app tell
+    // "cold-isolate and waiting for the next cron" apart from a real registry failure.
     registry_ok: registry.ok,
+    registry_known: registry.known,
+    registry_note: registry.note,
+    registry_probe_supported: true,
     registry_last_refresh_at: registry.last_refresh_at,
     registry_last_attempt_at: registry.last_attempt_at,
     registry_last_error: registry.last_error,

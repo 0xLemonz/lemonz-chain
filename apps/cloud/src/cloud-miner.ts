@@ -1221,6 +1221,10 @@ export interface MinerRegistryStatus {
   configured: boolean;
   url_valid: boolean;
   ok: boolean | null;
+  /** Phase 21B (A-04): true only when this isolate has a real registry cache state. */
+  known: boolean;
+  /** `'cold-isolate'` when `known` is false (the fetch isolate has never read the registry); else null. */
+  note: string | null;
   last_refresh_at: number | null;
   last_attempt_at: number | null;
   last_error: string | null;
@@ -1248,6 +1252,8 @@ export function minerRegistryStatus(env: MinerEnvLike, nowSec: number, pins: Sel
     configured,
     url_valid: urlValid,
     ok: state ? state.ok : null,
+    known: state !== null,
+    note: state !== null ? null : 'cold-isolate',
     last_refresh_at: state ? state.lastRefreshAtSec : null,
     last_attempt_at: state ? state.lastAttemptAtSec : null,
     last_error: state ? state.error : null,

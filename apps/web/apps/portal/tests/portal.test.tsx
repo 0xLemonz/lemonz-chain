@@ -173,14 +173,14 @@ describe('Portal sections', () => {
     expect(html).toContain('lemonzd');
     expect(html).toContain('lemonz-miner');
     expect(html).toContain('Lemonz Cloud Miner 1.0.0');
-    expect(html).toContain('62.1 MB');
+    expect(html).toContain('62.7 MB');
     expect(html).toContain('2.6 MB');
     expect(html).toContain('2.4 MB');
     expect(html).toContain('Self-signed testnet key');
     expect(html).toContain('GPG only · no Authenticode yet');
-    expect(html).toContain('1c61b6d5a33d');
-    expect(html).toContain('6a0bb9dc8d19');
-    expect(html).toContain('Built from commit 69f0107');
+    expect(html).toContain('13a47cfea8b4');
+    expect(html).toContain('46b2b2d36505');
+    expect(html).toContain('Built from commit 88aa8b9');
     expect(html).toContain('abc5104eefd2');
     expect(html).toContain('77a8a1c7d5dd');
     expect(html).toContain('data-testid="download-badge-android"');
@@ -212,7 +212,7 @@ describe('Portal sections', () => {
     expect(html).toContain('lists all 9 release files');
     expect(html).not.toContain('BOOTSTRAP_SPKI_PINS is still pending');
     expect(html).toContain('BuildConfig.BOOTSTRAP_SPKI_PINS');
-    expect(html).toContain('1c61b6d5a33d');
+    expect(html).toContain('13a47cfea8b4');
     const faDownloads = renderToStaticMarkup(<DownloadsSection lang="fa" />);
     expect(faDownloads).toContain('data-testid="downloads-testnet-badge"');
     expect(faDownloads).toContain('Testnet — single-party setup');
